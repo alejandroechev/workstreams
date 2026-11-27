@@ -1407,11 +1407,12 @@ fn the_skill_is_installed_and_discoverable() {
     );
 }
 
-/// Daily failure digest, auto-investigate and Mute all (ADR 045) through the
-/// real binary: AT-1, AT-7 and AT-10's agent halves of
-/// files/features/pipeline-digest-and-inbox-mute/acceptance.md.
+/// Failure reports, triage and Mute all (ADR 045, ADR 047) through the real
+/// binary: the agent halves of AT-1 and AT-9 of
+/// files/features/pipeline-failure-reports-and-triage/acceptance.md, and
+/// AT-10 of the pipeline-digest-and-inbox-mute feature.
 #[test]
-fn digest_auto_investigate_and_mute_all_through_the_cli() {
+fn failure_reports_triage_and_mute_all_through_the_cli() {
     let dir = scratch_dir("digest");
     let path = socket_path_in(&dir, 12);
     let db_path = dir.join("ws.db");
@@ -1446,45 +1447,83 @@ fn digest_auto_investigate_and_mute_all_through_the_cli() {
         );
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["data"].clone()
     };
+    let refused = |args: &[&str]| {
+        let output = raw(args);
+        assert!(!output.status.success(), "{args:?} should fail");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
 
-    // AT-1: the mode is stored.
+    // AT-1: the mode and its schedule are stored; invalid schedules are refused.
+    let set = run(&[
+        "agent",
+        "call",
+        "inbox.pipeline_mode",
+        "pipeline=ci",
+        "mode=failure_report",
+        "every=2d@09:00",
+    ]);
+    assert_eq!(set["report_schedule"], "days:2@09:00");
+    let stored: (String, String) = db
+        .query_row(
+            "SELECT mode, report_schedule FROM pipeline_watches WHERE id='ci'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored, ("failure_report".into(), "days:2@09:00".into()));
+    let said = refused(&[
+        "agent",
+        "call",
+        "inbox.pipeline_mode",
+        "pipeline=ci",
+        "mode=failure_report",
+        "every=30h",
+    ]);
+    assert!(said.contains("1 to 23"), "{said}");
+    for gone in ["inbox.digest_time", "inbox.pipeline_auto_investigate"] {
+        let said = refused(&["agent", "call", gone]);
+        assert!(
+            said.contains("UNKNOWN_COMMAND") || said.contains("nknown"),
+            "{gone}: {said}"
+        );
+    }
+
+    // AT-9: weekly schedule, triage on, triage now, and the listing.
     run(&[
         "agent",
         "call",
         "inbox.pipeline_mode",
-        "id=ci",
-        "mode=daily_failures",
-    ]);
-    let mode: String = db
-        .query_row("SELECT mode FROM pipeline_watches WHERE id='ci'", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(mode, "daily_failures");
-
-    // AT-7: auto-investigate for CI-Main, refused for B (Failures).
-    let set = run(&[
-        "agent",
-        "call",
-        "inbox.pipeline_auto_investigate",
         "pipeline=ci",
-        "value=digest",
+        "mode=failure_report",
+        "every=weekly:mon,thu@09:00",
     ]);
-    assert_eq!(set["auto_investigate"], "digest");
-    let refused = raw(&[
+    let triage = run(&[
         "agent",
         "call",
-        "inbox.pipeline_auto_investigate",
-        "pipeline=b",
-        "value=digest",
+        "inbox.pipeline_triage",
+        "pipeline=ci",
+        "value=on",
     ]);
-    assert!(!refused.status.success());
-    let said = format!(
-        "{}{}",
-        String::from_utf8_lossy(&refused.stdout),
-        String::from_utf8_lossy(&refused.stderr)
-    );
-    assert!(said.contains("Daily failures"), "{said}");
+    assert_eq!(triage["triage"], "on");
+    let said = refused(&[
+        "agent",
+        "call",
+        "inbox.pipeline_triage",
+        "pipeline=b",
+        "value=on",
+    ]);
+    assert!(said.contains("Failure report"), "{said}");
+    db.execute_batch(
+        "INSERT INTO pipeline_digest_runs (watch_id,run_id,run_number,result,branch,trigger_label,finished_at,seen_at)
+        VALUES ('ci',7,'2026.7','failed','main','CI',strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour'),'now');",
+    )
+    .unwrap();
+    let started = run(&["agent", "call", "inbox.triage", "pipeline=ci"]);
+    assert_eq!(started["status"], "running");
     let pipelines = run(&["agent", "call", "inbox.pipelines"]);
     let ci = pipelines
         .as_array()
@@ -1493,17 +1532,22 @@ fn digest_auto_investigate_and_mute_all_through_the_cli() {
         .find(|p| p["id"] == "ci")
         .unwrap()
         .clone();
-    assert_eq!(
-        (ci["mode"].as_str(), ci["auto_investigate"].as_str()),
-        (Some("daily_failures"), Some("digest"))
-    );
+    assert_eq!(ci["mode"], "failure_report");
+    assert_eq!(ci["report_schedule"], "weekly:mon,thu@09:00");
+    assert_eq!(ci["schedule_label"], "Mon, Thu at 09:00");
+    assert_eq!(ci["triage"], "on");
+    assert_eq!(ci["last_triage"]["status"], "running");
+    assert_eq!(ci["last_triage"]["id"], started["id"]);
+    assert!(ci["last_triage"]["started_at"].is_string());
+    let said = refused(&["agent", "call", "inbox.triage", "pipeline=ci"]);
+    assert!(said.contains("already running"), "{said}");
 
-    // A digest shows in inbox.list, with the digest time.
-    run(&["agent", "call", "inbox.digest_time", "time=17:30"]);
+    // A report of another pipeline shows in inbox.list, titled with its period.
     db.execute_batch(
-        "UPDATE pipeline_watches SET digest_since='2026-01-01T00:00:00.000Z' WHERE id='ci';
+        "UPDATE pipeline_watches SET mode='failure_report', report_schedule='hours:4',
+        digest_since='2026-01-01T00:00:00.000Z' WHERE id='b';
         INSERT INTO pipeline_digest_runs (watch_id,run_id,run_number,result,branch,trigger_label,finished_at,seen_at)
-        VALUES ('ci',7,'2026.7','failed','main','CI',strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour'),'now');",
+        VALUES ('b',8,'2026.8','failed','main','CI',strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour'),'now');",
     )
     .unwrap();
     let posted = workstreams_lib::pipeline_digest::run_due(
@@ -1513,10 +1557,11 @@ fn digest_auto_investigate_and_mute_all_through_the_cli() {
     .unwrap();
     assert_eq!(posted.len(), 1);
     let listed = run(&["agent", "call", "inbox.list"]);
-    assert_eq!(listed["digest_time"], "17:30");
-    assert_eq!(listed["pipeline_digests"][0]["pipeline_name"], "CI-Main");
+    assert!(listed.get("digest_time").is_none());
+    assert_eq!(listed["pipeline_digests"][0]["pipeline_name"], "B");
     assert_eq!(listed["pipeline_digests"][0]["failed"], 1);
-    assert_eq!(listed["pipeline_digests"][0]["auto_pending"], true);
+    assert_eq!(listed["pipeline_digests"][0]["period"], "last 7 days");
+    assert_eq!(listed["triage_cap"], 10);
 
     // AT-10: mute until a time, unmute; inbox.unmute_all only clears PR mute rules.
     let muted = run(&[

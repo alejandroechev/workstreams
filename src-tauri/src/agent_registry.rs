@@ -579,7 +579,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "inbox.pipelines",
         log_params: &[],
-        summary: "List watched ADO pipelines: mode, last result, error, and repo (ado_repo = what ADO says it builds; repos = its Workstreams repos; repo_source = auto | manual)",
+        summary: "List watched ADO pipelines: mode, last result, error, repo (ado_repo = what ADO says it builds; repos = its Workstreams repos; repo_source = auto | manual), and for failure_report its schedule (report_schedule, schedule_label), triage (on | off), last_triage {status: running | no_issue | issue | inconclusive, verdict, started_at, ended_at, summary} and triages (the last 10)",
         requires_identity: true,
         destructive: false,
         handler: inbox_pipelines,
@@ -607,6 +607,30 @@ pub const COMMANDS: &[Command] = &[
         requires_identity: true,
         destructive: false,
         handler: inbox_pipeline_branches,
+    },
+    Command {
+        id: "inbox.pipeline_triage",
+        log_params: &["pipeline", "value"],
+        summary: "Whether a Failure-report pipeline's due reports with failures are triaged first by a headless Copilot run (params: pipeline = its id, value=on|off); refused for a pipeline in any other mode. A NO_ISSUE verdict posts nothing; ISSUE or an inconclusive run posts one Inbox entry; at most the triage cap (inbox.triage_cap) start automatically in any 24 hours",
+        requires_identity: true,
+        destructive: false,
+        handler: inbox_pipeline_triage,
+    },
+    Command {
+        id: "inbox.triage",
+        log_params: &["pipeline"],
+        summary: "Triage now: start a headless triage of a pipeline's current failed runs (params: pipeline = its id, or a failure report id, or a failed run notification id); not counted against the cap; refused while one of that pipeline runs or while the Inbox is muted. Returns {id}; inbox.pipelines shows it as the pipeline's last_triage",
+        requires_identity: true,
+        destructive: false,
+        handler: inbox_triage,
+    },
+    Command {
+        id: "inbox.triage_cap",
+        log_params: &["value"],
+        summary: "Read or set the cap on automatic triages per rolling 24 hours (params: value=0-100, omit to read; default 10). At the cap a due report is posted as usual",
+        requires_identity: true,
+        destructive: false,
+        handler: inbox_triage_cap,
     },
     Command {
         id: "inbox.mute_all_on",
@@ -1092,6 +1116,70 @@ fn inbox_pipeline_branches(
     Ok(CommandOutcome::changed(
         serde_json::json!({"id":id,"branches":branches}),
         StateChange::new("pr_inbox", id, "pipeline_branches"),
+    ))
+}
+
+fn inbox_pipeline_triage(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let id = required_str(params, "pipeline")?;
+    let value = crate::pipeline_triage::TriageSetting::parse(&required_str(params, "value")?)
+        .map_err(|e| AgentError::new("INVALID_PARAM", e, "Pass value=on or value=off."))?;
+    crate::pipeline_triage::set_triage(context.db, &id, value).map_err(|e| {
+        AgentError::new(
+            "INBOX_ERROR",
+            e,
+            "Set the pipeline to Failure report first: inbox.pipeline_mode pipeline=<id> mode=failure_report every=1d@09:00.",
+        )
+    })?;
+    Ok(CommandOutcome::changed(
+        serde_json::json!({"id": id, "triage": value}),
+        StateChange::new("pr_inbox", id, "pipeline_triage"),
+    ))
+}
+
+fn inbox_triage(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let source = required_str(params, "pipeline")?;
+    let id = crate::pipeline_triage::begin_now(
+        context.db,
+        &source,
+        &crate::pipeline_digest::Clock::system(),
+    )
+    .map_err(inbox_error)?;
+    crate::pipeline_triage::start(&id);
+    Ok(CommandOutcome::changed(
+        serde_json::json!({"id": id, "status": "running"}),
+        StateChange::new("pr_inbox", &id, "triage_started"),
+    ))
+}
+
+fn inbox_triage_cap(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let Some(value) = params.get("value") else {
+        let cap = crate::pipeline_triage::cap(context.db).map_err(inbox_error)?;
+        return Ok(CommandOutcome::read(serde_json::json!({"cap": cap})));
+    };
+    let parsed = value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|v| v.trim().parse().ok()))
+        .ok_or_else(|| {
+            AgentError::new(
+                "INVALID_PARAM",
+                "value must be a whole number",
+                "Pass value=0 to value=100.",
+            )
+        })?;
+    let cap = crate::pipeline_triage::set_cap(context.db, parsed)
+        .map_err(|e| AgentError::new("INVALID_PARAM", e, "Pass value=0 to value=100."))?;
+    Ok(CommandOutcome::changed(
+        serde_json::json!({"cap": cap}),
+        StateChange::new("pr_inbox", "triage_cap", "triage_cap"),
     ))
 }
 
@@ -6143,6 +6231,138 @@ mod tests {
         assert_eq!(gone.code, "UNKNOWN_COMMAND");
         let listed = call(&db, &caller, "inbox.list", serde_json::Value::Null).unwrap();
         assert!(listed.data.get("digest_time").is_none());
+    }
+
+    /// US-9: triage is set only in Failure report, runs now, is capped and
+    /// listed; the old commands are gone.
+    #[test]
+    fn triage_is_set_started_and_listed_through_the_agent_channel() {
+        let db = memory_db();
+        let caller = agent("tile-1", "ws-own");
+        let report = call(&db, &caller, "inbox.pipeline_add",
+            serde_json::json!({"url":"https://dev.azure.com/skype/SCC/_build?definitionId=1","mode":"failure_report"})).unwrap();
+        let other = call(
+            &db,
+            &caller,
+            "inbox.pipeline_add",
+            serde_json::json!({"url":"https://dev.azure.com/skype/SCC/_build?definitionId=2"}),
+        )
+        .unwrap();
+        let set = call(
+            &db,
+            &caller,
+            "inbox.pipeline_triage",
+            serde_json::json!({"pipeline": report.data["id"], "value": "on"}),
+        )
+        .unwrap();
+        assert_eq!(set.data["triage"], "on");
+        let refused = call(
+            &db,
+            &caller,
+            "inbox.pipeline_triage",
+            serde_json::json!({"pipeline": other.data["id"], "value": "on"}),
+        )
+        .unwrap_err();
+        assert!(
+            refused.message.contains("Failure report"),
+            "{}",
+            refused.message
+        );
+        let bad = call(
+            &db,
+            &caller,
+            "inbox.pipeline_triage",
+            serde_json::json!({"pipeline": report.data["id"], "value": "digest"}),
+        )
+        .unwrap_err();
+        assert_eq!(bad.code, "INVALID_PARAM");
+        // No failures yet: nothing to triage.
+        let empty = call(
+            &db,
+            &caller,
+            "inbox.triage",
+            serde_json::json!({"pipeline": report.data["id"]}),
+        )
+        .unwrap_err();
+        assert!(
+            empty.message.contains("No failed runs"),
+            "{}",
+            empty.message
+        );
+        let id = report.data["id"].as_str().unwrap().to_string();
+        db.execute(
+            "INSERT INTO pipeline_digest_runs (watch_id,run_id,run_number,result,branch,trigger_label,finished_at,seen_at)
+            VALUES (?1, 7, '7', 'failed', 'main', 'x', '2026-03-01T13:00:00Z', 'x')",
+            [&id],
+        )
+        .unwrap();
+        let started = call(
+            &db,
+            &caller,
+            "inbox.triage",
+            serde_json::json!({"pipeline": id}),
+        )
+        .unwrap();
+        assert_eq!(started.data["status"], "running");
+        let again = call(
+            &db,
+            &caller,
+            "inbox.triage",
+            serde_json::json!({"pipeline": id}),
+        )
+        .unwrap_err();
+        assert!(
+            again.message.contains("already running"),
+            "{}",
+            again.message
+        );
+        let listed = call(&db, &caller, "inbox.pipelines", serde_json::Value::Null).unwrap();
+        let row = listed
+            .data
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap()
+            .clone();
+        assert_eq!(row["triage"], "on");
+        assert_eq!(row["schedule_label"], "every day at 09:00");
+        assert_eq!(row["last_triage"]["status"], "running");
+        assert_eq!(row["last_triage"]["id"], started.data["id"]);
+        let cap = call(&db, &caller, "inbox.triage_cap", serde_json::Value::Null).unwrap();
+        assert_eq!(cap.data["cap"], 10);
+        let cap = call(
+            &db,
+            &caller,
+            "inbox.triage_cap",
+            serde_json::json!({"value": "4"}),
+        )
+        .unwrap();
+        assert_eq!(cap.data["cap"], 4);
+        assert_eq!(
+            call(
+                &db,
+                &caller,
+                "inbox.triage_cap",
+                serde_json::json!({"value": "500"})
+            )
+            .unwrap_err()
+            .code,
+            "INVALID_PARAM"
+        );
+        for gone in [
+            "inbox.pipeline_auto_investigate",
+            "inbox.investigate",
+            "inbox.digest_time",
+        ] {
+            assert_eq!(
+                call(&db, &caller, gone, serde_json::Value::Null)
+                    .unwrap_err()
+                    .code,
+                "UNKNOWN_COMMAND",
+                "{gone}"
+            );
+        }
     }
 
     #[test]
