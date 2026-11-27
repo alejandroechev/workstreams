@@ -768,6 +768,29 @@ pub fn prepare(db: &Connection, id: &str) -> Result<Prepared, String> {
     })
 }
 
+/// Whether a recorded triage may still start: it is still running and the
+/// Inbox isn't muted. When not, it is cancelled: its row goes (no Inbox entry,
+/// nothing in the history) and its place in the cap is given back.
+pub fn cancel_unless_wanted(db: &Connection, id: &str, clock: &Clock) -> Result<bool, String> {
+    let running: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pipeline_triages WHERE id=?1 AND status='running')",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if running && !crate::inbox_mute::is_muted_at(db, clock.now)? {
+        return Ok(true);
+    }
+    if running {
+        db.execute("DELETE FROM pipeline_triages WHERE id=?1", [id])
+            .map_err(|e| e.to_string())?;
+        db.execute("DELETE FROM pipeline_triage_starts WHERE id=?1", [id])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(false)
+}
+
 /// Stores where a triage runs and what it was asked.
 pub fn record_start(
     db: &Connection,
@@ -1054,9 +1077,31 @@ pub fn run(db: &Mutex<Connection>, id: &str, deps: &Deps) -> Result<(), String> 
     );
     let text = prompt(&prepared.report, prepared.previous.as_ref(), &placement);
     let events = deps.events.join(format!("{id}.jsonl"));
-    {
+    let wanted = {
         let db = db.lock().map_err(|e| e.to_string())?;
         record_start(&db, id, &placement, &text, Some(&events))?;
+        // Rechecked right before the spawn: muted (or ended) while git ran.
+        cancel_unless_wanted(&db, id, &Clock::system())?
+    };
+    if !wanted {
+        if let Placement::Worktree {
+            path,
+            repo_dir,
+            branch,
+            ..
+        } = &placement
+        {
+            let removal = Removal {
+                id: id.to_string(),
+                repo_dir: repo_dir.clone(),
+                path: path.clone(),
+                branch: branch.clone(),
+            };
+            if let Err(error) = remove(deps.git, &deps.root, &removal) {
+                eprintln!("[triage] Could not remove a cancelled triage's worktree: {error}");
+            }
+        }
+        return Ok(());
     }
     let outcome = match runner::headless_argv(
         prepared.command.as_deref(),
@@ -1666,6 +1711,8 @@ mod tests {
         fail_add: bool,
         /// A worktree with changes: git refuses to remove it.
         fail_remove: bool,
+        /// Runs while the worktree is being made (e.g. muting meanwhile).
+        on_add: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl TriageGit for FakeGit {
@@ -1690,6 +1737,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("add {repo} {path} {branch} {base}"));
+            if let Some(hook) = &self.on_add {
+                hook();
+            }
             if self.fail_add {
                 return Err("fatal: not a git repository".into());
             }
@@ -2390,6 +2440,51 @@ mod tests {
             again.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
             vec![ids[2].clone()]
         );
+    }
+
+    /// r1-f4: muted while git made the worktree: the run never starts, no
+    /// entry is posted, the worktree goes and the cap's slot is given back.
+    #[test]
+    fn a_mute_during_placement_cancels_the_triage_before_it_spawns() {
+        let zone = TestZone::fixed(-3);
+        let conn = db();
+        let ci = reporting(&conn, 1, "CI-Main", true);
+        link_repo(&conn, &ci, None);
+        let id = insert(
+            &conn,
+            &ci,
+            &digest_like(&conn, &ci),
+            "report",
+            true,
+            &slot(&zone),
+        )
+        .unwrap();
+        let shared = Arc::new(Mutex::new(conn));
+        let muter = Arc::clone(&shared);
+        let rig = Rig::with_git(
+            &answering("VERDICT: ISSUE\nbroken"),
+            FakeGit {
+                on_add: Some(Box::new(move || {
+                    crate::inbox_mute::mute(&muter.lock().unwrap(), None).unwrap();
+                })),
+                ..Default::default()
+            },
+        );
+        rig.run(&shared, &id);
+        assert!(
+            rig.launcher.seen.lock().unwrap().is_empty(),
+            "nothing spawned"
+        );
+        let conn = shared.lock().unwrap();
+        assert!(entries(&conn).unwrap().is_empty());
+        assert!(triages(&conn, &ci).is_empty(), "the triage is cancelled");
+        let starts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pipeline_triage_starts", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(starts, 0, "its place in the cap is given back");
+        assert!(!rig.dir.join("triage-worktrees").join(&id).exists());
     }
 
     /// r1-f7: concurrent opens (as the app's commands, each under the lock)
