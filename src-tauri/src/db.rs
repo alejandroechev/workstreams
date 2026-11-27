@@ -801,6 +801,11 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         // with failures is triaged headlessly first (`off` or `on`).
         "ALTER TABLE pipeline_watches ADD COLUMN report_schedule TEXT",
         "ALTER TABLE pipeline_watches ADD COLUMN triage TEXT NOT NULL DEFAULT 'off'",
+        // How far back the poller knows every run of a Failure-report
+        // pipeline, as of which check: a window is reported only once a check
+        // after its slot reached its start (ADR 047).
+        "ALTER TABLE pipeline_watches ADD COLUMN covered_back_to TEXT",
+        "ALTER TABLE pipeline_watches ADD COLUMN covered_at TEXT",
         // A report that went to a triage instead of the Inbox (ADR 047).
         "ALTER TABLE pipeline_digests ADD COLUMN triage_id TEXT",
         // A triage worktree claimed for cleanup: an open meanwhile doesn't attach it.

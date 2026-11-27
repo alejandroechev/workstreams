@@ -444,19 +444,28 @@ pub struct Posted {
 /// report is dropped and its window still moves on. Returns the reports posted.
 pub fn run_due(db: &Connection, clock: &Clock) -> Result<Vec<Posted>, String> {
     let now = clock.stamp();
-    let watches: Vec<(String, Option<String>, Option<String>)> = {
+    type Watch = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let watches: Vec<Watch> = {
         let mut stmt = db
-            .prepare("SELECT id, digest_since, report_schedule FROM pipeline_watches WHERE mode='failure_report' ORDER BY id")
+            .prepare("SELECT id, digest_since, report_schedule, covered_back_to, covered_at FROM pipeline_watches WHERE mode='failure_report' ORDER BY id")
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?
     };
     let muted = crate::inbox_mute::is_muted_at(db, clock.now)?;
     let mut posted = Vec::new();
-    for (watch_id, since, schedule) in watches {
+    for (watch_id, since, schedule, covered, covered_at) in watches {
         let Some(since) = since.as_deref().and_then(parse_time) else {
             db.execute(
                 "UPDATE pipeline_watches SET digest_since=?2 WHERE id=?1",
@@ -476,8 +485,21 @@ pub fn run_due(db: &Connection, clock: &Clock) -> Result<Vec<Posted>, String> {
         // every run it holds.
         let oldest = (schedule.next_slot(next, clock.zone) <= clock.now)
             .then(|| clock.now - schedule.max_window());
-        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
         let window_start = oldest.map_or(since, |oldest| since.max(oldest));
+        // Only from a check after the slot that knew every run back to the
+        // window's start; otherwise it waits for a later one.
+        let complete = covered
+            .as_deref()
+            .and_then(parse_time)
+            .is_some_and(|c| c <= window_start)
+            && covered_at
+                .as_deref()
+                .and_then(parse_time)
+                .is_some_and(|c| c >= next);
+        if !complete {
+            continue;
+        }
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
         let runs: Vec<KeptRun> = undigested(&tx, &watch_id)?
             .into_iter()
             .filter(|r| {
@@ -1558,6 +1580,108 @@ pub(crate) mod tests {
         assert_eq!(report.period, "last 7 days");
     }
 
+    /// Serves a pipeline's completed runs newest first, a page of `$top` at a
+    /// time before `maxTime`, as ADO does, and counts the requests.
+    struct PagedAdo {
+        finished: Vec<(u64, String)>,
+        asked: std::sync::Mutex<usize>,
+    }
+
+    impl crate::pr_inbox::JsonTransport for PagedAdo {
+        fn get(&self, url: reqwest::Url) -> Result<serde_json::Value, String> {
+            if url.path().ends_with("/timeline") {
+                return Ok(serde_json::json!({"records": []}));
+            }
+            if !url.path().ends_with("/builds") {
+                return Ok(serde_json::json!({}));
+            }
+            *self.asked.lock().unwrap() += 1;
+            let query: std::collections::HashMap<String, String> =
+                url.query_pairs().into_owned().collect();
+            let top: usize = query["$top"].parse().unwrap();
+            let before = query.get("maxTime").map(|t| parse_time(t).unwrap());
+            let mut runs: Vec<&(u64, String)> = self
+                .finished
+                .iter()
+                .filter(|(_, at)| before.is_none_or(|b| parse_time(at).unwrap() < b))
+                .collect();
+            runs.sort_by(|a, b| b.1.cmp(&a.1));
+            Ok(
+                serde_json::json!({"value": runs.into_iter().take(top).map(|(id, at)| serde_json::json!({
+                "id": id, "buildNumber": id.to_string(), "result": "failed", "sourceBranch": "refs/heads/main",
+                "reason": "schedule", "finishTime": at
+            })).collect::<Vec<_>>()}),
+            )
+        }
+    }
+
+    fn minutes_after(start: &str, n: u64) -> String {
+        stamp(at(start) + Duration::minutes(n as i64))
+    }
+
+    /// r1-f3: after a long absence the poller pages back to the report's
+    /// window; a window it couldn't reach yet isn't reported (or moved on)
+    /// until a later check does; then no extra pages.
+    #[test]
+    fn the_poller_pages_back_to_the_window_and_reports_only_a_complete_one() {
+        let conn = db();
+        let zone = TestZone::fixed(-3);
+        let h = watch(&conn, 1, "H", PipelineMode::FailureReport);
+        set_schedule(&conn, &h, &Schedule::parse("4h").unwrap()).unwrap();
+        conn.execute(
+            "UPDATE pipeline_watches SET digest_since='2026-03-02T11:00:00.000Z' WHERE id=?1",
+            [&h],
+        )
+        .unwrap();
+        let ado = PagedAdo {
+            finished: (1..=700)
+                .map(|n| (n, minutes_after("2026-03-02T11:00:00Z", n)))
+                .collect(),
+            asked: Default::default(),
+        };
+        let shared = std::sync::Mutex::new(conn);
+        let restart = Clock {
+            now: at("2026-03-03T11:00:00Z"),
+            zone: &zone,
+        };
+        // The first check reaches 11 pages back: not the window's start.
+        let all = inbox::targets(&shared.lock().unwrap()).unwrap();
+        inbox::check_all_on(&shared, Ok(&ado), &all, &|| "2026-03-03".to_string());
+        assert_eq!(*ado.asked.lock().unwrap(), 11);
+        {
+            let conn = shared.lock().unwrap();
+            assert!(
+                run_due(&conn, &restart).unwrap().is_empty(),
+                "waits for a complete window"
+            );
+            let since: String = conn
+                .query_row(
+                    "SELECT digest_since FROM pipeline_watches WHERE id=?1",
+                    [&h],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                since, "2026-03-02T11:00:00.000Z",
+                "the window doesn't move on"
+            );
+        }
+        // The next check carries on from there and reaches it.
+        let all = inbox::targets(&shared.lock().unwrap()).unwrap();
+        inbox::check_all_on(&shared, Ok(&ado), &all, &|| "2026-03-03".to_string());
+        {
+            let conn = shared.lock().unwrap();
+            assert_eq!(run_due(&conn, &restart).unwrap().len(), 1);
+            let report = &digests(&conn).unwrap()[0];
+            assert_eq!((report.failed, report.total), (700, 700));
+        }
+        // Covered: a later check asks one page.
+        *ado.asked.lock().unwrap() = 0;
+        let all = inbox::targets(&shared.lock().unwrap()).unwrap();
+        inbox::check_all_on(&shared, Ok(&ado), &all, &|| "2026-03-03".to_string());
+        assert_eq!(*ado.asked.lock().unwrap(), 1);
+    }
+
     /// r1-f2: the catch-up cap is for missed slots only. A normal weekly
     /// window across a fall-back (169 h) keeps its first hour.
     #[test]
@@ -1722,7 +1846,8 @@ pub(crate) mod tests {
 
     pub(crate) fn since(db: &Connection, id: &str, text: &str) {
         db.execute(
-            "UPDATE pipeline_watches SET digest_since=?2, notify_after='2020-01-01T00:00:00.000Z' WHERE id=?1",
+            "UPDATE pipeline_watches SET digest_since=?2, notify_after='2020-01-01T00:00:00.000Z',
+            covered_back_to='1970-01-01T00:00:00.000Z', covered_at='9999-12-31T00:00:00.000Z' WHERE id=?1",
             params![id, text],
         )
         .unwrap();

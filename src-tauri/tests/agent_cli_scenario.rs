@@ -1545,7 +1545,8 @@ fn failure_reports_triage_and_mute_all_through_the_cli() {
     // A report of another pipeline shows in inbox.list, titled with its period.
     db.execute_batch(
         "UPDATE pipeline_watches SET mode='failure_report', report_schedule='hours:4',
-        digest_since='2026-01-01T00:00:00.000Z' WHERE id='b';
+        digest_since='2026-01-01T00:00:00.000Z', covered_back_to='1970-01-01T00:00:00.000Z',
+        covered_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id='b';
         INSERT INTO pipeline_digest_runs (watch_id,run_id,run_number,result,branch,trigger_label,finished_at,seen_at)
         VALUES ('b',8,'2026.8','failed','main','CI',strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour'),'now');",
     )

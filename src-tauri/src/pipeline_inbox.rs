@@ -1000,6 +1000,12 @@ pub struct PipelineTarget {
     needs_backfill: bool,
     /// No default branch stored and its definition not yet asked for one.
     needs_default_branch: bool,
+    /// A Failure-report pipeline's open window start (`digest_since`): the
+    /// check pages back to it (ADR 047).
+    report_since: Option<String>,
+    /// How far back every run is known as of the last check, and when that was.
+    covered_back_to: Option<String>,
+    last_checked: Option<String>,
 }
 
 impl PipelineTarget {
@@ -1024,7 +1030,9 @@ pub fn targets(db: &Connection) -> Result<Vec<PipelineTarget>, String> {
         .prepare(
             "SELECT id,organization,project_id,definition_id,revision,project_name,
             ado_repo IS NULL AND repo_backfilled = 0,
-            default_branch IS NULL AND default_branch_checked = 0 FROM pipeline_watches ORDER BY id",
+            default_branch IS NULL AND default_branch_checked = 0,
+            CASE WHEN mode='failure_report' THEN digest_since END, covered_back_to, last_checked
+            FROM pipeline_watches ORDER BY id",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -1038,6 +1046,9 @@ pub fn targets(db: &Connection) -> Result<Vec<PipelineTarget>, String> {
                 project_name: r.get(5)?,
                 needs_backfill: r.get(6)?,
                 needs_default_branch: r.get(7)?,
+                report_since: r.get(8)?,
+                covered_back_to: r.get(9)?,
+                last_checked: r.get(10)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -1077,10 +1088,84 @@ fn trigger_label(reason: &str, requester: Option<&str>) -> String {
 
 /// The newest finished runs of a pipeline (one request). These pipelines run
 /// rarely, so 50 always covers the gap between two checks.
+/// Runs per page of a pipeline's completed runs.
+pub(crate) const PAGE: usize = 50;
+/// Pages a check asks beyond the first, back towards a report's window.
+pub(crate) const MAX_EXTRA_PAGES: usize = 10;
+const EPOCH: &str = "1970-01-01T00:00:00.000Z";
+
+/// One page of completed runs, newest first.
+pub(crate) struct Page {
+    pub runs: Vec<Run>,
+    /// How many runs ADO returned (a short page is the last one).
+    pub raw: usize,
+    /// The oldest finish time on the page.
+    pub oldest: Option<String>,
+}
+
+#[cfg(test)]
 pub(crate) fn fetch_runs(
     http: &dyn JsonTransport,
     target: &PipelineTarget,
 ) -> Result<Vec<Run>, String> {
+    fetch_page(http, target, None).map(|page| page.runs)
+}
+
+/// The newest page of runs; for a Failure-report pipeline, then earlier pages
+/// (up to [`MAX_EXTRA_PAGES`]) until every run back to its open window's start
+/// is known, carrying on from where an earlier check stopped. Returns the
+/// runs and, for such a pipeline, how far back every run is now known.
+pub(crate) fn fetch_covering(
+    http: &dyn JsonTransport,
+    target: &PipelineTarget,
+) -> Result<(Vec<Run>, Option<String>), String> {
+    use crate::pipeline_digest::{parse_time, stamp};
+    let first = fetch_page(http, target, None)?;
+    let Some(since) = target.report_since.as_deref().and_then(parse_time) else {
+        return Ok((first.runs, None));
+    };
+    let epoch = parse_time(EPOCH).expect("valid");
+    let time = |t: &Option<String>| t.as_deref().and_then(parse_time);
+    let mut covered = if first.raw < PAGE {
+        epoch
+    } else {
+        time(&first.oldest).unwrap_or(epoch)
+    };
+    // Contiguous with what an earlier check covered: the newest page reaches
+    // back to it, so carry on from where it stopped.
+    if let (Some(previous), Some(checked)) =
+        (time(&target.covered_back_to), time(&target.last_checked))
+    {
+        if covered <= checked {
+            covered = covered.min(previous);
+        }
+    }
+    let mut runs = first.runs;
+    let mut pages = 0;
+    while covered > since && covered > epoch && pages < MAX_EXTRA_PAGES {
+        pages += 1;
+        let Ok(page) = fetch_page(http, target, Some(&stamp(covered))) else {
+            break;
+        };
+        runs.extend(page.runs);
+        if page.raw < PAGE {
+            covered = epoch;
+            break;
+        }
+        match time(&page.oldest) {
+            Some(oldest) if oldest < covered => covered = oldest,
+            _ => break,
+        }
+    }
+    Ok((runs, Some(stamp(covered))))
+}
+
+/// One page of completed runs finished before `before` (all, without it).
+pub(crate) fn fetch_page(
+    http: &dyn JsonTransport,
+    target: &PipelineTarget,
+    before: Option<&str>,
+) -> Result<Page, String> {
     let mut url = ado_url(
         &target.organization,
         &target.project_id,
@@ -1090,10 +1175,20 @@ pub(crate) fn fetch_runs(
         .append_pair("definitions", &target.definition_id.to_string())
         .append_pair("statusFilter", "completed")
         .append_pair("queryOrder", "finishTimeDescending")
-        .append_pair("$top", "50");
+        .append_pair("$top", &PAGE.to_string());
+    if let Some(before) = before {
+        url.query_pairs_mut().append_pair("maxTime", before);
+    }
     let body = api_get(http, url)?;
     let runs = body["value"].as_array().ok_or("ADO returned no run list")?;
-    Ok(runs
+    let oldest = runs
+        .iter()
+        .filter_map(|run| run["finishTime"].as_str())
+        .filter_map(|t| crate::pipeline_digest::parse_time(t).map(|at| (at, t)))
+        .min_by_key(|(at, _)| *at)
+        .map(|(_, t)| t.to_string());
+    let raw = runs.len();
+    let runs = runs
         .iter()
         .filter_map(|run| {
             let text = |key: &str| run[key].as_str().unwrap_or("").to_string();
@@ -1120,7 +1215,8 @@ pub(crate) fn fetch_runs(
                 commit: text("sourceVersion"),
             })
         })
-        .collect())
+        .collect();
+    Ok(Page { runs, raw, oldest })
 }
 
 /// A finish time as something that orders by time: ADO writes up to seven
@@ -1287,13 +1383,13 @@ pub(crate) fn check_all_on(
     for target in targets {
         let result = http
             .map_err(str::to_owned)
-            .and_then(|http| fetch_runs(http, target));
+            .and_then(|http| fetch_covering(http, target));
         // A pipeline watched before repos (or default branches) were read, whose
         // runs don't say: its definition is asked, once. Whatever comes back
         // (a repo, none, an error) it isn't asked again; a later run naming a
         // repo still sets it.
         let wants_repo = target.needs_backfill
-            && matches!(&result, Ok(runs) if runs.iter().all(|r| r.repository.is_none()));
+            && matches!(&result, Ok((runs, _)) if runs.iter().all(|r| r.repository.is_none()));
         let definition = match (&result, http) {
             (Ok(_), Ok(http))
                 if target.needs_definition() && (wants_repo || target.needs_default_branch) =>
@@ -1355,7 +1451,21 @@ pub(crate) fn check_all_on(
             .lock()
             .map_err(|e| e.to_string())
             .and_then(|db| match &result {
-                Ok(runs) => apply_runs_on(&db, target, runs, &local_day()).map(|_| ()),
+                Ok((runs, covered)) => {
+                    apply_runs_on(&db, target, runs, &local_day())?;
+                    // How far back every run is known now: a report's window
+                    // is only finished from a check that reached its start.
+                    if let Some(covered) = covered {
+                        db.execute(
+                            &format!(
+                                "UPDATE pipeline_watches SET covered_back_to=?2, covered_at={NOW} WHERE id=?1 AND revision=?3"
+                            ),
+                            params![target.id, covered, target.revision],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                }
                 Err(error) => record_error(&db, target, error),
             });
         if let Err(error) = saved {
