@@ -53,6 +53,9 @@ describe("MemoryBackend triage (ADR 047)", () => {
     expect(after.pipeline_digests).toEqual([]);
     expect((await b.listWorkstreams()).length).toBe(workstreams);
     expect(b.triageWorktreeRemovals()).toEqual([spawn.cwd]);
+    // r1-f8: a NO_ISSUE triage never opens.
+    await expect(b.openTriageWorkstream(spawn.id)).rejects.toThrow("issue or was inconclusive");
+    expect((await b.listWorkstreams()).length).toBe(workstreams);
     expect(after.pipelines![0].last_triage).toMatchObject({ status: "no_issue", summary: "All three failures were the agent pool outage; passed since." });
     expect(after.pipelines![0].triages).toHaveLength(1);
   });

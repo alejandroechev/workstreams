@@ -1373,6 +1373,9 @@ export class MemoryBackend implements Backend {
     const t = this.triages.find((x) => x.id === id);
     if (!t) throw new Error(`No triage ${id}`);
     if (t.status === "running") throw new Error("The triage is still running; open it once it ends");
+    if (t.status !== "issue" && t.status !== "inconclusive") {
+      throw new Error("Only a triage that found an issue or was inconclusive can be opened as a workstream");
+    }
     const pipeline = this.pipelineWatches.find((w) => w.status.id === t.watch_id)?.status.name ?? "pipeline";
     const name = `Triage ${pipeline} ${t.started_at.slice(0, 10)}`;
     const existing = t.opened ? this.workstreams.get(t.opened) : undefined;

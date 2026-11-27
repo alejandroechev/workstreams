@@ -1306,6 +1306,12 @@ pub fn open_workstream(db: &Connection, id: &str, home: &str) -> Result<Opened, 
     if status == "running" {
         return Err("The triage is still running; open it once it ends".into());
     }
+    if status != "issue" && status != "inconclusive" {
+        return Err(
+            "Only a triage that found an issue or was inconclusive can be opened as a workstream"
+                .into(),
+        );
+    }
     let name = format!("Triage {pipeline} {}", started.get(..10).unwrap_or(""));
     if let Some(workstream) = existing {
         let directory: Option<String> = db
@@ -2203,6 +2209,28 @@ mod tests {
 
     /// AT-6: Open in new workstream makes one workstream on the worktree
     /// (or standalone at home), resuming the triage's session; again, the same.
+    /// r1-f8: only an Issue found or inconclusive triage opens as a workstream.
+    #[test]
+    fn a_no_issue_triage_is_never_opened() {
+        let zone = TestZone::fixed(-3);
+        let conn = db();
+        let ci = reporting(&conn, 1, "CI-Main", true);
+        let id = insert(
+            &conn,
+            &ci,
+            &digest_like(&conn, &ci),
+            "report",
+            false,
+            &slot(&zone),
+        )
+        .unwrap();
+        conn.execute("UPDATE pipeline_triages SET status='no_issue'", [])
+            .unwrap();
+        let refused = open_workstream(&conn, &id, "/home").unwrap_err();
+        assert!(refused.contains("issue or was inconclusive"), "{refused}");
+        assert_eq!(workstream_count(&conn), 0);
+    }
+
     #[test]
     fn open_in_new_workstream_is_made_once_on_the_worktree() {
         let zone = TestZone::fixed(-3);
