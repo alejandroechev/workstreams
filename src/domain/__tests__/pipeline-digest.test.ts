@@ -23,6 +23,19 @@ describe("pipeline digest", () => {
     expect(error("monthly")).toContain("4h, 2d@09:00 or weekly:mon,thu@09:00");
   });
 
+  it("refuses malformed times and parts, and reads an unknown stored schedule as the default", () => {
+    const error = (text: string) => { const r = parseSchedule(text); return r.ok ? "" : r.error; };
+    expect(error("weekly:mon")).toContain("needs a time");
+    expect(error("weekly:mon@24:00")).toContain("HH:MM");
+    expect(error("weekly:mon@9:60")).toContain("HH:MM");
+    expect(error("4h@09:00")).toContain("no time of day");
+    expect(error("2d@nine")).toContain("HH:MM");
+    expect(error("xh")).toContain("1 to 23");
+    expect(scheduleLabel("garbage")).toBe("every day at 09:00");
+    expect(maxWindowMs("weekly:mon@09:00")).toBe(7 * 24 * 60 * 60 * 1000);
+    expect(maxWindowMs("hours:23")).toBe(7 * 24 * 60 * 60 * 1000);
+  });
+
   it("labels schedules the way the pipeline row shows them", () => {
     expect(scheduleLabel("hours:4")).toBe("every 4 h");
     expect(scheduleLabel("days:2@09:00")).toBe("every 2 days at 09:00");

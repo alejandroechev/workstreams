@@ -167,3 +167,56 @@ describe("MemoryBackend triage (ADR 047)", () => {
     expect(b.triageWorktreeRemovals()).toEqual([b.triageSpawns()[0].cwd]);
   });
 });
+
+describe("MemoryBackend triage edges", () => {
+  it("refuses bad settings and sources, and reads every kind of outcome", async () => {
+    const { b, ids, fail, setNow } = await setup(["CI-Main"], false);
+    await expect(b.setPipelineTriage(ids[0], "maybe" as never)).rejects.toThrow("on or off");
+    await expect(b.setPipelineTriage("nope", "on")).rejects.toThrow("isn't watched");
+    await expect(b.setPipelineReportSchedule("nope", "4h")).rejects.toThrow("isn't watched");
+    await expect(b.setPipelineWatchMode(ids[0], "failure_report", "30h")).rejects.toThrow("1 to 23");
+    await expect(b.triagePipelineNow("nope")).rejects.toThrow("No pipeline, report or run notification");
+    await expect(b.triagePipelineNow(ids[0])).rejects.toThrow("No failed runs of CI-Main");
+    await expect(b.openTriageWorkstream("nope")).rejects.toThrow("No triage");
+    expect(() => b.finishTriage("nope", {})).toThrow("No running triage");
+    // A failing worktree: the triage runs at home and says why.
+    const repo = await b.createProject("media", "/repos/media");
+    await b.setPipelineWatchRepo(ids[0], repo.id);
+    b.failTriageWorktree("fatal: not a git repository");
+    const outcomes = [{ spawnError: "ENOENT" }, { timedOut: true }, { answer: "NEEDS INPUT: Is FooTest Linux-only?" }];
+    for (const [n, outcome] of outcomes.entries()) {
+      fail(ids[0]);
+      const id = await b.triagePipelineNow(ids[0]);
+      const spawn = b.triageSpawns()[n];
+      expect(spawn.cwd).toBe(b.investigationHome);
+      expect(spawn.args.join(" ")).toContain("creating a worktree of media failed (fatal: not a git repository)");
+      await expect(b.openTriageWorkstream(id)).rejects.toThrow("still running");
+      setNow(new Date(2100, 2, 1, 9 + n));
+      b.finishTriage(id, outcome);
+    }
+    const entries = (await b.getPrInbox()).pipeline_triages!;
+    expect(entries.map((e) => e.reason)).toEqual([
+      "The agent needs input to decide",
+      "The triage timed out: still going after 60 minutes, so it was stopped",
+      "The Copilot command could not start: ENOENT",
+    ]);
+    expect(entries[0].question).toBe("Is FooTest Linux-only?");
+    // Leaving Failure report turns triage off; a pipeline row with only per-run failures triages its latest one.
+    await b.setPipelineTriage(ids[0], "on");
+    await b.setPipelineWatchMode(ids[0], "failures");
+    expect((await b.getPrInbox()).pipelines![0].triage).toBe("off");
+    await expect(b.setPipelineReportSchedule(ids[0], "4h")).rejects.toThrow("Failure report");
+    b.finishPipelineRun(ids[0], { id: 77, number: "77", result: "failed", branch: "main", finished_at: new Date(2100, 2, 1, 12).toISOString() });
+    b.finishPipelineRun(ids[0], { id: 78, number: "78", result: "succeeded", branch: "main", finished_at: new Date(2100, 2, 1, 13).toISOString() });
+    await b.setPipelineWatchMode(ids[0], "both");
+    b.finishPipelineRun(ids[0], { id: 79, number: "79", result: "succeeded", branch: "main", finished_at: new Date(2100, 2, 1, 14).toISOString() });
+    const ok = (await b.getPrInbox()).pipeline_items!.find((i) => i.result === "succeeded");
+    if (ok) await expect(b.triagePipelineNow(ok.id)).rejects.toThrow("Only failed runs");
+    b.failTriageWorktree(null);
+    const id = await b.triagePipelineNow(ids[0]);
+    expect(b.triageSpawns().pop()!.args.join(" ")).toContain("(id 77)");
+    b.finishTriage(id, { answer: "VERDICT: ISSUE\nbroken" });
+    await b.removePipelineWatch(ids[0]);
+    expect((await b.getPrInbox()).pipeline_triages).toEqual([]);
+  });
+});

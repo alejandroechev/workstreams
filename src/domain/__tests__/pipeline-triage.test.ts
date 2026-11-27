@@ -17,10 +17,12 @@ describe("pipeline triage", () => {
     expect(parseVerdict("The pool was down.")).toEqual({ ok: false, reason: "The reply didn't start with VERDICT: ISSUE or VERDICT: NO_ISSUE" });
     expect(parseVerdict("VERDICT: MAYBE\nNot sure.")).toEqual({ ok: false, reason: "Unknown verdict 'MAYBE'" });
     expect(parseVerdict("VERDICT: ISSUES")).toEqual({ ok: false, reason: "Unknown verdict 'ISSUES'" });
+    expect(parseVerdict("VERDICT:")).toEqual({ ok: false, reason: "Unknown verdict ''" });
   });
 
   it("names a triage's branch, chip and Inbox title", () => {
     expect(triageBranch("CI Main!", "0a1b2c3d-4e5f")).toBe("triage/CI-Main-0a1b2c3d");
+    expect(triageBranch("a..b  c", "x")).toBe("triage/a.b-c-x");
     const time = (iso: string) => iso.slice(11, 16);
     expect(triageChip(null, time)).toBeNull();
     expect(triageChip(brief({}), time)).toEqual({ label: "Triaging…", tone: "running" });
@@ -47,5 +49,13 @@ describe("pipeline triage", () => {
     expect(prompt).toContain(VERDICT_RULE);
     expect(prompt).toContain("Change nothing");
     expect(triagePrompt(report, null, "")).toContain("Previous triage of this pipeline: none");
+    const passed = triagePrompt({ ...report, state: "passed_since", runs: [] }, { status: "inconclusive", summary: null, reason: null, ended_at: null }, "");
+    expect(passed).toContain("the newest run passed since");
+    expect(passed).toContain("inconclusive (no reason)");
+    expect(passed).toContain("(unknown time)");
+    expect(passed).toContain("Its summary: none");
+    expect(passed).toContain("--id 0");
+    expect(triagePrompt(report, { status: "issue", summary: "x", reason: null, ended_at: "e" }, "")).toContain("VERDICT: ISSUE. Its summary: x");
+    expect(triagePrompt({ ...report, runs: [{ ...report.runs[0], commit: "abc", step: "Run tests" }] }, null, "")).toContain("commit abc, finished t, failing step 'Run tests'");
   });
 });
