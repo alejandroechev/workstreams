@@ -694,6 +694,8 @@ pub fn clear_auto_pending(db: &Connection, digest_id: &str) -> Result<(), String
 pub struct Posted {
     pub digest_id: String,
     pub watch_id: String,
+    /// The headless triage started instead of posting it (ADR 047).
+    pub triage: Option<String>,
 }
 
 /// Posts every report that is due: each Failure-report pipeline whose next
@@ -736,6 +738,26 @@ pub fn run_due(db: &Connection, clock: &Clock) -> Result<Vec<Posted>, String> {
             .filter(|r| parse_time(&r.finished_at).is_some_and(|t| t >= oldest))
             .collect();
         let failed = runs.iter().filter(|r| r.result == "failed").count();
+        // Triage on (ADR 047): the report goes to a headless triage instead,
+        // unless the rolling cap is reached (then it posts as usual). While a
+        // triage of the pipeline still runs, the slot posts and starts
+        // nothing, and its runs wait for the next one.
+        let mut triaged = false;
+        if !muted && failed > 0 && crate::pipeline_triage::is_on(&tx, &watch_id)? {
+            match crate::pipeline_triage::admit(&tx, &watch_id, true, clock)? {
+                crate::pipeline_triage::Admit::Running => {
+                    tx.execute(
+                        "UPDATE pipeline_watches SET digest_since=?2 WHERE id=?1",
+                        params![watch_id, now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    tx.commit().map_err(|e| e.to_string())?;
+                    continue;
+                }
+                crate::pipeline_triage::Admit::Go => triaged = true,
+                crate::pipeline_triage::Admit::Cap => {}
+            }
+        }
         if muted || failed == 0 {
             drop_undigested(&tx, &watch_id)?;
         } else {
@@ -762,10 +784,25 @@ pub fn run_due(db: &Connection, clock: &Clock) -> Result<Vec<Posted>, String> {
                 .map_err(|e| e.to_string())?;
             }
             drop_undigested(&tx, &watch_id)?;
-            after_digest(&tx, &watch_id, &id, clock)?;
+            let triage = if triaged {
+                let report = digest_by_id(&tx, &id)?.ok_or("The report was not stored")?;
+                let triage =
+                    crate::pipeline_triage::insert(&tx, &watch_id, &report, "report", true, clock)?;
+                // Not in the Inbox: the triage carries it. Read, so retention expires it.
+                tx.execute(
+                    "UPDATE pipeline_digests SET triage_id=?2, is_read=1 WHERE id=?1",
+                    params![id, triage],
+                )
+                .map_err(|e| e.to_string())?;
+                Some(triage)
+            } else {
+                after_digest(&tx, &watch_id, &id, clock)?;
+                None
+            };
             posted.push(Posted {
                 digest_id: id,
                 watch_id: watch_id.clone(),
+                triage,
             });
         }
         tx.execute(
@@ -835,8 +872,22 @@ pub fn run_item_id(digest_id: &str, run_id: u64) -> String {
     format!("drun:{digest_id}:{run_id}")
 }
 
-/// Every digest, newest first.
+/// Every report in the Inbox, newest first. A report that went to triage
+/// instead (ADR 047) isn't one: the triage carries it.
 pub fn digests(db: &Connection) -> Result<Vec<PipelineDigest>, String> {
+    digests_where(db, "d.triage_id IS NULL", "")
+}
+
+/// One report by id, triaged or not.
+pub fn digest_by_id(db: &Connection, id: &str) -> Result<Option<PipelineDigest>, String> {
+    Ok(digests_where(db, "d.id = ?1", id)?.into_iter().next())
+}
+
+fn digests_where(
+    db: &Connection,
+    condition: &str,
+    key: &str,
+) -> Result<Vec<PipelineDigest>, String> {
     type Row = (
         String,
         String,
@@ -852,17 +903,19 @@ pub fn digests(db: &Connection) -> Result<Vec<PipelineDigest>, String> {
     );
     let rows: Vec<Row> = {
         let mut stmt = db
-            .prepare(
+            .prepare(&format!(
                 "SELECT d.id, d.watch_id, d.window_start, d.window_end, d.total, d.failed, d.newest_result,
                 d.is_read, d.created_at, ws.id, d.auto_pending
                 FROM pipeline_digests d
                 LEFT JOIN pipeline_investigations i ON i.event_id = d.id
                 LEFT JOIN workstreams ws ON ws.id = i.workstream_id
+                WHERE {condition}
                 ORDER BY julianday(d.created_at) DESC, d.rowid DESC",
-            )
+            ))
             .map_err(|e| e.to_string())?;
+        let bind: Vec<&str> = if key.is_empty() { vec![] } else { vec![key] };
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(rusqlite::params_from_iter(bind), |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
@@ -1763,18 +1816,18 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
-        let state =
-            |db: &Connection| -> Vec<(String, String, Option<String>, String, Option<String>)> {
-                let mut stmt = db
+        type Row = (String, String, Option<String>, String, Option<String>);
+        let state = |db: &Connection| -> Vec<Row> {
+            let mut stmt = db
                 .prepare("SELECT name, mode, report_schedule, triage, digest_since FROM pipeline_watches ORDER BY name")
                 .unwrap();
-                stmt.query_map([], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap()
-            };
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+        };
         crate::db::init_db(&db).unwrap();
         let first = state(&db);
         let window = Some("2026-03-01T12:00:00.000Z".to_string());

@@ -643,6 +643,44 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             created_at TEXT NOT NULL
         );
 
+        -- Headless triages of a pipeline's failures (ADR 047): the report (or
+        -- run) they triage, the session, the hidden worktree they ran in, and
+        -- the verdict. status: running, no_issue, issue or inconclusive.
+        -- in_inbox: an Issue found / Triage inconclusive entry was posted.
+        CREATE TABLE IF NOT EXISTS pipeline_triages (
+            id TEXT PRIMARY KEY,
+            watch_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            automatic INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'running',
+            verdict TEXT,
+            reason TEXT,
+            question TEXT,
+            summary TEXT,
+            session_id TEXT NOT NULL,
+            prompt TEXT,
+            report_json TEXT NOT NULL,
+            repo_dir TEXT,
+            project_id TEXT,
+            cwd TEXT,
+            worktree_path TEXT,
+            branch TEXT,
+            worktree_removed INTEGER NOT NULL DEFAULT 0,
+            workstream_id TEXT,
+            events_path TEXT,
+            in_inbox INTEGER NOT NULL DEFAULT 0,
+            is_read INTEGER NOT NULL DEFAULT 0,
+            started_at TEXT NOT NULL,
+            ended_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS pipeline_triages_watch_idx ON pipeline_triages (watch_id, started_at);
+        -- Automatic triage starts, for the rolling 24-hour cap (ADR 047);
+        -- apart from pipeline_triages, whose history is trimmed.
+        CREATE TABLE IF NOT EXISTS pipeline_triage_starts (
+            id TEXT PRIMARY KEY,
+            at TEXT NOT NULL
+        );
+
         -- Sync server monitoring (ADR 040): 24 hours of checks, the open
         -- problems, and a week of alert events for the Inbox.
         CREATE TABLE IF NOT EXISTS sync_checks (
@@ -762,6 +800,8 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         // with failures is triaged headlessly first (`off` or `on`).
         "ALTER TABLE pipeline_watches ADD COLUMN report_schedule TEXT",
         "ALTER TABLE pipeline_watches ADD COLUMN triage TEXT NOT NULL DEFAULT 'off'",
+        // A report that went to a triage instead of the Inbox (ADR 047).
+        "ALTER TABLE pipeline_digests ADD COLUMN triage_id TEXT",
         // Investigations of a whole digest (ADR 045): the pipeline, whether the
         // digest started it by itself, and follow-up prompts for an existing one.
         "ALTER TABLE pipeline_investigations ADD COLUMN watch_id TEXT",

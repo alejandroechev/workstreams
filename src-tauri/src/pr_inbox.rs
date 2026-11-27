@@ -315,6 +315,12 @@ pub struct InboxSnapshot {
     /// Failure reports of Failure-report pipelines (ADR 045, ADR 047).
     #[serde(default)]
     pub pipeline_digests: Vec<crate::pipeline_digest::PipelineDigest>,
+    /// Triages that found an issue or couldn't decide (ADR 047).
+    #[serde(default)]
+    pub pipeline_triages: Vec<crate::pipeline_triage::TriageEntry>,
+    /// The cap on automatic triages per rolling 24 hours.
+    #[serde(default)]
+    pub triage_cap: i64,
     /// Mute all (ADR 045).
     #[serde(default)]
     pub mute: crate::inbox_mute::MuteState,
@@ -1068,6 +1074,8 @@ pub fn snapshot(db: &Connection) -> Result<InboxSnapshot, String> {
         pipeline_items: crate::pipeline_inbox::items(db)?,
         agent_messages: crate::inbox_messages::list(db)?,
         pipeline_digests: crate::pipeline_digest::digests(db)?,
+        pipeline_triages: crate::pipeline_triage::entries(db)?,
+        triage_cap: crate::pipeline_triage::cap(db)?,
         mute: crate::inbox_mute::state(db)?,
     })
 }
@@ -1733,9 +1741,21 @@ impl InboxPoller {
                     crate::inbox_mute::state(&db)?;
                     crate::pipeline_digest::run_due(&db, &crate::pipeline_digest::Clock::system())
                 });
-                if let Err(error) = digested {
-                    eprintln!("[pipeline-digest] Could not post digests: {error}");
+                match digested {
+                    // A report that went to triage runs now, in the background (ADR 047).
+                    Ok(posted) => {
+                        for triage in posted.iter().filter_map(|p| p.triage.as_deref()) {
+                            crate::pipeline_triage::start(triage);
+                        }
+                    }
+                    Err(error) => eprintln!("[pipeline-digest] Could not post digests: {error}"),
                 }
+                crate::pipeline_triage::clean_stale(
+                    &db,
+                    &crate::pipeline_triage::SystemGit,
+                    &crate::pipeline_triage::data_dirs().0,
+                    &crate::pipeline_digest::Clock::system(),
+                );
                 if stopped.recv_timeout(check_interval)
                     != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 {

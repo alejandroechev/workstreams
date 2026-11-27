@@ -9,6 +9,7 @@ import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem, SyncThreshold
 import type { InvestigationStarted, PendingInvestigation } from "../domain/pipeline-investigate";
 import type { InboxMuteState } from "../domain/inbox-mute";
 import type { AutoInvestigate } from "../domain/pipeline-digest";
+import type { TriageOpened, TriageSetting } from "../domain/pipeline-triage";
 import type { Change, KtloFeature, OrphanHidden, OrphanReport, PlanningConnection, PlanningData, PlanningState, PublishResult } from "../domain/planning";
 import type { Project, Workstream, Tile, TileType, WorkstreamLayout, CopilotConfigItem } from "../domain/types";
 import type { SessionFileComment } from "../domain/file-comments";
@@ -113,6 +114,14 @@ export interface Backend {
   setPipelineWatchMode(id: string, mode: PipelineMode, schedule?: string | null): Promise<void>;
   /** Sets a Failure-report pipeline's schedule (`hours:4`, `days:2@09:00`, `weekly:mon,thu@09:00`); refused in other modes. */
   setPipelineReportSchedule(id: string, schedule: string): Promise<void>;
+  /** Whether a Failure-report pipeline's due reports are triaged headlessly first (ADR 047); refused in other modes. */
+  setPipelineTriage(id: string, value: TriageSetting): Promise<void>;
+  /** The cap on automatic triages per rolling 24 hours (0-100); returns it. */
+  setPipelineTriageCap(value: number): Promise<number>;
+  /** Triage now: a headless triage of a run notification, a report or a pipeline (by id); returns the triage's id. */
+  triagePipelineNow(source: string): Promise<string>;
+  /** Open in new workstream: makes (once) the workstream on a triage's worktree, or standalone at home. */
+  openTriageWorkstream(id: string): Promise<TriageOpened>;
   /** Whose runs notify: the repo's default branch, or every branch. */
   setPipelineWatchBranches(id: string, branches: BranchScope): Promise<void>;
   /** Stops watching a pipeline and drops its notifications. */

@@ -10,6 +10,7 @@ import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem, SyncThreshold
 import type { InvestigationStarted, PendingInvestigation } from "../domain/pipeline-investigate";
 import type { InboxMuteState } from "../domain/inbox-mute";
 import type { AutoInvestigate } from "../domain/pipeline-digest";
+import type { TriageOpened, TriageSetting } from "../domain/pipeline-triage";
 import type { Change, KtloFeature, OrphanHidden, OrphanReport, PlanningConnection, PlanningData, PlanningState, PublishResult } from "../domain/planning";
 import type { Project, Workstream, Tile, TileType, WorkstreamLayout, CopilotConfigItem } from "../domain/types";
 import type { SessionFileComment } from "../domain/file-comments";
@@ -193,6 +194,22 @@ export class TauriBackend implements Backend {
 
   async setPipelineReportSchedule(id: string, schedule: string): Promise<void> {
     await invoke("set_pipeline_report_schedule", { id, schedule });
+  }
+
+  async setPipelineTriage(id: string, value: TriageSetting): Promise<void> {
+    await invoke("set_pipeline_triage", { id, value });
+  }
+
+  async setPipelineTriageCap(value: number): Promise<number> {
+    return invoke<number>("set_pipeline_triage_cap", { value });
+  }
+
+  async triagePipelineNow(source: string): Promise<string> {
+    return invoke<string>("triage_pipeline_now", { source });
+  }
+
+  async openTriageWorkstream(id: string): Promise<TriageOpened> {
+    return invoke<TriageOpened>("open_triage_workstream", { id });
   }
 
   async setPipelineWatchRepo(id: string, repo: string): Promise<void> {

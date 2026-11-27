@@ -1,6 +1,7 @@
 import type { AgentMessage } from "./agent-messages";
 import type { PipelineItem, PipelineStatus } from "./pipeline-inbox";
 import type { PipelineDigest } from "./pipeline-digest";
+import type { TriageEntry } from "./pipeline-triage";
 import type { InboxMuteState } from "./inbox-mute";
 /** Which pull requests a repo is watched for. Mirrors the native `WatchMode`. */
 export type PrWatchMode = "off" | "reviewer" | "author" | "both";
@@ -162,6 +163,10 @@ export interface PrInboxSnapshot {
   agent_messages?: AgentMessage[];
   /** Failure reports of Failure-report pipelines (ADR 045, ADR 047). */
   pipeline_digests?: PipelineDigest[];
+  /** Triages that found an issue or couldn't decide (ADR 047). */
+  pipeline_triages?: TriageEntry[];
+  /** The cap on automatic triages per rolling 24 hours. */
+  triage_cap?: number;
   /** Mute all (ADR 045). */
   mute?: InboxMuteState;
 }

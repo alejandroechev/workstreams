@@ -32,6 +32,22 @@ describe("TauriBackend pipelines", () => {
     expect(invoke).toHaveBeenCalledWith("set_pipeline_watch_mode", { id: "p1", mode: "failure_report", schedule: "4h" });
   });
 
+  it("sets triage and its cap, triages now and opens a triage through the native commands (ADR 047)", async () => {
+    invoke.mockResolvedValue("t1");
+    await backend.setPipelineTriage("p1", "on");
+    expect(await backend.triagePipelineNow("p1")).toBe("t1");
+    invoke.mockResolvedValue(4);
+    expect(await backend.setPipelineTriageCap(4)).toBe(4);
+    invoke.mockResolvedValue({ workstream_id: "w", created: true, session_id: "s", directory: "/d", name: "n" });
+    expect((await backend.openTriageWorkstream("t1")).session_id).toBe("s");
+    expect(invoke.mock.calls).toEqual([
+      ["set_pipeline_triage", { id: "p1", value: "on" }],
+      ["triage_pipeline_now", { source: "p1" }],
+      ["set_pipeline_triage_cap", { value: 4 }],
+      ["open_triage_workstream", { id: "t1" }],
+    ]);
+  });
+
   it("mutes and unmutes the Inbox through the native command", async () => {
     invoke.mockResolvedValue({ muted: true, until: null });
     await backend.setInboxMute(true, "2026-12-01T08:00:00Z");

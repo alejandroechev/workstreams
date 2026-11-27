@@ -585,6 +585,12 @@ pub struct PipelineStatus {
     pub report_schedule: Option<String>,
     /// The schedule as its row says it: "every 4 h", "Mon, Thu at 09:00".
     pub schedule_label: Option<String>,
+    /// Whether a due report with failures is triaged first (ADR 047).
+    pub triage: crate::pipeline_triage::TriageSetting,
+    /// Its newest triage, for the row's chip.
+    pub last_triage: Option<crate::pipeline_triage::TriageBrief>,
+    /// Its last 10 triages, newest first.
+    pub triages: Vec<crate::pipeline_triage::TriageBrief>,
 }
 
 /// One notification: a run that finished with a result the mode watches.
@@ -684,6 +690,7 @@ pub fn add(
 /// Failure report starts its first report window now (on its last schedule,
 /// or the default); leaving it turns triage off; any change drops runs kept
 /// for a report that will no longer come (ADR 047).
+#[cfg(test)]
 pub fn set_mode(db: &Connection, id: &str, mode: PipelineMode) -> Result<(), String> {
     set_mode_with(db, id, mode, None)
 }
@@ -760,6 +767,13 @@ pub fn remove(db: &Connection, id: &str) -> Result<(), String> {
         db.execute(&format!("DELETE FROM {table} WHERE watch_id=?1"), [id])
             .map_err(|e| e.to_string())?;
     }
+    // Its triages leave the Inbox; their rows stay until their hidden
+    // worktrees are cleaned up (ADR 047).
+    db.execute(
+        "UPDATE pipeline_triages SET in_inbox=0 WHERE watch_id=?1",
+        [id],
+    )
+    .map_err(|e| e.to_string())?;
     let changed = db
         .execute("DELETE FROM pipeline_watches WHERE id=?1", [id])
         .map_err(|e| e.to_string())?;
@@ -775,7 +789,7 @@ pub fn list(db: &Connection) -> Result<Vec<PipelineStatus>, String> {
         .prepare(
             "SELECT id,organization,project_name,definition_id,name,mode,last_result,last_run_number,
             last_run_id,last_finished_at,last_checked,error,ado_repo,repo_override,branches,default_branch,auto_investigate,
-            report_schedule
+            report_schedule,triage
             FROM pipeline_watches ORDER BY name COLLATE NOCASE, id",
         )
         .map_err(|e| e.to_string())?;
@@ -823,6 +837,10 @@ pub fn list(db: &Connection) -> Result<Vec<PipelineStatus>, String> {
                     .unwrap_or(crate::pipeline_digest::AutoInvestigate::Off),
                     report_schedule: None,
                     schedule_label: None,
+                    triage: crate::pipeline_triage::TriageSetting::parse(&r.get::<_, String>(18)?)
+                        .unwrap_or(crate::pipeline_triage::TriageSetting::Off),
+                    last_triage: None,
+                    triages: Vec::new(),
                 },
             ))
         })
@@ -834,6 +852,8 @@ pub fn list(db: &Connection) -> Result<Vec<PipelineStatus>, String> {
         .map(|(schedule, ado_repo, over, mut status)| {
             status.report_schedule = schedule.as_ref().map(|s| s.as_str());
             status.schedule_label = schedule.as_ref().map(|s| s.label());
+            status.triages = crate::pipeline_triage::history(db, &status.id)?;
+            status.last_triage = status.triages.first().cloned();
             let view = known.view(db, ado_repo.as_ref(), over.as_deref())?;
             status.ado_repo = ado_repo;
             status.repos = view.repos;
@@ -995,6 +1015,9 @@ pub fn set_read(db: &Connection, id: &str, is_read: bool) -> Result<bool, String
                 params![id, is_read],
             )
             .map_err(|e| e.to_string())?;
+    }
+    if crate::pipeline_triage::set_read(db, id, is_read)? {
+        changed += 1;
     }
     Ok(changed > 0)
 }

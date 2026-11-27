@@ -47,6 +47,20 @@ import {
   type PipelineDigest,
 } from "../domain/pipeline-digest";
 import { digestRunItemId, type InboxMuteState } from "../domain/inbox-mute";
+import {
+  DEFAULT_TRIAGE_CAP,
+  parseVerdict,
+  TRIAGE_HISTORY,
+  TRIAGE_WORKTREE_DAYS,
+  triageBranch,
+  triagePrompt,
+  type PreviousTriage,
+  type TriageBrief,
+  type TriageEntry,
+  type TriageOpened,
+  type TriageSetting,
+} from "../domain/pipeline-triage";
+import { resolveCopilotCommand } from "../domain/app-settings";
 
 import { baseKind, MUTE_KINDS, type SyncCheck, type SyncEvent, type SyncMonitorState, type SyncProblem, type SyncThresholds, type SyncVitals } from "../domain/sync-monitor";
 import {
@@ -203,6 +217,8 @@ export class MemoryBackend implements Backend {
         })
         .sort((a, b) => compareTimes(b.finished_at, a.finished_at) || b.run_id - a.run_id),
       pipeline_digests: this.digestSnapshot(),
+      pipeline_triages: this.triageEntries(),
+      triage_cap: this.triageCap,
       mute: (this.isInboxMuted(), { ...this.inboxMute }),
       agent_messages: [...this.agentMessages].reverse().map((message) => {
         const ws = this.workstreams.get(message.workstream_id);
@@ -896,7 +912,7 @@ export class MemoryBackend implements Backend {
 
   // ── Pipelines (ADR 038) ──
   private pipelineDefinitions: Array<{ organization: string; project: string; definition_id: number; name: string; runs: MemoryPipelineRun[]; repository?: AdoRepoRef | null; default_branch?: string | null }> = [];
-  private pipelineWatches: Array<{ status: PipelineStatus; notifyAfter: string; adoRepo: AdoRepoRef | null; override: string | null; digestSince?: string | null; schedule?: string | null }> = [];
+  private pipelineWatches: Array<{ status: PipelineStatus; notifyAfter: string; adoRepo: AdoRepoRef | null; override: string | null; digestSince?: string | null; schedule?: string | null; triage?: TriageSetting }> = [];
   // ── Daily digest (mirror of src-tauri/src/pipeline_digest.rs, ADR 045) ──
   private digestRuns = new Map<string, Array<KeptRun & { digest_id: string | null; fetch_day: string | null }>>();
   private digestClock: () => Date = () => new Date();
@@ -937,7 +953,7 @@ export class MemoryBackend implements Backend {
     }
   }
   private digests: Array<{ id: string; watch_id: string; window_start: string; window_end: string; total: number; failed: number;
-    newest_result: string; is_read: boolean; created_at: string; auto_pending: boolean; auto_requested_at?: number }> = [];
+    newest_result: string; is_read: boolean; created_at: string; auto_pending: boolean; auto_requested_at?: number; triage_id?: string | null }> = [];
   /** As pipeline_digest::set_schedule: only a Failure-report pipeline has one. */
   async setPipelineReportSchedule(id: string, schedule: string): Promise<void> {
     const parsed = parseSchedule(schedule);
@@ -969,6 +985,14 @@ export class MemoryBackend implements Backend {
         .filter((r) => r.digest_id === null && new Date(r.finished_at).getTime() >= oldest.getTime())
         .sort((a, b) => compareTimes(a.finished_at, b.finished_at) || a.run_id - b.run_id);
       const failed = runs.filter((r) => r.result === "failed").length;
+      // As natively: Triage on sends a due report to a headless triage, unless the cap is reached;
+      // while one runs, the slot posts and starts nothing, and its runs wait for the next one.
+      let triaged = false;
+      if (!muted && failed > 0 && watch.triage === "on") {
+        const admitted = this.admitTriage(watch.status.id, true);
+        if (admitted === "running") { watch.digestSince = now.toISOString(); continue; }
+        triaged = admitted === "go";
+      }
       if (!muted && failed > 0) {
         const id = crypto.randomUUID();
         // As natively: a run seen only after the previous digest widens the window shown.
@@ -977,7 +1001,11 @@ export class MemoryBackend implements Backend {
         this.digests.push({ id, watch_id: watch.status.id, window_start: start.toISOString(), window_end: now.toISOString(),
           total: runs.length, failed, newest_result: runs[runs.length - 1].result, is_read: false, created_at: now.toISOString(), auto_pending: false });
         for (const run of runs) { run.digest_id = id; this.consumedRuns.add(`${watch.status.id}:${run.run_id}`); }
-        this.afterDigest(watch.status.id, id, now);
+        if (triaged) {
+          const report = this.digestSnapshot(true).find((d) => d.id === id)!;
+          const triage = this.insertTriage(watch.status.id, report, "report", true);
+          Object.assign(this.digests.find((d) => d.id === id)!, { triage_id: triage, is_read: true });
+        } else this.afterDigest(watch.status.id, id, now);
         posted.push(id);
       }
       this.dropUndigested(watch.status.id);
@@ -1067,8 +1095,8 @@ export class MemoryBackend implements Backend {
       .filter((i) => !i.started && this.investigationMeta.get(i.event_id)?.followup && this.workstreams.has(i.workstream_id))
       .map(({ started: _started, ...rest }) => ({ ...rest }));
   }
-  private digestSnapshot(): PipelineDigest[] {
-    return [...this.digests].reverse().flatMap((d) => {
+  private digestSnapshot(withTriaged = false): PipelineDigest[] {
+    return [...this.digests].reverse().filter((d) => withTriaged || !d.triage_id).flatMap((d) => {
       const watch = this.pipelineWatches.find((w) => w.status.id === d.watch_id);
       if (!watch) return [];
       const { status } = watch;
@@ -1221,12 +1249,246 @@ export class MemoryBackend implements Backend {
   }
 
   /** A pipeline's status with its repos worked out now, as the native side does on every read. */
-  private pipelineWithRepo(watch: { status: PipelineStatus; adoRepo: AdoRepoRef | null; override: string | null; schedule?: string | null }): PipelineStatus {
+  private pipelineWithRepo(watch: { status: PipelineStatus; adoRepo: AdoRepoRef | null; override: string | null; schedule?: string | null; triage?: TriageSetting }): PipelineStatus {
     const schedule = watch.status.mode === "failure_report" ? watch.schedule ?? DEFAULT_SCHEDULE : null;
+    const triages = this.triageHistory(watch.status.id);
     return {
       ...watch.status, ado_repo: watch.adoRepo, ...pipelineRepoView(watch.adoRepo, watch.override, [...this.projects.values()]),
       report_schedule: schedule, schedule_label: schedule ? scheduleLabel(schedule) : null,
+      triage: watch.triage ?? "off", last_triage: triages[0] ?? null, triages,
     };
+  }
+
+  // ── Triage (mirror of src-tauri/src/pipeline_triage.rs, ADR 047) ──
+  private triages: Array<TriageBrief & { watch_id: string; source: string; session_id: string; report: PipelineDigest; cwd: string;
+    worktree: { path: string; repo_dir: string; project_id: string; branch: string } | null; worktree_removed: boolean; is_read: boolean;
+    opened: string | null; prompt: string }> = [];
+  /** As pipeline_triage_starts: automatic starts, for the rolling cap. */
+  private triageStarts: number[] = [];
+  private triageCap = DEFAULT_TRIAGE_CAP;
+  private triageSpawnLog: Array<{ id: string; program: string; args: string[]; cwd: string }> = [];
+  private triageWorktreeLog: Array<{ id: string; repo: string; path: string; branch: string; base: string }> = [];
+  private triageRemovalLog: string[] = [];
+  private triageWorktreeFailure: string | null = null;
+  /** Where hidden triage worktrees go (next to the database, natively). */
+  triageRoot = "/Users/demo/Library/Application Support/workstreams/triage-worktrees";
+  /** Every headless triage process started, as a plain process (no terminal). */
+  triageSpawns(): Array<{ id: string; program: string; args: string[]; cwd: string }> { return structuredClone(this.triageSpawnLog); }
+  /** The hidden worktrees triages asked git for. */
+  triageWorktreeRequests(): Array<{ id: string; repo: string; path: string; branch: string; base: string }> { return structuredClone(this.triageWorktreeLog); }
+  /** The hidden worktrees removed (a NO_ISSUE, or 7 days unopened). */
+  triageWorktreeRemovals(): string[] { return [...this.triageRemovalLog]; }
+  /** Makes the next triage worktrees fail with this git error; null to stop. */
+  failTriageWorktree(error: string | null): void { this.triageWorktreeFailure = error; }
+
+  async setPipelineTriage(id: string, value: TriageSetting): Promise<void> {
+    if (value !== "on" && value !== "off") throw new Error(`Unknown triage setting '${value}'; expected on or off`);
+    const watch = this.pipelineWatches.find((w) => w.status.id === id);
+    if (!watch) throw new Error("That pipeline isn't watched");
+    if (watch.status.mode !== "failure_report") {
+      throw new Error("Triage can only be set for a pipeline in Failure report mode; switch its mode to failure_report first");
+    }
+    watch.triage = value;
+  }
+
+  async setPipelineTriageCap(value: number): Promise<number> {
+    if (!Number.isInteger(value) || value < 0 || value > 100) throw new Error(`The triage cap must be 0 to 100 automatic triages a day; got ${value}`);
+    this.triageCap = value;
+    return value;
+  }
+
+  /** As pipeline_triage::admit. */
+  private admitTriage(watchId: string, automatic: boolean): "go" | "running" | "cap" {
+    if (this.triages.some((t) => t.watch_id === watchId && t.status === "running")) return "running";
+    if (!automatic) return "go";
+    const dayAgo = this.digestClock().getTime() - 24 * 60 * 60 * 1000;
+    this.triageStarts = this.triageStarts.filter((at) => at > dayAgo);
+    return this.triageStarts.length >= this.triageCap ? "cap" : "go";
+  }
+
+  /** As pipeline_triage::insert, then the app's start: the hidden worktree and the headless run. */
+  private insertTriage(watchId: string, report: PipelineDigest, source: string, automatic: boolean): string {
+    const now = this.digestClock();
+    const id = crypto.randomUUID();
+    const watch = this.pipelineWatches.find((w) => w.status.id === watchId)!;
+    const status = this.pipelineWithRepo(watch);
+    const previous = this.triages.filter((t) => t.watch_id === watchId && t.status !== "running")
+      .sort((a, b) => b.started_at.localeCompare(a.started_at))[0];
+    const project = status.repos[0] ? this.projects.get(status.repos[0].id) : undefined;
+    let cwd = this.investigationHome;
+    let worktree: (typeof this.triages)[number]["worktree"] = null;
+    let checkout = `- Checkout: none (repo ${status.repo_label ?? "none linked"})`;
+    if (project) {
+      const path = `${this.triageRoot}/${id}`;
+      const branch = triageBranch(status.name, id);
+      const base = `origin/${status.default_branch ?? "main"}`;
+      this.triageWorktreeLog.push({ id, repo: project.directory, path, branch, base });
+      if (this.triageWorktreeFailure) {
+        checkout = `- Checkout: none; creating a worktree of ${project.name} failed (${this.triageWorktreeFailure})`;
+      } else {
+        worktree = { path, repo_dir: project.directory, project_id: project.id, branch };
+        cwd = path;
+        checkout = `- Checkout: a worktree of ${project.name} on the new branch ${branch}, created from ${base}`;
+      }
+    }
+    const prompt = triagePrompt(report, previous ? previous as PreviousTriage : null, checkout);
+    const sessionId = crypto.randomUUID();
+    const { program, args } = headlessArgv(resolveCopilotCommand(project ?? null), composeRunPrompt(prompt), sessionId, true);
+    this.triages.push({
+      id, watch_id: watchId, source, automatic, status: "running", verdict: null, reason: null, question: null, summary: null,
+      started_at: now.toISOString(), ended_at: null, in_inbox: false, workstream_id: null, session_id: sessionId, report, cwd,
+      worktree, worktree_removed: false, is_read: false, opened: null, prompt,
+    });
+    if (automatic) this.triageStarts.push(now.getTime());
+    this.trimTriages(watchId);
+    this.triageSpawnLog.push({ id, program, args, cwd });
+    return id;
+  }
+
+  /** As pipeline_triage::trim_history. */
+  private trimTriages(watchId: string): void {
+    const own = this.triages.filter((t) => t.watch_id === watchId).sort((a, b) => b.started_at.localeCompare(a.started_at));
+    const drop = new Set(own.slice(TRIAGE_HISTORY).filter((t) => t.status !== "running"
+      && (!t.worktree || t.worktree_removed || t.opened) && !(t.in_inbox && !t.is_read)).map((t) => t.id));
+    this.triages = this.triages.filter((t) => !drop.has(t.id));
+  }
+
+  private triageBrief(t: (typeof this.triages)[number]): TriageBrief {
+    return { id: t.id, status: t.status, verdict: t.verdict, reason: t.reason, question: t.question, summary: t.summary, automatic: t.automatic,
+      started_at: t.started_at, ended_at: t.ended_at, in_inbox: t.in_inbox, workstream_id: t.opened && this.workstreams.has(t.opened) ? t.opened : null };
+  }
+
+  private triageHistory(watchId: string): TriageBrief[] {
+    return this.triages.filter((t) => t.watch_id === watchId)
+      .sort((a, b) => b.started_at.localeCompare(a.started_at) || this.triages.indexOf(b) - this.triages.indexOf(a))
+      .slice(0, TRIAGE_HISTORY).map((t) => this.triageBrief(t));
+  }
+
+  private triageEntries(): TriageEntry[] {
+    return this.triages.filter((t) => t.in_inbox && this.pipelineWatches.some((w) => w.status.id === t.watch_id))
+      .sort((a, b) => (b.ended_at ?? b.started_at).localeCompare(a.ended_at ?? a.started_at))
+      .map((t) => ({ ...this.triageBrief(t), pipeline_id: t.watch_id, pipeline_name: this.pipelineWatches.find((w) => w.status.id === t.watch_id)!.status.name,
+        session_id: t.session_id, is_read: t.is_read, report: structuredClone(t.report) }));
+  }
+
+  /**
+   * Ends a running triage as its headless process would (test seam): the final
+   * answer, or a non-zero exit, a spawn error, a timeout. As pipeline_triage::finish.
+   */
+  finishTriage(id: string, outcome: { answer?: string; exitCode?: number; timedOut?: boolean; spawnError?: string }): void {
+    const t = this.triages.find((x) => x.id === id && x.status === "running");
+    if (!t) throw new Error(`No running triage ${id}`);
+    const answer = outcome.answer ?? null;
+    const question = answer ? needsInputQuestion(answer) : null;
+    let status: TriageBrief["status"] = "inconclusive";
+    let verdict: TriageBrief["verdict"] = null;
+    let reason: string | null = null;
+    let summary = answer;
+    if (outcome.timedOut) reason = "The triage timed out: still going after 60 minutes, so it was stopped";
+    else if (outcome.spawnError) reason = `The Copilot command could not start: ${outcome.spawnError}`;
+    else if ((outcome.exitCode ?? 0) !== 0) reason = `The run ended with exit code ${outcome.exitCode}`;
+    else if (question !== null) reason = "The agent needs input to decide";
+    else {
+      const parsed = parseVerdict(answer ?? "");
+      if (parsed.ok) {
+        verdict = parsed.verdict;
+        status = parsed.verdict === "ISSUE" ? "issue" : "no_issue";
+        summary = parsed.summary;
+      } else reason = parsed.reason;
+    }
+    Object.assign(t, { status, verdict, reason, question, summary, ended_at: this.digestClock().toISOString(), is_read: false,
+      in_inbox: status !== "no_issue" && !this.isInboxMuted() });
+    if (status === "no_issue") this.removeTriageWorktree(t);
+  }
+
+  private removeTriageWorktree(t: (typeof this.triages)[number]): void {
+    if (!t.worktree || t.worktree_removed || t.opened) return;
+    if (!t.worktree.path.startsWith(`${this.triageRoot}/`)) return;
+    this.triageRemovalLog.push(t.worktree.path);
+    t.worktree_removed = true;
+  }
+
+  /** As pipeline_triage::interrupt_running at start (test seam for a restart). */
+  interruptRunningTriages(): number {
+    const running = this.triages.filter((t) => t.status === "running");
+    for (const t of running) {
+      Object.assign(t, { status: "inconclusive", reason: "Interrupted: the app closed while the triage ran", ended_at: this.digestClock().toISOString(),
+        is_read: false, in_inbox: !this.isInboxMuted() });
+    }
+    return running.length;
+  }
+
+  /** As pipeline_triage::clean_stale on a poller tick: unopened worktrees older than 7 days go. */
+  cleanStaleTriageWorktrees(): void {
+    const cutoff = this.digestClock().getTime() - TRIAGE_WORKTREE_DAYS * 24 * 60 * 60 * 1000;
+    for (const t of this.triages) {
+      if (t.status !== "running" && Date.parse(t.started_at) <= cutoff) this.removeTriageWorktree(t);
+    }
+  }
+
+  /** As pipeline_triage::report_for: a report, a run notification, or a pipeline's current failures. */
+  private triageReportFor(source: string): { watchId: string; report: PipelineDigest; kind: string } {
+    const report = this.digestSnapshot(true).find((d) => d.id === source);
+    if (report) return { watchId: report.pipeline_id, report, kind: "report" };
+    const now = this.digestClock().toISOString();
+    const single = (watchId: string, id: string, run: DigestRun): PipelineDigest => {
+      const watch = this.pipelineWatches.find((w) => w.status.id === watchId)!;
+      const status = this.pipelineWithRepo(watch);
+      return { id, pipeline_id: watchId, pipeline_name: status.name, project: status.project, organization: status.organization, repo: status.repo_label,
+        window_start: run.finished_at, window_end: now, period: "", total: 1, failed: 1, state: "still_failing", runs: [run], is_read: false,
+        created_at: now, investigation: null, auto_pending: false };
+    };
+    const item = this.pipelineItems.find((i) => i.id === source);
+    if (item) {
+      if (item.result !== "failed") throw new Error(`Only failed runs can be triaged; run #${item.run_number} ${item.result}`);
+      return { watchId: item.pipeline_id, kind: "run", report: single(item.pipeline_id, source, { run_id: item.run_id, run_number: item.run_number,
+        branch: item.branch, trigger: item.trigger, finished_at: item.finished_at, commit: "", url: item.url, step: null, step_state: "none", investigation: null }) };
+    }
+    const watch = this.pipelineWatches.find((w) => w.status.id === source);
+    if (!watch) throw new Error(`No pipeline, report or run notification with id ${source}`);
+    const { status } = watch;
+    const base = `https://dev.azure.com/${encodeURIComponent(status.organization)}/${encodeURIComponent(status.project)}/_build`;
+    const kept = (this.digestRuns.get(source) ?? []).filter((r) => r.digest_id === null)
+      .sort((a, b) => compareTimes(a.finished_at, b.finished_at) || a.run_id - b.run_id);
+    const failed: DigestRun[] = kept.filter((r) => r.result === "failed").reverse().map((r) => ({ run_id: r.run_id, run_number: r.run_number,
+      branch: r.branch, trigger: r.trigger, finished_at: r.finished_at, commit: r.commit, url: `${base}/results?buildId=${r.run_id}`, step: r.step,
+      step_state: r.step_state, investigation: null }));
+    if (failed.length > 0) {
+      const report = single(source, source, failed[0]);
+      Object.assign(report, { total: kept.length, failed: failed.length, runs: failed, window_start: kept[0].finished_at,
+        state: kept[kept.length - 1].result === "succeeded" ? "passed_since" : "still_failing", period: periodLabel(kept[0].finished_at, now) });
+      return { watchId: source, report, kind: "pipeline" };
+    }
+    const latest = [...this.pipelineItems].filter((i) => i.pipeline_id === source && i.result === "failed")
+      .sort((a, b) => compareTimes(b.finished_at, a.finished_at))[0];
+    if (!latest) throw new Error(`No failed runs of ${status.name} to triage yet`);
+    return { ...this.triageReportFor(latest.id), kind: "pipeline" };
+  }
+
+  /** Triage now (as pipeline_triage::begin_now): not capped; refused while muted or while one runs. */
+  async triagePipelineNow(source: string): Promise<string> {
+    if (this.isInboxMuted()) throw new Error("The Inbox is muted, so no triage starts; turn Mute all off first");
+    const { watchId, report, kind } = this.triageReportFor(source);
+    if (this.admitTriage(watchId, false) === "running") throw new Error(`A triage of ${report.pipeline_name} is already running`);
+    return this.insertTriage(watchId, report, kind, false);
+  }
+
+  /** Open in new workstream (as pipeline_triage::open_workstream): once, on the worktree or standalone at home. */
+  async openTriageWorkstream(id: string): Promise<TriageOpened> {
+    const t = this.triages.find((x) => x.id === id);
+    if (!t) throw new Error(`No triage ${id}`);
+    if (t.status === "running") throw new Error("The triage is still running; open it once it ends");
+    const pipeline = this.pipelineWatches.find((w) => w.status.id === t.watch_id)?.status.name ?? "pipeline";
+    const name = `Triage ${pipeline} ${t.started_at.slice(0, 10)}`;
+    const existing = t.opened ? this.workstreams.get(t.opened) : undefined;
+    if (existing) return { workstream_id: existing.id, created: false, session_id: t.session_id, directory: existing.directory ?? this.investigationHome, name };
+    const worktree = t.worktree && !t.worktree_removed ? t.worktree : null;
+    const directory = worktree?.path ?? this.investigationHome;
+    const ws = await this.createWorkstream(name, directory, worktree
+      ? { projectId: worktree.project_id, workstreamType: "worktree", worktreeBranch: worktree.branch }
+      : { workstreamType: "standalone" });
+    t.opened = ws.id;
+    return { workstream_id: ws.id, created: true, session_id: t.session_id, directory, name };
   }
 
   // ── Pipeline investigations (mirror of src-tauri/src/pipeline_investigate.rs) ──
@@ -1451,6 +1713,7 @@ export class MemoryBackend implements Backend {
     if (!watch) throw new Error("That pipeline isn't watched");
     watch.status.mode = mode;
     if (mode === "failure_report") watch.schedule = (parsed?.ok ? parsed.value : null) ?? watch.schedule ?? DEFAULT_SCHEDULE;
+    else watch.triage = "off";
     if (mode !== "failure_report") watch.status.auto_investigate = "off";
     watch.notifyAfter = this.digestClock().toISOString();
     watch.digestSince = mode === "failure_report" ? watch.notifyAfter : null;
@@ -1478,6 +1741,7 @@ export class MemoryBackend implements Backend {
     this.pipelineItems = this.pipelineItems.filter((item) => item.pipeline_id !== id);
     this.digestRuns.delete(id);
     this.digests = this.digests.filter((d) => d.watch_id !== id);
+    for (const t of this.triages) if (t.watch_id === id) t.in_inbox = false;
   }
 
   /**
@@ -1551,7 +1815,7 @@ export class MemoryBackend implements Backend {
 
   async setPrInboxRead(id: string, isRead: boolean): Promise<void> {
     const run = this.pipelineItems.find((item) => item.id === id) ?? this.agentMessages.find((m) => m.id === id)
-      ?? this.digests.find((d) => d.id === id);
+      ?? this.digests.find((d) => d.id === id) ?? this.triages.find((t) => t.id === id && t.in_inbox);
     if (run) {
       run.is_read = isRead;
       return;

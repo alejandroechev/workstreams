@@ -38,6 +38,7 @@ pub mod periodic_schedules;
 pub mod pipeline_digest;
 mod pipeline_inbox;
 mod pipeline_investigate;
+mod pipeline_triage;
 mod pty;
 mod repo_create;
 mod session_link;
@@ -1417,6 +1418,49 @@ fn set_inbox_mute(
     } else {
         inbox_mute::unmute(&db)
     }
+}
+
+/// Whether a Failure-report pipeline's due reports are triaged first (ADR 047).
+#[tauri::command]
+fn set_pipeline_triage(
+    state: State<'_, AppState>,
+    id: String,
+    value: String,
+) -> Result<(), String> {
+    let value = pipeline_triage::TriageSetting::parse(&value)?;
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    pipeline_triage::set_triage(&db, &id, value)
+}
+
+/// The cap on automatic triages per rolling 24 hours (ADR 047).
+#[tauri::command]
+fn set_pipeline_triage_cap(state: State<'_, AppState>, value: i64) -> Result<i64, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    pipeline_triage::set_cap(&db, value)
+}
+
+/// Triage now (ADR 047): a headless triage of a run notification, a report or
+/// a pipeline's current failures; returns its id. It runs in the background.
+#[tauri::command]
+fn triage_pipeline_now(state: State<'_, AppState>, source: String) -> Result<String, String> {
+    let id = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        pipeline_triage::begin_now(&db, &source, &pipeline_digest::Clock::system())?
+    };
+    pipeline_triage::start(&id);
+    Ok(id)
+}
+
+/// Open in new workstream (ADR 047): makes (once) the workstream on a
+/// triage's worktree, or standalone at home; the app adds the tile resuming
+/// its session.
+#[tauri::command]
+fn open_triage_workstream(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<pipeline_triage::Opened, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    pipeline_triage::open_workstream(&db, &id, &pipeline_investigate::home_dir())
 }
 
 /// Sets a Failure-report pipeline's schedule (ADR 047).
@@ -7229,12 +7273,22 @@ pub fn run() {
     eprintln!("[workstreams] using DB: {}", db_path.display());
 
     let conn = open_db(&db_path).expect("Failed to initialize database");
+    // Triages left running died with the app (ADR 047); before the poller
+    // can start new ones.
+    if let Err(error) = pipeline_triage::interrupt_running(&conn, &pipeline_digest::Clock::system())
+    {
+        eprintln!("[triage] Startup reconciliation failed: {error}");
+    }
 
     let poller = Arc::new(SessionPoller::new());
     let fs_watcher = Arc::new(FsWatcher::new());
     let fs_watcher_clone = fs_watcher.clone();
 
     let db = Arc::new(Mutex::new(conn));
+    {
+        let db = Arc::clone(&db);
+        pipeline_triage::install(move |id| pipeline_triage::spawn_system(Arc::clone(&db), id));
+    }
     let app_state = AppState {
         _inbox_poller: pr_inbox::InboxPoller::start(Arc::clone(&db)),
         _inbox_retention: inbox_retention::RetentionWorker::start(Arc::clone(&db)),
@@ -7346,6 +7400,10 @@ pub fn run() {
             pipeline_investigation_session_started,
             remove_pipeline_watch,
             set_pipeline_report_schedule,
+            set_pipeline_triage,
+            set_pipeline_triage_cap,
+            triage_pipeline_now,
+            open_triage_workstream,
             set_inbox_mute,
             run_auto_investigations,
             pipeline_investigation_followups,
@@ -7555,6 +7613,7 @@ pub fn run() {
                 }
                 state.pty.close_all();
                 state.periodic_runs.kill_all();
+                pipeline_triage::kill_all();
             }
         });
 }

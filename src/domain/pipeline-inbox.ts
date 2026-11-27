@@ -1,5 +1,6 @@
 import { countUnreadPrs, parseAdoRemote, type PrInboxItem } from "./pr-inbox";
 import type { AutoInvestigate } from "./pipeline-digest";
+import type { TriageBrief, TriageSetting } from "./pipeline-triage";
 
 /**
  * Which finished runs of a watched pipeline notify (ADR 038). Mirrors the
@@ -156,6 +157,12 @@ export interface PipelineStatus {
   report_schedule?: string | null;
   /** The schedule as its row says it: "every 4 h", "Mon, Thu at 09:00". */
   schedule_label?: string | null;
+  /** Whether a due report with failures is triaged first (ADR 047); only in Failure report. */
+  triage?: TriageSetting;
+  /** Its newest triage, for the row's chip. */
+  last_triage?: TriageBrief | null;
+  /** Its last 10 triages, newest first. */
+  triages?: TriageBrief[];
 }
 
 /** One notification: a run that finished with a result its pipeline's mode watches. */
@@ -231,17 +238,19 @@ export function groupPipelineItems(items: PipelineItem[]): PipelineGroup[] {
 
 /**
  * The one Inbox badge: pull requests needing attention (three comments on one
- * PR are one thing to look at) plus unread pipeline runs and daily digests
- * (each is its own) and agent messages.
+ * PR are one thing to look at) plus unread pipeline runs, failure reports and
+ * triage entries (each is its own) and agent messages.
  */
 export function countUnreadInbox(snapshot: {
   items: PrInboxItem[];
   pipeline_items?: PipelineItem[];
   pipeline_digests?: Array<{ is_read: boolean }>;
+  pipeline_triages?: Array<{ is_read: boolean }>;
   agent_messages?: Array<{ is_read: boolean }>;
 }): number {
   const unread = (list: Array<{ is_read: boolean }> | undefined) => (list ?? []).filter((entry) => !entry.is_read).length;
-  return countUnreadPrs(snapshot.items) + unread(snapshot.pipeline_items) + unread(snapshot.pipeline_digests) + unread(snapshot.agent_messages);
+  return countUnreadPrs(snapshot.items) + unread(snapshot.pipeline_items) + unread(snapshot.pipeline_digests)
+    + unread(snapshot.pipeline_triages) + unread(snapshot.agent_messages);
 }
 
 export interface PipelineLink {
