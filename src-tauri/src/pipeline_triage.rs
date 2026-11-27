@@ -234,8 +234,101 @@ pub trait TriageGit: Send + Sync {
     fn remove_worktree(&self, repo: &str, path: &str, branch: &str) -> Result<(), String>;
 }
 
-/// Git as the app runs it.
-pub struct SystemGit;
+/// How long git may take to make a triage's worktree (or remove one), all
+/// steps together; counted apart from the run's 60 minutes (ADR 047).
+pub const PLACEMENT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Runs a command to its end, or kills it (its own process group, by PID)
+/// once `limit` has passed.
+pub(crate) fn run_bounded(
+    mut command: std::process::Command,
+    limit: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    let pipe = |mut p: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = p.read_to_end(&mut buf);
+            buf
+        })
+    };
+    let out = child.stdout.take().map(|p| pipe(Box::new(p)));
+    let err = child.stderr.take().map(|p| pipe(Box::new(p)));
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            runner::kill_tree(child.id());
+            let _ = child.wait();
+            return Err(format!("timed out after {} s", limit.as_secs()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let read = |h: Option<std::thread::JoinHandle<Vec<u8>>>| {
+        h.and_then(|h| h.join().ok()).unwrap_or_default()
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: read(out),
+        stderr: read(err),
+    })
+}
+
+/// Git as the app runs it, every step within one [`PLACEMENT_LIMIT`] from
+/// when it was made.
+pub struct SystemGit {
+    deadline: std::time::Instant,
+}
+
+impl SystemGit {
+    pub fn new() -> Self {
+        SystemGit {
+            deadline: std::time::Instant::now() + PLACEMENT_LIMIT,
+        }
+    }
+
+    pub(crate) fn remaining(&self) -> std::time::Duration {
+        self.deadline
+            .saturating_duration_since(std::time::Instant::now())
+    }
+
+    fn git(&self, repo: &str, args: &[&str]) -> Result<std::process::Output, String> {
+        let mut command = crate::git_cmd();
+        command.args(args).current_dir(repo);
+        run_bounded(command, self.remaining()).map_err(|e| format!("git {}: {e}", args[0]))
+    }
+
+    fn git_ok(&self, repo: &str, args: &[&str]) -> Result<std::process::Output, String> {
+        let out = self.git(repo, args)?;
+        if out.status.success() {
+            Ok(out)
+        } else {
+            Err(format!(
+                "git {} failed: {}",
+                args[0],
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+}
+
+impl Default for SystemGit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl TriageGit for SystemGit {
     fn default_branch(&self, repo: &str) -> Option<String> {
@@ -244,47 +337,26 @@ impl TriageGit for SystemGit {
     }
 
     fn fetch(&self, repo: &str, branch: &str) -> Result<(), String> {
-        crate::fetch_branch_inner(repo, branch)
+        // An explicit refspec, as fetch_branch_inner: origin/<branch> is updated.
+        let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+        self.git_ok(repo, &["fetch", "origin", &refspec])
+            .map(|_| ())
     }
 
     fn add_worktree(&self, repo: &str, path: &str, branch: &str, base: &str) -> Result<(), String> {
         if let Some(parent) = Path::new(path).parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let out = crate::git_cmd()
-            .args(["worktree", "add", "-b", branch, path, base])
-            .current_dir(repo)
-            .output()
-            .map_err(|e| format!("git worktree add failed: {e}"))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "git worktree add failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
-        }
+        self.git_ok(repo, &["worktree", "add", "-b", branch, path, base])
+            .map(|_| ())
     }
 
     fn remove_worktree(&self, repo: &str, path: &str, branch: &str) -> Result<(), String> {
-        let git = |args: &[&str]| {
-            crate::git_cmd()
-                .args(args)
-                .current_dir(repo)
-                .output()
-                .map_err(|e| format!("git {} failed: {e}", args[0]))
-        };
         // Not forced: a worktree with changes stays.
-        let removed = git(&["worktree", "remove", path])?;
-        if !removed.status.success() {
-            return Err(format!(
-                "git worktree remove failed: {}",
-                String::from_utf8_lossy(&removed.stderr).trim()
-            ));
-        }
-        let own = git(&["rev-list", "--count", branch, "--not", "--remotes"])?;
+        self.git_ok(repo, &["worktree", "remove", path])?;
+        let own = self.git(repo, &["rev-list", "--count", branch, "--not", "--remotes"])?;
         if own.status.success() && String::from_utf8_lossy(&own.stdout).trim() == "0" {
-            git(&["branch", "-D", branch])?;
+            self.git_ok(repo, &["branch", "-D", branch])?;
         }
         Ok(())
     }
@@ -1169,7 +1241,7 @@ pub fn spawn_system(db: Arc<Mutex<Connection>>, id: String) {
         let deps = Deps {
             launcher: &runner::SystemLauncher,
             clock: &runner::SystemClock,
-            git: &SystemGit,
+            git: &SystemGit::new(),
             root,
             events,
             home: crate::pipeline_investigate::home_dir(),
@@ -1678,6 +1750,23 @@ mod tests {
             "it changed nothing"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// r1-f5: a git step that hangs is stopped at its limit.
+    #[test]
+    #[cfg(unix)]
+    fn a_hanging_git_step_is_stopped_at_its_limit() {
+        let mut slow = std::process::Command::new("sh");
+        slow.args(["-c", "sleep 5"]);
+        let started = std::time::Instant::now();
+        let error = run_bounded(slow, std::time::Duration::from_millis(300)).unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let mut quick = std::process::Command::new("sh");
+        quick.args(["-c", "echo ok"]);
+        let out = run_bounded(quick, std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+        assert!(SystemGit::new().remaining() <= PLACEMENT_LIMIT);
     }
 
     // ── The setting ──

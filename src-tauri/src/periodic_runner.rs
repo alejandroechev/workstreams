@@ -311,11 +311,14 @@ pub trait Clock: Send + Sync {
 pub struct SystemClock;
 
 impl Clock for SystemClock {
+    /// Monotonic: milliseconds since the first reading in this process, so a
+    /// wall-clock change can't stretch or cut a run's deadline.
     fn now_ms(&self) -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or_default()
+        static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        ORIGIN
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
     }
     fn poll(&self) -> Duration {
         Duration::from_millis(200)
@@ -428,6 +431,12 @@ pub fn execute(
         }
     };
     let exit = loop {
+        // Checked on every pass, so a run that never stops printing still ends.
+        if clock.now_ms().saturating_sub(started) >= timeout_ms {
+            kill_tree(pid);
+            let _ = child.wait();
+            break Exit::TimedOut;
+        }
         match rx.recv_timeout(clock.poll()) {
             Ok(line) => {
                 take(line, &mut parser);
@@ -439,11 +448,6 @@ pub fn execute(
             Ok(Some(status)) => break status.code().map(Exit::Code).unwrap_or(Exit::Signal),
             Ok(None) => {}
             Err(error) => break Exit::SpawnError(error.to_string()),
-        }
-        if clock.now_ms().saturating_sub(started) >= timeout_ms {
-            kill_tree(pid);
-            let _ = child.wait();
-            break Exit::TimedOut;
         }
         // Output closed but the process lingers: don't spin.
         if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
@@ -874,6 +878,22 @@ mod tests {
                 ("failed", None)
             );
             assert!(outcome.error.unwrap().contains("could not start"));
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        /// r1-f5: a run that never stops printing still times out.
+        #[test]
+        fn a_run_printing_without_pause_still_times_out() {
+            let dir = dir();
+            let fake = Fake::new("while true; do echo '{\"type\":\"x\"}'; sleep 0.01; done");
+            let started = std::time::Instant::now();
+            let outcome = execute(&fake, &SystemClock, &spec(&dir), 1500, None, &mut |_| {});
+            assert_eq!(outcome.status, "timed_out");
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{:?}",
+                started.elapsed()
+            );
             std::fs::remove_dir_all(&dir).ok();
         }
 

@@ -1752,7 +1752,7 @@ impl InboxPoller {
                 }
                 crate::pipeline_triage::clean_stale(
                     &db,
-                    &crate::pipeline_triage::SystemGit,
+                    &crate::pipeline_triage::SystemGit::new(),
                     &crate::pipeline_triage::data_dirs().0,
                     &crate::pipeline_digest::Clock::system(),
                 );
