@@ -53,8 +53,19 @@ on its own; only the cases that need a person need the Inbox.
   (`digest_since`) has come. A window with at least one failed run posts **one**
   unread report entry; one without posts nothing; either way the next window
   starts now, so no window is reported twice. A slot missed while the app was
-  closed posts once at the next start, covering the gap, capped at the larger
-  of 7 days and the period.
+  closed (more than one slot passed) posts once at the next start, covering
+  the gap, capped at the larger of 7 days and the period; runs older than the
+  cap are deliberately dropped unreported. The cap applies only to that
+  recovery: a normal window (a weekly one across a fall-back is 169 h) and
+  one holding runs deferred while a triage ran keep every run.
+- **Complete windows only** (review r1-f3). A Failure-report pipeline's
+  check pages back through completed runs (`maxTime`, 50 a page, at most 10
+  pages beyond the newest) to its open window's start, carrying on from where
+  an earlier contiguous check stopped, and records how far back every run is
+  known (`covered_back_to`, `covered_at`). A due window is finished (posted,
+  triaged or moved on) only from a check after its slot that reached its
+  start; otherwise it waits, so reports can come up to one poll (2 minutes)
+  after their slot. Other pipelines, and covered ones, ask one page.
 - **The entry is today's digest** (failed of total, still failing or passed
   since, the last failed run, the failed runs with their failing step); its
   title names the period its window covers: "Failure report — CI-Main · last
@@ -114,10 +125,11 @@ on its own; only the cases that need a person need the Inbox.
   reason (and question), the report and Open in new workstream; the chip is
   **Inconclusive** (amber).
 - Every write goes through the Inbox mute gate (`inbox_mute::is_muted_at`).
-- **Open in new workstream** makes, once, a workstream on the triage's
-  worktree (or standalone in the home directory when it has none any more),
-  recorded on the triage; the app adds an ordinary Copilot tile resuming the
-  triage's session id and switches to it. A second click goes to the same
+- **Open in new workstream** (Issue found and inconclusive only) makes, once
+  and in one transaction under the database lock, a workstream on the
+  triage's worktree (or standalone in the home directory when it has none,
+  or it is claimed for cleanup) with an ordinary Copilot tile resuming the
+  triage's session id, recorded on the triage; the app switches to it. A second click goes to the same
   workstream and adds nothing. From then on the worktree belongs to the
   workstream and is never cleaned up by triage.
 
@@ -137,8 +149,14 @@ follow-up resume path.
 
 ### Limits and history
 
-- **One triage running per pipeline.** A slot due while one runs posts
-  nothing and starts nothing; its runs stay for the next window.
+- **One triage running per ADO pipeline** (organization, project and
+  definition, recorded on the triage, so re-adding the pipeline doesn't allow
+  a second). A slot due while one runs (automatic or Triage now, Triage on or
+  off) posts nothing and starts nothing; its runs stay for the next window.
+- **Rechecked before the spawn** (r1-f4). The worktree is made without the
+  database lock; right before the process starts the triage must still be
+  running and the Inbox unmuted, else it is cancelled: no Inbox entry, no
+  history row, its worktree removed and its place in the cap given back.
 - **A global cap on automatic triages per rolling 24 hours** (setting
   `pipeline_triage_cap`, default 10, 0–100, set in the Pipelines header or
   with `inbox.triage_cap`), counted in its own ledger
@@ -148,10 +166,17 @@ follow-up resume path.
   verdict, reason, question, summary, session, times) are kept and shown from
   the row's chip. A row still running, with an unread Inbox entry, or with an
   unopened worktree waits before it is trimmed.
+- **Deadlines** (r1-f5). The runner checks a monotonic 60-minute deadline on
+  every pass, also while output keeps coming. Git (fetch, worktree add and
+  remove) has its own 5-minute budget per placement or removal, counted apart
+  from the 60 minutes; it is killed by process group when it passes.
 - **Cleanup**: on the poller's tick, hidden worktrees of triages never opened
   as a workstream are removed after 7 days — only paths recorded in
   `pipeline_triages` that are exactly `<triage-worktrees>/<triage id>`,
-  through git (and the folder itself only under that path).
+  through git without `--force`. Each is first claimed under the database
+  lock (`cleanup_claimed`); an open meanwhile falls back to the home
+  directory, and an open before makes it ineligible (r1-f1). It is marked
+  removed only once git removed it; one with changes is kept and logged.
 
 ### Agent CLI
 
