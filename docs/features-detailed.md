@@ -795,8 +795,9 @@ folder. The agent remembers earlier runs, and no run can wait for input.
   its final reply with `NEEDS INPUT:`, which every run prompt asks it to do
   when it needs a decision; shown in amber with the question).
 - **Run log:** newest first, each run's result, start time and duration;
-  selecting one shows its prompt, tool calls (name and ok/failed), the final
-  answer and any question. A running run updates live. The last 50 runs per
+  selecting one shows its prompt, then every agent message in order (tool
+  calls are not shown) and any question. A running run appends messages live,
+  and keeps them when the log is re-read mid-run. The last 50 runs per
   tile are kept across restarts, each with its JSONL events file.
 - **Notifications (by Workstreams, not the agent):** **Notify in Inbox** posts
   each ok run's answer to the Inbox; failed, timed-out and needs-input runs

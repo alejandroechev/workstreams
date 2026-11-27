@@ -46,7 +46,37 @@ export interface PeriodicRun {
   question: string | null;
   error: string | null;
   tools: PeriodicToolCall[];
+  /** Every agent message of the run, in order (saved while it goes). */
+  messages: string[];
   events_path: string | null;
+}
+
+/**
+ * What a run's detail shows: every agent message, in order. A run stored
+ * before messages were kept shows its answer. A needs-input run's last
+ * message is its question, shown on its own, so it isn't repeated here.
+ */
+export function shownMessages(run: Pick<PeriodicRun, "messages" | "answer" | "question">): string[] {
+  const messages = run.messages?.length ? run.messages : run.answer ? [run.answer] : [];
+  return run.question !== null && messages.length > 0 && needsInputQuestion(messages[messages.length - 1]) !== null
+    ? messages.slice(0, -1)
+    : messages;
+}
+
+/**
+ * The run log after a re-read: a running run keeps what live events already
+ * showed when the read is older (fewer messages or tool calls), so a re-read
+ * never wipes it back to just "Running".
+ */
+export function mergeRunLog(read: PeriodicRun[], current: PeriodicRun[] | null): PeriodicRun[] {
+  if (!current) return read;
+  const live = new Map(current.filter((r) => r.status === "running").map((r) => [r.id, r]));
+  return read.map((r) => {
+    const seen = live.get(r.id);
+    if (!seen || r.status !== "running") return r;
+    const progress = (x: PeriodicRun) => (x.messages?.length ?? 0) + x.tools.length;
+    return progress(seen) > progress(r) ? seen : r;
+  });
 }
 
 export interface PeriodicSchedule {

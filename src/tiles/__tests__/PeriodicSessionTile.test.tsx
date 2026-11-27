@@ -17,7 +17,7 @@ const schedule = (over: Partial<PeriodicSchedule> = {}): PeriodicSchedule => ({
 });
 const run = (over: Partial<PeriodicRun>): PeriodicRun => ({
   id: "r", schedule_id: "s", tile_id: "p", kind: "scheduled", status: "ok", started_at: now - 3_600_000, ended_at: now - 3_600_000 + 192_000,
-  exit_code: 0, prompt: "Check CI health", answer: "All green", question: null, error: null, tools: [], events_path: null, ...over,
+  exit_code: 0, prompt: "Check CI health", answer: "All green", question: null, error: null, tools: [], messages: ["All green"], events_path: null, ...over,
 });
 
 function setup(s: PeriodicSchedule | null, runs: PeriodicRun[] = []) {
@@ -53,11 +53,12 @@ describe("PeriodicSessionTile (ADR 046)", () => {
     expect(document.querySelector(".xterm")).toBeNull();
   });
 
-  it("lists runs newest first with result, start and duration; the selected one shows prompt, tools, answer and question (AT-4, AT-5)", async () => {
+  it("lists runs newest first with result, start and duration; the selected one shows prompt, every agent message and the question (AT-4, AT-5)", async () => {
     const { context } = setup(schedule({ last_result: "needs_input" }), [
       run({ id: "new", status: "needs_input", started_at: now - 60_000, ended_at: now, answer: "NEEDS INPUT: Skip it or report it?", question: "Skip it or report it?",
-        tools: [{ id: "c1", name: "bash", status: "ok" }, { id: "c2", name: "view", status: "failed" }] }),
-      run({ id: "old", status: "failed", exit_code: 1, error: "The run ended with exit code 1", answer: null }),
+        tools: [{ id: "c1", name: "bash", status: "ok" }, { id: "c2", name: "view", status: "failed" }],
+        messages: ["Checking the pipelines.", "Two failed since yesterday.", "NEEDS INPUT: Skip it or report it?"] }),
+      run({ id: "old", status: "failed", exit_code: 1, error: "The run ended with exit code 1", answer: null, messages: [] }),
     ]);
     const rows = await screen.findAllByTestId(/^periodic-run-row-/);
     expect(rows.map((r) => r.getAttribute("data-status"))).toEqual(["needs_input", "failed"]);
@@ -67,8 +68,10 @@ describe("PeriodicSessionTile (ADR 046)", () => {
     expect(rows[1].textContent).toContain("3m 12s");
     const detail = screen.getByTestId("periodic-run-detail");
     expect(within(detail).getByTestId("periodic-run-prompt").textContent).toContain("Check CI health");
-    const tools = within(detail).getAllByTestId("periodic-tool");
-    expect(tools.map((t) => t.textContent)).toEqual(["bash (ok)", "view (failed)"]);
+    // Only the agent's messages, all of them, in order; no tool calls. The
+    // needs-input one shows as the question, not twice.
+    expect(within(detail).queryAllByTestId("periodic-tool")).toHaveLength(0);
+    expect(within(detail).getAllByTestId("periodic-message").map((m) => m.textContent)).toEqual(["Checking the pipelines.", "Two failed since yesterday."]);
     expect(within(detail).getByTestId("periodic-run-question").textContent).toContain("Skip it or report it?");
     expect(screen.getByTestId("periodic-last").textContent).toBe("last: needs input");
     fireEvent.click(rows[1]);
@@ -86,17 +89,43 @@ describe("PeriodicSessionTile (ADR 046)", () => {
     // Two processes never share the session: no taking over while a run goes.
     expect((screen.getByTestId("periodic-open-interactive") as HTMLButtonElement).disabled).toBe(true);
     await act(async () => {
-      window.__WS_EMIT__?.("periodic-run", { run: run({ id: "live", status: "running", ended_at: null, answer: null, tools: [{ id: "c1", name: "bash", status: "running" }] }), finished: false });
+      window.__WS_EMIT__?.("periodic-run", { run: run({ id: "live", status: "running", ended_at: null, answer: "Looking.", messages: ["Looking."] }), finished: false });
     });
-    expect(screen.getAllByTestId("periodic-tool").map((t) => t.textContent)).toEqual(["bash (running)"]);
     await act(async () => {
-      window.__WS_EMIT__?.("periodic-run", { run: run({ id: "live", status: "ok", answer: "Done", tools: [{ id: "c1", name: "bash", status: "ok" }] }), finished: true });
+      window.__WS_EMIT__?.("periodic-run", { run: run({ id: "live", status: "running", ended_at: null, answer: "Looking.", messages: ["Looking.", "Found two."] }), finished: false });
     });
-    expect(screen.getByTestId("periodic-run-answer").textContent).toBe("Done");
+    // Appended as they come.
+    expect(screen.getAllByTestId("periodic-message").map((m) => m.textContent)).toEqual(["Looking.", "Found two."]);
+    await act(async () => {
+      window.__WS_EMIT__?.("periodic-run", { run: run({ id: "live", status: "ok", answer: "Done", messages: ["Looking.", "Found two.", "Done"] }), finished: true });
+    });
+    expect(screen.getAllByTestId("periodic-message").map((m) => m.textContent)).toEqual(["Looking.", "Found two.", "Done"]);
     expect(screen.getByTestId("periodic-run-row-live").getAttribute("data-status")).toBe("ok");
     // Another tile's run doesn't show here.
     await act(async () => { window.__WS_EMIT__?.("periodic-run", { run: run({ id: "x", tile_id: "other" }), finished: true }); });
     expect(screen.queryByTestId("periodic-run-row-x")).toBeNull();
+  });
+
+  it("a re-read mid-run never replaces what the run already showed with just Running", async () => {
+    const live = run({ id: "live", status: "running", ended_at: null, answer: null, exit_code: null, messages: [] });
+    const { context, view } = setup(schedule({ last_result: "running" }), [live]);
+    await screen.findByTestId("periodic-run-row-live");
+    await act(async () => {
+      window.__WS_EMIT__?.("periodic-run", { run: { ...live, messages: ["Looking at the course page."] }, finished: false });
+    });
+    // The schedule changes (revision), and the re-read is older than the live event.
+    view.rerender(
+      <TileSchedulesContext.Provider value={{ ...context, byTile: new Map([["p", schedule({ last_result: "running", revision: 1 })]]) }}>
+        <PeriodicSessionTile tileId="p" workstreamId="w" />
+      </TileSchedulesContext.Provider>,
+    );
+    await waitFor(() => expect(context.listRuns).toHaveBeenCalledTimes(2));
+    expect(screen.getAllByTestId("periodic-message").map((m) => m.textContent)).toEqual(["Looking at the course page."]);
+  });
+
+  it("shows the answer of a run stored before messages were kept", async () => {
+    setup(schedule(), [run({ id: "legacy", answer: "All green", messages: [] })]);
+    expect((await screen.findAllByTestId("periodic-message")).map((m) => m.textContent)).toEqual(["All green"]);
   });
 
   it("wires Run now, Edit schedule and Open interactively", async () => {

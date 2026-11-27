@@ -17,7 +17,7 @@ const schedule = (over: Partial<PeriodicSchedule> = {}) =>
   ({ id: "s", tile_id: "t", workstream_id: "w", prompt: "Check CI\nthen report", notify_inbox: false, notify_phone: false, ...over }) as PeriodicSchedule;
 const run = (over: Partial<PeriodicRun> = {}): PeriodicRun => ({
   id: "r", schedule_id: "s", tile_id: "t", kind: "scheduled", status: "ok", started_at: 1, ended_at: 2, exit_code: 0,
-  prompt: "Check CI", answer: "All green", question: null, error: null, tools: [], events_path: null, ...over,
+  prompt: "Check CI", answer: "All green", question: null, error: null, tools: [], messages: [], events_path: null, ...over,
 });
 
 describe("delivering a run's result (ADR 046, US-6)", () => {

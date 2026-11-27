@@ -609,8 +609,24 @@ fn periodic_run_start(
             Some(&events),
             &mut |progress| match progress {
                 periodic_runner::Progress::Spawned(pid) => manager.set_pid(&live.tile_id, pid),
-                periodic_runner::Progress::Changed { tools, answer } => {
+                periodic_runner::Progress::Changed {
+                    tools,
+                    messages,
+                    answer,
+                } => {
+                    // Saved first, so a run log read mid-run (a remounted
+                    // tile, a re-read on a schedule change) shows it too.
+                    if let Ok(db) = db.lock() {
+                        let _ = periodic_runs::save_progress(
+                            &db,
+                            &live.id,
+                            &tools,
+                            &messages,
+                            answer.as_deref(),
+                        );
+                    }
                     live.tools = tools;
+                    live.messages = messages;
                     live.answer = answer;
                     let _ = app.emit(
                         "periodic-run",

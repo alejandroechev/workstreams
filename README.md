@@ -108,7 +108,7 @@ instead of buried behind tabs.
   run can never wait for input: it ends **ok**, **failed**, **timed out** (after
   an hour) or **needs input** — the agent's question, shown in amber, which you
   answer from the tile's reply box or your phone. The tile shows its run log
-  (tool calls, final answer, live while running), Run now, Edit schedule, and
+  (every agent message, appended live while running), Run now, Edit schedule, and
   **Open interactively**, which resumes the session in an ordinary tile and
   pauses the schedule while it is open. A run due while another is going is
   skipped, missed runs are never caught up, and three failures in a row pause

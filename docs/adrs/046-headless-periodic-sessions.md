@@ -63,16 +63,22 @@ JSONL events, and `--session-id=<uuid>` creates a session with a chosen id
   `tool.execution_start` (`toolCallId`, `toolName`),
   `tool.execution_complete` (`toolCallId`, `success`), `assistant.message`
   (`content`, and `phase: "final_answer"` on the last one), deltas, and a final
-  `result` line (`sessionId`, `exitCode`). The parser folds tool calls and the
-  final answer (the final-answer phase wins, otherwise the last non-empty
-  message) and ignores everything else, so a new event can only add; output
-  that is not JSON at all is taken as the answer.
+  `result` line (`sessionId`, `exitCode`). The parser folds tool calls, every
+  non-empty agent message in order, and the final answer (the final-answer
+  phase wins, otherwise the last non-empty message) and ignores everything
+  else, so a new event can only add; output that is not JSON at all is taken
+  as the answer.
 - **The run log.** `periodic_runs` keeps, per tile, the newest 50 runs and
   skips: kind (scheduled, manual, reply, phone), status, start and end, exit
-  code, prompt, answer, question, error, tool calls and the path of its JSONL
-  events file (next to the database, `periodic-runs/<run>.jsonl`, deleted with
-  the row). The runner emits `periodic-run` events while a run streams and once
-  it ends. A run still marked running at start is `interrupted`.
+  code, prompt, answer, question, error, tool calls, agent messages and the
+  path of its JSONL events file (next to the database,
+  `periodic-runs/<run>.jsonl`, deleted with the row). The runner saves a
+  running run's messages and tool calls as they change and then emits a
+  `periodic-run` event, so a run log read mid-run (a remounted tile, a re-read
+  after a schedule change) shows the same as the live view; the tile also never
+  lets an older read replace newer live progress. The tile shows only the
+  agent's messages, all of them, in order; tool calls are stored but not shown.
+  A run still marked running at start is `interrupted`.
 - **Scheduling (ADR 044 rules, frontend).** The 15-second runner keeps the due,
   skip, no-catch-up, revision and auto-pause rules. A slot due while a run goes
   is **skipped** and recorded in the run log; nothing starts. `failed` and

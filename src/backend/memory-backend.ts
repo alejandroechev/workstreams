@@ -374,7 +374,7 @@ export class MemoryBackend implements Backend {
     const run: PeriodicRun = {
       id: generateId(), schedule_id: schedule.id, tile_id: input.tileId, kind: input.kind, status: "running",
       started_at: input.startedAt, ended_at: null, exit_code: null, prompt: input.prompt, answer: null, question: null,
-      error: null, tools: [], events_path: null,
+      error: null, tools: [], messages: [], events_path: null,
     };
     const stored = this.storePeriodicRun(run);
     this.emitPeriodicRun(run, false);
@@ -397,7 +397,7 @@ export class MemoryBackend implements Backend {
     if (!schedule) throw new Error(`No schedule for tile ${tileId}`);
     return this.storePeriodicRun({
       id: generateId(), schedule_id: schedule.id, tile_id: tileId, kind, status: "skipped", started_at: at, ended_at: at,
-      exit_code: null, prompt, answer: null, question: null, error: null, tools: [], events_path: null,
+      exit_code: null, prompt, answer: null, question: null, error: null, tools: [], messages: [], events_path: null,
     });
   }
 
@@ -407,22 +407,28 @@ export class MemoryBackend implements Backend {
     return run;
   }
 
-  /** E2E seam: the running run's CLI printed a tool call or an answer (`periodic-run` streams it). */
-  periodicRunEventForTests(tileId: string, event: { tool?: PeriodicToolCall; answer?: string }): void {
+  /** E2E seam: the running run's CLI printed a tool call or an agent message (`periodic-run` streams it). */
+  periodicRunEventForTests(tileId: string, event: { tool?: PeriodicToolCall; answer?: string; message?: string }): void {
     const run = this.runningRun(tileId);
     if (event.tool) {
       const known = run.tools.find((t) => t.id === event.tool!.id);
       if (known) known.status = event.tool.status;
       else run.tools.push({ ...event.tool });
     }
-    if (event.answer !== undefined) run.answer = event.answer;
+    // As the native parser: every non-empty agent message is kept, and is the answer so far.
+    const message = event.message ?? event.answer;
+    if (message !== undefined && message.trim()) run.messages.push(message);
+    if (message !== undefined) run.answer = message;
     this.emitPeriodicRun(run, false);
   }
 
   /** E2E seam: the running run ended, classified as `classify` in periodic_runner.rs does. */
   finishPeriodicRunForTests(tileId: string, end: { exitCode?: number; answer?: string; timedOut?: boolean; spawnError?: string; at?: number }): PeriodicRun {
     const run = this.runningRun(tileId);
-    if (end.answer !== undefined) run.answer = end.answer;
+    if (end.answer !== undefined) {
+      run.answer = end.answer;
+      if (end.answer.trim() && run.messages[run.messages.length - 1] !== end.answer) run.messages.push(end.answer);
+    }
     run.ended_at = end.at ?? run.started_at + 1000;
     if (end.timedOut) {
       Object.assign(run, { status: "timed_out", error: "The run was still going after 60 minutes, so it was stopped." });
@@ -450,7 +456,7 @@ export class MemoryBackend implements Backend {
       this.storePeriodicRun({
         id: generateId(), schedule_id: schedule.id, tile_id: tileId, kind: "scheduled", status: "ok", started_at: startAt + i * 60_000,
         ended_at: startAt + i * 60_000 + 30_000, exit_code: 0, prompt: `Run ${i + 1}`, answer: `Answer ${i + 1}`, question: null,
-        error: null, tools: [], events_path: null,
+        error: null, tools: [], messages: [], events_path: null,
       });
     }
   }

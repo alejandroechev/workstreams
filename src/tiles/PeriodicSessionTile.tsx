@@ -11,8 +11,10 @@ import {
 import {
   describeFrequency,
   formatNextRun,
+  mergeRunLog,
   PAUSED_INTERACTIVE,
   resultLabel,
+  shownMessages,
   type PeriodicRun,
   type PeriodicSchedule,
 } from "../domain/periodic-schedules";
@@ -66,7 +68,7 @@ const button = {
  * A Periodic session tile (ADR 046): no terminal. Its header shows the
  * schedule, the next run and the last result with Run now, Edit schedule and
  * Open interactively; below, the run log (newest first) and the selected
- * run's prompt, tool calls, final answer and needs-input question, live while
+ * run's prompt, every agent message and needs-input question, live while
  * it streams; and a reply box that runs the next turn now.
  */
 export default function PeriodicSessionTile({ tileId, workstreamId }: { tileId: string; workstreamId: string }) {
@@ -81,7 +83,8 @@ export default function PeriodicSessionTile({ tileId, workstreamId }: { tileId: 
 
   const load = useCallback(async () => {
     if (!listRuns) return;
-    setRuns(await listRuns(tileId));
+    const read = await listRuns(tileId);
+    setRuns((current) => mergeRunLog(read, current));
   }, [listRuns, tileId]);
 
   // Re-read when the schedule changes (a run started, ended or was skipped).
@@ -173,14 +176,9 @@ export default function PeriodicSessionTile({ tileId, workstreamId }: { tileId: 
             {current && (
               <>
                 <div data-testid="periodic-run-prompt" style={{ whiteSpace: "pre-wrap" }}><span style={{ color: "#6c7086" }}>Prompt: </span>{current.prompt}</div>
-                {current.tools.map((tool) => (
-                  <div key={tool.id} data-testid="periodic-tool" style={{ fontFamily: "monospace", fontSize: 11, color: tool.status === "failed" ? "#f38ba8" : "#6c7086", borderLeft: "2px solid #45475a", paddingLeft: 6, margin: "4px 0" }}>
-                    {`${tool.name} (${tool.status})`}
-                  </div>
+                {shownMessages(current).map((text, index) => (
+                  <div key={index} data-testid="periodic-message" style={{ background: "#181825", borderRadius: 4, padding: "8px 10px", marginTop: 8, whiteSpace: "pre-wrap" }}>{text}</div>
                 ))}
-                {current.answer && !current.question && (
-                  <div data-testid="periodic-run-answer" style={{ background: "#181825", borderRadius: 4, padding: "8px 10px", marginTop: 8, whiteSpace: "pre-wrap" }}>{current.answer}</div>
-                )}
                 {current.question !== null && (
                   <div data-testid="periodic-run-question" style={{ background: "#3a3424", border: "1px solid #f9e2af", borderRadius: 4, padding: "8px 10px", marginTop: 8, whiteSpace: "pre-wrap", display: "flex", gap: 6 }}>
                     <QuestionMarkCircleIcon style={{ width: 14, height: 14, color: "#f9e2af", flexShrink: 0 }} />
@@ -188,7 +186,7 @@ export default function PeriodicSessionTile({ tileId, workstreamId }: { tileId: 
                   </div>
                 )}
                 {current.error && <div data-testid="periodic-run-error" style={{ color: "#f38ba8", marginTop: 8, whiteSpace: "pre-wrap" }}>{current.error}</div>}
-                {current.status === "running" && !current.answer && <div style={{ color: "#89b4fa", marginTop: 8 }}>Running…</div>}
+                {current.status === "running" && <div data-testid="periodic-running" style={{ color: "#89b4fa", marginTop: 8 }}>Running…</div>}
               </>
             )}
           </div>

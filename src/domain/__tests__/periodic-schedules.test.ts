@@ -227,7 +227,7 @@ describe("applyRunResult", () => {
 describe("outcomeOfRun", () => {
   const run = (over: Partial<PeriodicRun>): PeriodicRun => ({
     id: "r", schedule_id: "s1", tile_id: "t1", kind: "scheduled", status: "ok", started_at: 1, ended_at: 2, exit_code: 0,
-    prompt: "P", answer: null, question: null, error: null, tools: [], events_path: null, ...over,
+    prompt: "P", answer: null, question: null, error: null, tools: [], messages: [], events_path: null, ...over,
   });
 
   it("maps a finished run to its outcome, and a running one to null", () => {

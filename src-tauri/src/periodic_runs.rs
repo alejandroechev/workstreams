@@ -30,6 +30,8 @@ pub struct Run {
     pub question: Option<String>,
     pub error: Option<String>,
     pub tools: Vec<ToolCall>,
+    /// Every agent message, in order; saved while the run goes.
+    pub messages: Vec<String>,
     pub events_path: Option<String>,
 }
 
@@ -44,10 +46,11 @@ pub struct NewRun<'a> {
 }
 
 const COLUMNS: &str = "id, schedule_id, tile_id, kind, status, started_at, ended_at, exit_code,
-    prompt, answer, question, error, tools_json, events_path";
+    prompt, answer, question, error, tools_json, events_path, messages_json";
 
 fn from_row(row: &Row) -> rusqlite::Result<Run> {
     let tools: String = row.get(12)?;
+    let messages: String = row.get(14)?;
     Ok(Run {
         id: row.get(0)?,
         schedule_id: row.get(1)?,
@@ -62,6 +65,7 @@ fn from_row(row: &Row) -> rusqlite::Result<Run> {
         question: row.get(10)?,
         error: row.get(11)?,
         tools: serde_json::from_str(&tools).unwrap_or_default(),
+        messages: serde_json::from_str(&messages).unwrap_or_default(),
         events_path: row.get(13)?,
     })
 }
@@ -136,6 +140,27 @@ pub fn insert_skipped(conn: &Connection, run: &NewRun) -> Result<Run, String> {
     insert(conn, run, "skipped", Some(run.started_at))
 }
 
+/// Saves what a running run has shown so far, so a reader that loads the run
+/// log mid-run (a remounted tile, a re-read) sees it. A run that already
+/// ended is left alone.
+pub fn save_progress(
+    conn: &Connection,
+    id: &str,
+    tools: &[ToolCall],
+    messages: &[String],
+    answer: Option<&str>,
+) -> Result<(), String> {
+    let tools = serde_json::to_string(tools).map_err(|e| e.to_string())?;
+    let messages = serde_json::to_string(messages).map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE periodic_runs SET tools_json = ?2, messages_json = ?3, answer = ?4
+         WHERE id = ?1 AND status = 'running'",
+        params![id, tools, messages, answer],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Stores how a run ended.
 pub fn finish(
     conn: &Connection,
@@ -144,10 +169,11 @@ pub fn finish(
     ended_at: i64,
 ) -> Result<Run, String> {
     let tools = serde_json::to_string(&outcome.tools).map_err(|e| e.to_string())?;
+    let messages = serde_json::to_string(&outcome.messages).map_err(|e| e.to_string())?;
     let changed = conn
         .execute(
             "UPDATE periodic_runs SET status = ?2, ended_at = ?3, exit_code = ?4, answer = ?5,
-               question = ?6, error = ?7, tools_json = ?8
+               question = ?6, error = ?7, tools_json = ?8, messages_json = ?9
              WHERE id = ?1 AND status = 'running'",
             params![
                 id,
@@ -157,7 +183,8 @@ pub fn finish(
                 outcome.answer,
                 outcome.question,
                 outcome.error,
-                tools
+                tools,
+                messages
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -245,7 +272,37 @@ mod tests {
                 status: "ok".into(),
             }],
             session_started: true,
+            messages: vec!["Checking.".into(), "NEEDS INPUT: Which?".into()],
         }
+    }
+
+    #[test]
+    fn a_running_run_keeps_its_progress_for_any_reader() {
+        let conn = db();
+        insert_running(&conn, &new("r1", "p1", 10, None)).unwrap();
+        let tools = vec![ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            status: "running".into(),
+        }];
+        let messages = vec!["Looking at the course page.".to_string()];
+        save_progress(
+            &conn,
+            "r1",
+            &tools,
+            &messages,
+            Some("Looking at the course page."),
+        )
+        .unwrap();
+        let run = list_for_tile(&conn, "p1").unwrap().remove(0);
+        assert_eq!(
+            (run.status.as_str(), run.tools, run.messages),
+            ("running", tools, messages)
+        );
+        // A finished run isn't rewritten by a late progress report.
+        finish(&conn, "r1", &outcome("needs_input"), 20).unwrap();
+        save_progress(&conn, "r1", &[], &[], None).unwrap();
+        assert_eq!(get(&conn, "r1").unwrap().unwrap().messages.len(), 2);
     }
 
     #[test]

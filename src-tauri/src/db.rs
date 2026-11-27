@@ -781,6 +781,8 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         // (the first run passes --session-id, later ones --resume).
         "ALTER TABLE periodic_schedules ADD COLUMN session_id TEXT",
         "ALTER TABLE periodic_schedules ADD COLUMN session_started INTEGER NOT NULL DEFAULT 0",
+        // Every agent message of a periodic run, saved while it goes.
+        "ALTER TABLE periodic_runs ADD COLUMN messages_json TEXT NOT NULL DEFAULT '[]'",
     ];
     for sql in &migrations {
         // SQLite errors if column already exists — ignore that error

@@ -216,12 +216,17 @@ test("AT-5: the run log streams a run live, shows result, start and duration, an
   await view.getByTestId("periodic-run-now").click();
   await expect.poll(async () => (await runs(page, tile.id)).length).toBe(1);
   await expect(view.locator('[data-testid^="periodic-run-row-"]').first()).toHaveAttribute("data-status", "running");
-  await page.evaluate((id) => (window as unknown as SpecWindow).__WS_BACKEND__.periodicRunEventForTests(id, { tool: { id: "c1", name: "bash", status: "running" } }), tile.id);
-  await expect(view.getByTestId("periodic-tool")).toHaveText("bash (running)");
-  await expect(view.getByTestId("periodic-run-answer")).toHaveCount(0);
-  await page.evaluate((id) => (window as unknown as SpecWindow).__WS_BACKEND__.periodicRunEventForTests(id, { tool: { id: "c1", name: "bash", status: "ok" }, answer: "Two pipelines failed." }), tile.id);
-  await expect(view.getByTestId("periodic-tool")).toHaveText("bash (ok)");
-  await expect(view.getByTestId("periodic-run-answer")).toHaveText("Two pipelines failed.");
+  await page.evaluate((id) => (window as unknown as SpecWindow).__WS_BACKEND__.periodicRunEventForTests(id, { tool: { id: "c1", name: "bash", status: "running" }, message: "Checking the pipelines." }), tile.id);
+  // Only the agent's messages show, never the tool calls.
+  await expect(view.getByTestId("periodic-message")).toHaveText(["Checking the pipelines."]);
+  await expect(view.getByTestId("periodic-tool")).toHaveCount(0);
+  await page.evaluate((id) => (window as unknown as SpecWindow).__WS_BACKEND__.periodicRunEventForTests(id, { tool: { id: "c1", name: "bash", status: "ok" }, message: "Two pipelines failed." }), tile.id);
+  // Appended, in order.
+  await expect(view.getByTestId("periodic-message")).toHaveText(["Checking the pipelines.", "Two pipelines failed."]);
+  // A re-read mid-run (the schedule changed) keeps them; it never falls back to just "Running".
+  await call(page, "updateSchedule", created.id, { notify_inbox: true });
+  await expect(view.getByTestId("periodic-message")).toHaveText(["Checking the pipelines.", "Two pipelines failed."]);
+  await expect(view.getByTestId("periodic-running")).toBeVisible();
   await finish(page, tile.id, { exitCode: 0, at: Date.now() + 192_000 });
   const first = view.locator('[data-testid^="periodic-run-row-"]').first();
   await expect(first).toHaveAttribute("data-status", "ok");

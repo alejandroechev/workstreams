@@ -77,6 +77,8 @@ pub struct ToolCall {
 #[derive(Debug, Default)]
 pub struct RunParser {
     pub tools: Vec<ToolCall>,
+    /// Every non-empty agent message, in order.
+    pub messages: Vec<String>,
     answer: Option<String>,
     final_seen: bool,
     pub session_started: bool,
@@ -142,11 +144,14 @@ impl RunParser {
             }
             "assistant.message" => {
                 let content = text("content");
-                if content.trim().is_empty() || self.final_seen {
+                if content.trim().is_empty() {
                     return false;
                 }
-                self.final_seen = data["phase"].as_str() == Some("final_answer");
-                self.answer = Some(content);
+                self.messages.push(content.clone());
+                if !self.final_seen {
+                    self.final_seen = data["phase"].as_str() == Some("final_answer");
+                    self.answer = Some(content);
+                }
                 true
             }
             _ => false,
@@ -192,6 +197,8 @@ pub struct RunOutcome {
     pub error: Option<String>,
     pub tools: Vec<ToolCall>,
     pub session_started: bool,
+    /// Every agent message of the run, in order.
+    pub messages: Vec<String>,
 }
 
 /// The one result a finished run gets.
@@ -243,6 +250,7 @@ pub fn classify(exit: &Exit, parser: &RunParser, stderr: &str) -> RunOutcome {
         error,
         tools: parser.tools.clone(),
         session_started: parser.session_started,
+        messages: parser.messages.clone(),
     }
 }
 
@@ -337,9 +345,10 @@ pub fn kill_tree(pid: u32) {
 #[derive(Debug, Clone)]
 pub enum Progress {
     Spawned(u32),
-    /// The tool calls or the answer changed.
+    /// The tool calls, the agent's messages or the answer changed.
     Changed {
         tools: Vec<ToolCall>,
+        messages: Vec<String>,
         answer: Option<String>,
     },
 }
@@ -413,6 +422,7 @@ pub fn execute(
         if parser.ingest(&line) {
             on_progress(Progress::Changed {
                 tools: parser.tools.clone(),
+                messages: parser.messages.clone(),
                 answer: parser.answer(),
             });
         }
@@ -603,6 +613,22 @@ mod tests {
         assert_eq!(parser.answer().as_deref(), Some("a.txt contains hello."));
         // Tool starts, completions and the answer are changes; deltas and the rest aren't.
         assert_eq!(changed.iter().filter(|c| **c).count(), 5);
+    }
+
+    #[test]
+    fn keeps_every_agent_message_in_order() {
+        let mut parser = RunParser::default();
+        assert!(parser.ingest(
+            r#"{"type":"assistant.message","data":{"content":"Looking at the course page."}}"#
+        ));
+        assert!(!parser.ingest(r#"{"type":"assistant.message","data":{"content":"  "}}"#));
+        assert!(parser.ingest(r#"{"type":"assistant.message","data":{"content":"Two new lectures.","phase":"final_answer"}}"#));
+        assert_eq!(
+            parser.messages,
+            vec!["Looking at the course page.", "Two new lectures."]
+        );
+        let outcome = classify(&Exit::Code(0), &parser, "");
+        assert_eq!(outcome.messages, parser.messages);
     }
 
     #[test]
@@ -806,7 +832,7 @@ mod tests {
                 REAL.lines().count()
             );
             assert!(matches!(progress[0], Progress::Spawned(_)));
-            let Progress::Changed { tools, answer } = progress.last().unwrap() else {
+            let Progress::Changed { tools, answer, .. } = progress.last().unwrap() else {
                 panic!()
             };
             assert_eq!(
