@@ -964,8 +964,10 @@ export class MemoryBackend implements Backend {
       if (watch.status.mode !== "failure_report") continue;
       if (!watch.digestSince) { watch.digestSince = now.toISOString(); continue; }
       const schedule = watch.schedule ?? DEFAULT_SCHEDULE;
-      if (nextSlot(schedule, new Date(watch.digestSince)).getTime() > now.getTime()) continue;
-      const oldest = new Date(now.getTime() - maxWindowMs(schedule));
+      const next = nextSlot(schedule, new Date(watch.digestSince));
+      if (next.getTime() > now.getTime()) continue;
+      // As natively: the cap is for recovering missed slots only; a normal or deferred window keeps every run.
+      const oldest = nextSlot(schedule, next).getTime() <= now.getTime() ? new Date(now.getTime() - maxWindowMs(schedule)) : new Date(0);
       const runs = (this.digestRuns.get(watch.status.id) ?? [])
         .filter((r) => r.digest_id === null && new Date(r.finished_at).getTime() >= oldest.getTime())
         .sort((a, b) => compareTimes(a.finished_at, b.finished_at) || a.run_id - b.run_id);

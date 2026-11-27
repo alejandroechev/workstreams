@@ -466,15 +466,23 @@ pub fn run_due(db: &Connection, clock: &Clock) -> Result<Vec<Posted>, String> {
             continue;
         };
         let schedule = stored_schedule(schedule.as_deref());
-        if schedule.next_slot(since, clock.zone) > clock.now {
+        let next = schedule.next_slot(since, clock.zone);
+        if next > clock.now {
             continue;
         }
-        let oldest = clock.now - schedule.max_window();
+        // Recovering missed slots (more than one passed, the app was closed):
+        // the report covers at most the larger of 7 days and the period, and
+        // older runs are dropped unreported. A normal or deferred window keeps
+        // every run it holds.
+        let oldest = (schedule.next_slot(next, clock.zone) <= clock.now)
+            .then(|| clock.now - schedule.max_window());
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
-        let window_start = since.max(oldest);
+        let window_start = oldest.map_or(since, |oldest| since.max(oldest));
         let runs: Vec<KeptRun> = undigested(&tx, &watch_id)?
             .into_iter()
-            .filter(|r| parse_time(&r.finished_at).is_some_and(|t| t >= oldest))
+            .filter(|r| {
+                oldest.is_none_or(|oldest| parse_time(&r.finished_at).is_some_and(|t| t >= oldest))
+            })
             .collect();
         let failed = runs.iter().filter(|r| r.result == "failed").count();
         // Triage on (ADR 047): the report goes to a headless triage instead,
@@ -1548,6 +1556,68 @@ pub(crate) mod tests {
             vec![2]
         );
         assert_eq!(report.period, "last 7 days");
+    }
+
+    /// r1-f2: the catch-up cap is for missed slots only. A normal weekly
+    /// window across a fall-back (169 h) keeps its first hour.
+    #[test]
+    fn a_weekly_window_across_a_fall_back_keeps_all_its_runs() {
+        let db = db();
+        let fall = TestZone {
+            switch: at("2026-04-05T03:00:00Z"),
+            before: -3 * 3600,
+            after: -4 * 3600,
+        };
+        let w = watch(&db, 1, "W", PipelineMode::FailureReport);
+        set_schedule(&db, &w, &Schedule::parse("weekly:mon@09:00").unwrap()).unwrap();
+        since(&db, &w, "2026-03-30T12:00:00.000Z");
+        finish(&db, &w, &[run(1, "failed", "2026-03-30T12:20:00Z")]);
+        let slot = Clock {
+            now: at("2026-04-06T13:00:00Z"),
+            zone: &fall,
+        };
+        assert_eq!(run_due(&db, &slot).unwrap().len(), 1);
+        let report = &digests(&db).unwrap()[0];
+        assert_eq!(
+            report.runs.iter().map(|r| r.run_id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(report.window_start, "2026-03-30T12:00:00.000Z");
+    }
+
+    /// r1-f2: runs held while a triage ran are reported at a later slot,
+    /// however old.
+    #[test]
+    fn a_deferred_week_reports_its_older_runs() {
+        let db = db();
+        let zone = TestZone::fixed(-3);
+        let w = watch(&db, 1, "W", PipelineMode::FailureReport);
+        set_schedule(&db, &w, &Schedule::parse("weekly:mon@09:00").unwrap()).unwrap();
+        since(&db, &w, "2026-03-02T12:00:00.000Z");
+        finish(&db, &w, &[run(1, "failed", "2026-03-02T13:00:00Z")]);
+        let manual =
+            crate::pipeline_triage::begin_now(&db, &w, &local_clock(&zone, "2026-03-02 11:00"))
+                .unwrap();
+        assert!(run_due(&db, &local_clock(&zone, "2026-03-09 09:00"))
+            .unwrap()
+            .is_empty());
+        db.execute(
+            "UPDATE pipeline_triages SET status='no_issue' WHERE id=?1",
+            [&manual],
+        )
+        .unwrap();
+        assert_eq!(
+            run_due(&db, &local_clock(&zone, "2026-03-16 09:00"))
+                .unwrap()
+                .len(),
+            1
+        );
+        let report = &digests(&db).unwrap()[0];
+        assert_eq!(
+            report.runs.iter().map(|r| r.run_id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(parse_time(&report.window_start).unwrap() <= at("2026-03-02T13:00:00Z"));
     }
 
     #[test]

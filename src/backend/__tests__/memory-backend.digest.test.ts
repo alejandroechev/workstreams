@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect } from "vitest";
 import { MemoryBackend } from "../memory-backend";
 
 const local = (d: number, h: number, m = 0) => new Date(2100, 2, d, h, m);
@@ -102,5 +102,42 @@ describe("MemoryBackend daily digest", () => {
     setNow(local(8, 9, 0));
     b.runDigestPass();
     expect((await b.getPrInbox()).pipeline_digests!.filter((d) => d.pipeline_name === "CI-Main")).toEqual([]);
+  });
+});
+
+describe("MemoryBackend catch-up cap only for missed slots (r1-f2)", () => {
+  const original = process.env.TZ;
+  afterEach(() => { process.env.TZ = original; });
+
+  it("keeps the first hour of a weekly window across a fall-back (169 h)", async () => {
+    process.env.TZ = "America/New_York"; // 2100-11-07 02:00 EDT -> 01:00 EST
+    const b = new MemoryBackend();
+    let now = new Date(2100, 10, 1, 9, 0); // Monday
+    b.setDigestClock(() => now);
+    b.seedPipelineDefinition({ organization: "o", project: "P", definition_id: 1, name: "W" });
+    const { id } = await b.addPipelineWatch("https://dev.azure.com/o/P/_build?definitionId=1", "failure_report");
+    await b.setPipelineReportSchedule(id, "weekly:mon@09:00");
+    b.finishPipelineRun(id, { id: 1, number: "1", result: "failed", branch: "main", finished_at: new Date(2100, 10, 1, 9, 20).toISOString() });
+    now = new Date(2100, 10, 8, 9, 0);
+    expect(now.getTime() - new Date(2100, 10, 1, 9, 0).getTime()).toBe(169 * 60 * 60 * 1000);
+    b.runDigestPass();
+    expect((await b.getPrInbox()).pipeline_digests!.map((d) => d.runs.map((r) => r.run_id))).toEqual([[1]]);
+  });
+
+  it("reports runs held while a triage ran at a later slot, however old", async () => {
+    const b = new MemoryBackend();
+    let now = new Date(2100, 2, 1, 9, 0);
+    b.setDigestClock(() => now);
+    b.seedPipelineDefinition({ organization: "o", project: "P", definition_id: 1, name: "W" });
+    const { id } = await b.addPipelineWatch("https://dev.azure.com/o/P/_build?definitionId=1", "failure_report");
+    await b.setPipelineReportSchedule(id, "weekly:mon@09:00");
+    b.finishPipelineRun(id, { id: 1, number: "1", result: "failed", branch: "main", finished_at: new Date(2100, 2, 1, 10).toISOString() });
+    const manual = await b.triagePipelineNow(id);
+    now = new Date(2100, 2, 8, 9, 0);
+    expect(b.runDigestPass()).toEqual([]);
+    b.finishTriage(manual, { answer: "VERDICT: NO_ISSUE\nok" });
+    now = new Date(2100, 2, 15, 9, 0);
+    b.runDigestPass();
+    expect((await b.getPrInbox()).pipeline_digests!.map((d) => d.runs.map((r) => r.run_id))).toEqual([[1]]);
   });
 });
