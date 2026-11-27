@@ -265,9 +265,10 @@ export function PipelinesModal({ pipelines, onAdd, onSetMode, onSetBranches, onR
             <div
               key={pipeline.id}
               data-testid={`pipeline-row-${pipeline.id}`}
-              style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 12px", borderTop: "1px solid #313244" }}
+              style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px 10px", padding: "8px 12px", borderTop: "1px solid #313244" }}
             >
-              <div style={{ flex: 1, minWidth: 0 }}>
+              {/* The name keeps a readable width; the controls wrap below it when the row is narrow. */}
+              <div data-testid={`pipeline-name-${pipeline.id}`} style={{ flex: "1 1 220px", minWidth: 220 }}>
                 <button
                   data-testid={`pipeline-open-${pipeline.id}`}
                   onClick={() => void act(() => openUrl(pipeline.url))}
@@ -299,67 +300,69 @@ export function PipelinesModal({ pipelines, onAdd, onSetMode, onSetBranches, onR
                   </div>
                 )}
               </div>
-              <RepoChip pipeline={pipeline} repos={repos} disabled={busy} onSet={(repo) => void act(() => onSetRepo(pipeline.id, repo))} />
-              <select
-                data-testid={`pipeline-mode-${pipeline.id}`}
-                aria-label={`Notifications for ${pipeline.name}`}
-                value={pipeline.mode}
-                disabled={busy}
-                onChange={(event) => {
-                  const next = event.target.value;
-                  if (isPipelineMode(next)) void act(() => onSetMode(pipeline.id, next));
-                }}
-                style={{ ...inputStyle, flex: "none", width: "auto" }}
-              >
-                {PIPELINE_MODES.map((mode) => (
-                  <option key={mode} value={mode}>{PIPELINE_MODE_LABELS[mode]}</option>
-                ))}
-              </select>
-              <select
-                data-testid={`pipeline-branches-${pipeline.id}`}
-                aria-label={`Branches that notify for ${pipeline.name}`}
-                title="Whose runs notify: only the repo's default branch, or every branch (feature and experiment branches included)"
-                value={pipeline.branches}
-                disabled={busy}
-                onChange={(event) => {
-                  const next = event.target.value;
-                  if (isBranchScope(next)) void act(() => onSetBranches(pipeline.id, next));
-                }}
-                style={{ ...inputStyle, flex: "none", width: "auto" }}
-              >
-                <option value="default">{pipeline.default_branch ? `Default branch (${pipeline.default_branch})` : "Default branch"}</option>
-                <option value="all">All branches</option>
-              </select>
-              {onSetAutoInvestigate && (
+              <div data-testid={`pipeline-controls-${pipeline.id}`} style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginLeft: "auto" }}>
+                <RepoChip pipeline={pipeline} repos={repos} disabled={busy} onSet={(repo) => void act(() => onSetRepo(pipeline.id, repo))} />
                 <select
-                  data-testid={`pipeline-auto-${pipeline.id}`}
-                  aria-label={`Auto-investigate for ${pipeline.name}`}
-                  title={pipeline.mode === "daily_failures"
-                    ? "Auto-investigate: start a Copilot investigation of the failed runs when the daily digest is posted (at most 3 new ones a day)"
-                    : "Auto-investigate needs Daily failures mode"}
-                  value={pipeline.mode === "daily_failures" ? pipeline.auto_investigate ?? "off" : "off"}
-                  disabled={busy || pipeline.mode !== "daily_failures"}
+                  data-testid={`pipeline-mode-${pipeline.id}`}
+                  aria-label={`Notifications for ${pipeline.name}`}
+                  value={pipeline.mode}
+                  disabled={busy}
                   onChange={(event) => {
                     const next = event.target.value;
-                    if (next === "off" || next === "digest") void act(() => onSetAutoInvestigate(pipeline.id, next));
+                    if (isPipelineMode(next)) void act(() => onSetMode(pipeline.id, next));
                   }}
                   style={{ ...inputStyle, flex: "none", width: "auto" }}
                 >
-                  {(["off", "digest"] as const).map((value) => (
-                    <option key={value} value={value}>Auto-investigate: {AUTO_INVESTIGATE_LABELS[value]}</option>
+                  {PIPELINE_MODES.map((mode) => (
+                    <option key={mode} value={mode}>{PIPELINE_MODE_LABELS[mode]}</option>
                   ))}
                 </select>
-              )}
-              <button
-                data-testid={`pipeline-remove-${pipeline.id}`}
-                aria-label={`Stop watching ${pipeline.name}`}
-                title="Stop watching (removes its notifications)"
-                disabled={busy}
-                onClick={() => void act(() => onRemove(pipeline.id))}
-                style={{ ...buttonStyle, display: "inline-flex", alignItems: "center" }}
-              >
-                <TrashIcon aria-hidden="true" width={12} height={12} />
-              </button>
+                <select
+                  data-testid={`pipeline-branches-${pipeline.id}`}
+                  aria-label={`Branches that notify for ${pipeline.name}`}
+                  title="Whose runs notify: only the repo's default branch, or every branch (feature and experiment branches included)"
+                  value={pipeline.branches}
+                  disabled={busy}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    if (isBranchScope(next)) void act(() => onSetBranches(pipeline.id, next));
+                  }}
+                  style={{ ...inputStyle, flex: "none", width: "auto" }}
+                >
+                  <option value="default">{pipeline.default_branch ? `Default branch (${pipeline.default_branch})` : "Default branch"}</option>
+                  <option value="all">All branches</option>
+                </select>
+                {onSetAutoInvestigate && (
+                  <select
+                    data-testid={`pipeline-auto-${pipeline.id}`}
+                    aria-label={`Auto-investigate for ${pipeline.name}`}
+                    title={pipeline.mode === "daily_failures"
+                      ? "Auto-investigate: start a Copilot investigation of the failed runs when the daily digest is posted (at most 3 new ones a day)"
+                      : "Auto-investigate needs Daily failures mode"}
+                    value={pipeline.mode === "daily_failures" ? pipeline.auto_investigate ?? "off" : "off"}
+                    disabled={busy || pipeline.mode !== "daily_failures"}
+                    onChange={(event) => {
+                      const next = event.target.value;
+                      if (next === "off" || next === "digest") void act(() => onSetAutoInvestigate(pipeline.id, next));
+                    }}
+                    style={{ ...inputStyle, flex: "none", width: "auto" }}
+                  >
+                    {(["off", "digest"] as const).map((value) => (
+                      <option key={value} value={value}>Auto-investigate: {AUTO_INVESTIGATE_LABELS[value]}</option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  data-testid={`pipeline-remove-${pipeline.id}`}
+                  aria-label={`Stop watching ${pipeline.name}`}
+                  title="Stop watching (removes its notifications)"
+                  disabled={busy}
+                  onClick={() => void act(() => onRemove(pipeline.id))}
+                  style={{ ...buttonStyle, display: "inline-flex", alignItems: "center" }}
+                >
+                  <TrashIcon aria-hidden="true" width={12} height={12} />
+                </button>
+              </div>
             </div>
           ))}
         </div>

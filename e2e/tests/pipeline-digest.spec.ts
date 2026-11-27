@@ -279,6 +279,21 @@ test("AT-6: Investigate on a digest makes one worktree workstream for the batch,
   expect((await workstreams(page)).filter((w) => w.name.startsWith("Investigate "))).toHaveLength(1);
 });
 
+test("a pipeline row keeps its name readable next to all four controls", async ({ page }) => {
+  await start(page, [{ name: "media_components", git_remote: MC_REMOTE }]);
+  const id = await watch(page, 9, "agency_pipeline_watchdog_with_a_long_name", "daily_failures", MC);
+  await page.getByTestId("pipelines-button").click();
+  await expect(page.getByTestId(`pipeline-row-${id}`)).toBeVisible(SNAPSHOT);
+  const name = (await page.getByTestId(`pipeline-name-${id}`).boundingBox())!;
+  expect(name.width).toBeGreaterThanOrEqual(220);
+  // The name link wraps at most onto a couple of lines, not one per few letters.
+  const link = (await page.getByTestId(`pipeline-open-${id}`).boundingBox())!;
+  expect(link.height).toBeLessThan(60);
+  for (const control of ["mode", "branches", "auto", "remove"]) {
+    await expect(page.getByTestId(`pipeline-${control}-${id}`)).toBeVisible();
+  }
+});
+
 test("AT-7: Auto-investigate starts the batch with the digest, quietly", async ({ page }) => {
   await start(page, [{ name: "media_components", git_remote: MC_REMOTE }]);
   const ci = await watch(page, 1, "CI-Main", "daily_failures", MC);
