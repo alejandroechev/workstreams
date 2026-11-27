@@ -1470,6 +1470,74 @@ mod tests {
         }
     }
 
+    /// AT-10's agent half against the real Copilot CLI, with the exact argv
+    /// and prompt this module builds, on a made-up failure; run with
+    /// `WS_TRIAGE_COMMAND="copilot" cargo test --lib real_cli_triage -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_cli_triage_ends_with_a_verdict() {
+        let db = db();
+        let ci = reporting(&db, 1, "CI-Main", true);
+        let mut report = digest_like(&db, &ci);
+        report.runs[0].step = Some(
+            "Acquire agent: the agent pool 'Linux-Pool' had no agents online (timed out after 30 minutes)"
+                .into(),
+        );
+        report.state = "passed_since".into();
+        let previous = Previous {
+            status: "no_issue".into(),
+            summary: Some("agent pool outage".into()),
+            reason: None,
+            ended_at: Some("2026-11-27T08:00:00Z".into()),
+        };
+        let dir = scratch();
+        let text = prompt(
+            &report,
+            Some(&previous),
+            &Placement::Home {
+                directory: dir.to_string_lossy().to_string(),
+                failure: None,
+            },
+        );
+        let command = std::env::var("WS_TRIAGE_COMMAND").unwrap_or_else(|_| "copilot".into());
+        let (program, args) = runner::headless_argv(
+            Some(&command),
+            &runner::compose_prompt(&text),
+            &uuid::Uuid::new_v4().to_string(),
+            true,
+        )
+        .unwrap();
+        let outcome = runner::execute(
+            &runner::SystemLauncher,
+            &runner::SystemClock,
+            &runner::LaunchSpec {
+                program,
+                args,
+                cwd: dir.to_string_lossy().to_string(),
+                env: vec![],
+            },
+            runner::RUN_TIMEOUT_MS,
+            None,
+            &mut |_| {},
+        );
+        println!(
+            "status {} exit {:?}\n{}",
+            outcome.status,
+            outcome.exit_code,
+            outcome.answer.clone().unwrap_or_default()
+        );
+        assert_eq!(outcome.status, "ok", "{:?}", outcome.error);
+        let (verdict, summary) =
+            parse_verdict(outcome.answer.as_deref().unwrap_or_default()).unwrap();
+        println!("verdict {} — {summary}", verdict.as_str());
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "it changed nothing"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     // ── The setting ──
 
     #[test]
