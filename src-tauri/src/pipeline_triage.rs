@@ -1257,16 +1257,28 @@ pub fn set_read(db: &Connection, id: &str, is_read: bool) -> Result<bool, String
 pub struct Opened {
     pub workstream_id: String,
     pub created: bool,
-    /// The triage's Copilot session, for the tile that resumes it.
+    /// The triage's Copilot session, which the tile resumes.
     pub session_id: String,
+    /// The ordinary Copilot tile resuming it.
+    pub tile_id: String,
     pub directory: String,
     pub name: String,
 }
 
 /// Open in new workstream: a workstream on the triage's worktree (or
-/// standalone in `home` when it has none any more), once. From then on the
-/// worktree belongs to that workstream and is never cleaned up here.
+/// standalone in `home` when it has none any more) with an ordinary Copilot
+/// tile resuming the triage's session, made once, in one transaction (the
+/// caller holds the database lock, so concurrent opens find what the first
+/// made). From then on the worktree belongs to that workstream and is never
+/// cleaned up here.
 pub fn open_workstream(db: &Connection, id: &str, home: &str) -> Result<Opened, String> {
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let opened = open_inside(&tx, id, home)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(opened)
+}
+
+fn open_inside(db: &Connection, id: &str, home: &str) -> Result<Opened, String> {
     type Row = (
         String,
         String,
@@ -1313,51 +1325,86 @@ pub fn open_workstream(db: &Connection, id: &str, home: &str) -> Result<Opened, 
         );
     }
     let name = format!("Triage {pipeline} {}", started.get(..10).unwrap_or(""));
-    if let Some(workstream) = existing {
-        let directory: Option<String> = db
-            .query_row(
-                "SELECT directory FROM workstreams WHERE id=?1",
-                [&workstream],
-                |r| r.get(0),
+    let (workstream_id, directory, created) = match existing {
+        Some(workstream) => {
+            let directory: Option<String> = db
+                .query_row(
+                    "SELECT directory FROM workstreams WHERE id=?1",
+                    [&workstream],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            (
+                workstream,
+                directory.unwrap_or_else(|| home.to_string()),
+                false,
+            )
+        }
+        None => {
+            let worktree = path
+                .filter(|p| !removed && Path::new(p).exists())
+                .zip(project_id)
+                .zip(branch);
+            let (directory, project_id, kind, worktree_branch) = match worktree {
+                Some(((path, project), branch)) => (path, Some(project), "worktree", Some(branch)),
+                None => (home.to_string(), None, "standalone", None),
+            };
+            let workstream = crate::insert_workstream(
+                db,
+                crate::NewWorkstream {
+                    name: name.clone(),
+                    directory: Some(directory.clone()),
+                    description: Some(format!("Continuing the triage of {pipeline}")),
+                    project_id,
+                    workstream_type: Some(kind.into()),
+                    worktree_branch,
+                    created_by_session: None,
+                },
+            )?;
+            db.execute(
+                "UPDATE pipeline_triages SET workstream_id=?2 WHERE id=?1",
+                params![id, workstream.id],
             )
             .map_err(|e| e.to_string())?;
-        return Ok(Opened {
-            workstream_id: workstream,
-            created: false,
-            session_id,
-            directory: directory.unwrap_or_else(|| home.to_string()),
-            name,
-        });
-    }
-    let worktree = path
-        .filter(|p| !removed && Path::new(p).exists())
-        .zip(project_id)
-        .zip(branch);
-    let (directory, project_id, kind, worktree_branch) = match worktree {
-        Some(((path, project), branch)) => (path, Some(project), "worktree", Some(branch)),
-        None => (home.to_string(), None, "standalone", None),
+            (workstream.id, directory, true)
+        }
     };
-    let workstream = crate::insert_workstream(
-        db,
-        crate::NewWorkstream {
-            name: name.clone(),
-            directory: Some(directory.clone()),
-            description: Some(format!("Continuing the triage of {pipeline}")),
-            project_id,
-            workstream_type: Some(kind.into()),
-            worktree_branch,
-            created_by_session: None,
-        },
-    )?;
-    db.execute(
-        "UPDATE pipeline_triages SET workstream_id=?2 WHERE id=?1",
-        params![id, workstream.id],
-    )
-    .map_err(|e| e.to_string())?;
+    let tile: Option<String> = db
+        .query_row(
+            "SELECT id FROM tiles WHERE workstream_id=?1 AND tile_type='copilot_session'
+            AND (json_extract(config_json, '$.copilot_session_id')=?2 OR json_extract(config_json, '$.resume_by_id')=?2)
+            ORDER BY created_at LIMIT 1",
+            params![workstream_id, session_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let tile_id = match tile {
+        Some(tile) => tile,
+        None => {
+            let config = serde_json::json!({
+                "session_name": name,
+                "copilot_session_id": session_id,
+                "resume_by_id": session_id,
+                "is_resumed": true,
+                "cwd": directory,
+                "created_at": Clock::system().stamp(),
+            });
+            crate::insert_tile(
+                db,
+                &workstream_id,
+                "copilot_session",
+                Some(name.clone()),
+                Some(config.to_string()),
+            )?
+            .id
+        }
+    };
     Ok(Opened {
-        workstream_id: workstream.id,
-        created: true,
+        workstream_id,
+        created,
         session_id,
+        tile_id,
         directory,
         name,
     })
@@ -2209,6 +2256,48 @@ mod tests {
 
     /// AT-6: Open in new workstream makes one workstream on the worktree
     /// (or standalone at home), resuming the triage's session; again, the same.
+    /// r1-f7: concurrent opens (as the app's commands, each under the lock)
+    /// make one workstream and one resume tile.
+    #[test]
+    fn concurrent_opens_make_one_workstream_and_one_tile() {
+        let zone = TestZone::fixed(-3);
+        let conn = db();
+        let ci = reporting(&conn, 1, "CI-Main", true);
+        let id = insert(
+            &conn,
+            &ci,
+            &digest_like(&conn, &ci),
+            "report",
+            false,
+            &slot(&zone),
+        )
+        .unwrap();
+        conn.execute("UPDATE pipeline_triages SET status='issue'", [])
+            .unwrap();
+        let shared = Arc::new(Mutex::new(conn));
+        let opened: Vec<Opened> = (0..4)
+            .map(|_| {
+                let (db, id) = (Arc::clone(&shared), id.clone());
+                std::thread::spawn(move || {
+                    open_workstream(&db.lock().unwrap(), &id, "/home").unwrap()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        assert_eq!(opened.iter().filter(|o| o.created).count(), 1);
+        assert!(opened
+            .iter()
+            .all(|o| o.workstream_id == opened[0].workstream_id && o.tile_id == opened[0].tile_id));
+        let conn = shared.lock().unwrap();
+        assert_eq!(workstream_count(&conn), 1);
+        let tiles: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tiles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tiles, 1);
+    }
+
     /// r1-f8: only an Issue found or inconclusive triage opens as a workstream.
     #[test]
     fn a_no_issue_triage_is_never_opened() {

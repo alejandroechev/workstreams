@@ -1368,8 +1368,23 @@ export class MemoryBackend implements Backend {
     return this.insertTriage(watchId, report, kind, false);
   }
 
-  /** Open in new workstream (as pipeline_triage::open_workstream): once, on the worktree or standalone at home. */
+  /** Opens in flight, so concurrent ones share one (the native side holds the database lock). */
+  private triageOpening = new Map<string, Promise<TriageOpened>>();
+
+  /**
+   * Open in new workstream (as pipeline_triage::open_workstream): the
+   * workstream (on the worktree, or standalone at home) and its Copilot tile
+   * resuming the triage's session, made once.
+   */
   async openTriageWorkstream(id: string): Promise<TriageOpened> {
+    const opening = this.triageOpening.get(id);
+    if (opening) return opening.then((o) => ({ ...o, created: false }));
+    const open = this.openTriageNow(id);
+    this.triageOpening.set(id, open);
+    try { return await open; } finally { this.triageOpening.delete(id); }
+  }
+
+  private async openTriageNow(id: string): Promise<TriageOpened> {
     const t = this.triages.find((x) => x.id === id);
     if (!t) throw new Error(`No triage ${id}`);
     if (t.status === "running") throw new Error("The triage is still running; open it once it ends");
@@ -1378,15 +1393,31 @@ export class MemoryBackend implements Backend {
     }
     const pipeline = this.pipelineWatches.find((w) => w.status.id === t.watch_id)?.status.name ?? "pipeline";
     const name = `Triage ${pipeline} ${t.started_at.slice(0, 10)}`;
-    const existing = t.opened ? this.workstreams.get(t.opened) : undefined;
-    if (existing) return { workstream_id: existing.id, created: false, session_id: t.session_id, directory: existing.directory ?? this.investigationHome, name };
-    const worktree = t.worktree && !t.worktree_removed ? t.worktree : null;
-    const directory = worktree?.path ?? this.investigationHome;
-    const ws = await this.createWorkstream(name, directory, worktree
-      ? { projectId: worktree.project_id, workstreamType: "worktree", worktreeBranch: worktree.branch }
-      : { workstreamType: "standalone" });
-    t.opened = ws.id;
-    return { workstream_id: ws.id, created: true, session_id: t.session_id, directory, name };
+    let ws = t.opened ? this.workstreams.get(t.opened) : undefined;
+    let created = false;
+    if (!ws) {
+      const worktree = t.worktree && !t.worktree_removed ? t.worktree : null;
+      ws = await this.createWorkstream(name, worktree?.path ?? this.investigationHome, worktree
+        ? { projectId: worktree.project_id, workstreamType: "worktree", worktreeBranch: worktree.branch }
+        : { workstreamType: "standalone" });
+      t.opened = ws.id;
+      created = true;
+    }
+    const directory = ws.directory ?? this.investigationHome;
+    const resumes = (tile: Tile) => {
+      try {
+        const c = JSON.parse(tile.config_json || "{}") as { copilot_session_id?: string; resume_by_id?: string };
+        return c.copilot_session_id === t.session_id || c.resume_by_id === t.session_id;
+      } catch { return false; }
+    };
+    let tile = [...this.tiles.values()].find((x) => x.workstream_id === ws!.id && x.tile_type === "copilot_session" && resumes(x));
+    if (!tile) {
+      tile = await this.createTile(ws.id, "copilot_session", name, JSON.stringify({
+        session_name: name, copilot_session_id: t.session_id, resume_by_id: t.session_id, is_resumed: true, cwd: directory,
+        created_at: this.digestClock().toISOString(),
+      }));
+    }
+    return { workstream_id: ws.id, created, session_id: t.session_id, tile_id: tile.id, directory, name };
   }
 
   // ── Pipeline investigations made before triage (ADR 038, ADR 045): only read now ──

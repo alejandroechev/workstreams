@@ -32,4 +32,13 @@ describe("Open in new workstream", () => {
     expect(deps.onTileCreated).toHaveBeenCalledTimes(1);
     expect((await b.listWorkstreams()).length).toBe(1);
   });
+
+  it("makes one workstream and one tile when opened twice at once (r1-f7)", async () => {
+    const { b, triage } = await issueFound();
+    const deps = { backend: b, refreshWorkstreams: vi.fn(async () => {}), onTileCreated: vi.fn(), select: vi.fn() };
+    const [a, c] = await Promise.all([openTriage(deps, triage), openTriage(deps, triage)]);
+    expect(a).toBe(c);
+    expect((await b.listWorkstreams()).length).toBe(1);
+    expect(await b.listTiles(a)).toHaveLength(1);
+  });
 });

@@ -51,6 +51,8 @@ export interface TriageOpened {
   workstream_id: string;
   created: boolean;
   session_id: string;
+  /** The ordinary Copilot tile resuming the session, made with the workstream. */
+  tile_id: string;
   directory: string;
   name: string;
 }
