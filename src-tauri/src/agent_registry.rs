@@ -609,14 +609,6 @@ pub const COMMANDS: &[Command] = &[
         handler: inbox_pipeline_branches,
     },
     Command {
-        id: "inbox.investigate",
-        log_params: &["item"],
-        summary: "Investigate a failed pipeline run or a daily digest (params: item = a run notification id, a digest id, or drun:<digest>:<run> for one run of a digest): makes a workstream for it (a worktree of its repo from the run's branch, or for a digest one worktree from the default branch's tip; else standalone) whose Copilot session the app starts with the context; returns {workstream_id, created}, or the existing investigation",
-        requires_identity: true,
-        destructive: false,
-        handler: inbox_investigate,
-    },
-    Command {
         id: "inbox.mute_all_on",
         log_params: &["until"],
         summary: "Mute all: record nothing new in the Inbox from any source (PRs, pipelines, digests, agent messages, schedule notices, sync alerts) until turned off, or until a time (params: until = RFC 3339, e.g. 2026-12-01T08:00:00Z, optional). Muted events are dropped, never replayed. Not inbox.mute, which silences one kind of PR event",
@@ -631,14 +623,6 @@ pub const COMMANDS: &[Command] = &[
         requires_identity: true,
         destructive: false,
         handler: inbox_mute_all_off,
-    },
-    Command {
-        id: "inbox.pipeline_auto_investigate",
-        log_params: &["pipeline", "value"],
-        summary: "Whether a Daily-failures pipeline's daily digest also starts its batch investigation (params: pipeline = its id, value=off|digest); refused for a pipeline in any other mode. An existing investigation gets the new runs as a follow-up instead; at most 3 new ones start in any 24 hours",
-        requires_identity: true,
-        destructive: false,
-        handler: inbox_pipeline_auto_investigate,
     },
     Command {
         id: "inbox.pipeline_set_repo",
@@ -1108,57 +1092,6 @@ fn inbox_pipeline_branches(
     Ok(CommandOutcome::changed(
         serde_json::json!({"id":id,"branches":branches}),
         StateChange::new("pr_inbox", id, "pipeline_branches"),
-    ))
-}
-
-fn inbox_investigate(
-    context: &CommandContext,
-    params: &serde_json::Value,
-) -> Result<CommandOutcome, AgentError> {
-    use crate::pipeline_investigate as investigate;
-    let item = required_str(params, "item")?;
-    let subject = investigate::subject(context.db, &item).map_err(inbox_error)?;
-    let _claim = investigate::claim(&item).map_err(inbox_error)?;
-    let started = match investigate::existing(context.db, &item).map_err(inbox_error)? {
-        Some(id) => investigate::Started {
-            workstream_id: id,
-            created: false,
-        },
-        None => {
-            // Holds the lock while git runs, like ws.create's worktrees.
-            let placement =
-                investigate::place_subject(context.provisioner, &subject, &investigate::home_dir());
-            let created_by = match context.caller {
-                Some(Caller::Agent { tile_id, .. }) => Some(tile_id.clone()),
-                _ => None,
-            };
-            investigate::record_subject(context.db, &subject, &placement, created_by, false)
-                .map_err(inbox_error)?
-        }
-    };
-    Ok(CommandOutcome::changed(
-        serde_json::json!(started),
-        StateChange::new("pipeline_investigation", &started.workstream_id, "started"),
-    ))
-}
-
-fn inbox_pipeline_auto_investigate(
-    context: &CommandContext,
-    params: &serde_json::Value,
-) -> Result<CommandOutcome, AgentError> {
-    let id = required_str(params, "pipeline")?;
-    let value = crate::pipeline_digest::AutoInvestigate::parse(&required_str(params, "value")?)
-        .map_err(|e| AgentError::new("INVALID_PARAM", e, "Pass value=off or value=digest."))?;
-    crate::pipeline_digest::set_auto_investigate(context.db, &id, value).map_err(|e| {
-        AgentError::new(
-            "INBOX_ERROR",
-            e,
-            "Set the pipeline to Daily failures first: inbox.pipeline_mode id=<pipeline> mode=daily_failures.",
-        )
-    })?;
-    Ok(CommandOutcome::changed(
-        serde_json::json!({"id": id, "auto_investigate": value}),
-        StateChange::new("pr_inbox", id, "pipeline_auto_investigate"),
     ))
 }
 
@@ -5500,126 +5433,6 @@ mod tests {
     }
 
     #[test]
-    fn inbox_investigate_creates_or_reuses_an_investigation() {
-        let db = memory_db();
-        let caller = agent("tile-1", "ws-own");
-        db.execute(
-            "INSERT INTO projects (id, name, directory, git_remote, color, created_at, updated_at) VALUES ('mc', 'media_components', '/code/mc', 'https://dev.azure.com/skype/SCC/_git/repo-33770', '#fff', 'now', 'now')",
-            [],
-        )
-        .unwrap();
-        let added = call(
-            &db,
-            &caller,
-            "inbox.pipeline_add",
-            serde_json::json!({"url":"https://dev.azure.com/skype/SCC/_build?definitionId=33770"}),
-        )
-        .unwrap();
-        let watch = added.data["id"].as_str().unwrap().to_string();
-        for (id, result) in [("n1", "failed"), ("n2", "succeeded")] {
-            db.execute(
-                "INSERT INTO pipeline_events (id, watch_id, run_id, run_number, result, branch, trigger_label, finished_at, created_at)
-                VALUES (?1, ?2, 7, '20261105.3', ?3, 'release/2.4', 'Scheduled', '2026-11-05T08:10:44Z', 'now')",
-                rusqlite::params![id, watch, result],
-            )
-            .unwrap();
-        }
-        let git = FakeProvisioner::default();
-        let first = call_with(
-            &db,
-            &caller,
-            "inbox.investigate",
-            serde_json::json!({"item": "n1"}),
-            &git,
-        )
-        .unwrap();
-        assert_eq!(first.data["created"], true);
-        let ws = first.data["workstream_id"].as_str().unwrap().to_string();
-        assert_eq!(
-            *git.created.lock().unwrap(),
-            vec![(
-                "/code/mc".to_string(),
-                "investigate/pipeline-33770-20261105.3".to_string(),
-                Some("origin/release/2.4".to_string())
-            )]
-        );
-        let again = call(
-            &db,
-            &caller,
-            "inbox.investigate",
-            serde_json::json!({"item": "n1"}),
-        )
-        .unwrap();
-        assert_eq!(
-            (
-                again.data["workstream_id"].as_str(),
-                again.data["created"].as_bool()
-            ),
-            (Some(ws.as_str()), Some(false))
-        );
-        assert_eq!(
-            crate::pipeline_investigate::pending_sessions(&db)
-                .unwrap()
-                .len(),
-            1
-        );
-
-        let err = call(
-            &db,
-            &caller,
-            "inbox.investigate",
-            serde_json::json!({"item": "n2"}),
-        )
-        .unwrap_err();
-        assert!(err.message.contains("Only failed runs"), "{}", err.message);
-        let err = call(
-            &db,
-            &caller,
-            "inbox.investigate",
-            serde_json::json!({"item": "nope"}),
-        )
-        .unwrap_err();
-        assert!(
-            err.message
-                .contains("No pipeline notification with id nope"),
-            "{}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn inbox_investigate_takes_a_digest_as_one_batch() {
-        let db = memory_db();
-        let caller = agent("tile-1", "ws-own");
-        let digest = crate::pipeline_investigate::tests::seed_digest(&db);
-        let git = FakeProvisioner::default();
-        let first = call_with(
-            &db,
-            &caller,
-            "inbox.investigate",
-            serde_json::json!({"item": digest.id}),
-            &git,
-        )
-        .unwrap();
-        assert_eq!(first.data["created"], true);
-        let again = call(
-            &db,
-            &caller,
-            "inbox.investigate",
-            serde_json::json!({"item": digest.id}),
-        )
-        .unwrap();
-        assert_eq!(again.data["created"], false);
-        let listed = call(&db, &caller, "inbox.list", serde_json::Value::Null).unwrap();
-        assert_eq!(
-            listed.data["pipeline_digests"][0]["investigation"],
-            first.data["workstream_id"]
-        );
-        let pending = crate::pipeline_investigate::pending_sessions(&db).unwrap();
-        assert!(pending[0].prompt.contains("Group the runs by root cause"));
-    }
-
-    #[test]
     fn pipeline_repo_commands_show_and_override_the_repo() {
         let db = memory_db();
         let caller = agent("tile-1", "ws-own");
@@ -6330,57 +6143,6 @@ mod tests {
         assert_eq!(gone.code, "UNKNOWN_COMMAND");
         let listed = call(&db, &caller, "inbox.list", serde_json::Value::Null).unwrap();
         assert!(listed.data.get("digest_time").is_none());
-    }
-
-    #[test]
-    fn auto_investigate_is_set_through_the_agent_channel_only_in_daily_failures() {
-        let db = memory_db();
-        let caller = agent("tile-1", "ws-own");
-        let daily = call(&db, &caller, "inbox.pipeline_add",
-            serde_json::json!({"url":"https://dev.azure.com/skype/SCC/_build?definitionId=1","mode":"failure_report"})).unwrap();
-        let other = call(
-            &db,
-            &caller,
-            "inbox.pipeline_add",
-            serde_json::json!({"url":"https://dev.azure.com/skype/SCC/_build?definitionId=2"}),
-        )
-        .unwrap();
-        let set = call(
-            &db,
-            &caller,
-            "inbox.pipeline_auto_investigate",
-            serde_json::json!({"pipeline": daily.data["id"], "value": "digest"}),
-        )
-        .unwrap();
-        assert_eq!(set.data["auto_investigate"], "digest");
-        let refused = call(
-            &db,
-            &caller,
-            "inbox.pipeline_auto_investigate",
-            serde_json::json!({"pipeline": other.data["id"], "value": "digest"}),
-        )
-        .unwrap_err();
-        assert!(
-            refused.message.contains("Daily failures"),
-            "{}",
-            refused.message
-        );
-        let bad = call(
-            &db,
-            &caller,
-            "inbox.pipeline_auto_investigate",
-            serde_json::json!({"pipeline": daily.data["id"], "value": "first"}),
-        )
-        .unwrap_err();
-        assert_eq!(bad.code, "INVALID_PARAM");
-        let listed = call(&db, &caller, "inbox.pipelines", serde_json::Value::Null).unwrap();
-        let rows = listed.data.as_array().unwrap();
-        assert!(rows
-            .iter()
-            .any(|r| r["mode"] == "failure_report" && r["auto_investigate"] == "digest"));
-        assert!(rows
-            .iter()
-            .any(|r| r["mode"] == "failures" && r["auto_investigate"] == "off"));
     }
 
     #[test]

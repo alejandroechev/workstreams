@@ -6,9 +6,7 @@ import type { WorkLane } from "../domain/work-lanes";
 import type { PrInboxMute, PrInboxSnapshot, PrWatchMode } from "../domain/pr-inbox";
 import type { BranchScope, PipelineMode, PipelineStatus } from "../domain/pipeline-inbox";
 import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem, SyncThresholds } from "../domain/sync-monitor";
-import type { InvestigationStarted, PendingInvestigation } from "../domain/pipeline-investigate";
 import type { InboxMuteState } from "../domain/inbox-mute";
-import type { AutoInvestigate } from "../domain/pipeline-digest";
 import type { TriageOpened, TriageSetting } from "../domain/pipeline-triage";
 import type { Change, KtloFeature, OrphanHidden, OrphanReport, PlanningConnection, PlanningData, PlanningState, PublishResult } from "../domain/planning";
 import type { Project, Workstream, Tile, TileType, WorkstreamLayout, CopilotConfigItem } from "../domain/types";
@@ -128,19 +126,8 @@ export interface Backend {
   removePipelineWatch(id: string): Promise<void>;
   /** Sets a pipeline's repo by hand: a repo id, "none", or "auto" to follow what ADO says again. */
   setPipelineWatchRepo(id: string, repo: string): Promise<void>;
-  /** Whether a Daily-failures pipeline's digest also starts its investigation (ADR 045). */
-  setPipelineAutoInvestigate(id: string, value: AutoInvestigate): Promise<void>;
-  /** Starts the investigations auto-investigate asked for (unless muted); returns how many it made. */
-  runAutoInvestigations(): Promise<number>;
-  /** Follow-up prompts for existing investigations, waiting to be sent; marked with markInvestigationSessionStarted. */
-  pendingInvestigationFollowups(): Promise<PendingInvestigation[]>;
   /** Mute all (ADR 045): on, until turned off or until `until` (ISO 8601), or off. */
   setInboxMute(muted: boolean, until?: string | null): Promise<InboxMuteState>;
-  /** Makes (or returns) the investigation workstream of a failed run (by notification id). */
-  startPipelineInvestigation(item: string): Promise<InvestigationStarted>;
-  /** Investigations whose Copilot session hasn't been started yet. */
-  pendingInvestigationSessions(): Promise<PendingInvestigation[]>;
-  markInvestigationSessionStarted(eventId: string): Promise<void>;
   // Planning (ADR 039)
   /** The saved connection, selected sprint and draft. */
   planningState(): Promise<PlanningState>;

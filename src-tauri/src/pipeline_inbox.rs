@@ -578,8 +578,6 @@ pub struct PipelineStatus {
     /// What the repo chip says: a repo name ("+N" for more), ADO's repo when
     /// none matches, or nothing.
     pub repo_label: Option<String>,
-    /// Whether its daily digest also starts an investigation (ADR 045).
-    pub auto_investigate: crate::pipeline_digest::AutoInvestigate,
     /// A Failure-report pipeline's schedule, stored form (`hours:4`,
     /// `days:2@09:00`, `weekly:mon,thu@09:00`); None in other modes.
     pub report_schedule: Option<String>,
@@ -708,8 +706,7 @@ pub fn set_mode_with(
                 "UPDATE pipeline_watches SET mode=?2, notify_after={NOW}, revision=revision+1, error=NULL,
                 digest_since=CASE WHEN ?2='failure_report' THEN {NOW} END,
                 report_schedule=CASE WHEN ?2='failure_report' THEN COALESCE(?3, report_schedule, ?4) ELSE report_schedule END,
-                triage=CASE WHEN ?2='failure_report' THEN triage ELSE 'off' END,
-                auto_investigate=CASE WHEN ?2='failure_report' THEN auto_investigate ELSE 'off' END WHERE id=?1"
+                triage=CASE WHEN ?2='failure_report' THEN triage ELSE 'off' END WHERE id=?1"
             ),
             params![
                 id,
@@ -788,7 +785,7 @@ pub fn list(db: &Connection) -> Result<Vec<PipelineStatus>, String> {
     let mut stmt = db
         .prepare(
             "SELECT id,organization,project_name,definition_id,name,mode,last_result,last_run_number,
-            last_run_id,last_finished_at,last_checked,error,ado_repo,repo_override,branches,default_branch,auto_investigate,
+            last_run_id,last_finished_at,last_checked,error,ado_repo,repo_override,branches,default_branch,
             report_schedule,triage
             FROM pipeline_watches ORDER BY name COLLATE NOCASE, id",
         )
@@ -802,7 +799,7 @@ pub fn list(db: &Connection) -> Result<Vec<PipelineStatus>, String> {
             let last_run: Option<u64> = r.get(8)?;
             let ado_repo = parse_stored(r.get(12)?);
             let over: Option<String> = r.get(13)?;
-            let schedule: Option<String> = r.get(17)?;
+            let schedule: Option<String> = r.get(16)?;
             let schedule = (mode == "failure_report")
                 .then(|| crate::pipeline_digest::stored_schedule(schedule.as_deref()));
             Ok((
@@ -831,13 +828,9 @@ pub fn list(db: &Connection) -> Result<Vec<PipelineStatus>, String> {
                     auto_repos: Vec::new(),
                     repo_source: "auto".into(),
                     repo_label: None,
-                    auto_investigate: crate::pipeline_digest::AutoInvestigate::parse(
-                        &r.get::<_, String>(16)?,
-                    )
-                    .unwrap_or(crate::pipeline_digest::AutoInvestigate::Off),
                     report_schedule: None,
                     schedule_label: None,
-                    triage: crate::pipeline_triage::TriageSetting::parse(&r.get::<_, String>(18)?)
+                    triage: crate::pipeline_triage::TriageSetting::parse(&r.get::<_, String>(17)?)
                         .unwrap_or(crate::pipeline_triage::TriageSetting::Off),
                     last_triage: None,
                     triages: Vec::new(),
@@ -918,35 +911,6 @@ pub fn items(db: &Connection) -> Result<Vec<PipelineItem>, String> {
         .collect()
 }
 
-/// A notification, its pipeline's Workstreams repos and the repo ADO reports.
-pub(crate) type ItemWithRepos = (PipelineItem, Vec<RepoRef>, Option<AdoRepoRef>);
-
-/// One notification with its pipeline's Workstreams repos as shown (override
-/// or automatic) and the repo ADO reports, for an investigation.
-pub(crate) fn item_with_repos(
-    db: &Connection,
-    event_id: &str,
-) -> Result<Option<ItemWithRepos>, String> {
-    let row: Option<(Option<String>, Option<String>)> = db
-        .query_row(
-            "SELECT w.ado_repo, w.repo_override FROM pipeline_events e
-            JOIN pipeline_watches w ON w.id=e.watch_id WHERE e.id=?1",
-            [event_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let Some((ado, over)) = row else {
-        return Ok(None);
-    };
-    let ado = parse_stored(ado);
-    let view = KnownRepos::load(db)?.view(db, ado.as_ref(), over.as_deref())?;
-    Ok(items(db)?
-        .into_iter()
-        .find(|i| i.id == event_id)
-        .map(|item| (item, view.repos, ado)))
-}
-
 /// A watched pipeline as a digest shows it: organization, project, name, its
 /// Workstreams repos as shown (override or automatic), ADO's repo and the
 /// repo chip's label.
@@ -956,7 +920,6 @@ pub(crate) struct WatchView {
     pub name: String,
     pub default_branch: Option<String>,
     pub repos: Vec<RepoRef>,
-    pub ado_repo: Option<AdoRepoRef>,
     pub label: Option<String>,
 }
 
@@ -998,7 +961,6 @@ pub(crate) fn watch_view(db: &Connection, id: &str) -> Result<Option<WatchView>,
         name,
         default_branch,
         repos: view.repos,
-        ado_repo,
         label: view.label,
     }))
 }

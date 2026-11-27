@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ArrowTopRightOnSquareIcon, BellSlashIcon, ChevronDownIcon, ChevronUpIcon, XMarkIcon } from "@heroicons/react/24/outline";
+import { ArrowTopRightOnSquareIcon, BellSlashIcon, ChevronDownIcon, ChevronUpIcon, MagnifyingGlassIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import {
   describeMute,
   groupPrInboxItems,
@@ -10,7 +10,8 @@ import {
   type PrInboxSnapshot,
 } from "../domain/pr-inbox";
 import { groupPipelineItems, resultLabel, type PipelineItem } from "../domain/pipeline-inbox";
-import { digestCounts, digestStateLabel, stepLabel, type PipelineDigest } from "../domain/pipeline-digest";
+import { digestCounts, digestStateLabel, reportTitle, stepLabel, type PipelineDigest } from "../domain/pipeline-digest";
+import { triageTitle } from "../domain/pipeline-triage";
 import { digestRunItemId, muteBannerText } from "../domain/inbox-mute";
 import { resultColor } from "./pipeline-result";
 import { groupAgentMessages, levelLabel, previewLines, type AgentMessage } from "../domain/agent-messages";
@@ -32,10 +33,10 @@ interface Props {
   /** Sync server alerts (ADR 040), newest first. */
   syncEvents?: SyncEvent[];
   onSyncRead?: (id: string, isRead: boolean) => Promise<void>;
-  /** Starts investigating a failed run in a new workstream (by notification id). */
-  onInvestigate?: (itemId: string) => Promise<void>;
-  /** Starts investigating a daily digest's failed runs as one batch (ADR 045). */
-  onInvestigateDigest?: (digestId: string) => Promise<void>;
+  /** Triage now (ADR 047): a headless triage of a failed run or a failure report (by its id). */
+  onTriageNow?: (source: string) => Promise<void>;
+  /** Open in new workstream: the triage's workstream resuming its session. */
+  onOpenTriage?: (triageId: string) => Promise<void>;
   /** Mute all (ADR 045): on until turned off (`until` null) or until a time, or off. */
   onSetMute?: (muted: boolean, until?: string | null) => Promise<void>;
   /** Goes to the session that sent an agent message (ADR 041). */
@@ -54,7 +55,7 @@ interface Props {
  * reached from the same sidebar footer, so a different shell read as a
  * different app.
  */
-export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onResetMutes, onOpenPipelines, syncEvents = [], onSyncRead, onInvestigate, onInvestigateDigest, onSetMute, onOpenWorkstream, onOpenAgentMessage, onClose }: Props) {
+export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onResetMutes, onOpenPipelines, syncEvents = [], onSyncRead, onTriageNow, onOpenTriage, onSetMute, onOpenWorkstream, onOpenAgentMessage, onClose }: Props) {
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const toggleExpanded = (id: string) => setExpanded((current) => {
     const next = new Set(current);
@@ -81,11 +82,11 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onReset
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  const investigate = async (itemId: string, start: ((id: string) => Promise<void>) | undefined = onInvestigate) => {
-    if (!start) return;
+  const start = async (itemId: string, run: ((id: string) => Promise<void>) | undefined) => {
+    if (!run) return;
     setStarting((current) => new Set(current).add(itemId));
     setActionError(null);
-    try { await start(itemId); }
+    try { await run(itemId); }
     catch (failure) { setActionError(String(failure instanceof Error ? failure.message : failure)); }
     finally {
       setStarting((current) => { const next = new Set(current); next.delete(itemId); return next; });
@@ -102,11 +103,14 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onReset
 
   const runs = snapshot.pipeline_items ?? [];
   const digests = snapshot.pipeline_digests ?? [];
+  const triages = snapshot.pipeline_triages ?? [];
   const messages = snapshot.agent_messages ?? [];
-  const total = snapshot.items.length + runs.length + digests.length + syncEvents.length + messages.length;
+  const total = snapshot.items.length + runs.length + digests.length + triages.length + syncEvents.length + messages.length;
   const unread = snapshot.items.filter((item) => !item.is_read).length + runs.filter((item) => !item.is_read).length
-    + digests.filter((d) => !d.is_read).length + syncEvents.filter((e) => !e.is_read).length + messages.filter((m) => !m.is_read).length;
+    + digests.filter((d) => !d.is_read).length + triages.filter((t) => !t.is_read).length
+    + syncEvents.filter((e) => !e.is_read).length + messages.filter((m) => !m.is_read).length;
   const visibleDigests = showRead ? digests : digests.filter((d) => !d.is_read);
+  const visibleTriages = showRead ? triages : triages.filter((t) => !t.is_read);
   const visibleMessages = showRead ? messages : messages.filter((m) => !m.is_read);
   const visible = showRead ? snapshot.items : snapshot.items.filter((item) => !item.is_read);
   const visibleRuns = showRead ? runs : runs.filter((item) => !item.is_read);
@@ -114,35 +118,104 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onReset
   const shows = (section: Kind) => kind === "all" || kind === section;
   const pipelineGroups = groupPipelineItems(visibleRuns);
   // What the current filters show, and what they hide because it was read.
-  const shownCount = (shows("prs") ? visible.length : 0) + (shows("pipelines") ? visibleRuns.length + visibleDigests.length : 0)
+  const shownCount = (shows("prs") ? visible.length : 0) + (shows("pipelines") ? visibleRuns.length + visibleDigests.length + visibleTriages.length : 0)
     + (shows("sync") ? visibleSync.length : 0) + (shows("agents") ? visibleMessages.length : 0);
-  const inKind = (shows("prs") ? snapshot.items.length : 0) + (shows("pipelines") ? runs.length + digests.length : 0)
+  const inKind = (shows("prs") ? snapshot.items.length : 0) + (shows("pipelines") ? runs.length + digests.length + triages.length : 0)
     + (shows("sync") ? syncEvents.length : 0) + (shows("agents") ? messages.length : 0);
   const failedChecks = (snapshot.pipelines ?? []).filter((pipeline) => pipeline.error);
   const openRun = (run: PipelineItem) => act(async () => {
     await openUrl(run.url);
     if (!run.is_read) await onRead(run.id, true);
   });
-  const openDigestRun = (digest: PipelineDigest, url: string) => act(async () => {
-    await openUrl(url);
-    if (!digest.is_read) await onRead(digest.id, true);
-  });
-  /** Investigate, or Open investigation once there is one; never marks anything read. */
-  const investigateButton = (itemId: string, investigation: string | null | undefined, start: ((id: string) => Promise<void>) | undefined, what: string) =>
-    (investigation ? onOpenWorkstream : start) && (
+  /**
+   * Triage now (ADR 047), or Open investigation for one made before triage
+   * replaced investigations; never marks anything read.
+   */
+  const triageButton = (itemId: string, investigation: string | null | undefined, what: string) => {
+    if (investigation) {
+      return onOpenWorkstream && (
+        <button
+          data-testid={`pipeline-investigate-${itemId}`}
+          title={`Switch to the workstream investigating ${what}`}
+          onClick={() => onOpenWorkstream(investigation)}
+          style={{ ...buttonStyle, padding: "1px 6px", fontSize: 10, whiteSpace: "nowrap" }}
+        >
+          Open investigation
+        </button>
+      );
+    }
+    return onTriageNow && (
       <button
-        data-testid={`pipeline-investigate-${itemId}`}
+        data-testid={`pipeline-triage-now-${itemId}`}
         disabled={starting.has(itemId)}
-        title={investigation ? `Switch to the workstream investigating ${what}` : `Start a Copilot session that investigates ${what}, in a new workstream`}
-        onClick={() => {
-          if (investigation) onOpenWorkstream?.(investigation);
-          else void investigate(itemId, start);
-        }}
-        style={{ ...buttonStyle, padding: "1px 6px", fontSize: 10, whiteSpace: "nowrap" }}
+        title={`Triage now: a headless Copilot run reads ${what} and says whether it needs you; the pipeline's row shows the result`}
+        onClick={() => void start(itemId, onTriageNow)}
+        style={{ ...buttonStyle, padding: "1px 6px", fontSize: 10, whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", gap: 3 }}
       >
-        {starting.has(itemId) ? "Starting…" : investigation ? "Open investigation" : "Investigate"}
+        <MagnifyingGlassIcon aria-hidden="true" width={10} height={10} />
+        {starting.has(itemId) ? "Starting…" : "Triage now"}
       </button>
     );
+  };
+  /** A report's counts, state, last failed run and (expanded) failed runs with their failing step. */
+  const reportDetails = (report: PipelineDigest, entryId: string, isRead: boolean, open: boolean, actions: React.ReactNode, expandLabel: string) => {
+    const last = report.runs[0];
+    return (
+      <>
+        <div style={{ display: "flex", gap: 8, alignItems: "baseline", flexWrap: "wrap", marginTop: 6 }}>
+          <span data-testid={`pipeline-digest-counts-${entryId}`} style={{ color: "#f38ba8", fontWeight: 600 }}>{digestCounts(report)}</span>
+          <span data-testid={`pipeline-digest-state-${entryId}`} style={resultStyle(report.state === "passed_since" ? "succeeded" : "failed")}>
+            {digestStateLabel(report.state)}
+          </span>
+          {last && (
+            <button
+              data-testid={`pipeline-digest-last-${entryId}`}
+              disabled={busy}
+              onClick={() => void act(async () => { await openUrl(last.url); if (!isRead) await onRead(entryId, true); })}
+              title="Open the last failed run in Azure DevOps"
+              style={{ ...linkButtonStyle, flex: "none", color: isRead ? "#6c7086" : "#cdd6f4" }}
+            >
+              Last failed: #{last.run_number} · {last.branch}
+              <ArrowTopRightOnSquareIcon aria-hidden="true" width={11} height={11} style={{ display: "inline", marginLeft: 6 }} />
+            </button>
+          )}
+          <span style={{ flex: 1 }} />
+          {actions}
+          <button
+            data-testid={`pipeline-digest-expand-${entryId}`}
+            aria-expanded={open}
+            aria-label={expandLabel}
+            onClick={() => toggleExpanded(entryId)}
+            style={{ ...buttonStyle, padding: "1px 4px", display: "inline-flex" }}
+          >
+            {open ? <ChevronUpIcon width={12} height={12} /> : <ChevronDownIcon width={12} height={12} />}
+          </button>
+        </div>
+        {open && (
+          <ul data-testid={`pipeline-digest-runs-${entryId}`} style={{ listStyle: "none", margin: "8px 0 0", padding: 0, display: "grid", gap: 4 }}>
+            {report.runs.map((run) => (
+              <li key={run.run_id} data-testid={`pipeline-digest-run-${entryId}-${run.run_id}`} style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
+                <button
+                  disabled={busy}
+                  onClick={() => void act(async () => { await openUrl(run.url); if (!isRead) await onRead(entryId, true); })}
+                  title="Open the run in Azure DevOps"
+                  style={{ ...linkButtonStyle, flex: "none", color: "#cdd6f4" }}
+                >
+                  #{run.run_number} · {run.branch}
+                  <ArrowTopRightOnSquareIcon aria-hidden="true" width={11} height={11} style={{ display: "inline", marginLeft: 6 }} />
+                </button>
+                <span style={{ flex: 1, minWidth: 0, color: run.step ? "#f9e2af" : "#6c7086", fontStyle: run.step ? "normal" : "italic", overflowWrap: "anywhere" }}>
+                  {stepLabel(run)}
+                </span>
+                <span style={{ color: "#6c7086", whiteSpace: "nowrap" }}>{new Date(run.finished_at).toLocaleString()}</span>
+                {run.investigation && triageButton(digestRunItemId(report.id, run.run_id), run.investigation, `run #${run.run_number}`)}
+              </li>
+            ))}
+          </ul>
+        )}
+      </>
+    );
+  };
 
   return (
     <div
@@ -587,100 +660,96 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onReset
                   {pipeline.name}: {pipeline.error}
                 </p>
               ))}
-              {kind === "pipelines" && runs.length === 0 && digests.length === 0 && (
+              {kind === "pipelines" && runs.length === 0 && digests.length === 0 && triages.length === 0 && (
                 <p data-testid="inbox-pipelines-empty" style={emptyStyle}>
                   No pipeline notifications. Choose what notifies in Pipelines.
                 </p>
               )}
+              {visibleTriages.map((entry) => {
+                const open = expanded.has(entry.id);
+                const issue = entry.status === "issue";
+                return (
+                  <article
+                    key={entry.id}
+                    data-testid={`pipeline-triage-${entry.id}`}
+                    data-status={entry.status}
+                    data-unread={!entry.is_read}
+                    style={{ ...entryStyle, borderLeft: `2px solid ${entry.is_read ? "#45475a" : issue ? "#f38ba8" : "#f9e2af"}` }}
+                  >
+                    <div style={{ display: "flex", gap: 8, alignItems: "baseline", flexWrap: "wrap" }}>
+                      <span data-testid={`pipeline-triage-title-${entry.id}`} style={{ fontSize: 12, fontWeight: entry.is_read ? 400 : 600, color: issue ? "#f38ba8" : "#f9e2af" }}>
+                        {triageTitle(entry)}
+                      </span>
+                      <span style={{ color: "#6c7086" }}>{entry.report.project}{entry.report.repo ? ` · ${entry.report.repo}` : ""}</span>
+                      <span style={{ flex: 1 }} />
+                      <span style={{ color: "#6c7086", whiteSpace: "nowrap" }}>{new Date(entry.ended_at ?? entry.started_at).toLocaleString()}</span>
+                    </div>
+                    {!issue && entry.reason && (
+                      <div data-testid={`pipeline-triage-reason-${entry.id}`} style={{ color: "#f9e2af", marginTop: 4 }}>
+                        {entry.reason}{entry.question ? `: ${entry.question}` : ""}
+                      </div>
+                    )}
+                    {entry.summary && (
+                      <div data-testid={`pipeline-triage-summary-${entry.id}`} style={{ color: "#cdd6f4", marginTop: 4, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                        {entry.summary}
+                      </div>
+                    )}
+                    {reportDetails(entry.report, entry.id, entry.is_read, open, (
+                      <>
+                        {onOpenTriage && (
+                          <button
+                            data-testid={`pipeline-triage-open-${entry.id}`}
+                            disabled={starting.has(entry.id)}
+                            title="A workstream on the triage's worktree, with a Copilot session resuming the triage, to continue it yourself"
+                            onClick={() => void start(entry.id, onOpenTriage)}
+                            style={{ ...buttonStyle, padding: "1px 6px", fontSize: 10, whiteSpace: "nowrap" }}
+                          >
+                            {entry.workstream_id ? "Open workstream" : "Open in new workstream"}
+                          </button>
+                        )}
+                        <button
+                          disabled={busy}
+                          aria-label={`${entry.is_read ? "Mark unread" : "Read"}: ${triageTitle(entry)}`}
+                          onClick={() => void act(() => onRead(entry.id, !entry.is_read))}
+                          style={{ ...buttonStyle, padding: "1px 6px", fontSize: 10 }}
+                        >
+                          {entry.is_read ? "Unread" : "Read"}
+                        </button>
+                      </>
+                    ), open ? `Hide the report of ${entry.pipeline_name}` : `Show the report of ${entry.pipeline_name}`)}
+                  </article>
+                );
+              })}
               {visibleDigests.map((digest) => {
                 const open = expanded.has(digest.id);
-                const last = digest.runs[0];
                 return (
                   <article
                     key={digest.id}
                     data-testid={`pipeline-digest-${digest.id}`}
                     data-unread={!digest.is_read}
-                    style={{
-                      border: "1px solid #313244",
-                      borderLeft: `2px solid ${digest.is_read ? "#45475a" : "#f38ba8"}`,
-                      borderRadius: 4,
-                      padding: "8px 10px",
-                      margin: "8px 12px 0",
-                      background: "#181825",
-                      fontSize: 11,
-                    }}
+                    style={{ ...entryStyle, borderLeft: `2px solid ${digest.is_read ? "#45475a" : "#f38ba8"}` }}
                   >
                     <div style={{ display: "flex", gap: 8, alignItems: "baseline", flexWrap: "wrap" }}>
-                      <span style={{ fontSize: 12, fontWeight: digest.is_read ? 400 : 600, color: "#cdd6f4" }}>
-                        {digest.pipeline_name} <span style={{ color: "#6c7086", fontWeight: 400, fontSize: 11 }}>{digest.project}</span>
-                        {digest.repo && <span style={{ color: "#a6adc8", fontWeight: 400, fontSize: 11 }}> · {digest.repo}</span>}
+                      <span data-testid={`pipeline-digest-title-${digest.id}`} style={{ fontSize: 12, fontWeight: digest.is_read ? 400 : 600, color: "#cdd6f4" }}>
+                        {reportTitle(digest)}
                       </span>
-                      <span style={{ color: "#6c7086" }}>Daily digest</span>
-                      <span data-testid={`pipeline-digest-counts-${digest.id}`} style={{ color: "#f38ba8", fontWeight: 600 }}>{digestCounts(digest)}</span>
-                      <span data-testid={`pipeline-digest-state-${digest.id}`} style={resultStyle(digest.state === "passed_since" ? "succeeded" : "failed")}>
-                        {digestStateLabel(digest.state)}
-                      </span>
+                      <span style={{ color: "#6c7086" }}>{digest.project}{digest.repo ? ` · ${digest.repo}` : ""}</span>
                       <span style={{ flex: 1 }} />
                       <span style={{ color: "#6c7086", whiteSpace: "nowrap" }}>{new Date(digest.created_at).toLocaleString()}</span>
                     </div>
-                    <div style={{ display: "flex", gap: 8, alignItems: "baseline", marginTop: 6 }}>
-                      {last && (
+                    {reportDetails(digest, digest.id, digest.is_read, open, (
+                      <>
+                        {triageButton(digest.id, digest.investigation, `${digest.pipeline_name}'s ${digest.failed} failed runs`)}
                         <button
-                          data-testid={`pipeline-digest-last-${digest.id}`}
                           disabled={busy}
-                          onClick={() => void openDigestRun(digest, last.url)}
-                          title="Open the last failed run in Azure DevOps"
-                          style={{ ...linkButtonStyle, color: digest.is_read ? "#6c7086" : "#cdd6f4" }}
+                          aria-label={`${digest.is_read ? "Mark unread" : "Read"}: ${digest.pipeline_name} report`}
+                          onClick={() => void act(() => onRead(digest.id, !digest.is_read))}
+                          style={{ ...buttonStyle, padding: "1px 6px", fontSize: 10 }}
                         >
-                          Last failed: #{last.run_number} · {last.branch}
-                          <ArrowTopRightOnSquareIcon aria-hidden="true" width={11} height={11} style={{ display: "inline", marginLeft: 6 }} />
+                          {digest.is_read ? "Unread" : "Read"}
                         </button>
-                      )}
-                      <span style={{ flex: 1 }} />
-                      {investigateButton(digest.id, digest.investigation, onInvestigateDigest, `${digest.pipeline_name}'s ${digest.failed} failed runs`)}
-                      <button
-                        data-testid={`pipeline-digest-expand-${digest.id}`}
-                        aria-expanded={open}
-                        aria-label={open ? `Hide the failed runs of ${digest.pipeline_name}` : `Show the failed runs of ${digest.pipeline_name}`}
-                        onClick={() => toggleExpanded(digest.id)}
-                        style={{ ...buttonStyle, padding: "1px 4px", display: "inline-flex" }}
-                      >
-                        {open ? <ChevronUpIcon width={12} height={12} /> : <ChevronDownIcon width={12} height={12} />}
-                      </button>
-                      <button
-                        disabled={busy}
-                        aria-label={`${digest.is_read ? "Mark unread" : "Read"}: ${digest.pipeline_name} digest`}
-                        onClick={() => void act(() => onRead(digest.id, !digest.is_read))}
-                        style={{ ...buttonStyle, padding: "1px 6px", fontSize: 10 }}
-                      >
-                        {digest.is_read ? "Unread" : "Read"}
-                      </button>
-                    </div>
-                    {open && (
-                      <ul data-testid={`pipeline-digest-runs-${digest.id}`} style={{ listStyle: "none", margin: "8px 0 0", padding: 0, display: "grid", gap: 4 }}>
-                        {digest.runs.map((run) => {
-                          const itemId = digestRunItemId(digest.id, run.run_id);
-                          return (
-                            <li key={run.run_id} data-testid={`pipeline-digest-run-${digest.id}-${run.run_id}`} style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
-                              <button
-                                disabled={busy}
-                                onClick={() => void openDigestRun(digest, run.url)}
-                                title="Open the run in Azure DevOps"
-                                style={{ ...linkButtonStyle, flex: "none", color: "#cdd6f4" }}
-                              >
-                                #{run.run_number} · {run.branch}
-                                <ArrowTopRightOnSquareIcon aria-hidden="true" width={11} height={11} style={{ display: "inline", marginLeft: 6 }} />
-                              </button>
-                              <span style={{ flex: 1, minWidth: 0, color: run.step ? "#f9e2af" : "#6c7086", fontStyle: run.step ? "normal" : "italic", overflowWrap: "anywhere" }}>
-                                {stepLabel(run)}
-                              </span>
-                              <span style={{ color: "#6c7086", whiteSpace: "nowrap" }}>{new Date(run.finished_at).toLocaleString()}</span>
-                              {investigateButton(itemId, run.investigation, onInvestigate, `run #${run.run_number}`)}
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
+                      </>
+                    ), open ? `Hide the failed runs of ${digest.pipeline_name}` : `Show the failed runs of ${digest.pipeline_name}`)}
                   </article>
                 );
               })}
@@ -728,20 +797,7 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onReset
                           <ArrowTopRightOnSquareIcon aria-hidden="true" width={11} height={11} style={{ display: "inline", marginLeft: 6 }} />
                         </button>
                         <span style={{ color: "#6c7086", whiteSpace: "nowrap" }}>{new Date(run.finished_at).toLocaleString()}</span>
-                        {run.result === "failed" && (run.investigation ? onOpenWorkstream : onInvestigate) && (
-                          <button
-                            data-testid={`pipeline-investigate-${run.id}`}
-                            disabled={starting.has(run.id)}
-                            title={run.investigation ? "Switch to this run's investigation workstream" : "Start a Copilot session that investigates this failure, in a new workstream"}
-                            onClick={() => {
-                              if (run.investigation) onOpenWorkstream?.(run.investigation);
-                              else void investigate(run.id);
-                            }}
-                            style={{ ...buttonStyle, padding: "1px 6px", fontSize: 10, whiteSpace: "nowrap" }}
-                          >
-                            {starting.has(run.id) ? "Starting…" : run.investigation ? "Open investigation" : "Investigate"}
-                          </button>
-                        )}
+                        {run.result === "failed" && triageButton(run.id, run.investigation, `run #${run.run_number}`)}
                         <button
                           disabled={busy}
                           aria-label={`${run.is_read ? "Mark unread" : "Read"}: ${group.pipeline_name} #${run.run_number}`}
@@ -825,6 +881,15 @@ const emptyStyle: React.CSSProperties = {
   color: "#a6adc8",
   fontSize: 12,
   textAlign: "center",
+};
+
+const entryStyle: React.CSSProperties = {
+  border: "1px solid #313244",
+  borderRadius: 4,
+  padding: "8px 10px",
+  margin: "8px 12px 0",
+  background: "#181825",
+  fontSize: 11,
 };
 
 const buttonStyle: React.CSSProperties = {

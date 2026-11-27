@@ -56,18 +56,14 @@ interface ResumeTileRequest {
   guard: RequestGuard;
   /** The line written in the terminal before the session restarts. */
   noticeText: string;
-  /** Re-checks what asked for the resume (a follow-up) right before the stop and the spawn; throws to cancel. */
-  revalidate?: (phase: ResumePhase, sessionId: string) => Promise<void>;
   /** Why an unlinked tile can't be resumed. */
   unlinkedError: string;
-  /** Refuse (touching nothing) when the tile's process is running: never stop it. */
-  onlyIfStopped?: boolean;
 }
 
 /**
  * Stops a tile's process and resumes the same Copilot session in the same
- * tile with `prompt` as its new interactive prompt. Shared by phone messages
- * and digest follow-ups (ADR 044, ADR 045). Periodic sessions run headless
+ * tile with `prompt` as its new interactive prompt. Used by phone messages
+ * (ADR 044). Periodic sessions run headless
  * instead (ADR 046).
  *
  * Nothing is touched until the tile is known to still run the session it was
@@ -126,7 +122,6 @@ async function resumeTileSessionNow(deps: ResumeSessionDeps, request: ResumeTile
   };
 
   const running = deps.isSpawned(tile.id);
-  if (running && request.onlyIfStopped) throw new Error("The tile's session is running, so nothing was sent.");
   if (!running) deps.markSpawned(tile.id);
   let mounted = false;
   /** From here a failure would leave the tile without its process. */
@@ -141,7 +136,6 @@ async function resumeTileSessionNow(deps: ResumeSessionDeps, request: ResumeTile
       recorded = true;
       await hooks.record(tile, sessionId);
     }
-    await request.revalidate?.("before-stop", sessionId);
     await stillLinked();
     guard();
     deps.notice(tile.id, request.noticeText);
@@ -153,7 +147,6 @@ async function resumeTileSessionNow(deps: ResumeSessionDeps, request: ResumeTile
     await clearLocks();
     // Recording and stopping take time: the tile may have been re-linked, or the
     // request expired, meanwhile. Checked last, with nothing awaited before launching.
-    await request.revalidate?.("before-spawn", sessionId);
     await stillLinked();
     guard();
     const ws = deps.workstream(request.workstreamId);
@@ -229,39 +222,3 @@ export async function resumePhoneSession(deps: ResumeSessionDeps, request: Resum
   );
 }
 
-/** When a resume re-checks what asked for it: under the tile lock before stopping, and before spawning. */
-export type ResumePhase = "before-stop" | "before-spawn";
-
-export interface FollowUpResumeRequest {
-  workstreamId: string;
-  tileId: string;
-  prompt: string;
-  command: string;
-  /** Rechecks, under the tile lock right before the stop and the spawn, that the follow-up may go; throws to cancel. */
-  revalidate?: (phase: ResumePhase, sessionId: string) => Promise<void>;
-}
-
-/**
- * Sends a later digest's new failed runs into an existing investigation
- * (ADR 045): resumes the session its tile runs with the follow-up as the
- * prompt, through the same per-tile serialized path as phone messages, and only when the tile has no live process: a running
- * session is never stopped or interrupted for a follow-up.
- */
-export async function resumeFollowUpSession(deps: ResumeSessionDeps, request: FollowUpResumeRequest): Promise<{ sessionId: string }> {
-  const sessionId = await resumeTileSession(
-    deps,
-    {
-      workstreamId: request.workstreamId,
-      tileId: request.tileId,
-      prompt: request.prompt,
-      command: request.command,
-      guard: () => {},
-      revalidate: request.revalidate,
-      onlyIfStopped: true,
-      noticeText: `Daily digest follow-up: ${firstLine(request.prompt)}`,
-      unlinkedError: "The investigation's tile isn't linked to a Copilot session yet, so there is nothing to resume.",
-    },
-    {},
-  );
-  return { sessionId };
-}

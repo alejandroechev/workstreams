@@ -426,267 +426,6 @@ pub fn period_label(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
     }
 }
 
-// ── Auto-investigate ────────────────────────────────────────────────────
-
-/// New auto-started investigations allowed in any rolling 24 hours.
-pub const AUTO_STARTS_PER_DAY: i64 = 3;
-
-/// Whether a Daily-failures pipeline's digest also starts its investigation.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum AutoInvestigate {
-    Off,
-    Digest,
-}
-
-impl AutoInvestigate {
-    pub fn parse(value: &str) -> Result<Self, String> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "off" | "none" => Ok(Self::Off),
-            "digest" | "with_digest" | "on" => Ok(Self::Digest),
-            other => Err(format!(
-                "Unknown auto-investigate setting '{other}'; expected off or digest"
-            )),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Digest => "digest",
-        }
-    }
-}
-
-/// Sets a pipeline's auto-investigate; only a Daily-failures pipeline has one.
-pub fn set_auto_investigate(
-    db: &Connection,
-    watch_id: &str,
-    value: AutoInvestigate,
-) -> Result<(), String> {
-    let mode: Option<String> = db
-        .query_row(
-            "SELECT mode FROM pipeline_watches WHERE id=?1",
-            [watch_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    match mode.as_deref() {
-        None => Err("That pipeline isn't watched".into()),
-        Some("failure_report") => db
-            .execute(
-                "UPDATE pipeline_watches SET auto_investigate=?2 WHERE id=?1",
-                params![watch_id, value.as_str()],
-            )
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
-        Some(_) => Err(
-            "Auto-investigate can only be set for a pipeline in Daily failures mode; switch its mode to daily_failures first"
-                .into(),
-        ),
-    }
-}
-
-/// After a digest is posted, for a pipeline that auto-investigates: its
-/// existing investigation gets the new failed runs as a follow-up prompt;
-/// otherwise a new one is asked for, which the app claims (with the cap)
-/// when it starts it.
-fn after_digest(
-    db: &Connection,
-    watch_id: &str,
-    digest_id: &str,
-    clock: &Clock,
-) -> Result<(), String> {
-    let auto: String = db
-        .query_row(
-            "SELECT auto_investigate FROM pipeline_watches WHERE id=?1",
-            [watch_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if AutoInvestigate::parse(&auto) != Ok(AutoInvestigate::Digest) {
-        return Ok(());
-    }
-    if let Some(workstream) = crate::pipeline_investigate::pipeline_investigation(db, watch_id)? {
-        return enqueue_followup(db, watch_id, digest_id, &workstream, clock);
-    }
-    db.execute(
-        "UPDATE pipeline_digests SET auto_pending=1, auto_requested_at=?2 WHERE id=?1",
-        params![digest_id, clock.stamp()],
-    )
-    .map(|_| ())
-    .map_err(|e| e.to_string())
-}
-
-/// The designated investigation tile of a workstream (marked
-/// `"investigation": true`) and the session it runs, if it runs one. Never
-/// another tile: a follow-up carries ADO text and must only reach the
-/// investigation session.
-fn investigation_tile(
-    db: &Connection,
-    workstream: &str,
-) -> Result<Option<(String, String)>, String> {
-    let mut stmt = db
-        .prepare(
-            "SELECT id, config_json FROM tiles WHERE workstream_id=?1 AND tile_type='copilot_session'
-            ORDER BY created_at, id",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows: Vec<(String, Option<String>)> = stmt
-        .query_map([workstream], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(|e| e.to_string())?
-        .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(rows.into_iter().find_map(|(id, config)| {
-        let config: serde_json::Value = serde_json::from_str(config.as_deref()?).ok()?;
-        (config["investigation"] == true)
-            .then(|| {
-                config["copilot_session_id"]
-                    .as_str()
-                    .map(|s| (id, s.to_owned()))
-            })
-            .flatten()
-    }))
-}
-
-/// Records a digest's new failed runs as a follow-up for the session the
-/// investigation's tile runs now.
-pub(crate) fn enqueue_followup(
-    db: &Connection,
-    watch_id: &str,
-    digest_id: &str,
-    workstream: &str,
-    clock: &Clock,
-) -> Result<(), String> {
-    let digest = digests(db)?
-        .into_iter()
-        .find(|d| d.id == digest_id)
-        .ok_or("The digest was not stored")?;
-    // Without a designated investigation tile running a session, nothing is
-    // sent: the row only links the digest to the workstream.
-    let tile = investigation_tile(db, workstream)?;
-    db.execute(
-        "INSERT OR REPLACE INTO pipeline_investigations
-        (event_id, workstream_id, prompt, session_started, created_at, watch_id, followup, expected_tile, expected_session)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)",
-        params![
-            digest_id,
-            workstream,
-            crate::pipeline_investigate::followup_prompt(&digest),
-            tile.is_none(),
-            clock.stamp(),
-            watch_id,
-            tile.as_ref().map(|t| &t.0),
-            tile.as_ref().map(|t| &t.1)
-        ],
-    )
-    .map(|_| ())
-    .map_err(|e| e.to_string())
-}
-
-/// What claiming a digest's auto-investigation decided.
-#[derive(Debug, Clone, PartialEq)]
-pub enum AutoClaim {
-    /// Start it: `reservation` holds its place in the rolling cap; release it
-    /// if the start doesn't happen.
-    Start {
-        reservation: String,
-    },
-    /// An investigation exists now: the runs went to it as a follow-up.
-    FollowUp,
-    CapReached,
-    /// Muted, already claimed or investigated, or gone.
-    Skipped,
-}
-
-/// Claims a digest's auto-investigation right before the app starts it, in
-/// one transaction: the request is consumed whatever the outcome; nothing
-/// starts while muted or when the digest already has one; an investigation of
-/// the pipeline that appeared meanwhile gets a follow-up instead; otherwise a
-/// start is reserved while fewer than [`AUTO_STARTS_PER_DAY`] were in the
-/// rolling last 24 hours.
-pub fn claim_auto(db: &Connection, digest_id: &str, clock: &Clock) -> Result<AutoClaim, String> {
-    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
-    let claimed = claim_inside(&tx, digest_id, clock)?;
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(claimed)
-}
-
-fn claim_inside(db: &Connection, digest_id: &str, clock: &Clock) -> Result<AutoClaim, String> {
-    let watch: Option<String> = db
-        .query_row(
-            "SELECT watch_id FROM pipeline_digests WHERE id=?1 AND auto_pending=1",
-            [digest_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let Some(watch) = watch else {
-        return Ok(AutoClaim::Skipped);
-    };
-    clear_auto_pending(db, digest_id)?;
-    if crate::inbox_mute::is_muted_at(db, clock.now)?
-        || crate::pipeline_investigate::existing(db, digest_id)?.is_some()
-    {
-        return Ok(AutoClaim::Skipped);
-    }
-    if let Some(workstream) = crate::pipeline_investigate::pipeline_investigation(db, &watch)? {
-        enqueue_followup(db, &watch, digest_id, &workstream, clock)?;
-        return Ok(AutoClaim::FollowUp);
-    }
-    let started: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM pipeline_auto_starts WHERE julianday(at) > julianday(?1) - 1
-            AND state IN ('claimed', 'recorded', 'spawned')",
-            [clock.stamp()],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if started >= AUTO_STARTS_PER_DAY {
-        return Ok(AutoClaim::CapReached);
-    }
-    let reservation = uuid::Uuid::new_v4().to_string();
-    db.execute(
-        "INSERT INTO pipeline_auto_starts (id, watch_id, digest_id, at) VALUES (?1, ?2, ?3, ?4)",
-        params![reservation, watch, digest_id, clock.stamp()],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(AutoClaim::Start { reservation })
-}
-
-/// Gives back a reserved start that didn't happen.
-pub fn release_auto_start(db: &Connection, reservation: &str) -> Result<(), String> {
-    db.execute(
-        "DELETE FROM pipeline_auto_starts WHERE id=?1",
-        [reservation],
-    )
-    .map(|_| ())
-    .map_err(|e| e.to_string())
-}
-
-/// Digests whose investigation auto-investigate asked for and the app hasn't
-/// started yet, oldest first.
-pub fn auto_pending(db: &Connection) -> Result<Vec<String>, String> {
-    let mut stmt = db
-        .prepare("SELECT id FROM pipeline_digests WHERE auto_pending=1 ORDER BY created_at, rowid")
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())
-}
-
-pub fn clear_auto_pending(db: &Connection, digest_id: &str) -> Result<(), String> {
-    db.execute(
-        "UPDATE pipeline_digests SET auto_pending=0 WHERE id=?1",
-        [digest_id],
-    )
-    .map(|_| ())
-    .map_err(|e| e.to_string())
-}
-
 // ── Posting digests ─────────────────────────────────────────────────────
 
 /// What a due digest pass did for one pipeline.
@@ -796,7 +535,6 @@ pub fn run_due(db: &Connection, clock: &Clock) -> Result<Vec<Posted>, String> {
                 .map_err(|e| e.to_string())?;
                 Some(triage)
             } else {
-                after_digest(&tx, &watch_id, &id, clock)?;
                 None
             };
             posted.push(Posted {
@@ -856,10 +594,9 @@ pub struct PipelineDigest {
     pub runs: Vec<DigestRun>,
     pub is_read: bool,
     pub created_at: String,
-    /// The workstream investigating this digest's failures, when there is one.
+    /// The workstream investigating this digest's failures, when one was made
+    /// before triage replaced investigations (ADR 047).
     pub investigation: Option<String>,
-    /// Auto-investigate will start its investigation on the app's next pass.
-    pub auto_pending: bool,
 }
 
 /// "5 of 12 runs failed".
@@ -899,13 +636,12 @@ fn digests_where(
         bool,
         String,
         Option<String>,
-        bool,
     );
     let rows: Vec<Row> = {
         let mut stmt = db
             .prepare(&format!(
                 "SELECT d.id, d.watch_id, d.window_start, d.window_end, d.total, d.failed, d.newest_result,
-                d.is_read, d.created_at, ws.id, d.auto_pending
+                d.is_read, d.created_at, ws.id
                 FROM pipeline_digests d
                 LEFT JOIN pipeline_investigations i ON i.event_id = d.id
                 LEFT JOIN workstreams ws ON ws.id = i.workstream_id
@@ -927,7 +663,6 @@ fn digests_where(
                     r.get(7)?,
                     r.get(8)?,
                     r.get(9)?,
-                    r.get(10)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
@@ -935,9 +670,7 @@ fn digests_where(
             .map_err(|e| e.to_string())?
     };
     let mut out = Vec::new();
-    for (id, watch_id, start, end, total, failed, newest, is_read, created, investigation, auto) in
-        rows
-    {
+    for (id, watch_id, start, end, total, failed, newest, is_read, created, investigation) in rows {
         let Some(view) = crate::pipeline_inbox::watch_view(db, &watch_id)? else {
             continue;
         };
@@ -989,7 +722,6 @@ fn digests_where(
             is_read,
             created_at: created,
             investigation,
-            auto_pending: auto,
         });
     }
     Ok(out)
@@ -1516,273 +1248,6 @@ pub(crate) mod tests {
         let step = failing_step(&timeline);
         println!("run {id}: failing step {step:?}");
         assert!(step.is_some());
-    }
-
-    // ── Auto-investigate ──
-
-    fn auto(db: &Connection, id: &str) {
-        set_auto_investigate(db, id, AutoInvestigate::Digest).unwrap();
-    }
-
-    #[test]
-    fn auto_investigate_is_only_for_daily_failures_and_resets_on_leaving_it() {
-        let db = db();
-        let daily = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
-        let other = watch(&db, 2, "B", PipelineMode::Failures);
-        let refused = set_auto_investigate(&db, &other, AutoInvestigate::Digest).unwrap_err();
-        assert!(refused.contains("Daily failures"), "{refused}");
-        assert!(set_auto_investigate(&db, "nope", AutoInvestigate::Off).is_err());
-        auto(&db, &daily);
-        let listed = inbox::list(&db).unwrap();
-        let row = |id: &str| listed.iter().find(|p| p.id == id).unwrap().auto_investigate;
-        assert_eq!(
-            (row(&daily), row(&other)),
-            (AutoInvestigate::Digest, AutoInvestigate::Off)
-        );
-        inbox::set_mode(&db, &daily, PipelineMode::Both).unwrap();
-        assert_eq!(
-            inbox::list(&db)
-                .unwrap()
-                .iter()
-                .find(|p| p.id == daily)
-                .unwrap()
-                .auto_investigate,
-            AutoInvestigate::Off
-        );
-        assert_eq!(
-            AutoInvestigate::parse("digest").unwrap(),
-            AutoInvestigate::Digest
-        );
-        assert!(AutoInvestigate::parse("first").is_err());
-    }
-
-    /// A pipeline with an investigation workstream whose investigation tile
-    /// runs session `s-<name>`.
-    fn investigated(db: &Connection, watch_id: &str, name: &str) {
-        db.execute(
-            "INSERT INTO workstreams (id, name, created_at, updated_at) VALUES (?1, ?1, 't', 't')",
-            [format!("ws-{name}")],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO tiles (id, workstream_id, tile_type, title, config_json, created_at, updated_at)
-            VALUES (?1, ?2, 'copilot_session', 'Investigate', ?3, 't', 't')",
-            params![
-                format!("tile-{name}"),
-                format!("ws-{name}"),
-                format!(r#"{{"investigation":true,"copilot_session_id":"s-{name}"}}"#)
-            ],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO pipeline_investigations (event_id, workstream_id, prompt, session_started, created_at, watch_id)
-            VALUES (?1, ?2, 'p', 1, '2026-02-28T12:00:00Z', ?3)",
-            params![format!("old-{name}"), format!("ws-{name}"), watch_id],
-        )
-        .unwrap();
-    }
-
-    fn five_digests(db: &Connection) -> Vec<String> {
-        let zone = TestZone::fixed(-3);
-        let ids: Vec<String> = (1..=5)
-            .map(|n| watch(db, n, &format!("P{n}"), PipelineMode::FailureReport))
-            .collect();
-        for (n, id) in ids.iter().enumerate() {
-            auto(db, id);
-            since(db, id, "2026-03-01T12:00:00.000Z");
-            finish(
-                db,
-                id,
-                &[run(n as u64 * 10 + 1, "failed", "2026-03-01T15:00:00Z")],
-            );
-        }
-        investigated(db, &ids[0], "P1");
-        assert_eq!(
-            run_due(db, &local_clock(&zone, "2026-03-02 09:00"))
-                .unwrap()
-                .len(),
-            5
-        );
-        ids
-    }
-
-    /// AT-7/AT-8: an existing investigation gets a follow-up for its tile's
-    /// session; the others wait for the app to claim them.
-    #[test]
-    fn a_digest_follows_up_an_existing_investigation_or_asks_for_one() {
-        let db = db();
-        five_digests(&db);
-        let all = digests(&db).unwrap();
-        let of = |name: &str| all.iter().find(|d| d.pipeline_name == name).unwrap();
-        assert_eq!(of("P1").investigation.as_deref(), Some("ws-P1"));
-        assert!(!of("P1").auto_pending);
-        let followups = crate::pipeline_investigate::pending_followups(&db).unwrap();
-        assert_eq!(followups.len(), 1);
-        assert_eq!(followups[0].workstream_id, "ws-P1");
-        assert_eq!(followups[0].expected_session_id.as_deref(), Some("s-P1"));
-        assert!(followups[0].prompt.contains("buildId=1"));
-        assert_eq!(auto_pending(&db).unwrap().len(), 4);
-    }
-
-    /// r2-f2: a follow-up only ever targets the designated investigation
-    /// tile; without one the digest just links to the workstream.
-    #[test]
-    fn a_follow_up_targets_only_the_investigation_tile_never_another() {
-        let db = db();
-        five_digests(&db);
-        let p1 = crate::pipeline_investigate::pending_followups(&db)
-            .unwrap()
-            .remove(0);
-        assert_eq!(
-            (
-                p1.expected_tile_id.as_deref(),
-                p1.expected_session_id.as_deref()
-            ),
-            (Some("tile-P1"), Some("s-P1"))
-        );
-
-        // A pipeline whose investigation workstream has only an ordinary session tile.
-        let db = super::tests::db();
-        let zone = TestZone::fixed(-3);
-        let ci = watch(&db, 1, "CI", PipelineMode::FailureReport);
-        auto(&db, &ci);
-        investigated(&db, &ci, "CI");
-        db.execute(
-            "UPDATE tiles SET config_json='{\"copilot_session_id\":\"s-coding\"}' WHERE id='tile-CI'",
-            [],
-        )
-        .unwrap();
-        since(&db, &ci, "2026-03-01T12:00:00.000Z");
-        finish(&db, &ci, &[run(1, "failed", "2026-03-01T15:00:00Z")]);
-        run_due(&db, &local_clock(&zone, "2026-03-02 09:00")).unwrap();
-        assert!(crate::pipeline_investigate::pending_followups(&db)
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            digests(&db).unwrap()[0].investigation.as_deref(),
-            Some("ws-CI"),
-            "still linked"
-        );
-    }
-
-    /// f7: the cap is checked when the app claims a start, in a ledger that
-    /// outlives the watches and digests it counts.
-    #[test]
-    fn auto_starts_are_capped_at_launch_by_a_ledger_that_outlives_watches() {
-        let db = db();
-        let ids = five_digests(&db);
-        let clock_at = |t: &str| Clock {
-            now: at(t),
-            zone: &SystemZone,
-        };
-        let mut started = Vec::new();
-        for digest in auto_pending(&db).unwrap() {
-            match claim_auto(&db, &digest, &clock_at("2026-03-02T12:05:00Z")).unwrap() {
-                AutoClaim::Start { .. } => started.push(digest),
-                AutoClaim::CapReached => {}
-                other => panic!("{other:?}"),
-            }
-        }
-        assert_eq!(started.len(), 3);
-        assert!(
-            auto_pending(&db).unwrap().is_empty(),
-            "every request is claimed once"
-        );
-        for id in &ids[1..] {
-            inbox::remove(&db, id).unwrap();
-        }
-        let p6 = watch(&db, 6, "P6", PipelineMode::FailureReport);
-        auto(&db, &p6);
-        since(&db, &p6, "2026-03-02T13:00:00.000Z");
-        finish(&db, &p6, &[run(61, "failed", "2026-03-02T15:00:00Z")]);
-        let zone = TestZone::fixed(-3);
-        run_due(&db, &local_clock(&zone, "2026-03-03 09:00")).unwrap();
-        let p6_digest = auto_pending(&db).unwrap().remove(0);
-        assert_eq!(
-            claim_auto(&db, &p6_digest, &clock_at("2026-03-02T23:00:00Z")).unwrap(),
-            AutoClaim::CapReached,
-            "the removed watches' starts still count"
-        );
-        db.execute(
-            "UPDATE pipeline_digests SET auto_pending=1 WHERE id=?1",
-            [&p6_digest],
-        )
-        .unwrap();
-        assert!(matches!(
-            claim_auto(&db, &p6_digest, &clock_at("2026-03-03T12:06:00Z")).unwrap(),
-            AutoClaim::Start { .. }
-        ));
-    }
-
-    /// f7: an investigation that appeared since the digest asked (Investigate
-    /// on an earlier digest, say) turns the start into a follow-up.
-    #[test]
-    fn a_claim_becomes_a_follow_up_when_an_investigation_appeared_meanwhile() {
-        let db = db();
-        let ids = five_digests(&db);
-        investigated(&db, &ids[1], "P2");
-        let p2 = digests(&db)
-            .unwrap()
-            .into_iter()
-            .find(|d| d.pipeline_name == "P2")
-            .unwrap();
-        let clock = Clock {
-            now: at("2026-03-02T12:05:00Z"),
-            zone: &SystemZone,
-        };
-        assert_eq!(
-            claim_auto(&db, &p2.id, &clock).unwrap(),
-            AutoClaim::FollowUp
-        );
-        let followups = crate::pipeline_investigate::pending_followups(&db).unwrap();
-        assert!(followups
-            .iter()
-            .any(|f| f.event_id == p2.id && f.expected_session_id.as_deref() == Some("s-P2")));
-        assert_eq!(
-            claim_auto(&db, &p2.id, &clock).unwrap(),
-            AutoClaim::Skipped,
-            "claimed once"
-        );
-    }
-
-    /// f4: muting drops undelivered auto work (requests, follow-ups, sessions
-    /// not yet started) for good; a claim while muted starts nothing; a manual
-    /// investigation is unaffected.
-    #[test]
-    fn muting_invalidates_undelivered_auto_work() {
-        let db = db();
-        five_digests(&db);
-        let pending = auto_pending(&db).unwrap();
-        let clock = Clock {
-            now: at("2026-03-02T12:05:00Z"),
-            zone: &SystemZone,
-        };
-        assert!(matches!(
-            claim_auto(&db, &pending[0], &clock).unwrap(),
-            AutoClaim::Start { .. }
-        ));
-        db.execute_batch(
-            "INSERT INTO workstreams (id, name, created_at, updated_at) VALUES ('ws-auto','A','t','t'), ('ws-manual','M','t','t');
-            INSERT INTO pipeline_investigations (event_id, workstream_id, prompt, session_started, created_at, auto)
-            VALUES ('auto-digest','ws-auto','p',0,'t',1), ('manual-run','ws-manual','p',0,'t',0);",
-        )
-        .unwrap();
-        crate::inbox_mute::mute_at(&db, None, at("2026-03-02T12:06:00Z")).unwrap();
-        assert_eq!(
-            claim_auto(&db, &pending[1], &clock).unwrap(),
-            AutoClaim::Skipped
-        );
-        crate::inbox_mute::unmute_at(&db, at("2026-03-02T13:00:00Z")).unwrap();
-        assert!(auto_pending(&db).unwrap().is_empty());
-        assert!(crate::pipeline_investigate::pending_followups(&db)
-            .unwrap()
-            .is_empty());
-        let sessions: Vec<String> = crate::pipeline_investigate::pending_sessions(&db)
-            .unwrap()
-            .into_iter()
-            .map(|p| p.event_id)
-            .collect();
-        assert_eq!(sessions, vec!["manual-run".to_string()]);
     }
 
     // ── Migrating Daily failures (US-3) ──

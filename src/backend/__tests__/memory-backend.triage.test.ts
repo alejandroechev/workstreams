@@ -31,7 +31,7 @@ const snapshot = (b: MemoryBackend) => b.getPrInbox();
 describe("MemoryBackend triage (ADR 047)", () => {
   it("turns a due report into one headless run in a hidden worktree, and NO_ISSUE leaves no trace (AT-4, AT-5)", async () => {
     const { b, ids, fail, setNow } = await setup();
-    const repo = await b.createProject("media", "/repos/media", null);
+    const repo = await b.createProject("media", "/repos/media");
     await b.setPipelineWatchRepo(ids[0], repo.id);
     fail(ids[0], 3);
     setNow(local(1, 12));
@@ -140,14 +140,14 @@ describe("MemoryBackend triage (ADR 047)", () => {
     for (let n = 0; n < 11; n++) {
       setNow(local(2, n));
       await b.triagePipelineNow(ids[0]);
-      b.finishTriage(b.triageSpawns().at(-1)!.id, { answer: "VERDICT: NO_ISSUE\nok" });
+      b.finishTriage(b.triageSpawns()[b.triageSpawns().length - 1].id, { answer: "VERDICT: NO_ISSUE\nok" });
     }
     expect((await snapshot(b)).pipelines!.find((p) => p.id === ids[0])!.triages).toHaveLength(10);
   });
 
   it("removes a hidden worktree left unopened for 7 days, never an opened one", async () => {
     const { b, ids, fail, setNow } = await setup(["CI-Main"]);
-    const repo = await b.createProject("media", "/repos/media", null);
+    const repo = await b.createProject("media", "/repos/media");
     await b.setPipelineWatchRepo(ids[0], repo.id);
     fail(ids[0]);
     setNow(local(1, 12));

@@ -1,5 +1,4 @@
 import { countUnreadPrs, parseAdoRemote, type PrInboxItem } from "./pr-inbox";
-import type { AutoInvestigate } from "./pipeline-digest";
 import type { TriageBrief, TriageSetting } from "./pipeline-triage";
 
 /**
@@ -151,8 +150,6 @@ export interface PipelineStatus {
   repo_source: "auto" | "manual";
   /** The repo chip's text, or null for no repo. */
   repo_label: string | null;
-  /** Whether its daily digest also starts an investigation (ADR 045); only in Daily failures. */
-  auto_investigate?: AutoInvestigate;
   /** A Failure-report pipeline's schedule, stored form (`hours:4`, `days:2@09:00`, `weekly:mon,thu@09:00`). */
   report_schedule?: string | null;
   /** The schedule as its row says it: "every 4 h", "Mon, Thu at 09:00". */

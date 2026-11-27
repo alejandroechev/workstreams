@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ArrowTopRightOnSquareIcon, TrashIcon, XMarkIcon } from "@heroicons/react/24/outline";
+import { ArrowTopRightOnSquareIcon, ClockIcon, MagnifyingGlassIcon, TrashIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import {
   adoRepoDisplay,
   PIPELINE_MODES,
@@ -15,12 +15,13 @@ import {
   type RepoRef,
 } from "../domain/pipeline-inbox";
 import { resultColor } from "./pipeline-result";
-import { AUTO_INVESTIGATE_LABELS, type AutoInvestigate } from "../domain/pipeline-digest";
+import { readSchedule, SCHEDULE_WEEKDAYS, scheduleText, type Schedule, type Weekday } from "../domain/pipeline-digest";
+import { DEFAULT_TRIAGE_CAP, triageChip, type TriageBrief, type TriageSetting } from "../domain/pipeline-triage";
 
 interface Props {
   pipelines: PipelineStatus[];
   onAdd: (url: string) => Promise<unknown>;
-  onSetMode: (id: string, mode: PipelineMode) => Promise<void>;
+  onSetMode: (id: string, mode: PipelineMode, schedule?: string | null) => Promise<void>;
   /** Chooses whose runs notify: the default branch's, or every branch's. */
   onSetBranches: (id: string, branches: BranchScope) => Promise<void>;
   onRemove: (id: string) => Promise<void>;
@@ -28,8 +29,19 @@ interface Props {
   onSetRepo: (id: string, repo: string) => Promise<void>;
   /** Every Workstreams repo, for the repo menu. */
   repos: RepoRef[];
-  /** Whether a Daily-failures pipeline's digest also starts its investigation. */
-  onSetAutoInvestigate?: (id: string, value: AutoInvestigate) => Promise<void>;
+  /** Sets a Failure-report pipeline's schedule (stored form, ADR 047). */
+  onSetSchedule?: (id: string, schedule: string) => Promise<void>;
+  /** Whether a Failure-report pipeline's due reports are triaged first. */
+  onSetTriage?: (id: string, value: TriageSetting) => Promise<void>;
+  /** Triage now: a headless triage of the pipeline's current failures. */
+  onTriageNow?: (id: string) => Promise<void>;
+  /** The cap on automatic triages per rolling 24 hours, set in the header. */
+  triageCap?: number;
+  onSetTriageCap?: (value: number) => Promise<void>;
+  /** Open in new workstream, for a triage in a row's history. */
+  onOpenTriage?: (triageId: string) => Promise<void>;
+  /** Shows the Inbox (where an Issue found / inconclusive triage's entry is). */
+  onShowInbox?: () => void;
   onClose: () => void;
 }
 
@@ -131,13 +143,158 @@ function RepoChip({ pipeline, repos, disabled, onSet }: { pipeline: PipelineStat
   );
 }
 
+const WEEKDAY_LABELS: Record<Weekday, string> = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" };
+
+/** The schedule editor of a Failure-report pipeline: every N hours, every N days at a time, or weekdays at a time. */
+function ScheduleEditor({ pipeline, disabled, onSave, onClose }: { pipeline: PipelineStatus; disabled: boolean; onSave: (schedule: string) => Promise<void>; onClose: () => void }) {
+  const initial: Schedule = (() => {
+    const read = readSchedule(pipeline.report_schedule ?? "");
+    return read.ok ? read.schedule : { kind: "days", every: 1, at: "09:00" };
+  })();
+  const [kind, setKind] = useState<Schedule["kind"]>(initial.kind);
+  const [hours, setHours] = useState(String(initial.kind === "hours" ? initial.every : 4));
+  const [days, setDays] = useState(String(initial.kind === "days" ? initial.every : 1));
+  const [at, setAt] = useState(initial.kind === "hours" ? "09:00" : initial.at);
+  const [weekdays, setWeekdays] = useState<Weekday[]>(initial.kind === "weekly" ? initial.days : ["mon"]);
+  const [error, setError] = useState<string | null>(null);
+  const text = kind === "hours" ? `${hours.trim()}h` : kind === "days" ? `${days.trim()}d@${at}` : `weekly:${weekdays.join(",")}@${at}`;
+  const save = async () => {
+    const read = readSchedule(text);
+    if (!read.ok) { setError(read.error); return; }
+    try { await onSave(scheduleText(read.schedule)); onClose(); }
+    catch (failure) { setError(String(failure instanceof Error ? failure.message : failure)); }
+  };
+  const id = pipeline.id;
+  return (
+    <div data-testid={`pipeline-schedule-editor-${id}`} style={{ flexBasis: "100%", display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, padding: "6px 0 2px", fontSize: 11, color: "#a6adc8" }}>
+      <select data-testid={`pipeline-schedule-kind-${id}`} aria-label={`Report schedule for ${pipeline.name}`} value={kind} disabled={disabled}
+        onChange={(event) => { setKind(event.target.value as Schedule["kind"]); setError(null); }} style={{ ...inputStyle, flex: "none", width: "auto" }}>
+        <option value="hours">Every N hours</option>
+        <option value="days">Every N days at</option>
+        <option value="weekly">Weekly on</option>
+      </select>
+      {kind === "hours" && (
+        <label style={labelStyle}>every
+          <input data-testid={`pipeline-schedule-hours-${id}`} aria-label="Hours between reports" type="number" min={1} max={23} value={hours}
+            onChange={(event) => { setHours(event.target.value); setError(null); }} style={{ ...inputStyle, flex: "none", width: 52 }} />
+          hours (1–23)</label>
+      )}
+      {kind === "days" && (
+        <label style={labelStyle}>every
+          <input data-testid={`pipeline-schedule-days-${id}`} aria-label="Days between reports" type="number" min={1} max={14} value={days}
+            onChange={(event) => { setDays(event.target.value); setError(null); }} style={{ ...inputStyle, flex: "none", width: 52 }} />
+          days (1–14)</label>
+      )}
+      {kind === "weekly" && SCHEDULE_WEEKDAYS.map((day) => (
+        <label key={day} style={labelStyle}>
+          <input type="checkbox" data-testid={`pipeline-schedule-day-${id}-${day}`} checked={weekdays.includes(day)}
+            onChange={(event) => {
+              setError(null);
+              setWeekdays((current) => event.target.checked ? [...current, day] : current.filter((d) => d !== day));
+            }} />
+          {WEEKDAY_LABELS[day]}
+        </label>
+      ))}
+      {kind !== "hours" && (
+        <label style={labelStyle}>at
+          <input data-testid={`pipeline-schedule-time-${id}`} aria-label="Report time" type="time" value={at}
+            onChange={(event) => { setAt(event.target.value); setError(null); }} style={{ ...inputStyle, flex: "none", width: "auto" }} />
+        </label>
+      )}
+      <button data-testid={`pipeline-schedule-save-${id}`} disabled={disabled} onClick={() => void save()} style={buttonStyle}>Save</button>
+      <button data-testid={`pipeline-schedule-cancel-${id}`} onClick={onClose} style={buttonStyle}>Cancel</button>
+      {error && <span role="alert" data-testid={`pipeline-schedule-error-${id}`} style={{ color: "#f38ba8", flexBasis: "100%" }}>{error}</span>}
+    </div>
+  );
+}
+
+const CHIP_COLORS: Record<string, string> = { running: "#89b4fa", green: "#a6e3a1", red: "#f38ba8", amber: "#f9e2af" };
+const STATUS_LABELS: Record<TriageBrief["status"], string> = { running: "Triaging…", no_issue: "No issue", issue: "Issue found", inconclusive: "Inconclusive" };
+const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+/** A pipeline's last triage as a chip; clicking it shows its summary and the last 10 triages. */
+function TriageChip({ pipeline, onOpenTriage, onShowInbox }: { pipeline: PipelineStatus; onOpenTriage?: (id: string) => Promise<void>; onShowInbox?: () => void }) {
+  const [open, setOpen] = useState(false);
+  const chip = triageChip(pipeline.last_triage, time);
+  if (!chip) return null;
+  const color = CHIP_COLORS[chip.tone];
+  const history = pipeline.triages ?? [];
+  return (
+    <span style={{ position: "relative", display: "inline-flex" }}>
+      <button
+        data-testid={`pipeline-triage-chip-${pipeline.id}`}
+        data-tone={chip.tone}
+        aria-expanded={open}
+        title={chip.tone === "red" ? "A triage found an issue: see its summary, its Inbox entry and the earlier triages" : "Show the last triage's summary and the earlier triages"}
+        onClick={() => setOpen((v) => !v)}
+        style={{ ...chipStyle, cursor: "pointer", color, borderColor: color }}
+      >
+        {chip.tone === "running" ? <ClockIcon aria-hidden="true" width={11} height={11} /> : <MagnifyingGlassIcon aria-hidden="true" width={11} height={11} />}
+        {chip.label}
+      </button>
+      {open && (
+        <div data-testid={`pipeline-triage-history-${pipeline.id}`} style={{ ...menuStyle, position: "absolute", top: "100%", right: 0, minWidth: 320, maxWidth: 420, marginTop: 4 }}>
+          <div style={{ color: "#6c7086", fontSize: 10, padding: "2px 6px" }}>Last {history.length} triage{history.length === 1 ? "" : "s"}</div>
+          {history.map((t) => (
+            <div key={t.id} data-testid={`pipeline-triage-entry-${t.id}`} style={{ padding: "4px 6px", borderTop: "1px solid #313244", fontSize: 11, display: "grid", gap: 2 }}>
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <span style={{ color: CHIP_COLORS[t.status === "running" ? "running" : t.status === "no_issue" ? "green" : t.status === "issue" ? "red" : "amber"], fontWeight: 600 }}>{STATUS_LABELS[t.status]}</span>
+                <span style={{ color: "#6c7086" }}>{new Date(t.ended_at ?? t.started_at).toLocaleString()}{t.automatic ? "" : " · Triage now"}</span>
+                <span style={{ flex: 1 }} />
+                {t.in_inbox && onShowInbox && (
+                  <button data-testid={`pipeline-triage-show-${t.id}`} onClick={onShowInbox} style={{ ...linkStyle, fontSize: 11 }}>Show in Inbox</button>
+                )}
+                {t.status !== "running" && t.status !== "no_issue" && onOpenTriage && (
+                  <button data-testid={`pipeline-triage-open-${t.id}`} onClick={() => void onOpenTriage(t.id)} style={{ ...linkStyle, fontSize: 11 }}>
+                    {t.workstream_id ? "Open workstream" : "Open in new workstream"}
+                  </button>
+                )}
+              </div>
+              {t.summary && <div data-testid={`pipeline-triage-summary-${t.id}`} style={{ color: "#cdd6f4", whiteSpace: "pre-wrap" }}>{t.summary}</div>}
+              {t.reason && <div style={{ color: "#f9e2af" }}>{t.reason}{t.question ? ` — ${t.question}` : ""}</div>}
+            </div>
+          ))}
+        </div>
+      )}
+    </span>
+  );
+}
+
+/** The header's cap on automatic triages per rolling 24 hours. */
+function TriageCap({ value, disabled, onSave }: { value: number; disabled: boolean; onSave: (value: number) => Promise<void> }) {
+  const [text, setText] = useState(String(value));
+  const [stored, setStored] = useState(value);
+  const [error, setError] = useState<string | null>(null);
+  if (stored !== value) { setStored(value); setText(String(value)); }
+  const save = () => {
+    const n = Number(text);
+    if (text.trim() === "" || !Number.isInteger(n) || n < 0 || n > 100) { setError("0 to 100 a day"); return; }
+    setError(null);
+    if (n !== value) void onSave(n).catch((failure) => setError(String(failure instanceof Error ? failure.message : failure)));
+  };
+  return (
+    <label title="At most this many automatic triages start in any 24 hours; beyond it a due report is posted as usual. Triage now isn't counted."
+      style={{ ...labelStyle, color: "#a6adc8", marginRight: 8 }}>
+      Triage cap / 24h
+      <input data-testid="pipeline-triage-cap" aria-label="Automatic triages per 24 hours" type="number" min={0} max={100} value={text} disabled={disabled}
+        onChange={(event) => setText(event.target.value)} onBlur={save} onKeyDown={(event) => { if (event.key === "Enter") save(); }}
+        style={{ ...inputStyle, flex: "none", width: 52 }} />
+      {error && <span role="alert" data-testid="pipeline-triage-cap-error" style={{ color: "#f38ba8" }}>{error}</span>}
+    </label>
+  );
+}
+
 /**
  * The watched pipelines (ADR 038): paste a link to a pipeline or one of its
  * runs to add it, pick what notifies, remove it. Chrome mirrors the Inbox and
  * the Repo manager.
  */
-export function PipelinesModal({ pipelines, onAdd, onSetMode, onSetBranches, onRemove, onSetRepo, repos, onSetAutoInvestigate, onClose }: Props) {
+export function PipelinesModal({
+  pipelines, onAdd, onSetMode, onSetBranches, onRemove, onSetRepo, repos, onSetSchedule, onSetTriage, onTriageNow,
+  triageCap = DEFAULT_TRIAGE_CAP, onSetTriageCap, onOpenTriage, onShowInbox, onClose,
+}: Props) {
   const [url, setUrl] = useState("");
+  const [editing, setEditing] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -193,6 +350,7 @@ export function PipelinesModal({ pipelines, onAdd, onSetMode, onSetBranches, onR
             </div>
           </div>
           <span style={{ flex: 1 }} />
+          {onSetTriageCap && <TriageCap value={triageCap} disabled={busy} onSave={(n) => act(() => onSetTriageCap(n))} />}
           <button aria-label="Close pipelines" data-testid="pipelines-close" onClick={onClose} title="Close" style={iconButtonStyle}>
             <XMarkIcon style={{ width: 16, height: 16 }} />
           </button>
@@ -200,8 +358,9 @@ export function PipelinesModal({ pipelines, onAdd, onSetMode, onSetBranches, onR
 
         <div style={noteStyle}>
           Paste a link to an Azure DevOps pipeline or to one of its runs. Runs that finish from now on
-          notify in the Inbox according to the mode; earlier runs never do. Daily failures posts one digest
-          entry per failing pipeline a day instead of one per failed run. Uses your Azure CLI account
+          notify in the Inbox according to the mode; earlier runs never do. Failure report posts one report
+          per pipeline on its own schedule, only when it had failures; with Triage on, a headless Copilot run
+          triages it first and only an issue (or an unclear result) reaches the Inbox. Uses your Azure CLI account
           (<code>az login</code>) and checks every two minutes while Workstreams is open.
           <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
             <input
@@ -298,25 +457,50 @@ export function PipelinesModal({ pipelines, onAdd, onSetMode, onSetBranches, onR
                   <option value="default">{pipeline.default_branch ? `Default branch (${pipeline.default_branch})` : "Default branch"}</option>
                   <option value="all">All branches</option>
                 </select>
-                {onSetAutoInvestigate && (
+                {pipeline.mode === "failure_report" && (
+                  <button
+                    data-testid={`pipeline-schedule-${pipeline.id}`}
+                    aria-label={`Report schedule of ${pipeline.name}: ${pipeline.schedule_label ?? "every day at 09:00"}`}
+                    title="When this pipeline reports its failures: every N hours, every N days at a time, or on chosen weekdays"
+                    disabled={busy}
+                    onClick={() => setEditing(editing === pipeline.id ? null : pipeline.id)}
+                    style={{ ...buttonStyle, display: "inline-flex", alignItems: "center", gap: 4 }}
+                  >
+                    <ClockIcon aria-hidden="true" width={12} height={12} />
+                    {pipeline.schedule_label ?? "every day at 09:00"}
+                  </button>
+                )}
+                {onSetTriage && (
                   <select
-                    data-testid={`pipeline-auto-${pipeline.id}`}
-                    aria-label={`Auto-investigate for ${pipeline.name}`}
+                    data-testid={`pipeline-triage-${pipeline.id}`}
+                    aria-label={`Triage for ${pipeline.name}`}
                     title={pipeline.mode === "failure_report"
-                      ? "Auto-investigate: start a Copilot investigation of the failed runs when the daily digest is posted (at most 3 new ones a day)"
-                      : "Auto-investigate needs Daily failures mode"}
-                    value={pipeline.mode === "failure_report" ? pipeline.auto_investigate ?? "off" : "off"}
+                      ? "Triage: a headless Copilot run triages a due report with failures first; only an issue or an unclear result reaches the Inbox"
+                      : "Triage needs Failure report mode"}
+                    value={pipeline.mode === "failure_report" ? pipeline.triage ?? "off" : "off"}
                     disabled={busy || pipeline.mode !== "failure_report"}
                     onChange={(event) => {
                       const next = event.target.value;
-                      if (next === "off" || next === "digest") void act(() => onSetAutoInvestigate(pipeline.id, next));
+                      if (next === "off" || next === "on") void act(() => onSetTriage(pipeline.id, next));
                     }}
                     style={{ ...inputStyle, flex: "none", width: "auto" }}
                   >
-                    {(["off", "digest"] as const).map((value) => (
-                      <option key={value} value={value}>Auto-investigate: {AUTO_INVESTIGATE_LABELS[value]}</option>
-                    ))}
+                    <option value="off">Triage: Off</option>
+                    <option value="on">Triage: On</option>
                   </select>
+                )}
+                <TriageChip pipeline={pipeline} onOpenTriage={onOpenTriage} onShowInbox={onShowInbox} />
+                {onTriageNow && (
+                  <button
+                    data-testid={`pipeline-triage-now-${pipeline.id}`}
+                    title="Triage now: a headless Copilot run reads this pipeline's recent failures and says whether they need you"
+                    disabled={busy || pipeline.last_triage?.status === "running"}
+                    onClick={() => void act(() => onTriageNow(pipeline.id))}
+                    style={{ ...buttonStyle, display: "inline-flex", alignItems: "center", gap: 4 }}
+                  >
+                    <MagnifyingGlassIcon aria-hidden="true" width={12} height={12} />
+                    Triage now
+                  </button>
                 )}
                 <button
                   data-testid={`pipeline-remove-${pipeline.id}`}
@@ -329,6 +513,9 @@ export function PipelinesModal({ pipelines, onAdd, onSetMode, onSetBranches, onR
                   <TrashIcon aria-hidden="true" width={12} height={12} />
                 </button>
               </div>
+              {editing === pipeline.id && pipeline.mode === "failure_report" && onSetSchedule && (
+                <ScheduleEditor pipeline={pipeline} disabled={busy} onSave={(schedule) => onSetSchedule(pipeline.id, schedule)} onClose={() => setEditing(null)} />
+              )}
             </div>
           ))}
         </div>
@@ -336,6 +523,8 @@ export function PipelinesModal({ pipelines, onAdd, onSetMode, onSetBranches, onR
     </div>
   );
 }
+
+const labelStyle: React.CSSProperties = { display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11 };
 
 const chipStyle: React.CSSProperties = {
   display: "inline-flex", alignItems: "center", gap: 6, maxWidth: 280, background: "#11111b", border: "1px solid #45475a",

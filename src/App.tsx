@@ -13,7 +13,7 @@ import { fileBufferRegistry } from "./files/FileBufferRegistry";
 import WorkstreamSidebar from "./workstream/WorkstreamSidebar";
 import { usePrInbox } from "./workstream/usePrInbox";
 import { PrInboxModal } from "./workstream/PrInboxModal";
-import { deliverFollowUps, startPendingInvestigations } from "./workstream/investigate";
+import { openTriage } from "./workstream/open-triage";
 import type { AgentMessage } from "./domain/agent-messages";
 import { revealTile } from "./tiling/reveal-tile";
 import { SyncPanel } from "./sync-monitor/SyncPanel";
@@ -77,7 +77,7 @@ import type { LoopSummary } from "./domain/loop";
 import { countUnreadInbox } from "./domain/pipeline-inbox";
 import { isCompanionEnabled, useCompanionService } from "./companion/useCompanionService";
 import { startPhoneSession } from "./companion/start-session";
-import { resumeFollowUpSession, resumePhoneSession, type ResumeSessionDeps } from "./companion/resume-session";
+import { resumePhoneSession, type ResumeSessionDeps } from "./companion/resume-session";
 import { replyToPeriodicSession } from "./companion/periodic-reply";
 import { useSchedules, type ScheduleDraft } from "./schedules/useSchedules";
 import { ScheduleEditor } from "./schedules/ScheduleEditor";
@@ -150,8 +150,6 @@ export default function App() {
   useEffect(() => { activeWsIdRef.current = activeWsId; }, [activeWsId]);
   const refreshInboxRef = useRef(inbox.refresh);
   useEffect(() => { refreshInboxRef.current = inbox.refresh; }, [inbox.refresh]);
-  // Set once startInvestigationSessions exists (below); read by the state-changed listener.
-  const startInvestigationSessionsRef = useRef<() => Promise<void>>(async () => {});
   /**
    * Worktree workstreams created here that open once provisioned, each with
    * the workstream that was active when it was created (ADR 011, amended).
@@ -522,14 +520,12 @@ export default function App() {
         if (action === "created" || action === "deleted") setPeriodicTileSync((n) => n + 1);
         return;
       }
-      if (entity !== "workstream" && entity !== "pipeline_investigation") return;
+      if (entity !== "workstream") return;
       backend
         .listWorkstreams()
         .then((list) => {
           workstreamsRef.current = list;
           setWorkstreams(list);
-          // An agent's inbox.investigate: start its session here, in the background.
-          if (entity === "pipeline_investigation") return startInvestigationSessionsRef.current();
         })
         .catch((error) =>
           console.error("Failed to reload workstreams:", error),
@@ -2227,30 +2223,6 @@ export default function App() {
   );
 
   /**
-   * Starts the Copilot session of every investigation that has none yet
-   * (ADR 038): in the background, leaving the active workstream alone.
-   */
-  const investigationsInFlight = useRef<Set<string>>(new Set());
-  const startInvestigationSessions = useCallback(
-    (): Promise<void> =>
-      startPendingInvestigations({
-        backend,
-        mount: mountWorkstream,
-        onTileCreated: upsertTileLocally,
-        isSpawned: (tileId) => spawnedPtys.current.has(tileId),
-        markSpawned: (tileId) => { spawnedPtys.current.add(tileId); },
-        unmarkSpawned: (tileId) => { spawnedPtys.current.delete(tileId); },
-        commandFor: commandForWsId,
-        spawn: async (tileId, cwd, command, prompt) => { await backend.spawnCopilotSession(tileId, cwd, null, 30, 120, command, prompt); },
-        inFlight: investigationsInFlight.current,
-      }),
-    [backend, mountWorkstream, upsertTileLocally, commandForWsId],
-  );
-  useEffect(() => {
-    startInvestigationSessionsRef.current = startInvestigationSessions;
-  }, [startInvestigationSessions]);
-
-  /**
    * Goes to the session that sent an agent message (ADR 041): marks it read,
    * closes the Inbox, switches workstream and focuses the tile once its
    * workstream has mounted.
@@ -2287,23 +2259,27 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wsStates, activeWsId]);
 
-  const investigatePipelineRun = useCallback(
-    async (itemId: string) => {
-      await inbox.investigate(itemId);
-      const list = await backend.listWorkstreams();
-      workstreamsRef.current = list;
-      setWorkstreams(list);
-      await startInvestigationSessions();
+  /**
+   * Open in new workstream (ADR 047): the triage's workstream with a Copilot
+   * tile resuming its session, made once; then the Inbox closes and it opens.
+   */
+  const openTriageWorkstream = useCallback(
+    async (triageId: string) => {
+      await openTriage({
+        backend,
+        refreshWorkstreams: async () => {
+          const list = await backend.listWorkstreams();
+          workstreamsRef.current = list;
+          setWorkstreams(list);
+        },
+        onTileCreated: upsertTileLocally,
+        select: (id) => { setShowInbox(false); selectWorkstream(id); },
+      }, triageId);
+      inbox.refresh();
     },
-    [backend, inbox, startInvestigationSessions],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [backend, inbox, selectWorkstream],
   );
-
-  // An investigation left without a session (the app closed mid-start) gets one now.
-  useEffect(() => {
-    void startInvestigationSessionsRef.current().catch((error) =>
-      console.error("Failed to start pending investigations:", error),
-    );
-  }, [backend]);
 
   /**
    * Delivers a phone message to an existing session tile: stops it and
@@ -2343,42 +2319,6 @@ export default function App() {
     }),
     [backend, mountWorkstream],
   );
-  // ── Daily digest auto-investigations (ADR 045) ─────────────────────────
-  // The poller posts digests natively; the app starts what they asked for:
-  // new investigations (in the background, as Investigate does) and
-  // follow-ups into existing ones, through the shared resume path.
-  const followUpsInFlight = useRef<Set<string>>(new Set());
-  const digestWork = useRef(false);
-  const digests = inbox.snapshot.pipeline_digests;
-  const refreshInbox = inbox.refresh;
-  useEffect(() => {
-    if (!digests?.length || digestWork.current) return;
-    digestWork.current = true;
-    void (async () => {
-      if (digests.some((d) => d.auto_pending) && (await backend.runAutoInvestigations()) > 0) {
-        const list = await backend.listWorkstreams();
-        workstreamsRef.current = list;
-        setWorkstreams(list);
-        await startInvestigationSessions();
-        refreshInbox();
-      }
-      await deliverFollowUps({
-        backend,
-        isBusy: isTileBusy,
-        turnOpen: async (sessionId) => !!(await backend.sessionTurnState(sessionId))?.open,
-        isSpawned: (tileId) => spawnedPtys.current.has(tileId),
-        generation: tileGeneration,
-        spawnedRecently: (tileId) => tileChangedRecently(tileId),
-        resume: async (workstreamId, tileId, prompt, revalidate) => {
-          await resumeFollowUpSession(resumeDeps(), { workstreamId, tileId, prompt, command: commandForWsId(workstreamId), revalidate });
-        },
-        inFlight: followUpsInFlight.current,
-      });
-    })()
-      .catch((error) => console.error("Failed to start digest investigations:", error))
-      .finally(() => { digestWork.current = false; });
-  }, [digests, backend, startInvestigationSessions, resumeDeps, commandForWsId, refreshInbox]);
-
   /** A phone message to a Periodic session tile runs its next headless turn (ADR 046); set below. */
   const periodicPhoneReply = useRef<((target: { workstreamId: string; tileId: string; linkRevision: string; prompt: string }, guard: () => void) => Promise<void> | null)>(() => null);
   const messageSessionForCompanion = useCallback(
@@ -2661,8 +2601,8 @@ export default function App() {
           onOpenPipelines={() => setShowPipelines(true)}
           syncEvents={syncMonitor.state?.events ?? []}
           onSyncRead={syncMonitor.setRead}
-          onInvestigate={investigatePipelineRun}
-          onInvestigateDigest={investigatePipelineRun}
+          onTriageNow={async (source) => { await inbox.triageNow(source); }}
+          onOpenTriage={openTriageWorkstream}
           onSetMute={inbox.setMute}
           onOpenWorkstream={(id) => { setShowInbox(false); selectWorkstream(id); }}
           onOpenAgentMessage={openAgentMessage}
@@ -2706,7 +2646,13 @@ export default function App() {
         <PipelinesModal pipelines={inbox.snapshot.pipelines ?? []}
           onAdd={inbox.addPipeline} onSetMode={inbox.setPipelineMode} onSetBranches={inbox.setPipelineBranches} onRemove={inbox.removePipeline}
           onSetRepo={inbox.setPipelineRepo}
-          onSetAutoInvestigate={inbox.setPipelineAutoInvestigate}
+          onSetTriage={inbox.setPipelineTriage}
+          onSetSchedule={inbox.setPipelineSchedule}
+          onTriageNow={async (id) => { await inbox.triageNow(id); }}
+          triageCap={inbox.snapshot.triage_cap ?? 10}
+          onSetTriageCap={inbox.setTriageCap}
+          onOpenTriage={async (id) => { setShowPipelines(false); await openTriageWorkstream(id); }}
+          onShowInbox={() => { setShowPipelines(false); setShowInbox(true); }}
           repos={projects.filter((p) => !p.archived).map((p) => ({ id: p.id, name: p.name }))}
           onClose={() => setShowPipelines(false)} />
       )}

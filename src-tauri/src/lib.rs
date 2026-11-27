@@ -1212,188 +1212,6 @@ fn set_pipeline_watch_branches(
     pipeline_inbox::set_branches(&db, &id, branches)
 }
 
-/// Starts investigating a failed pipeline run, or returns its investigation.
-/// The git work runs off the IPC thread and without the database lock.
-#[tauri::command]
-async fn start_pipeline_investigation(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    item: String,
-) -> Result<pipeline_investigate::Started, String> {
-    start_investigation(app, Arc::clone(&state.db), item, None).await
-}
-
-/// Makes (or returns) the investigation of a run or a daily digest: the git
-/// work runs off the IPC thread and without the database lock.
-async fn start_investigation(
-    app: AppHandle,
-    db: Arc<Mutex<rusqlite::Connection>>,
-    item: String,
-    reservation: Option<String>,
-) -> Result<pipeline_investigate::Started, String> {
-    // Claimed before looking, so nobody records one between the look and git.
-    let _claim = pipeline_investigate::claim(&item)?;
-    let subject = {
-        let db = db.lock().map_err(|e| e.to_string())?;
-        if let Some(id) = pipeline_investigate::existing(&db, &item)? {
-            return Ok(pipeline_investigate::Started {
-                workstream_id: id,
-                created: false,
-            });
-        }
-        // An auto-start is rechecked before git runs (and again when committed).
-        if let Some(reservation) = &reservation {
-            if !pipeline_investigate::reservation_live(&db, reservation)? {
-                pipeline_digest::release_auto_start(&db, reservation)?;
-                return Err(
-                    "The Inbox was muted, so the auto-investigation was not started".into(),
-                );
-            }
-        }
-        pipeline_investigate::subject(&db, &item)?
-    };
-    let placed = subject.clone();
-    let git = app.clone();
-    let placement = tauri::async_runtime::spawn_blocking(move || {
-        let provisioner = AppProvisioner { app: git };
-        pipeline_investigate::place_subject(
-            Some(&provisioner),
-            &placed,
-            &pipeline_investigate::home_dir(),
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    let Some(reservation) = reservation else {
-        let db = db.lock().map_err(|e| e.to_string())?;
-        return pipeline_investigate::record_subject(&db, &subject, &placement, None, false);
-    };
-    let committed = {
-        let db = db.lock().map_err(|e| e.to_string())?;
-        pipeline_investigate::commit_auto_start(&db, &reservation, &subject, &placement)?
-    };
-    match committed {
-        pipeline_investigate::AutoCommit::Recorded(started) => Ok(started),
-        other => {
-            // Muted, or another investigation won, while git ran: undo the worktree.
-            tauri::async_runtime::spawn_blocking(move || {
-                let provisioner = AppProvisioner { app };
-                pipeline_investigate::rollback(Some(&provisioner), &subject, &placement);
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-            match other {
-                pipeline_investigate::AutoCommit::FollowUp => Ok(pipeline_investigate::Started {
-                    workstream_id: String::new(),
-                    created: false,
-                }),
-                _ => Err("The Inbox was muted, so the auto-investigation was not started".into()),
-            }
-        }
-    }
-}
-
-/// Starts the investigations auto-investigate asked for when it posted a
-/// digest (ADR 045). Each request is claimed right before its start, in one
-/// transaction (mute, an investigation that appeared meanwhile, and the
-/// rolling cap are checked there, the cap in a ledger). The claim is a
-/// reservation that a mute cancels: it is rechecked before git runs, when the
-/// start is committed (another investigation that won meanwhile turns it into
-/// a follow-up), and at the native spawn. A start that doesn't happen gives its
-/// place back and has its worktree rolled back; so are recorded starts a mute
-/// cancelled before their first spawn. Returns how many workstreams it made.
-#[tauri::command]
-async fn run_auto_investigations(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<usize, String> {
-    let (pending, cancelled) = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        (
-            pipeline_digest::auto_pending(&db)?,
-            pipeline_investigate::cancelled_starts(&db)?,
-        )
-    };
-    for start in cancelled {
-        let git = app.clone();
-        let rolled = start.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let provisioner = AppProvisioner { app: git };
-            pipeline_investigate::rollback_cancelled(Some(&provisioner), &rolled);
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        pipeline_investigate::forget_cancelled(&db, &start)?;
-    }
-    let mut made = 0;
-    for digest in pending {
-        let claimed = {
-            let db = state.db.lock().map_err(|e| e.to_string())?;
-            pipeline_digest::claim_auto(&db, &digest, &pipeline_digest::Clock::system())?
-        };
-        let pipeline_digest::AutoClaim::Start { reservation } = claimed else {
-            continue;
-        };
-        let held = reservation.clone();
-        match start_investigation(
-            app.clone(),
-            Arc::clone(&state.db),
-            digest,
-            Some(reservation),
-        )
-        .await
-        {
-            Ok(started) => made += usize::from(started.created),
-            Err(error) => {
-                eprintln!("[pipeline-digest] Could not auto-investigate a digest: {error}");
-                let db = state.db.lock().map_err(|e| e.to_string())?;
-                pipeline_digest::release_auto_start(&db, &held)?;
-            }
-        }
-    }
-    Ok(made)
-}
-
-/// Follow-up prompts for existing investigations, waiting to be sent (ADR 045).
-#[tauri::command]
-fn pipeline_investigation_followups(
-    state: State<'_, AppState>,
-) -> Result<Vec<pipeline_investigate::PendingSession>, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    pipeline_investigate::pending_followups(&db)
-}
-
-/// Whether a Daily-failures pipeline's digest also starts an investigation.
-#[tauri::command]
-fn set_pipeline_auto_investigate(
-    state: State<'_, AppState>,
-    id: String,
-    value: String,
-) -> Result<(), String> {
-    let value = pipeline_digest::AutoInvestigate::parse(&value)?;
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    pipeline_digest::set_auto_investigate(&db, &id, value)
-}
-
-/// Investigations whose Copilot session hasn't been started yet.
-#[tauri::command]
-fn pipeline_investigation_pending(
-    state: State<'_, AppState>,
-) -> Result<Vec<pipeline_investigate::PendingSession>, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    pipeline_investigate::pending_sessions(&db)
-}
-
-#[tauri::command]
-fn pipeline_investigation_session_started(
-    state: State<'_, AppState>,
-    event_id: String,
-) -> Result<(), String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    pipeline_investigate::mark_session_started(&db, &event_id)
-}
-
 /// Sets a pipeline's repo by hand: a repo id, "none", or "auto" to follow ADO.
 #[tauri::command]
 fn set_pipeline_watch_repo(
@@ -2680,14 +2498,6 @@ fn spawn_terminal(
     )
 }
 
-/// Whether a tile is an investigation's (`"investigation": true` in its config).
-fn is_investigation(config_json: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(config_json)
-        .ok()
-        .and_then(|c| c["investigation"].as_bool())
-        .unwrap_or(false)
-}
-
 /// Program and argv for a Copilot session tile.
 ///
 /// The command template is whitespace-split (it is a setting, not user text).
@@ -2750,18 +2560,6 @@ fn spawn_copilot_session(
         let db = state.db.lock().map_err(|e| e.to_string())?;
         if let Some(session_id) = resume_session_id.as_deref() {
             companion_messages::check_resume_target(&db, &tile_id, session_id)?;
-        }
-        let config: Option<String> = db
-            .query_row(
-                "SELECT config_json FROM tiles WHERE id = ?1",
-                [&tile_id],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .ok()
-            .flatten();
-        if is_investigation(config.as_deref().unwrap_or("{}")) {
-            // An auto-start a mute cancelled never starts, however it got here.
-            pipeline_investigate::spawn_gate(&db, &tile_id)?;
         }
         workstream_env_from_db(&db, &tile_id, &state.agent_identities)
     };
@@ -7395,9 +7193,6 @@ pub fn run() {
             set_pipeline_watch_mode,
             set_pipeline_watch_branches,
             set_pipeline_watch_repo,
-            start_pipeline_investigation,
-            pipeline_investigation_pending,
-            pipeline_investigation_session_started,
             remove_pipeline_watch,
             set_pipeline_report_schedule,
             set_pipeline_triage,
@@ -7405,9 +7200,6 @@ pub fn run() {
             triage_pipeline_now,
             open_triage_workstream,
             set_inbox_mute,
-            run_auto_investigations,
-            pipeline_investigation_followups,
-            set_pipeline_auto_investigate,
             set_pr_inbox_read,
             mute_pr_inbox_event,
             reset_pr_inbox_mutes,

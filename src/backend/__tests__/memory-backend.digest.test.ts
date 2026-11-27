@@ -77,44 +77,16 @@ describe("MemoryBackend daily digest", () => {
     expect((await b.getPrInbox()).pipeline_digests![0]).toMatchObject({ pipeline_name: "Docs", period: "last 4 h" });
   });
 
-  it("investigates one run of a digest on its own", async () => {
+  it("still links a report's investigation made before triage (US-7)", async () => {
     const { b, setNow } = await setup();
     setNow(local(2, 9, 0));
     b.runDigestPass();
     const ci = (await b.getPrInbox()).pipeline_digests!.find((d) => d.pipeline_name === "CI-Main")!;
-    const started = await b.startPipelineInvestigation(`drun:${ci.id}:12`);
-    expect(started.created).toBe(true);
+    const ws = await b.createWorkstream("Investigate CI-Main failures", "/x");
+    b.seedInvestigation(ci.id, ws.id);
+    b.seedInvestigation(`drun:${ci.id}:12`, ws.id);
     const again = (await b.getPrInbox()).pipeline_digests!.find((d) => d.id === ci.id)!;
-    expect(again.runs[0].investigation).toBe(started.workstream_id);
-    expect(again.investigation).toBeNull();
-    expect((await b.pendingInvestigationSessions())[0].prompt).toContain("#12 (id 12)");
-  });
-
-  it("investigates a whole digest as one batch from the default branch tip (AT-6)", async () => {
-    const { b, setNow } = await setup();
-    const repo = await b.createProject("media_components", "/code/mc");
-    b.setProjectRemote(repo.id, "https://dev.azure.com/skype/SCC/_git/media_components");
-    const ci = (await b.getPrInbox()).pipelines!.find((p) => p.name === "CI-Main")!;
-    await b.setPipelineWatchRepo(ci.id, repo.id);
-    setNow(local(2, 9, 0));
-    b.runDigestPass();
-    const digest = (await b.getPrInbox()).pipeline_digests!.find((d) => d.pipeline_name === "CI-Main")!;
-    const started = await b.startPipelineInvestigation(digest.id);
-    expect(started.created).toBe(true);
-    expect(b.investigationWorktreeRequests()).toEqual([{ directory: "/code/mc", branch: "investigate/CI-Main-failures-21000302", base: "origin/main" }]);
-    expect((await b.startPipelineInvestigation(digest.id)).created).toBe(false);
-    const shown = (await b.getPrInbox()).pipeline_digests!.find((d) => d.id === digest.id)!;
-    expect([shown.investigation, shown.is_read]).toEqual([started.workstream_id, false]);
-    const ws = (await b.listWorkstreams()).find((w) => w.id === started.workstream_id)!;
-    expect([ws.name, ws.workstream_type]).toEqual(["Investigate CI-Main failures 2100-03-02", "worktree"]);
-    const prompt = (await b.pendingInvestigationSessions())[0].prompt;
-    for (const id of [3, 5, 8, 10, 12]) {
-      expect(prompt).toContain(`https://dev.azure.com/skype/SCC/_build/results?buildId=${id}`);
-      expect(prompt).toContain(`commit sha${id}`);
-    }
-    for (const text of ["5 of 12 runs failed", "Group the runs by root cause", "flaky", "broken", "Change nothing until I ask", "ws-message skill"]) {
-      expect(prompt).toContain(text);
-    }
+    expect([again.investigation, again.runs[0].investigation, again.runs[1].investigation]).toEqual([ws.id, ws.id, null]);
   });
 
   it("never counts a consumed run again after retention expires its digest (f2)", async () => {
@@ -130,21 +102,5 @@ describe("MemoryBackend daily digest", () => {
     setNow(local(8, 9, 0));
     b.runDigestPass();
     expect((await b.getPrInbox()).pipeline_digests!.filter((d) => d.pipeline_name === "CI-Main")).toEqual([]);
-  });
-
-  it("launches an investigation tile with the configured command exactly as it is", async () => {
-    const { b, setNow } = await setup();
-    setNow(local(2, 9, 0));
-    b.runDigestPass();
-    const ci = (await b.getPrInbox()).pipeline_digests!.find((d) => d.pipeline_name === "CI-Main")!;
-    const started = await b.startPipelineInvestigation(ci.id);
-    const tile = await b.createTile(started.workstream_id, "copilot_session", "I", JSON.stringify({ investigation: true }));
-    const log: Array<{ cmd: string; args: Record<string, unknown> }> = [];
-    (window as unknown as { __WS_INVOKE_LOG__: typeof log }).__WS_INVOKE_LOG__ = log;
-    await b.spawnCopilotSession(tile.id, "/x", null, 30, 120, "my-agent --yolo --allow-all-tools", "go");
-    const spawn = log.find((e) => e.cmd === "spawn_copilot_session")!;
-    expect(spawn.args.command).toBe("my-agent --yolo --allow-all-tools");
-    expect(Object.keys(spawn.args)).not.toContain("denyTools");
-    expect(Object.keys(spawn.args)).not.toContain("allowTools");
   });
 });

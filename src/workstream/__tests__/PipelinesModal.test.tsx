@@ -55,15 +55,93 @@ describe("Pipelines manager", () => {
     expect(props.onSetMode).toHaveBeenCalledWith("p1", "failure_report");
   });
 
-  it("offers Auto-investigate only to Daily-failures pipelines", async () => {
-    const onSetAutoInvestigate = vi.fn().mockResolvedValue(undefined);
-    setup([pipeline({ id: "p1", mode: "failure_report", auto_investigate: "off" }), pipeline({ id: "p2", mode: "failures" })], { onSetAutoInvestigate });
-    const daily = screen.getByTestId("pipeline-auto-p1");
-    expect([...daily.querySelectorAll("option")].map((o) => o.textContent)).toEqual(["Auto-investigate: Off", "Auto-investigate: With digest"]);
-    expect(daily).toBeEnabled();
-    expect(screen.getByTestId("pipeline-auto-p2")).toBeDisabled();
-    fireEvent.change(daily, { target: { value: "digest" } });
-    await waitFor(() => expect(onSetAutoInvestigate).toHaveBeenCalledWith("p1", "digest"));
+  it("offers Triage only to Failure-report pipelines (US-4)", async () => {
+    const onSetTriage = vi.fn().mockResolvedValue(undefined);
+    setup([pipeline({ id: "p1", mode: "failure_report", triage: "off" }), pipeline({ id: "p2", mode: "failures" })], { onSetTriage });
+    const report = screen.getByTestId("pipeline-triage-p1");
+    expect([...report.querySelectorAll("option")].map((o) => o.textContent)).toEqual(["Triage: Off", "Triage: On"]);
+    expect(report).toBeEnabled();
+    expect(screen.getByTestId("pipeline-triage-p2")).toBeDisabled();
+    fireEvent.change(report, { target: { value: "on" } });
+    await waitFor(() => expect(onSetTriage).toHaveBeenCalledWith("p1", "on"));
+  });
+
+  it("shows a Failure-report pipeline's schedule and edits it, refusing out-of-range values (US-1)", async () => {
+    const onSetSchedule = vi.fn().mockResolvedValue(undefined);
+    setup([pipeline({ id: "p1", mode: "failure_report", report_schedule: "days:1@09:00", schedule_label: "every day at 09:00" }), pipeline({ id: "p2", mode: "failures" })], { onSetSchedule });
+    expect(screen.getByTestId("pipeline-schedule-p1")).toHaveTextContent("every day at 09:00");
+    expect(screen.queryByTestId("pipeline-schedule-p2")).toBeNull();
+    expect(screen.queryByTestId("pipeline-digest-time")).toBeNull();
+    fireEvent.click(screen.getByTestId("pipeline-schedule-p1"));
+    fireEvent.change(screen.getByTestId("pipeline-schedule-kind-p1"), { target: { value: "hours" } });
+    fireEvent.change(screen.getByTestId("pipeline-schedule-hours-p1"), { target: { value: "30" } });
+    fireEvent.click(screen.getByTestId("pipeline-schedule-save-p1"));
+    expect(await screen.findByTestId("pipeline-schedule-error-p1")).toHaveTextContent("1 to 23");
+    expect(onSetSchedule).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByTestId("pipeline-schedule-hours-p1"), { target: { value: "4" } });
+    fireEvent.click(screen.getByTestId("pipeline-schedule-save-p1"));
+    await waitFor(() => expect(onSetSchedule).toHaveBeenCalledWith("p1", "hours:4"));
+    await waitFor(() => expect(screen.queryByTestId("pipeline-schedule-editor-p1")).toBeNull());
+    fireEvent.click(screen.getByTestId("pipeline-schedule-p1"));
+    fireEvent.change(screen.getByTestId("pipeline-schedule-kind-p1"), { target: { value: "days" } });
+    fireEvent.change(screen.getByTestId("pipeline-schedule-days-p1"), { target: { value: "20" } });
+    fireEvent.click(screen.getByTestId("pipeline-schedule-save-p1"));
+    expect(await screen.findByTestId("pipeline-schedule-error-p1")).toHaveTextContent("1 to 14");
+    fireEvent.change(screen.getByTestId("pipeline-schedule-kind-p1"), { target: { value: "weekly" } });
+    fireEvent.click(screen.getByTestId("pipeline-schedule-day-p1-mon"));
+    fireEvent.click(screen.getByTestId("pipeline-schedule-save-p1"));
+    expect(await screen.findByTestId("pipeline-schedule-error-p1")).toHaveTextContent("weekday");
+    fireEvent.click(screen.getByTestId("pipeline-schedule-day-p1-mon"));
+    fireEvent.click(screen.getByTestId("pipeline-schedule-day-p1-thu"));
+    fireEvent.click(screen.getByTestId("pipeline-schedule-save-p1"));
+    await waitFor(() => expect(onSetSchedule).toHaveBeenLastCalledWith("p1", "weekly:mon,thu@09:00"));
+    fireEvent.click(screen.getByTestId("pipeline-schedule-p1"));
+    fireEvent.click(screen.getByTestId("pipeline-schedule-cancel-p1"));
+    expect(screen.queryByTestId("pipeline-schedule-editor-p1")).toBeNull();
+  });
+
+  it("shows the last triage as a chip with its history, opens one and triages now (US-5, US-6, US-8)", async () => {
+    const brief = (over: object) => ({ id: "t", status: "no_issue", verdict: "NO_ISSUE", reason: null, question: null, summary: null, automatic: true,
+      started_at: "2026-03-02T12:00:00Z", ended_at: "2026-03-02T12:06:00Z", in_inbox: false, workstream_id: null, ...over }) as NonNullable<PipelineStatus["last_triage"]>;
+    const done = brief({ id: "t2", summary: "All three failures were the agent pool outage; passed since." });
+    const issue = brief({ id: "t1", status: "issue", verdict: "ISSUE", summary: "FooTest broke", in_inbox: true, automatic: false });
+    const onOpenTriage = vi.fn().mockResolvedValue(undefined);
+    const onShowInbox = vi.fn();
+    const onTriageNow = vi.fn().mockResolvedValue(undefined);
+    setup([
+      pipeline({ id: "p1", mode: "failure_report", triage: "on", last_triage: done, triages: [done, issue] }),
+      pipeline({ id: "p2", mode: "failure_report", last_triage: brief({ id: "t3", status: "running", ended_at: null }), triages: [] }),
+      pipeline({ id: "p3", mode: "failures", last_triage: brief({ id: "t4", status: "inconclusive", reason: "timed out" }), triages: [] }),
+    ], { onOpenTriage, onShowInbox, onTriageNow });
+    const chip = screen.getByTestId("pipeline-triage-chip-p1");
+    expect(chip).toHaveTextContent(/^No issue · /);
+    expect(chip).toHaveAttribute("data-tone", "green");
+    expect(screen.getByTestId("pipeline-triage-chip-p2")).toHaveTextContent("Triaging…");
+    expect(screen.getByTestId("pipeline-triage-chip-p3")).toHaveAttribute("data-tone", "amber");
+    expect(screen.getByTestId("pipeline-triage-now-p2")).toBeDisabled();
+    fireEvent.click(chip);
+    expect(screen.getByTestId("pipeline-triage-summary-t2")).toHaveTextContent("agent pool outage");
+    expect(screen.getByTestId("pipeline-triage-history-p1").querySelectorAll("[data-testid^='pipeline-triage-entry-']")).toHaveLength(2);
+    expect(screen.queryByTestId("pipeline-triage-open-t2")).toBeNull();
+    fireEvent.click(screen.getByTestId("pipeline-triage-open-t1"));
+    await waitFor(() => expect(onOpenTriage).toHaveBeenCalledWith("t1"));
+    fireEvent.click(screen.getByTestId("pipeline-triage-show-t1"));
+    expect(onShowInbox).toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("pipeline-triage-now-p1"));
+    await waitFor(() => expect(onTriageNow).toHaveBeenCalledWith("p1"));
+  });
+
+  it("sets the automatic-triage cap in the header, refusing values out of range (US-8)", async () => {
+    const onSetTriageCap = vi.fn().mockResolvedValue(undefined);
+    setup([pipeline()], { triageCap: 10, onSetTriageCap });
+    const cap = screen.getByTestId("pipeline-triage-cap");
+    expect(cap).toHaveValue(10);
+    fireEvent.change(cap, { target: { value: "500" } });
+    fireEvent.blur(cap);
+    expect(await screen.findByTestId("pipeline-triage-cap-error")).toHaveTextContent("0 to 100");
+    fireEvent.change(cap, { target: { value: "4" } });
+    fireEvent.keyDown(cap, { key: "Enter" });
+    await waitFor(() => expect(onSetTriageCap).toHaveBeenCalledWith(4));
   });
 
   it("adds a pasted link, clears the field, and shows a refusal without clearing it", async () => {

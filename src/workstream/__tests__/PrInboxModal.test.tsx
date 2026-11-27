@@ -348,37 +348,38 @@ describe("Inbox, pipelines (ADR 038)", () => {
     expect(screen.getByTestId("inbox-pipelines-empty")).toHaveTextContent("No pipeline notifications");
   });
 
-  it("offers Investigate on failed runs only, without marking them read", async () => {
+  it("offers Triage now on failed runs only, without marking them read, and no Investigate (US-7)", async () => {
     let finish: () => void = () => {};
-    const onInvestigate = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
-    const { onRead } = renderInbox({ onInvestigate });
-    expect(screen.queryByTestId("pipeline-investigate-n1")).toBeNull();
-    const button = screen.getByTestId("pipeline-investigate-r2");
-    expect(button).toHaveTextContent("Investigate");
+    const onTriageNow = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const { onRead } = renderInbox({ onTriageNow });
+    expect(screen.queryByTestId("pipeline-triage-now-n1")).toBeNull();
+    expect(screen.queryByText("Investigate")).toBeNull();
+    const button = screen.getByTestId("pipeline-triage-now-r2");
+    expect(button).toHaveTextContent("Triage now");
     fireEvent.click(button);
-    expect(onInvestigate).toHaveBeenCalledWith("r2");
-    await waitFor(() => expect(screen.getByTestId("pipeline-investigate-r2")).toHaveTextContent("Starting…"));
-    expect(screen.getByTestId("pipeline-investigate-r2")).toBeDisabled();
+    expect(onTriageNow).toHaveBeenCalledWith("r2");
+    await waitFor(() => expect(screen.getByTestId("pipeline-triage-now-r2")).toHaveTextContent("Starting…"));
+    expect(screen.getByTestId("pipeline-triage-now-r2")).toBeDisabled();
     finish();
-    await waitFor(() => expect(screen.getByTestId("pipeline-investigate-r2")).toHaveTextContent("Investigate"));
+    await waitFor(() => expect(screen.getByTestId("pipeline-triage-now-r2")).toHaveTextContent("Triage now"));
     expect(onRead).not.toHaveBeenCalled();
   });
 
-  it("opens a run's existing investigation instead of starting another", () => {
-    const onInvestigate = vi.fn();
+  it("still opens a run's investigation made before triage", () => {
+    const onTriageNow = vi.fn();
     const onOpenWorkstream = vi.fn();
-    renderInbox({ onInvestigate, onOpenWorkstream, snapshot: { ...both, pipeline_items: [run({ id: "r2", investigation: "ws-9" })] } });
+    renderInbox({ onTriageNow, onOpenWorkstream, snapshot: { ...both, pipeline_items: [run({ id: "r2", investigation: "ws-9" })] } });
     const button = screen.getByTestId("pipeline-investigate-r2");
     expect(button).toHaveTextContent("Open investigation");
     fireEvent.click(button);
     expect(onOpenWorkstream).toHaveBeenCalledWith("ws-9");
-    expect(onInvestigate).not.toHaveBeenCalled();
+    expect(onTriageNow).not.toHaveBeenCalled();
   });
 
-  it("shows why an investigation could not start", async () => {
-    renderInbox({ onInvestigate: vi.fn().mockRejectedValue(new Error("Only failed runs can be investigated")) });
-    fireEvent.click(screen.getByTestId("pipeline-investigate-r2"));
-    expect(await screen.findByText(/Only failed runs can be investigated/)).toBeInTheDocument();
+  it("shows why a triage could not start", async () => {
+    renderInbox({ onTriageNow: vi.fn().mockRejectedValue(new Error("A triage of CI is already running")) });
+    fireEvent.click(screen.getByTestId("pipeline-triage-now-r2"));
+    expect(await screen.findByText(/already running/)).toBeInTheDocument();
   });
 
   it("shows a pipeline whose check failed", () => {
@@ -512,7 +513,7 @@ describe("Inbox, daily digests (ADR 045)", () => {
     id: "d1", pipeline_id: "p1", pipeline_name: "CI-Main", project: "SCC", organization: "skype", repo: "media_components",
     window_start: "2026-03-01T12:00:00Z", window_end: "2026-03-02T12:00:00Z", period: "last 24 h", total: 12, failed: 5, state: "still_failing",
     runs: [run(12), run(10), run(8, { step: null, step_state: "not_fetched" }), run(5), run(3)],
-    is_read: false, created_at: "2026-03-02T12:00:00Z", investigation: null, auto_pending: false, ...over,
+    is_read: false, created_at: "2026-03-02T12:00:00Z", investigation: null, ...over,
   });
   const base: PrInboxSnapshot = { items: [], repos: [], mutes: [], pipeline_digests: [
     digest(), digest({ id: "d2", pipeline_id: "p2", pipeline_name: "Deploy-PPE", total: 6, failed: 1, state: "passed_since", runs: [run(22)] }),
@@ -530,9 +531,12 @@ describe("Inbox, daily digests (ADR 045)", () => {
     await waitFor(() => expect(onRead).toHaveBeenCalledWith("d1", true));
   });
 
-  it("expands into its failed runs with number, branch, time, link and failing step", () => {
-    const onInvestigate = vi.fn().mockResolvedValue(undefined);
-    render(<PrInboxModal snapshot={base} error={null} loading={false} onRead={vi.fn()} onInvestigate={onInvestigate} onClose={() => {}} />);
+  it("expands into its failed runs with number, branch, time, link and failing step, titled with its period", () => {
+    const onTriageNow = vi.fn().mockResolvedValue(undefined);
+    const onOpenWorkstream = vi.fn();
+    const old = { ...base, pipeline_digests: [digest({ runs: [run(12, { investigation: "ws-old" }), run(10), run(8, { step: null, step_state: "not_fetched" }), run(5), run(3)] }), base.pipeline_digests![1]] };
+    render(<PrInboxModal snapshot={old} error={null} loading={false} onRead={vi.fn()} onTriageNow={onTriageNow} onOpenWorkstream={onOpenWorkstream} onClose={() => {}} />);
+    expect(screen.getByTestId("pipeline-digest-title-d1")).toHaveTextContent("Failure report — CI-Main · last 24 h");
     expect(screen.queryByTestId("pipeline-digest-runs-d1")).toBeNull();
     fireEvent.click(screen.getByTestId("pipeline-digest-expand-d1"));
     const rows = within(screen.getByTestId("pipeline-digest-runs-d1")).getAllByRole("listitem");
@@ -542,7 +546,39 @@ describe("Inbox, daily digests (ADR 045)", () => {
     expect(rows[0]).toHaveTextContent("Step 12");
     expect(rows[2]).toHaveTextContent("step not fetched");
     fireEvent.click(within(rows[0]).getByTestId("pipeline-investigate-drun:d1:12"));
-    expect(onInvestigate).toHaveBeenCalledWith("drun:d1:12");
+    expect(onOpenWorkstream).toHaveBeenCalledWith("ws-old");
+    expect(within(rows[1]).queryByRole("button", { name: /Investigate|Triage/ })).toBeNull();
+    fireEvent.click(screen.getByTestId("pipeline-triage-now-d1"));
+    expect(onTriageNow).toHaveBeenCalledWith("d1");
+  });
+
+  it("shows Issue found and Triage inconclusive entries, each unread, with the report collapsed (US-6)", async () => {
+    const onOpenTriage = vi.fn().mockResolvedValue(undefined);
+    const onRead = vi.fn().mockResolvedValue(undefined);
+    const entry = (over: object) => ({
+      id: "t1", status: "issue", verdict: "ISSUE", reason: null, question: null, summary: "Unit test FooTest broke in commit abc123",
+      automatic: true, started_at: "2026-03-02T12:00:00Z", ended_at: "2026-03-02T12:10:00Z", in_inbox: true, workstream_id: null,
+      pipeline_id: "p1", pipeline_name: "CI-Main", session_id: "S", is_read: false, report: digest(), ...over,
+    }) as NonNullable<PrInboxSnapshot["pipeline_triages"]>[number];
+    const snapshot: PrInboxSnapshot = { items: [], repos: [], mutes: [], pipeline_triages: [
+      entry({}), entry({ id: "t2", status: "inconclusive", verdict: null, summary: null, reason: "The agent needs input to decide", question: "Is FooTest Linux-only?", workstream_id: "ws-2" }),
+    ] };
+    render(<PrInboxModal snapshot={snapshot} error={null} loading={false} onRead={onRead} onOpenTriage={onOpenTriage} onClose={() => {}} />);
+    expect(screen.getByTestId("pr-inbox-summary")).toHaveTextContent("2 unread of 2 notifications");
+    expect(screen.getByTestId("pipeline-triage-title-t1")).toHaveTextContent("Issue found — CI-Main");
+    expect(screen.getByTestId("pipeline-triage-summary-t1")).toHaveTextContent("FooTest broke");
+    expect(screen.getByTestId("pipeline-triage-title-t2")).toHaveTextContent("Triage inconclusive — CI-Main");
+    expect(screen.getByTestId("pipeline-triage-reason-t2")).toHaveTextContent("The agent needs input to decide: Is FooTest Linux-only?");
+    expect(screen.getByTestId("pipeline-digest-counts-t1")).toHaveTextContent("5 of 12 failed");
+    expect(screen.queryByTestId("pipeline-digest-runs-t1")).toBeNull();
+    fireEvent.click(screen.getByTestId("pipeline-digest-expand-t1"));
+    expect(within(screen.getByTestId("pipeline-digest-runs-t1")).getAllByRole("listitem")).toHaveLength(5);
+    expect(screen.getByTestId("pipeline-triage-open-t1")).toHaveTextContent("Open in new workstream");
+    expect(screen.getByTestId("pipeline-triage-open-t2")).toHaveTextContent("Open workstream");
+    fireEvent.click(screen.getByTestId("pipeline-triage-open-t1"));
+    await waitFor(() => expect(onOpenTriage).toHaveBeenCalledWith("t1"));
+    fireEvent.click(screen.getByRole("button", { name: "Read: Issue found — CI-Main" }));
+    await waitFor(() => expect(onRead).toHaveBeenCalledWith("t1", true));
   });
 
   it("hides read digests until With read, and filters to Pipelines", () => {

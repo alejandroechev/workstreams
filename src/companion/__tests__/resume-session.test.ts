@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { resumeFollowUpSession, resumePhoneSession, type ResumeSessionDeps } from "../resume-session";
+import { resumePhoneSession, type ResumeSessionDeps } from "../resume-session";
 import { linkRevision } from "../link-revision";
 import { MemoryBackend } from "../../backend/memory-backend";
 
@@ -287,54 +287,5 @@ describe("a rollback revokes only what it claimed (review finding 2)", () => {
     await expect(resumePhoneSession(deps, request())).rejects.toThrow("different Copilot session");
     const [session] = await backend.companionListSessions();
     expect(session).toMatchObject({ requestId: "newer", canSend: true });
-  });
-});
-
-describe("recovery never relaunches an archived workstream's tile (round 2, finding 4)", () => {
-  it("leaves the tile stopped when the workstream was archived before the spawn", async () => {
-    const { ws, tile, deps, log, spawned } = await setup({ running: false });
-    const revalidate = vi.fn(async (phase: "before-stop" | "before-spawn") => {
-      if (phase === "before-spawn") { (ws as { status: string }).status = "archiving"; throw new Error("The workstream was archived."); }
-    });
-    await expect(resumeFollowUpSession(deps, { workstreamId: ws.id, tileId: tile.id, prompt: "P", command: "c", revalidate })).rejects.toThrow("archived");
-    expect(revalidate.mock.calls.map((c) => c[0])).toEqual(["before-stop", "before-spawn"]);
-    expect(log.filter((l) => l.startsWith("spawn"))).toEqual([]);
-    expect(spawned.has(tile.id)).toBe(false);
-  });
-});
-
-describe("a revalidated resume names the session it launches (round 3, finding 2)", () => {
-  it("passes the session to both checks and resolves to it", async () => {
-    const { ws, tile, deps } = await setup({ running: false });
-    const revalidate = vi.fn(async () => {});
-    const launched = await resumeFollowUpSession(deps, { workstreamId: ws.id, tileId: tile.id, prompt: "P", command: "c", revalidate });
-    expect(launched).toEqual({ sessionId: "session-s" });
-    expect(revalidate.mock.calls).toEqual([["before-stop", "session-s"], ["before-spawn", "session-s"]]);
-  });
-});
-
-describe("resuming an investigation with a digest's follow-up (ADR 045)", () => {
-  it("cancels under the tile lock, before sending anything, when revalidation refuses", async () => {
-    const { ws, tile, deps, log } = await setup({ running: false });
-    await expect(resumeFollowUpSession(deps, {
-      workstreamId: ws.id, tileId: tile.id, prompt: "Follow up", command: "copilot",
-      revalidate: async (phase) => { if (phase === "before-stop") throw new Error("busy"); },
-    })).rejects.toThrow("busy");
-    expect(log).not.toContain("stop");
-    expect(log.some((l) => l.includes("Follow up"))).toBe(false);
-  });
-
-  it("refuses a tile whose process is running, under the lock, stopping nothing (r2-f6)", async () => {
-    const { ws, tile, deps, log } = await setup({ running: true });
-    await expect(resumeFollowUpSession(deps, { workstreamId: ws.id, tileId: tile.id, prompt: "Follow up", command: "copilot" }))
-      .rejects.toThrow("running");
-    expect(log).toEqual([]);
-  });
-
-  it("resumes a tile with no live process on the follow-up", async () => {
-    const { ws, tile, deps, log } = await setup({ running: false });
-    await resumeFollowUpSession(deps, { workstreamId: ws.id, tileId: tile.id, prompt: "Follow up", command: "copilot" });
-    expect(log).not.toContain("stop");
-    expect(log[log.length - 1]).toBe("spawn:/repo/alpha/sub:copilot:session-s:Follow up");
   });
 });

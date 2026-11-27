@@ -72,7 +72,7 @@ describe("pipelines through the inbox hook", () => {
     expect(result.current.snapshot.pipelines).toEqual([]);
   });
 
-  it("investigates a failed run and shows the run's investigation right away", async () => {
+  it("triages a failed run now and shows the pipeline as triaging right away", async () => {
     const backend = new MemoryBackend();
     backend.seedPipelineDefinition({ organization: "o", project: "P", definition_id: 1, name: "Nightly" });
     const watch = await backend.addPipelineWatch("https://dev.azure.com/o/P/_build?definitionId=1", "failures");
@@ -80,10 +80,9 @@ describe("pipelines through the inbox hook", () => {
     const { result } = renderHook(() => usePrInbox(backend));
     await act(async () => {});
     const item = result.current.snapshot.pipeline_items![0];
-    let started = { workstream_id: "", created: false };
-    await act(async () => { started = await result.current.investigate(item.id); });
-    expect(started.created).toBe(true);
-    expect(result.current.snapshot.pipeline_items![0].investigation).toBe(started.workstream_id);
+    let id = "";
+    await act(async () => { id = await result.current.triageNow(item.id); });
+    expect(result.current.snapshot.pipelines![0].last_triage).toMatchObject({ id, status: "running" });
     expect(result.current.snapshot.pipeline_items![0].is_read).toBe(false);
   });
 
@@ -118,13 +117,15 @@ describe("pipelines through the inbox hook", () => {
     expect(result.current.snapshot.mute?.muted).toBe(false);
   });
 
-  it("sets a pipeline's auto-investigate and re-reads", async () => {
+  it("sets a pipeline's triage and the triage cap, and re-reads", async () => {
     const backend = new MemoryBackend();
     backend.seedPipelineDefinition({ organization: "o", project: "P", definition_id: 1, name: "CI" });
     const p = await backend.addPipelineWatch("https://dev.azure.com/o/P/_build?definitionId=1", "failure_report");
     const { result } = renderHook(() => usePrInbox(backend));
     await act(async () => {});
-    await act(async () => { await result.current.setPipelineAutoInvestigate(p.id, "digest"); });
-    expect(result.current.snapshot.pipelines![0].auto_investigate).toBe("digest");
+    await act(async () => { await result.current.setPipelineTriage(p.id, "on"); });
+    expect(result.current.snapshot.pipelines![0].triage).toBe("on");
+    await act(async () => { await result.current.setTriageCap(3); });
+    expect(result.current.snapshot.triage_cap).toBe(3);
   });
 });

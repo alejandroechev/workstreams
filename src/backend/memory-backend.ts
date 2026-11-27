@@ -19,21 +19,6 @@ import {
 } from "../domain/pipeline-inbox";
 import { checkAgentMessage, HOURLY_CAP, type AgentMessage } from "../domain/agent-messages";
 import {
-  investigationBase,
-  investigationBranch,
-  investigationName,
-  investigationPrompt,
-  type InvestigationPlacement,
-  type InvestigationStarted,
-  type PendingInvestigation,
-  batchBranchName,
-  batchPrompt,
-  batchWorkstreamName,
-  followupPrompt,
-} from "../domain/pipeline-investigate";
-import {
-  AUTO_STARTS_PER_DAY,
-  type AutoInvestigate,
   DEFAULT_SCHEDULE,
   localDay,
   maxWindowMs,
@@ -953,7 +938,7 @@ export class MemoryBackend implements Backend {
     }
   }
   private digests: Array<{ id: string; watch_id: string; window_start: string; window_end: string; total: number; failed: number;
-    newest_result: string; is_read: boolean; created_at: string; auto_pending: boolean; auto_requested_at?: number; triage_id?: string | null }> = [];
+    newest_result: string; is_read: boolean; created_at: string; triage_id?: string | null }> = [];
   /** As pipeline_digest::set_schedule: only a Failure-report pipeline has one. */
   async setPipelineReportSchedule(id: string, schedule: string): Promise<void> {
     const parsed = parseSchedule(schedule);
@@ -999,101 +984,19 @@ export class MemoryBackend implements Backend {
         const start = new Date(Math.min(Math.max(new Date(watch.digestSince).getTime(), oldest.getTime()),
           ...runs.map((r) => new Date(r.finished_at).getTime())));
         this.digests.push({ id, watch_id: watch.status.id, window_start: start.toISOString(), window_end: now.toISOString(),
-          total: runs.length, failed, newest_result: runs[runs.length - 1].result, is_read: false, created_at: now.toISOString(), auto_pending: false });
+          total: runs.length, failed, newest_result: runs[runs.length - 1].result, is_read: false, created_at: now.toISOString() });
         for (const run of runs) { run.digest_id = id; this.consumedRuns.add(`${watch.status.id}:${run.run_id}`); }
         if (triaged) {
           const report = this.digestSnapshot(true).find((d) => d.id === id)!;
           const triage = this.insertTriage(watch.status.id, report, "report", true);
           Object.assign(this.digests.find((d) => d.id === id)!, { triage_id: triage, is_read: true });
-        } else this.afterDigest(watch.status.id, id, now);
+        }
         posted.push(id);
       }
       this.dropUndigested(watch.status.id);
       watch.digestSince = now.toISOString();
     }
     return posted;
-  }
-  /** The pipeline's investigation workstream that still exists (newest), as pipeline_investigation. */
-  private pipelineInvestigationOf(watchId: string): PendingInvestigation | undefined {
-    const found = [...this.investigationMeta.entries()]
-      .filter(([id, meta]) => meta.watch_id === watchId && !meta.followup && this.workstreams.has(this.investigations.get(id)?.workstream_id ?? ""))
-      .sort((a, b) => b[1].created_at - a[1].created_at)[0];
-    return found ? this.investigations.get(found[0]) : undefined;
-  }
-  /** As enqueue_followup: for the session the investigation's tile runs now. */
-  private enqueueFollowUp(watchId: string, digestId: string, investigation: PendingInvestigation, now: Date): void {
-    const digest = this.digestSnapshot().find((d) => d.id === digestId)!;
-    const tiles = [...this.tiles.values()].filter((t) => t.workstream_id === investigation.workstream_id && t.tile_type === "copilot_session");
-    const config = (t: Tile) => { try { return JSON.parse(t.config_json || "{}") as { investigation?: boolean; copilot_session_id?: string }; } catch { return {}; } };
-    // As investigation_tile: only the designated investigation tile, never another; without one, only a link.
-    const tile = tiles.find((t) => config(t).investigation === true && config(t).copilot_session_id);
-    this.investigations.set(digestId, {
-      event_id: digestId, workstream_id: investigation.workstream_id, directory: investigation.directory, prompt: followupPrompt(digest),
-      expected_tile_id: tile?.id ?? null, expected_session_id: tile ? config(tile).copilot_session_id ?? null : null, started: !tile,
-    });
-    this.investigationMeta.set(digestId, { watch_id: watchId, auto: false, followup: true, created_at: now.getTime() });
-  }
-  /** As pipeline_digest::after_digest: follow up an existing investigation, or ask the app to start one. */
-  private afterDigest(watchId: string, digestId: string, now: Date): void {
-    const watch = this.pipelineWatches.find((w) => w.status.id === watchId);
-    if (watch?.status.auto_investigate !== "digest") return;
-    const existing = this.pipelineInvestigationOf(watchId);
-    if (existing) return this.enqueueFollowUp(watchId, digestId, existing, now);
-    Object.assign(this.digests.find((d) => d.id === digestId)!, { auto_pending: true });
-  }
-  /** As pipeline_auto_starts: the cap's ledger, independent of watches and digests. */
-  private autoStarts: Array<{ id: string; at: number; state: "claimed" | "recorded" | "cancelled" }> = [];
-  private beforeAutoCommit: (() => Promise<void>) | null = null;
-  /** E2E/test seam: runs while an auto-start's git work is in flight, before it is committed. */
-  beforeAutoCommitForTests(hook: (() => Promise<void>) | null): void { this.beforeAutoCommit = hook; }
-  /** As pipeline_digest::claim_auto. */
-  private claimAuto(digestId: string): { kind: "start"; reservation: string } | { kind: "follow-up" | "cap" | "skipped" } {
-    const digest = this.digests.find((d) => d.id === digestId && d.auto_pending);
-    if (!digest) return { kind: "skipped" };
-    digest.auto_pending = false;
-    const own = this.investigations.get(digestId);
-    if (this.isInboxMuted() || (own && this.workstreams.has(own.workstream_id))) return { kind: "skipped" };
-    const now = this.digestClock();
-    const existing = this.pipelineInvestigationOf(digest.watch_id);
-    if (existing) {
-      this.enqueueFollowUp(digest.watch_id, digestId, existing, now);
-      return { kind: "follow-up" };
-    }
-    const dayAgo = now.getTime() - 24 * 60 * 60 * 1000;
-    if (this.autoStarts.filter((s) => s.at > dayAgo && s.state !== "cancelled").length >= AUTO_STARTS_PER_DAY) return { kind: "cap" };
-    const reservation = crypto.randomUUID();
-    this.autoStarts.push({ id: reservation, at: now.getTime(), state: "claimed" });
-    return { kind: "start", reservation };
-  }
-  async setPipelineAutoInvestigate(id: string, value: AutoInvestigate): Promise<void> {
-    const watch = this.pipelineWatches.find((w) => w.status.id === id);
-    if (!watch) throw new Error("That pipeline isn't watched");
-    if (watch.status.mode !== "failure_report") {
-      throw new Error("Auto-investigate can only be set for a pipeline in Daily failures mode; switch its mode to daily_failures first");
-    }
-    watch.status.auto_investigate = value;
-  }
-  /** As the native run_auto_investigations: claims each request at launch; a start that fails gives its place back. */
-  async runAutoInvestigations(): Promise<number> {
-    let made = 0;
-    for (const digest of this.digests.filter((d) => d.auto_pending)) {
-      const claim = this.claimAuto(digest.id);
-      if (claim.kind !== "start") continue;
-      try {
-        const shown = this.digestSnapshot().find((d) => d.id === digest.id);
-        if (!shown) throw new Error("gone");
-        if ((await this.makeBatchInvestigation(shown, true, claim.reservation)).created) made += 1;
-      } catch {
-        this.autoStarts = this.autoStarts.filter((s) => s.id !== claim.reservation);
-      }
-    }
-    return made;
-  }
-  async pendingInvestigationFollowups(): Promise<PendingInvestigation[]> {
-    if (this.isInboxMuted()) return [];
-    return [...this.investigations.values()]
-      .filter((i) => !i.started && this.investigationMeta.get(i.event_id)?.followup && this.workstreams.has(i.workstream_id))
-      .map(({ started: _started, ...rest }) => ({ ...rest }));
   }
   private digestSnapshot(withTriaged = false): PipelineDigest[] {
     return [...this.digests].reverse().filter((d) => withTriaged || !d.triage_id).flatMap((d) => {
@@ -1118,7 +1021,6 @@ export class MemoryBackend implements Backend {
         failed: d.failed, state: d.newest_result === "succeeded" ? "passed_since" as const : "still_failing" as const, runs,
         is_read: d.is_read, created_at: d.created_at,
         investigation: investigation && this.workstreams.has(investigation.workstream_id) ? investigation.workstream_id : null,
-        auto_pending: d.auto_pending,
       }];
     });
   }
@@ -1143,13 +1045,6 @@ export class MemoryBackend implements Backend {
     if (!this.inboxMute.muted) this.mutedSince = this.digestClock().getTime();
     this.inboxMute = { muted: true, until: until ? new Date(until).toISOString() : null };
     this.persistInboxSettings();
-    // As inbox_mute::mute_at: undelivered auto work is dropped, never replayed.
-    for (const d of this.digests) d.auto_pending = false;
-    for (const start of this.autoStarts) if (start.state === "claimed") start.state = "cancelled";
-    for (const [id, i] of this.investigations) {
-      const meta = this.investigationMeta.get(id);
-      if (!i.started && (meta?.followup || meta?.auto)) i.started = true;
-    }
     return { ...this.inboxMute };
   }
   private prEventsSeen = new Set<string>();
@@ -1436,7 +1331,7 @@ export class MemoryBackend implements Backend {
       const status = this.pipelineWithRepo(watch);
       return { id, pipeline_id: watchId, pipeline_name: status.name, project: status.project, organization: status.organization, repo: status.repo_label,
         window_start: run.finished_at, window_end: now, period: "", total: 1, failed: 1, state: "still_failing", runs: [run], is_read: false,
-        created_at: now, investigation: null, auto_pending: false };
+        created_at: now, investigation: null };
     };
     const item = this.pipelineItems.find((i) => i.id === source);
     if (item) {
@@ -1491,151 +1386,16 @@ export class MemoryBackend implements Backend {
     return { workstream_id: ws.id, created: true, session_id: t.session_id, directory, name };
   }
 
-  // ── Pipeline investigations (mirror of src-tauri/src/pipeline_investigate.rs) ──
+  // ── Pipeline investigations made before triage (ADR 038, ADR 045): only read now ──
   private adoRequests = 0;
   /** How many times this backend asked Azure DevOps (adding pipelines). */
   adoRequestCount(): number { return this.adoRequests; }
-  private investigations = new Map<string, PendingInvestigation & { started: boolean }>();
-  private investigationWorktreeFailure: string | null = null;
-  private investigationWorktrees: Array<{ directory: string; branch: string; base: string }> = [];
-  private investigationsStarting = new Map<string, Promise<InvestigationStarted>>();
-  /** Where standalone investigations work (the home directory natively). */
+  /** An entry's investigation workstream, by notification, report or `drun:<report>:<run>` id. */
+  private investigations = new Map<string, { workstream_id: string }>();
+  /** Where standalone work (a triage without a repo) happens (the home directory natively). */
   investigationHome = "/Users/demo";
-
-  /** Makes worktree creation for investigations fail with this git error; null to stop. */
-  failInvestigationWorktree(error: string | null): void { this.investigationWorktreeFailure = error; }
-  /** The worktrees investigations asked git for. */
-  investigationWorktreeRequests(): Array<{ directory: string; branch: string; base: string }> {
-    return structuredClone(this.investigationWorktrees);
-  }
-
-  async startPipelineInvestigation(itemId: string): Promise<InvestigationStarted> {
-    // Like the native claim: a second caller gets the first one's result.
-    const starting = this.investigationsStarting.get(itemId);
-    if (starting) return starting.then((s) => ({ ...s, created: false }));
-    const run = this.makeInvestigation(itemId);
-    this.investigationsStarting.set(itemId, run);
-    try { return await run; } finally { this.investigationsStarting.delete(itemId); }
-  }
-
-  /** A daily digest's failed run (`drun:<digest>:<run>`) as a notification, as natively. */
-  private digestRunItem(itemId: string): PipelineItem | undefined {
-    const match = /^drun:(.+):(\d+)$/.exec(itemId);
-    if (!match) return undefined;
-    const digest = this.digestSnapshot().find((d) => d.id === match[1]);
-    const run = digest?.runs.find((r) => r.run_id === Number(match[2]));
-    if (!digest || !run) return undefined;
-    return { id: itemId, pipeline_id: digest.pipeline_id, pipeline_name: digest.pipeline_name, project: digest.project, run_id: run.run_id,
-      run_number: run.run_number, result: "failed", branch: run.branch, trigger: run.trigger, finished_at: run.finished_at, url: run.url,
-      is_read: false, discovered_at: "" };
-  }
-
-  /** A digest's failed runs as one investigation (mirror of pipeline_investigate::record_subject). */
-  private async makeBatchInvestigation(digest: PipelineDigest, auto: boolean, reservation?: string): Promise<InvestigationStarted> {
-    const existing = this.investigations.get(digest.id);
-    if (existing && this.workstreams.has(existing.workstream_id)) return { workstream_id: existing.workstream_id, created: false };
-    // As record_subject: an auto-start is rechecked against the mute.
-    if (auto && this.isInboxMuted()) throw new Error("The Inbox was muted, so the auto-investigation was not started");
-    const watch = this.pipelineWatches.find((w) => w.status.id === digest.pipeline_id);
-    const status = watch ? this.pipelineWithRepo(watch) : null;
-    const linked = status?.repos[0] ? this.projects.get(status.repos[0].id) : undefined;
-    const repoLabel = linked?.name ?? (status?.ado_repo ? `${status.ado_repo.project}/${status.ado_repo.name}` : "");
-    let placement: InvestigationPlacement = { kind: "standalone", repo: repoLabel, failure: null };
-    let directory = this.investigationHome;
-    if (linked) {
-      const wanted = batchBranchName(digest);
-      const taken = new Set(this.investigationWorktrees.filter((w) => w.directory === linked.directory).map((w) => w.branch));
-      const branch = [wanted, ...Array.from({ length: 19 }, (_, i) => `${wanted}-${i + 2}`)].find((b) => !taken.has(b)) ?? wanted;
-      const base = `origin/${status?.default_branch ?? "main"}`;
-      this.investigationWorktrees.push({ directory: linked.directory, branch, base });
-      if (this.investigationWorktreeFailure) placement = { kind: "standalone", repo: linked.name, failure: this.investigationWorktreeFailure };
-      else {
-        placement = { kind: "worktree", repo: linked.name, branch, base };
-        directory = `${linked.directory}-${branch.replace(/\//g, "-")}`;
-      }
-    }
-    if (reservation) {
-      // As commit_auto_start: rechecked after git; muted or beaten meanwhile, git is rolled back.
-      await this.beforeAutoCommit?.();
-      const rollback = () => { if (linked) this.investigationWorktrees.pop(); };
-      const held = this.autoStarts.find((s) => s.id === reservation);
-      if (held?.state !== "claimed" || this.isInboxMuted()) {
-        rollback();
-        throw new Error("The Inbox was muted, so the auto-investigation was not started");
-      }
-      const won = this.pipelineInvestigationOf(digest.pipeline_id);
-      if (won) {
-        rollback();
-        this.autoStarts = this.autoStarts.filter((s) => s.id !== reservation);
-        this.enqueueFollowUp(digest.pipeline_id, digest.id, won, this.digestClock());
-        return { workstream_id: won.workstream_id, created: false };
-      }
-      held.state = "recorded";
-    }
-    const worktree = placement.kind === "worktree";
-    const ws = await this.createWorkstream(batchWorkstreamName(digest), directory, {
-      projectId: worktree ? linked!.id : undefined,
-      workstreamType: worktree ? "worktree" : "standalone",
-      worktreeBranch: placement.kind === "worktree" ? placement.branch : undefined,
-    });
-    this.investigations.set(digest.id, { event_id: digest.id, workstream_id: ws.id, directory, prompt: batchPrompt(digest, placement), started: false });
-    this.investigationMeta.set(digest.id, { watch_id: digest.pipeline_id, auto, followup: false, created_at: this.digestClock().getTime() });
-    return { workstream_id: ws.id, created: true };
-  }
-  private investigationMeta = new Map<string, { watch_id: string; auto: boolean; followup: boolean; created_at: number }>();
-
-  private async makeInvestigation(itemId: string): Promise<InvestigationStarted> {
-    const digest = this.digestSnapshot().find((d) => d.id === itemId);
-    if (digest) return this.makeBatchInvestigation(digest, false);
-    const item = this.pipelineItems.find((i) => i.id === itemId) ?? this.digestRunItem(itemId);
-    if (!item) throw new Error(`No pipeline notification with id ${itemId}`);
-    if (item.result !== "failed") throw new Error(`Only failed runs can be investigated; run #${item.run_number} ${item.result}`);
-    const existing = this.investigations.get(itemId);
-    if (existing && this.workstreams.has(existing.workstream_id)) return { workstream_id: existing.workstream_id, created: false };
-    const watch = this.pipelineWatches.find((w) => w.status.id === item.pipeline_id);
-    const status = watch ? this.pipelineWithRepo(watch) : null;
-    const linked = status?.repos[0] ? this.projects.get(status.repos[0].id) : undefined;
-    const repoLabel = linked?.name ?? (status?.ado_repo ? `${status.ado_repo.project}/${status.ado_repo.name}` : "");
-    let placement: InvestigationPlacement;
-    let directory = this.investigationHome;
-    if (linked) {
-      // Never an existing branch: the next free name, as natively.
-      const wanted = investigationBranch(item);
-      const taken = new Set(this.investigationWorktrees.filter((w) => w.directory === linked.directory).map((w) => w.branch));
-      const branch = [wanted, ...Array.from({ length: 19 }, (_, i) => `${wanted}-${i + 2}`)].find((b) => !taken.has(b)) ?? wanted;
-      const base = investigationBase(item) ?? "origin/main";
-      this.investigationWorktrees.push({ directory: linked.directory, branch, base });
-      if (this.investigationWorktreeFailure) {
-        placement = { kind: "standalone", repo: linked.name, failure: this.investigationWorktreeFailure };
-      } else {
-        placement = { kind: "worktree", repo: linked.name, branch, base };
-        directory = `${linked.directory}-${branch.replace(/\//g, "-")}`;
-      }
-    } else {
-      placement = { kind: "standalone", repo: repoLabel, failure: null };
-    }
-    const worktree = placement.kind === "worktree";
-    const ws = await this.createWorkstream(investigationName(item), directory, {
-      projectId: worktree ? linked!.id : undefined,
-      workstreamType: worktree ? "worktree" : "standalone",
-      worktreeBranch: placement.kind === "worktree" ? placement.branch : undefined,
-    });
-    this.investigations.set(itemId, { event_id: itemId, workstream_id: ws.id, directory, prompt: investigationPrompt(item, placement), started: false });
-    return { workstream_id: ws.id, created: true };
-  }
-
-  async pendingInvestigationSessions(): Promise<PendingInvestigation[]> {
-    const muted = this.isInboxMuted();
-    return [...this.investigations.values()]
-      .filter((i) => !i.started && !this.investigationMeta.get(i.event_id)?.followup && this.workstreams.has(i.workstream_id))
-      .filter((i) => !(muted && this.investigationMeta.get(i.event_id)?.auto))
-      .map(({ started: _started, ...rest }) => ({ ...rest }));
-  }
-
-  async markInvestigationSessionStarted(eventId: string): Promise<void> {
-    const investigation = this.investigations.get(eventId);
-    if (investigation) investigation.started = true;
-  }
+  /** An investigation made before the upgrade (E2E seam): the entry links to its workstream. */
+  seedInvestigation(eventId: string, workstreamId: string): void { this.investigations.set(eventId, { workstream_id: workstreamId }); }
 
   /** Sets a repo's git remote, as the native side detects it from the folder. */
   setProjectRemote(id: string, remote: string | null): void {
@@ -1696,7 +1456,7 @@ export class MemoryBackend implements Backend {
       last_finished_at: last?.finished_at ?? null,
       last_checked: new Date().toISOString(),
       error: null,
-      ado_repo: null, repos: [], auto_repos: [], repo_source: "auto", repo_label: null, auto_investigate: "off",
+      ado_repo: null, repos: [], auto_repos: [], repo_source: "auto", repo_label: null,
     };
     const at = this.digestClock().toISOString();
     const watch = { status, notifyAfter: at, adoRepo: definition.repository ?? null, override: null, digestSince: mode === "failure_report" ? at : null,
@@ -1714,7 +1474,6 @@ export class MemoryBackend implements Backend {
     watch.status.mode = mode;
     if (mode === "failure_report") watch.schedule = (parsed?.ok ? parsed.value : null) ?? watch.schedule ?? DEFAULT_SCHEDULE;
     else watch.triage = "off";
-    if (mode !== "failure_report") watch.status.auto_investigate = "off";
     watch.notifyAfter = this.digestClock().toISOString();
     watch.digestSince = mode === "failure_report" ? watch.notifyAfter : null;
     this.dropUndigested(id);
