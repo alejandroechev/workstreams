@@ -160,10 +160,8 @@ export interface PrInboxSnapshot {
   pipeline_items?: PipelineItem[];
   /** Messages agents sent (ADR 041). */
   agent_messages?: AgentMessage[];
-  /** Daily failure digests of Daily-failures pipelines (ADR 045). */
+  /** Failure reports of Failure-report pipelines (ADR 045, ADR 047). */
   pipeline_digests?: PipelineDigest[];
-  /** The global digest time, HH:MM local. */
-  digest_time?: string;
   /** Mute all (ADR 045). */
   mute?: InboxMuteState;
 }

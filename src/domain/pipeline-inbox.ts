@@ -3,19 +3,20 @@ import type { AutoInvestigate } from "./pipeline-digest";
 
 /**
  * Which finished runs of a watched pipeline notify (ADR 038). Mirrors the
- * native `PipelineMode`. Daily failures notifies no single run: failed runs
- * are kept for one daily digest entry per pipeline (ADR 045).
+ * native `PipelineMode`. Failure report notifies no single run: failed runs
+ * are kept for one report entry per pipeline at each slot of its own
+ * schedule (ADR 047).
  */
-export type PipelineMode = "off" | "failures" | "successes" | "both" | "daily_failures";
+export type PipelineMode = "off" | "failures" | "successes" | "both" | "failure_report";
 
-export const PIPELINE_MODES: PipelineMode[] = ["off", "failures", "successes", "both", "daily_failures"];
+export const PIPELINE_MODES: PipelineMode[] = ["off", "failures", "successes", "both", "failure_report"];
 
 export const PIPELINE_MODE_LABELS: Record<PipelineMode, string> = {
   off: "Off",
   failures: "Failures",
   successes: "Successes",
   both: "Both",
-  daily_failures: "Daily failures",
+  failure_report: "Failure report",
 };
 
 export function isPipelineMode(value: string): value is PipelineMode {
@@ -151,6 +152,10 @@ export interface PipelineStatus {
   repo_label: string | null;
   /** Whether its daily digest also starts an investigation (ADR 045); only in Daily failures. */
   auto_investigate?: AutoInvestigate;
+  /** A Failure-report pipeline's schedule, stored form (`hours:4`, `days:2@09:00`, `weekly:mon,thu@09:00`). */
+  report_schedule?: string | null;
+  /** The schedule as its row says it: "every 4 h", "Mon, Thu at 09:00". */
+  schedule_label?: string | null;
 }
 
 /** One notification: a run that finished with a result its pipeline's mode watches. */

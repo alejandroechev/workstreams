@@ -9,14 +9,12 @@
 //! Everything clock-dependent takes a [`Clock`], so tests drive time (DST
 //! days included) without waiting for it.
 
-use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDateTime, NaiveTime, TimeZone, Utc, Weekday};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::pipeline_inbox::Run;
 
-/// When digests are posted unless the user picks another time.
-pub const DEFAULT_TIME: &str = "09:00";
 /// Failed runs per pipeline per local day whose failing step is fetched.
 pub const FETCHES_PER_DAY: i64 = 20;
 /// The longest gap one digest covers (a missed digest after a long absence).
@@ -168,59 +166,230 @@ pub(crate) fn drop_undigested(db: &Connection, watch_id: &str) -> Result<(), Str
     .map_err(|e| e.to_string())
 }
 
-// ── The digest time ─────────────────────────────────────────────────────
+// ── Report schedules ────────────────────────────────────────────────────
 
-const TIME_KEY: &str = "pipeline_digest_time";
+/// What a Failure-report pipeline starts with unless another is chosen, and
+/// what Daily failures migrated to (with its old global time).
+pub const DEFAULT_SCHEDULE: &str = "days:1@09:00";
+/// The old global digest time (ADR 045), read once by the migration.
+pub(crate) const LEGACY_TIME_KEY: &str = "pipeline_digest_time";
 
 fn parse_hhmm(text: &str) -> Option<NaiveTime> {
     let (h, m) = text.trim().split_once(':')?;
-    if h.len() != 2 || m.len() != 2 {
+    if h.is_empty() || h.len() > 2 || m.len() != 2 {
         return None;
     }
     NaiveTime::from_hms_opt(h.parse().ok()?, m.parse().ok()?, 0)
 }
 
-/// The global digest time, `HH:MM` local (default 09:00).
-pub fn digest_time(db: &Connection) -> Result<String, String> {
-    let stored: Option<String> = db
-        .query_row("SELECT value FROM settings WHERE key=?1", [TIME_KEY], |r| {
-            r.get(0)
-        })
-        .optional()
-        .map_err(|e| e.to_string())?
-        .flatten();
-    Ok(stored
-        .filter(|t| parse_hhmm(t).is_some())
-        .unwrap_or_else(|| DEFAULT_TIME.into()))
+const WEEKDAYS: [(Weekday, &str, &str); 7] = [
+    (Weekday::Mon, "mon", "Mon"),
+    (Weekday::Tue, "tue", "Tue"),
+    (Weekday::Wed, "wed", "Wed"),
+    (Weekday::Thu, "thu", "Thu"),
+    (Weekday::Fri, "fri", "Fri"),
+    (Weekday::Sat, "sat", "Sat"),
+    (Weekday::Sun, "sun", "Sun"),
+];
+
+/// When a Failure-report pipeline reports: every N hours (from entering the
+/// mode or its last report), every N days at a local time, or on chosen
+/// weekdays at a local time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Schedule {
+    Hours(u32),
+    Days {
+        every: u32,
+        at: NaiveTime,
+    },
+    /// Weekdays in Monday-to-Sunday order, without repeats.
+    Weekly {
+        days: Vec<Weekday>,
+        at: NaiveTime,
+    },
 }
 
-/// Sets the global digest time; it applies from the next digest.
-pub fn set_digest_time(db: &Connection, time: &str) -> Result<String, String> {
-    let parsed = parse_hhmm(time)
-        .ok_or_else(|| format!("The digest time must be HH:MM (24-hour); got {time:?}"))?;
-    let text = parsed.format("%H:%M").to_string();
-    db.execute(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-        params![TIME_KEY, text],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(text)
-}
-
-/// The latest scheduled digest at or before `clock.now`: today's digest time,
-/// or yesterday's when today's hasn't come yet. Read in local wall-clock time,
-/// so a DST change moves it with the clock on the wall.
-pub fn last_slot(clock: &Clock, time: NaiveTime) -> DateTime<Utc> {
-    let today = clock.zone.local(clock.now).date();
-    let mut day = today;
-    for _ in 0..3 {
-        let at = clock.zone.instant(day.and_time(time));
-        if at <= clock.now {
-            return at;
+impl Schedule {
+    /// Reads the stored form (`hours:4`, `days:2@09:00`,
+    /// `weekly:mon,thu@09:00`) or the short one (`4h`, `2d@09:00`).
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim().to_ascii_lowercase();
+        let usage = "use 4h, 2d@09:00 or weekly:mon,thu@09:00";
+        let time = |t: &str| {
+            parse_hhmm(t).ok_or_else(|| format!("The time must be HH:MM (24-hour); got '{t}'"))
+        };
+        let count = |n: &str, max: u32, what: &str| -> Result<u32, String> {
+            match n.trim().parse::<u32>() {
+                Ok(n) if (1..=max).contains(&n) => Ok(n),
+                _ => Err(format!("Every N {what} must be 1 to {max}; got '{n}'")),
+            }
+        };
+        if let Some(rest) = text.strip_prefix("weekly:") {
+            let (days, at) = rest.split_once('@').ok_or_else(|| {
+                format!("A weekly schedule needs a time: weekly:mon,thu@HH:MM; got '{text}'")
+            })?;
+            let mut chosen = Vec::new();
+            for day in days.split(',').map(str::trim).filter(|d| !d.is_empty()) {
+                let found = WEEKDAYS
+                    .iter()
+                    .find(|(_, short, _)| *short == day)
+                    .ok_or_else(|| {
+                        format!("Unknown weekday '{day}'; use mon, tue, wed, thu, fri, sat or sun")
+                    })?;
+                if !chosen.contains(&found.0) {
+                    chosen.push(found.0);
+                }
+            }
+            if chosen.is_empty() {
+                return Err("Pick at least one weekday for a weekly schedule".into());
+            }
+            chosen.sort_by_key(|d| d.num_days_from_monday());
+            return Ok(Self::Weekly {
+                days: chosen,
+                at: time(at)?,
+            });
         }
-        day = day.pred_opt().unwrap_or(day);
+        let (days, at) = match text.split_once('@') {
+            Some((head, at)) => (head, Some(at)),
+            None => (text.as_str(), None),
+        };
+        if let Some(n) = days
+            .strip_prefix("hours:")
+            .or_else(|| days.strip_suffix('h'))
+        {
+            if at.is_some() {
+                return Err(format!("Every N hours takes no time of day; got '{text}'"));
+            }
+            return Ok(Self::Hours(count(n, 23, "hours")?));
+        }
+        if let Some(n) = days
+            .strip_prefix("days:")
+            .or_else(|| days.strip_suffix('d'))
+        {
+            let every = count(n, 14, "days")?;
+            let at = at.ok_or_else(|| {
+                format!("Every N days needs a time: {every}d@HH:MM (HH:MM, 24-hour)")
+            })?;
+            return Ok(Self::Days {
+                every,
+                at: time(at)?,
+            });
+        }
+        Err(format!("Unknown schedule '{text}'; {usage}"))
     }
-    clock.now - Duration::days(1)
+
+    /// The stored form.
+    pub fn as_str(&self) -> String {
+        match self {
+            Self::Hours(n) => format!("hours:{n}"),
+            Self::Days { every, at } => format!("days:{every}@{}", at.format("%H:%M")),
+            Self::Weekly { days, at } => format!(
+                "weekly:{}@{}",
+                days.iter()
+                    .map(|d| WEEKDAYS[d.num_days_from_monday() as usize].1)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                at.format("%H:%M")
+            ),
+        }
+    }
+
+    /// What the pipeline's row says: "every 4 h", "every 2 days at 09:00",
+    /// "Mon, Thu at 09:00".
+    pub fn label(&self) -> String {
+        match self {
+            Self::Hours(n) => format!("every {n} h"),
+            Self::Days { every: 1, at } => format!("every day at {}", at.format("%H:%M")),
+            Self::Days { every, at } => format!("every {every} days at {}", at.format("%H:%M")),
+            Self::Weekly { days, at } => format!(
+                "{} at {}",
+                days.iter()
+                    .map(|d| WEEKDAYS[d.num_days_from_monday() as usize].2)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                at.format("%H:%M")
+            ),
+        }
+    }
+
+    /// The longest gap one report covers: the larger of 7 days and the period.
+    pub fn max_window(&self) -> Duration {
+        let period = match self {
+            Self::Hours(n) => Duration::hours(i64::from(*n)),
+            Self::Days { every, .. } => Duration::days(i64::from(*every)),
+            Self::Weekly { .. } => Duration::days(7),
+        };
+        period.max(Duration::days(MAX_WINDOW_DAYS))
+    }
+
+    /// The first slot after `since` (entering the mode, or the last report).
+    /// Day- and week-based slots are local wall-clock times, so a DST change
+    /// moves them with the clock (see [`Zone::instant`]).
+    pub fn next_slot(&self, since: DateTime<Utc>, zone: &dyn Zone) -> DateTime<Utc> {
+        let first = zone.local(since).date();
+        let after = |days: &mut dyn Iterator<Item = chrono::NaiveDate>, at: NaiveTime| {
+            days.map(|day| zone.instant(day.and_time(at)))
+                .find(|slot| *slot > since)
+        };
+        match self {
+            Self::Hours(n) => since + Duration::hours(i64::from(*n)),
+            Self::Days { every, at } => after(
+                &mut (0..4).map(|k| first + Duration::days(i64::from(*every) * k)),
+                *at,
+            )
+            .unwrap_or(since + Duration::days(i64::from(*every))),
+            Self::Weekly { days, at } => after(
+                &mut (0..=8)
+                    .map(|k| first + Duration::days(k))
+                    .filter(|day| days.contains(&day.weekday())),
+                *at,
+            )
+            .unwrap_or(since + Duration::days(7)),
+        }
+    }
+}
+
+/// The schedule a watch stores, or the default when it has none or it can't be read.
+pub fn stored_schedule(text: Option<&str>) -> Schedule {
+    text.and_then(|t| Schedule::parse(t).ok())
+        .unwrap_or_else(|| Schedule::parse(DEFAULT_SCHEDULE).expect("valid default"))
+}
+
+/// Sets a Failure-report pipeline's schedule; it applies from its next slot.
+pub fn set_schedule(db: &Connection, watch_id: &str, schedule: &Schedule) -> Result<(), String> {
+    let mode: Option<String> = db
+        .query_row(
+            "SELECT mode FROM pipeline_watches WHERE id=?1",
+            [watch_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match mode.as_deref() {
+        None => Err("That pipeline isn't watched".into()),
+        Some("failure_report") => db
+            .execute(
+                "UPDATE pipeline_watches SET report_schedule=?2 WHERE id=?1",
+                params![watch_id, schedule.as_str()],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        Some(_) => Err(
+            "A schedule can only be set for a pipeline in Failure report mode; switch its mode to failure_report first"
+                .into(),
+        ),
+    }
+}
+
+/// "last 4 h", "last 30 h", "last 7 days": the period a report's window covers.
+pub fn period_label(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
+    let minutes = (end - start).num_minutes().max(0);
+    let hours = ((minutes + 30) / 60).max(1);
+    if hours < 48 {
+        format!("last {hours} h")
+    } else {
+        format!("last {} days", (hours + 12) / 24)
+    }
 }
 
 // ── Auto-investigate ────────────────────────────────────────────────────
@@ -271,7 +440,7 @@ pub fn set_auto_investigate(
         .map_err(|e| e.to_string())?;
     match mode.as_deref() {
         None => Err("That pipeline isn't watched".into()),
-        Some("daily_failures") => db
+        Some("failure_report") => db
             .execute(
                 "UPDATE pipeline_watches SET auto_investigate=?2 WHERE id=?1",
                 params![watch_id, value.as_str()],
@@ -493,29 +662,26 @@ pub struct Posted {
     pub watch_id: String,
 }
 
-/// Posts every digest that is due: each Daily-failures pipeline whose window
-/// began before the latest digest time gets one entry if it had a failed run
-/// in the window (at most the last 7 days), and its next window starts now.
-/// While the Inbox is muted, a due digest is dropped and its window still
-/// moves on. Returns the digests posted.
+/// Posts every report that is due: each Failure-report pipeline whose next
+/// slot (from its schedule, after its window began) has come gets one entry
+/// if it had a failed run in the window (at most the larger of 7 days and its
+/// period), and its next window starts now. While the Inbox is muted, a due
+/// report is dropped and its window still moves on. Returns the reports posted.
 pub fn run_due(db: &Connection, clock: &Clock) -> Result<Vec<Posted>, String> {
-    let time = parse_hhmm(&digest_time(db)?).expect("validated");
-    let slot = last_slot(clock, time);
     let now = clock.stamp();
-    let oldest = clock.now - Duration::days(MAX_WINDOW_DAYS);
-    let watches: Vec<(String, Option<String>)> = {
+    let watches: Vec<(String, Option<String>, Option<String>)> = {
         let mut stmt = db
-            .prepare("SELECT id, digest_since FROM pipeline_watches WHERE mode='daily_failures' ORDER BY id")
+            .prepare("SELECT id, digest_since, report_schedule FROM pipeline_watches WHERE mode='failure_report' ORDER BY id")
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?
     };
     let muted = crate::inbox_mute::is_muted_at(db, clock.now)?;
     let mut posted = Vec::new();
-    for (watch_id, since) in watches {
+    for (watch_id, since, schedule) in watches {
         let Some(since) = since.as_deref().and_then(parse_time) else {
             db.execute(
                 "UPDATE pipeline_watches SET digest_since=?2 WHERE id=?1",
@@ -524,9 +690,11 @@ pub fn run_due(db: &Connection, clock: &Clock) -> Result<Vec<Posted>, String> {
             .map_err(|e| e.to_string())?;
             continue;
         };
-        if since >= slot {
+        let schedule = stored_schedule(schedule.as_deref());
+        if schedule.next_slot(since, clock.zone) > clock.now {
             continue;
         }
+        let oldest = clock.now - schedule.max_window();
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
         let window_start = since.max(oldest);
         let runs: Vec<KeptRun> = undigested(&tx, &watch_id)?
@@ -606,6 +774,9 @@ pub struct PipelineDigest {
     pub repo: Option<String>,
     pub window_start: String,
     pub window_end: String,
+    /// The period the window covers, for the title: "last 4 h".
+    #[serde(default)]
+    pub period: String,
     pub total: u64,
     pub failed: u64,
     /// `still_failing`, or `passed_since` when the newest run in the window succeeded.
@@ -713,6 +884,10 @@ pub fn digests(db: &Connection) -> Result<Vec<PipelineDigest>, String> {
             project: view.project,
             organization: view.organization,
             repo: view.label,
+            period: match (parse_time(&start), parse_time(&end)) {
+                (Some(a), Some(b)) => period_label(a, b),
+                _ => String::new(),
+            },
             window_start: start,
             window_end: end,
             total,
@@ -847,7 +1022,7 @@ fn reserve_request(
 ) -> Result<bool, String> {
     let daily: bool = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pipeline_watches WHERE id=?1 AND mode='daily_failures')",
+            "SELECT EXISTS(SELECT 1 FROM pipeline_watches WHERE id=?1 AND mode='failure_report')",
             [watch_id],
             |r| r.get(0),
         )
@@ -992,7 +1167,7 @@ pub(crate) mod tests {
     #[test]
     fn daily_failures_keeps_in_scope_runs_after_the_switch_and_notifies_none() {
         let db = db();
-        let daily = watch(&db, 1, "CI-Main", PipelineMode::DailyFailures);
+        let daily = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
         let failures = watch(&db, 2, "Other", PipelineMode::Failures);
         let mut feature = run(4, "failed", "2026-03-01T10:00:00Z");
         feature.branch = "feature/x".into();
@@ -1041,7 +1216,7 @@ pub(crate) mod tests {
     #[test]
     fn entering_or_leaving_daily_failures_drops_kept_runs_and_removal_forgets_them() {
         let db = db();
-        let daily = watch(&db, 1, "CI-Main", PipelineMode::DailyFailures);
+        let daily = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
         let since = |db: &Connection| -> Option<String> {
             db.query_row(
                 "SELECT digest_since FROM pipeline_watches WHERE id=?1",
@@ -1065,7 +1240,7 @@ pub(crate) mod tests {
         inbox::set_mode(&db, &daily, PipelineMode::Failures).unwrap();
         assert!(undigested(&db, &daily).unwrap().is_empty());
         assert!(since(&db).is_none());
-        inbox::set_mode(&db, &daily, PipelineMode::DailyFailures).unwrap();
+        inbox::set_mode(&db, &daily, PipelineMode::FailureReport).unwrap();
         assert!(since(&db).is_some());
         db.execute(
             "UPDATE pipeline_watches SET notify_after='2026-01-01T00:00:00.000Z'",
@@ -1174,7 +1349,7 @@ pub(crate) mod tests {
     #[test]
     fn step_fetches_are_bounded_retried_and_never_repeated() {
         let conn = db();
-        let daily = watch(&conn, 1, "CI-Main", PipelineMode::DailyFailures);
+        let daily = watch(&conn, 1, "CI-Main", PipelineMode::FailureReport);
         watch(&conn, 2, "Failures", PipelineMode::Failures);
         watch(&conn, 3, "Both", PipelineMode::Both);
         let mut runs = std::collections::HashMap::new();
@@ -1265,7 +1440,7 @@ pub(crate) mod tests {
     #[test]
     fn auto_investigate_is_only_for_daily_failures_and_resets_on_leaving_it() {
         let db = db();
-        let daily = watch(&db, 1, "CI-Main", PipelineMode::DailyFailures);
+        let daily = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
         let other = watch(&db, 2, "B", PipelineMode::Failures);
         let refused = set_auto_investigate(&db, &other, AutoInvestigate::Digest).unwrap_err();
         assert!(refused.contains("Daily failures"), "{refused}");
@@ -1323,7 +1498,7 @@ pub(crate) mod tests {
     fn five_digests(db: &Connection) -> Vec<String> {
         let zone = TestZone::fixed(-3);
         let ids: Vec<String> = (1..=5)
-            .map(|n| watch(db, n, &format!("P{n}"), PipelineMode::DailyFailures))
+            .map(|n| watch(db, n, &format!("P{n}"), PipelineMode::FailureReport))
             .collect();
         for (n, id) in ids.iter().enumerate() {
             auto(db, id);
@@ -1382,7 +1557,7 @@ pub(crate) mod tests {
         // A pipeline whose investigation workstream has only an ordinary session tile.
         let db = super::tests::db();
         let zone = TestZone::fixed(-3);
-        let ci = watch(&db, 1, "CI", PipelineMode::DailyFailures);
+        let ci = watch(&db, 1, "CI", PipelineMode::FailureReport);
         auto(&db, &ci);
         investigated(&db, &ci, "CI");
         db.execute(
@@ -1429,7 +1604,7 @@ pub(crate) mod tests {
         for id in &ids[1..] {
             inbox::remove(&db, id).unwrap();
         }
-        let p6 = watch(&db, 6, "P6", PipelineMode::DailyFailures);
+        let p6 = watch(&db, 6, "P6", PipelineMode::FailureReport);
         auto(&db, &p6);
         since(&db, &p6, "2026-03-02T13:00:00.000Z");
         finish(&db, &p6, &[run(61, "failed", "2026-03-02T15:00:00Z")]);
@@ -1523,6 +1698,258 @@ pub(crate) mod tests {
         assert_eq!(sessions, vec!["manual-run".to_string()]);
     }
 
+    // ── Report schedules ──
+
+    #[test]
+    fn schedules_parse_from_storage_and_cli_forms_and_refuse_out_of_range() {
+        let parse = |s: &str| Schedule::parse(s).map(|s| s.as_str());
+        assert_eq!(parse("hours:4").unwrap(), "hours:4");
+        assert_eq!(parse("4h").unwrap(), "hours:4");
+        assert_eq!(parse("days:2@09:00").unwrap(), "days:2@09:00");
+        assert_eq!(parse("2d@9:30").unwrap(), "days:2@09:30");
+        assert_eq!(
+            parse("weekly:thu,MON,thu@09:00").unwrap(),
+            "weekly:mon,thu@09:00"
+        );
+        for (bad, says) in [
+            ("30h", "1 to 23"),
+            ("hours:0", "1 to 23"),
+            ("20d@09:00", "1 to 14"),
+            ("days:0@09:00", "1 to 14"),
+            ("2d", "HH:MM"),
+            ("2d@25:00", "HH:MM"),
+            ("weekly:@09:00", "weekday"),
+            ("weekly:mon,xyz@09:00", "xyz"),
+            ("monthly", "4h, 2d@09:00 or weekly:mon,thu@09:00"),
+        ] {
+            let error = parse(bad).unwrap_err();
+            assert!(error.contains(says), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn schedules_read_as_their_row_label() {
+        let label = |s: &str| Schedule::parse(s).unwrap().label();
+        assert_eq!(label("4h"), "every 4 h");
+        assert_eq!(label("2d@09:00"), "every 2 days at 09:00");
+        assert_eq!(label("1d@08:30"), "every day at 08:30");
+        assert_eq!(label("weekly:mon,thu@09:00"), "Mon, Thu at 09:00");
+    }
+
+    #[test]
+    fn the_catch_up_cap_is_the_larger_of_seven_days_and_the_period() {
+        let cap = |s: &str| Schedule::parse(s).unwrap().max_window().num_days();
+        assert_eq!(cap("4h"), 7);
+        assert_eq!(cap("2d@09:00"), 7);
+        assert_eq!(cap("14d@09:00"), 14);
+        assert_eq!(cap("weekly:mon@09:00"), 7);
+    }
+
+    #[test]
+    fn a_report_title_names_the_period_its_window_covers() {
+        assert_eq!(
+            period_label(at("2026-03-01T08:00:00Z"), at("2026-03-01T12:00:01Z")),
+            "last 4 h"
+        );
+        assert_eq!(
+            period_label(at("2026-03-01T08:00:00Z"), at("2026-03-02T14:00:00Z")),
+            "last 30 h"
+        );
+        assert_eq!(
+            period_label(at("2026-03-01T08:00:00Z"), at("2026-03-08T08:00:00Z")),
+            "last 7 days"
+        );
+    }
+
+    /// AT-2: every N hours from entering the mode or the last report; every N
+    /// days and weekly at local times on qualifying days.
+    #[test]
+    fn next_slots_follow_each_kind_of_schedule() {
+        let zone = TestZone::fixed(-3);
+        let local = |text: &str| local_clock(&zone, text).now;
+        let next =
+            |s: &str, since: &str| Schedule::parse(s).unwrap().next_slot(local(since), &zone);
+        // 2026-03-02 is a Monday.
+        assert_eq!(next("4h", "2026-03-02 08:00"), local("2026-03-02 12:00"));
+        assert_eq!(
+            next("2d@09:00", "2026-03-02 00:00"),
+            local("2026-03-02 09:00")
+        );
+        assert_eq!(
+            next("2d@09:00", "2026-03-02 09:00"),
+            local("2026-03-04 09:00")
+        );
+        assert_eq!(
+            next("weekly:thu@09:00", "2026-03-02 00:00"),
+            local("2026-03-05 09:00")
+        );
+        assert_eq!(
+            next("weekly:mon,thu@09:00", "2026-03-05 09:00"),
+            local("2026-03-09 09:00")
+        );
+    }
+
+    /// AT-2: three pipelines on their own schedules from Monday to Thursday;
+    /// only windows with failures post, each once, titled with its period.
+    #[test]
+    fn reports_post_at_each_pipelines_own_slots() {
+        let db = db();
+        let zone = TestZone::fixed(-3);
+        let h = watch(&db, 1, "H", PipelineMode::FailureReport);
+        let d = watch(&db, 2, "D", PipelineMode::FailureReport);
+        let w = watch(&db, 3, "W", PipelineMode::FailureReport);
+        set_schedule(&db, &h, &Schedule::parse("4h").unwrap()).unwrap();
+        set_schedule(&db, &d, &Schedule::parse("2d@09:00").unwrap()).unwrap();
+        set_schedule(&db, &w, &Schedule::parse("weekly:thu@09:00").unwrap()).unwrap();
+        let entered = local_clock(&zone, "2026-03-02 08:00").stamp();
+        for id in [&h, &d, &w] {
+            since(&db, id, &entered);
+        }
+        let mut posted: Vec<(String, String)> = Vec::new();
+        let mut run_id = 0;
+        // Every hour Monday 08:00 to Thursday 12:00, a failed run of each at
+        // 10:30 on Monday and Wednesday only.
+        let start = local_clock(&zone, "2026-03-02 08:00").now;
+        for hour in 0..=76 {
+            let now = start + Duration::hours(hour);
+            let clock = Clock { now, zone: &zone };
+            let local = zone.local(now);
+            if local.format("%H").to_string() == "10"
+                && matches!(local.format("%a").to_string().as_str(), "Mon" | "Wed")
+            {
+                for id in [&h, &d, &w] {
+                    run_id += 1;
+                    let finished = stamp(now + Duration::minutes(30));
+                    finish(&db, id, &[run(run_id, "failed", &finished)]);
+                }
+            }
+            for p in run_due(&db, &clock).unwrap() {
+                let name = digests(&db)
+                    .unwrap()
+                    .into_iter()
+                    .find(|x| x.id == p.digest_id)
+                    .unwrap()
+                    .pipeline_name;
+                posted.push((name, local.format("%a %H:%M").to_string()));
+            }
+        }
+        assert_eq!(
+            posted,
+            vec![
+                ("H".to_string(), "Mon 12:00".to_string()),
+                ("D".into(), "Wed 09:00".into()),
+                ("H".into(), "Wed 12:00".into()),
+                ("W".into(), "Thu 09:00".into()),
+            ]
+        );
+        let all = digests(&db).unwrap();
+        let first_h = all.iter().rev().find(|x| x.pipeline_name == "H").unwrap();
+        assert_eq!(first_h.period, "last 4 h");
+        assert_eq!((first_h.failed, first_h.total), (1, 1));
+        let w_report = all.iter().find(|x| x.pipeline_name == "W").unwrap();
+        assert_eq!((w_report.failed, w_report.total), (2, 2));
+    }
+
+    /// AT-3a: a 30-hour gap on an every-4-hours pipeline posts once at start,
+    /// covering the gap; a 10-day gap is capped at 7 days.
+    #[test]
+    fn a_missed_slot_posts_once_covering_the_gap_capped() {
+        let db = db();
+        let zone = TestZone::fixed(-3);
+        let h = watch(&db, 1, "H", PipelineMode::FailureReport);
+        set_schedule(&db, &h, &Schedule::parse("4h").unwrap()).unwrap();
+        since(&db, &h, "2026-03-02T11:00:00.000Z");
+        finish(
+            &db,
+            &h,
+            &[
+                run(1, "failed", "2026-03-02T12:00:00Z"),
+                run(2, "failed", "2026-03-03T12:00:00Z"),
+            ],
+        );
+        let restart = Clock {
+            now: at("2026-03-03T17:00:00Z"),
+            zone: &zone,
+        };
+        assert_eq!(run_due(&db, &restart).unwrap().len(), 1);
+        let report = &digests(&db).unwrap()[0];
+        assert_eq!((report.failed, report.period.as_str()), (2, "last 30 h"));
+        for minutes in [1, 60, 239] {
+            let later = Clock {
+                now: restart.now + Duration::minutes(minutes),
+                zone: &zone,
+            };
+            assert!(run_due(&db, &later).unwrap().is_empty());
+        }
+
+        let db = super::tests::db();
+        let h = watch(&db, 1, "H", PipelineMode::FailureReport);
+        set_schedule(&db, &h, &Schedule::parse("4h").unwrap()).unwrap();
+        since(&db, &h, "2026-03-01T11:00:00.000Z");
+        finish(
+            &db,
+            &h,
+            &[
+                run(1, "failed", "2026-03-01T12:00:00Z"),
+                run(2, "failed", "2026-03-09T12:00:00Z"),
+            ],
+        );
+        let ten_days = Clock {
+            now: at("2026-03-11T11:00:00Z"),
+            zone: &zone,
+        };
+        run_due(&db, &ten_days).unwrap();
+        let report = &digests(&db).unwrap()[0];
+        assert_eq!(
+            report.runs.iter().map(|r| r.run_id).collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert_eq!(report.period, "last 7 days");
+    }
+
+    #[test]
+    fn the_schedule_is_only_set_in_failure_report_and_shown_on_the_row() {
+        let db = db();
+        let report = watch(&db, 1, "CI", PipelineMode::FailureReport);
+        let other = watch(&db, 2, "B", PipelineMode::Failures);
+        let row = |id: &str| {
+            inbox::list(&db)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.id == id)
+                .unwrap()
+        };
+        assert_eq!(
+            row(&report).report_schedule.as_deref(),
+            Some("days:1@09:00")
+        );
+        assert_eq!(
+            row(&report).schedule_label.as_deref(),
+            Some("every day at 09:00")
+        );
+        set_schedule(
+            &db,
+            &report,
+            &Schedule::parse("weekly:mon,thu@09:00").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            row(&report).schedule_label.as_deref(),
+            Some("Mon, Thu at 09:00")
+        );
+        let refused = set_schedule(&db, &other, &Schedule::parse("4h").unwrap()).unwrap_err();
+        assert!(refused.contains("Failure report"), "{refused}");
+        assert_eq!(row(&other).schedule_label, None);
+        inbox::set_mode_with(
+            &db,
+            &other,
+            PipelineMode::FailureReport,
+            Some(&Schedule::parse("2d@07:15").unwrap()),
+        )
+        .unwrap();
+        assert_eq!(row(&other).report_schedule.as_deref(), Some("days:2@07:15"));
+    }
+
     // ── The digest ──
 
     /// A zone with one DST change: UTC-3 before `switch`, `after` from it.
@@ -1598,9 +2025,9 @@ pub(crate) mod tests {
     fn posts_one_digest_per_failing_pipeline_at_the_digest_time_once() {
         let db = db();
         let zone = TestZone::fixed(-3);
-        let ci = watch(&db, 1, "CI-Main", PipelineMode::DailyFailures);
-        let deploy = watch(&db, 2, "Deploy-PPE", PipelineMode::DailyFailures);
-        let docs = watch(&db, 3, "Docs", PipelineMode::DailyFailures);
+        let ci = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
+        let deploy = watch(&db, 2, "Deploy-PPE", PipelineMode::FailureReport);
+        let docs = watch(&db, 3, "Docs", PipelineMode::FailureReport);
         for id in [&ci, &deploy, &docs] {
             since(&db, id, "2026-03-01T12:00:00.000Z");
         }
@@ -1678,37 +2105,13 @@ pub(crate) mod tests {
             .any(|d| d.id == ci_digest.id && d.is_read));
     }
 
-    /// AT-3: the time can be changed and applies to the next digest.
-    #[test]
-    fn the_digest_time_is_global_and_applies_to_the_next_digest() {
-        let db = db();
-        let zone = TestZone::fixed(-3);
-        assert_eq!(digest_time(&db).unwrap(), "09:00");
-        assert!(set_digest_time(&db, "25:00").is_err());
-        assert!(set_digest_time(&db, "9").is_err());
-        assert_eq!(set_digest_time(&db, "17:30").unwrap(), "17:30");
-        let ci = watch(&db, 1, "CI-Main", PipelineMode::DailyFailures);
-        since(&db, &ci, "2026-03-01T21:00:00.000Z");
-        finish(&db, &ci, &[run(1, "failed", "2026-03-01T22:00:00Z")]);
-        assert!(run_due(&db, &local_clock(&zone, "2026-03-02 09:05"))
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            run_due(&db, &local_clock(&zone, "2026-03-02 17:30"))
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(digest_time(&db).unwrap(), "17:30");
-    }
-
     /// AT-4: a missed digest goes out once at the next start, covering the
     /// gap (at most 7 days); the next day covers only newer runs.
     #[test]
     fn a_missed_digest_covers_the_gap_once_and_at_most_seven_days() {
         let db = db();
         let zone = TestZone::fixed(-3);
-        let ci = watch(&db, 1, "CI-Main", PipelineMode::DailyFailures);
+        let ci = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
         // Last digest Monday 09:00 (12:00Z); failures Monday and Tuesday.
         since(&db, &ci, "2026-03-02T12:00:00.000Z");
         finish(
@@ -1747,7 +2150,7 @@ pub(crate) mod tests {
 
         // A 10-day gap: only the last 7 days count.
         let db2 = super::tests::db();
-        let p = watch(&db2, 1, "CI-Main", PipelineMode::DailyFailures);
+        let p = watch(&db2, 1, "CI-Main", PipelineMode::FailureReport);
         since(&db2, &p, "2026-03-01T12:00:00.000Z");
         finish(
             &db2,
@@ -1773,14 +2176,15 @@ pub(crate) mod tests {
     #[test]
     fn digests_follow_the_wall_clock_across_dst_changes() {
         let db = db();
-        set_digest_time(&db, "23:30").unwrap();
+        let late = Schedule::parse("1d@23:30").unwrap();
         // Clocks spring forward at 03:00Z, from 23:00 to 00:00: 23:00-23:59 don't exist.
         let spring = TestZone {
             switch: at("2026-09-06T03:00:00Z"),
             before: -4 * 3600,
             after: -3 * 3600,
         };
-        let ci = watch(&db, 1, "CI-Main", PipelineMode::DailyFailures);
+        let ci = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
+        set_schedule(&db, &ci, &late).unwrap();
         since(&db, &ci, "2026-09-05T05:00:00.000Z");
         finish(&db, &ci, &[run(1, "failed", "2026-09-05T20:00:00Z")]);
         let before_gap = Clock {
@@ -1800,13 +2204,13 @@ pub(crate) mod tests {
 
         // Clocks fall back at 03:00Z, from 00:00 to 23:00: 23:30 happens twice.
         let db = super::tests::db();
-        set_digest_time(&db, "23:30").unwrap();
         let fall = TestZone {
             switch: at("2026-04-05T03:00:00Z"),
             before: -3 * 3600,
             after: -4 * 3600,
         };
-        let ci = watch(&db, 1, "CI-Main", PipelineMode::DailyFailures);
+        let ci = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
+        set_schedule(&db, &ci, &late).unwrap();
         since(&db, &ci, "2026-04-04T12:00:00.000Z");
         finish(&db, &ci, &[run(1, "failed", "2026-04-04T20:00:00Z")]);
         let first = Clock {
@@ -1829,7 +2233,7 @@ pub(crate) mod tests {
     fn a_digest_due_while_muted_is_dropped_and_its_window_moves_on() {
         let db = db();
         let zone = TestZone::fixed(-3);
-        let ci = watch(&db, 1, "CI-Main", PipelineMode::DailyFailures);
+        let ci = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
         since(&db, &ci, "2026-03-01T12:00:00.000Z");
         finish(&db, &ci, &[run(1, "failed", "2026-03-01T15:00:00Z")]);
         crate::inbox_mute::mute_at(&db, None, at("2026-03-01T16:00:00Z")).unwrap();
@@ -1850,7 +2254,7 @@ pub(crate) mod tests {
     fn runs_while_muted_never_notify_or_count() {
         let db = db();
         let failures = watch(&db, 1, "CI", PipelineMode::Failures);
-        let daily = watch(&db, 2, "Daily", PipelineMode::DailyFailures);
+        let daily = watch(&db, 2, "Daily", PipelineMode::FailureReport);
         crate::inbox_mute::mute_at(&db, None, at("2026-03-01T10:00:00Z")).unwrap();
         inbox::apply_runs_on(
             &db,
@@ -1907,7 +2311,7 @@ pub(crate) mod tests {
     #[test]
     fn carried_over_retries_count_against_the_days_twenty() {
         let conn = db();
-        watch(&conn, 1, "CI-Main", PipelineMode::DailyFailures);
+        watch(&conn, 1, "CI-Main", PipelineMode::FailureReport);
         let mut ado = FakeAdo {
             runs: [(1, wire_runs_on(1..=20, "2026-03-01"))]
                 .into_iter()
@@ -1939,7 +2343,7 @@ pub(crate) mod tests {
     #[test]
     fn a_poll_crossing_midnight_charges_each_request_to_its_own_day() {
         let conn = db();
-        watch(&conn, 1, "CI-Main", PipelineMode::DailyFailures);
+        watch(&conn, 1, "CI-Main", PipelineMode::FailureReport);
         // 20 asked yesterday already; the poll starts at 23:59.
         for run in 1001..=1020 {
             conn.execute(
@@ -1989,7 +2393,7 @@ pub(crate) mod tests {
     #[test]
     fn retries_stop_when_the_pipeline_leaves_daily_failures() {
         let conn = db();
-        let id = watch(&conn, 1, "CI-Main", PipelineMode::DailyFailures);
+        let id = watch(&conn, 1, "CI-Main", PipelineMode::FailureReport);
         let ado = FakeAdo {
             runs: [(1, wire_runs(1..=2, "failed"))].into_iter().collect(),
             steps: Default::default(),
@@ -2025,7 +2429,7 @@ pub(crate) mod tests {
     fn a_mute_that_expired_while_closed_ends_at_its_until_not_at_the_restart() {
         let db = db();
         let zone = TestZone::fixed(-3);
-        let daily = watch(&db, 1, "CI-Main", PipelineMode::DailyFailures);
+        let daily = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
         let failures = watch(&db, 2, "CI", PipelineMode::Failures);
         since(&db, &daily, "2026-03-02T12:00:00.000Z");
         // Muted Monday evening until Tuesday 08:00 local (11:00Z); app closed.
@@ -2069,7 +2473,7 @@ pub(crate) mod tests {
     fn runs_a_digest_consumed_are_never_counted_again_after_retention() {
         let db = db();
         let zone = TestZone::fixed(-3);
-        let ci = watch(&db, 1, "CI-Main", PipelineMode::DailyFailures);
+        let ci = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
         since(&db, &ci, "2026-03-01T12:00:00.000Z");
         let seen = [
             run(1, "failed", "2026-03-01T18:00:00Z"),
@@ -2094,7 +2498,7 @@ pub(crate) mod tests {
         // A window with no failure drops its runs; re-seen later, they don't
         // inflate the next total.
         let db = super::tests::db();
-        let ci = watch(&db, 1, "CI-Main", PipelineMode::DailyFailures);
+        let ci = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
         since(&db, &ci, "2026-03-01T12:00:00.000Z");
         let ok = [
             run(1, "succeeded", "2026-03-01T18:00:00Z"),
@@ -2121,7 +2525,7 @@ pub(crate) mod tests {
     fn narrowing_the_branch_scope_drops_buffered_out_of_scope_runs() {
         let db = db();
         let zone = TestZone::fixed(-3);
-        let ci = watch(&db, 1, "CI-Main", PipelineMode::DailyFailures);
+        let ci = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
         inbox::set_branches(&db, &ci, inbox::BranchScope::All).unwrap();
         since(&db, &ci, "2026-03-01T12:00:00.000Z");
         let mut feature = run(1, "failed", "2026-03-01T15:00:00Z");
@@ -2156,7 +2560,7 @@ pub(crate) mod tests {
     #[test]
     fn a_retried_run_takes_its_new_result_until_a_digest_covers_it() {
         let db = db();
-        let daily = watch(&db, 1, "CI-Main", PipelineMode::DailyFailures);
+        let daily = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
         let t = target(&db, &daily);
         inbox::apply_runs_on(
             &db,
@@ -2182,7 +2586,7 @@ pub(crate) mod tests {
     #[test]
     fn only_twenty_failed_runs_a_day_get_a_step_fetch() {
         let db = db();
-        let daily = watch(&db, 1, "CI-Main", PipelineMode::DailyFailures);
+        let daily = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
         let t = target(&db, &daily);
         let runs: Vec<Run> = (1..=25)
             .map(|i| run(i, "failed", &format!("2026-03-01T08:{i:02}:00Z")))

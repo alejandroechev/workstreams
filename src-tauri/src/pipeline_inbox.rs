@@ -18,9 +18,9 @@ pub enum PipelineMode {
     Failures,
     Successes,
     Both,
-    /// No per-run notification: failed runs are kept for one daily digest
-    /// entry per pipeline (ADR 045).
-    DailyFailures,
+    /// No per-run notification: failed runs are kept for one report entry
+    /// per pipeline at each slot of its schedule (ADR 047).
+    FailureReport,
 }
 
 impl PipelineMode {
@@ -30,9 +30,9 @@ impl PipelineMode {
             "failures" | "failure" | "failed" => Ok(Self::Failures),
             "successes" | "success" | "succeeded" => Ok(Self::Successes),
             "both" | "all" => Ok(Self::Both),
-            "daily_failures" | "daily-failures" | "daily" => Ok(Self::DailyFailures),
+            "failure_report" | "failure-report" | "report" => Ok(Self::FailureReport),
             other => Err(format!(
-                "Unknown pipeline mode '{other}'; expected off, failures, successes, both or daily_failures"
+                "Unknown pipeline mode '{other}'; expected off, failures, successes, both or failure_report"
             )),
         }
     }
@@ -43,7 +43,7 @@ impl PipelineMode {
             Self::Failures => "failures",
             Self::Successes => "successes",
             Self::Both => "both",
-            Self::DailyFailures => "daily_failures",
+            Self::FailureReport => "failure_report",
         }
     }
 
@@ -580,6 +580,11 @@ pub struct PipelineStatus {
     pub repo_label: Option<String>,
     /// Whether its daily digest also starts an investigation (ADR 045).
     pub auto_investigate: crate::pipeline_digest::AutoInvestigate,
+    /// A Failure-report pipeline's schedule, stored form (`hours:4`,
+    /// `days:2@09:00`, `weekly:mon,thu@09:00`); None in other modes.
+    pub report_schedule: Option<String>,
+    /// The schedule as its row says it: "every 4 h", "Mon, Thu at 09:00".
+    pub schedule_label: Option<String>,
 }
 
 /// One notification: a run that finished with a result the mode watches.
@@ -647,8 +652,9 @@ pub fn add(
     let id = uuid::Uuid::new_v4().to_string();
     db.execute(
         &format!(
-            "INSERT INTO pipeline_watches(id,organization,project_id,project_name,definition_id,name,mode,created_at,notify_after,ado_repo,default_branch,digest_since)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,{NOW},{NOW},?8,?9,CASE WHEN ?7='daily_failures' THEN {NOW} END)"
+            "INSERT INTO pipeline_watches(id,organization,project_id,project_name,definition_id,name,mode,created_at,notify_after,ado_repo,default_branch,digest_since,report_schedule)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,{NOW},{NOW},?8,?9,CASE WHEN ?7='failure_report' THEN {NOW} END,
+            CASE WHEN ?7='failure_report' THEN ?10 END)"
         ),
         params![
             id,
@@ -662,7 +668,8 @@ pub fn add(
                 .repository
                 .as_ref()
                 .and_then(|r| serde_json::to_string(r).ok()),
-            pipeline.default_branch
+            pipeline.default_branch,
+            crate::pipeline_digest::DEFAULT_SCHEDULE
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -674,17 +681,35 @@ pub fn add(
 
 /// Changes what notifies. Restarts the quiet period, so runs that finished
 /// under the old mode (including while Off) are never replayed. Entering
-/// Daily failures starts its first digest window now; any change drops runs
-/// kept for a digest that will no longer come (ADR 045).
+/// Failure report starts its first report window now (on its last schedule,
+/// or the default); leaving it turns triage off; any change drops runs kept
+/// for a report that will no longer come (ADR 047).
 pub fn set_mode(db: &Connection, id: &str, mode: PipelineMode) -> Result<(), String> {
+    set_mode_with(db, id, mode, None)
+}
+
+/// [`set_mode`], choosing the schedule when it enters Failure report.
+pub fn set_mode_with(
+    db: &Connection,
+    id: &str,
+    mode: PipelineMode,
+    schedule: Option<&crate::pipeline_digest::Schedule>,
+) -> Result<(), String> {
     let changed = db
         .execute(
             &format!(
                 "UPDATE pipeline_watches SET mode=?2, notify_after={NOW}, revision=revision+1, error=NULL,
-                digest_since=CASE WHEN ?2='daily_failures' THEN {NOW} END,
-                auto_investigate=CASE WHEN ?2='daily_failures' THEN auto_investigate ELSE 'off' END WHERE id=?1"
+                digest_since=CASE WHEN ?2='failure_report' THEN {NOW} END,
+                report_schedule=CASE WHEN ?2='failure_report' THEN COALESCE(?3, report_schedule, ?4) ELSE report_schedule END,
+                triage=CASE WHEN ?2='failure_report' THEN triage ELSE 'off' END,
+                auto_investigate=CASE WHEN ?2='failure_report' THEN auto_investigate ELSE 'off' END WHERE id=?1"
             ),
-            params![id, mode.as_str()],
+            params![
+                id,
+                mode.as_str(),
+                schedule.map(|s| s.as_str()),
+                crate::pipeline_digest::DEFAULT_SCHEDULE
+            ],
         )
         .map_err(|e| e.to_string())?;
     if changed == 0 {
@@ -749,7 +774,8 @@ pub fn list(db: &Connection) -> Result<Vec<PipelineStatus>, String> {
     let mut stmt = db
         .prepare(
             "SELECT id,organization,project_name,definition_id,name,mode,last_result,last_run_number,
-            last_run_id,last_finished_at,last_checked,error,ado_repo,repo_override,branches,default_branch,auto_investigate
+            last_run_id,last_finished_at,last_checked,error,ado_repo,repo_override,branches,default_branch,auto_investigate,
+            report_schedule
             FROM pipeline_watches ORDER BY name COLLATE NOCASE, id",
         )
         .map_err(|e| e.to_string())?;
@@ -762,7 +788,11 @@ pub fn list(db: &Connection) -> Result<Vec<PipelineStatus>, String> {
             let last_run: Option<u64> = r.get(8)?;
             let ado_repo = parse_stored(r.get(12)?);
             let over: Option<String> = r.get(13)?;
+            let schedule: Option<String> = r.get(17)?;
+            let schedule = (mode == "failure_report")
+                .then(|| crate::pipeline_digest::stored_schedule(schedule.as_deref()));
             Ok((
+                schedule,
                 ado_repo,
                 over,
                 PipelineStatus {
@@ -791,6 +821,8 @@ pub fn list(db: &Connection) -> Result<Vec<PipelineStatus>, String> {
                         &r.get::<_, String>(16)?,
                     )
                     .unwrap_or(crate::pipeline_digest::AutoInvestigate::Off),
+                    report_schedule: None,
+                    schedule_label: None,
                 },
             ))
         })
@@ -799,7 +831,9 @@ pub fn list(db: &Connection) -> Result<Vec<PipelineStatus>, String> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     rows.into_iter()
-        .map(|(ado_repo, over, mut status)| {
+        .map(|(schedule, ado_repo, over, mut status)| {
+            status.report_schedule = schedule.as_ref().map(|s| s.as_str());
+            status.schedule_label = schedule.as_ref().map(|s| s.label());
             let view = known.view(db, ado_repo.as_ref(), over.as_deref())?;
             status.ado_repo = ado_repo;
             status.repos = view.repos;
@@ -1221,7 +1255,7 @@ pub fn apply_runs_on(
             )
             .map_err(|e| e.to_string())?;
     }
-    if mode == PipelineMode::DailyFailures && !muted {
+    if mode == PipelineMode::FailureReport && !muted {
         let kept: Vec<&Run> = runs
             .iter()
             .filter(|run| branches.includes(&run.branch, default_branch.as_deref()))
@@ -1968,22 +2002,26 @@ mod tests {
     }
 
     #[test]
-    fn daily_failures_mode_notifies_no_run_and_parses_from_its_name() {
+    fn failure_report_mode_notifies_no_run_and_parses_from_its_name() {
         assert_eq!(
-            PipelineMode::parse("daily_failures").unwrap(),
-            PipelineMode::DailyFailures
+            PipelineMode::parse("failure_report").unwrap(),
+            PipelineMode::FailureReport
         );
         assert_eq!(
-            serde_json::to_value(PipelineMode::DailyFailures).unwrap(),
-            json!("daily_failures")
+            serde_json::to_value(PipelineMode::FailureReport).unwrap(),
+            json!("failure_report")
         );
         assert!(PipelineMode::parse("weekly")
             .unwrap_err()
-            .contains("daily_failures"));
+            .contains("failure_report"));
+        assert!(
+            PipelineMode::parse("daily_failures").is_err(),
+            "the old mode is gone"
+        );
         let db = db();
         let p = add(&db, &resolved(1, "daily"), None).unwrap();
-        set_mode(&db, &p.id, PipelineMode::DailyFailures).unwrap();
-        assert_eq!(list(&db).unwrap()[0].mode, PipelineMode::DailyFailures);
+        set_mode(&db, &p.id, PipelineMode::FailureReport).unwrap();
+        assert_eq!(list(&db).unwrap()[0].mode, PipelineMode::FailureReport);
         make_old(&db);
         let target = targets(&db).unwrap().remove(0);
         apply_runs(

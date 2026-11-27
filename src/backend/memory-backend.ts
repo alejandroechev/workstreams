@@ -34,11 +34,13 @@ import {
 import {
   AUTO_STARTS_PER_DAY,
   type AutoInvestigate,
-  DEFAULT_DIGEST_TIME,
-  isDigestTime,
-  lastSlot,
+  DEFAULT_SCHEDULE,
   localDay,
-  MAX_WINDOW_DAYS,
+  maxWindowMs,
+  nextSlot,
+  parseSchedule,
+  periodLabel,
+  scheduleLabel,
   STEP_FETCHES_PER_DAY,
   type DigestRun,
   type KeptRun,
@@ -201,7 +203,6 @@ export class MemoryBackend implements Backend {
         })
         .sort((a, b) => compareTimes(b.finished_at, a.finished_at) || b.run_id - a.run_id),
       pipeline_digests: this.digestSnapshot(),
-      digest_time: this.digestTime,
       mute: (this.isInboxMuted(), { ...this.inboxMute }),
       agent_messages: [...this.agentMessages].reverse().map((message) => {
         const ws = this.workstreams.get(message.workstream_id);
@@ -895,7 +896,7 @@ export class MemoryBackend implements Backend {
 
   // ── Pipelines (ADR 038) ──
   private pipelineDefinitions: Array<{ organization: string; project: string; definition_id: number; name: string; runs: MemoryPipelineRun[]; repository?: AdoRepoRef | null; default_branch?: string | null }> = [];
-  private pipelineWatches: Array<{ status: PipelineStatus; notifyAfter: string; adoRepo: AdoRepoRef | null; override: string | null; digestSince?: string | null }> = [];
+  private pipelineWatches: Array<{ status: PipelineStatus; notifyAfter: string; adoRepo: AdoRepoRef | null; override: string | null; digestSince?: string | null; schedule?: string | null }> = [];
   // ── Daily digest (mirror of src-tauri/src/pipeline_digest.rs, ADR 045) ──
   private digestRuns = new Map<string, Array<KeptRun & { digest_id: string | null; fetch_day: string | null }>>();
   private digestClock: () => Date = () => new Date();
@@ -924,7 +925,7 @@ export class MemoryBackend implements Backend {
         const day = localDay(this.digestClock());
         if (run.step_state !== "pending" || run.digest_id === "dropped") continue;
         // As reserve_request: still Daily failures, and room today for this run.
-        if (this.pipelineWatches.find((w) => w.status.id === watchId)?.status.mode !== "daily_failures") break;
+        if (this.pipelineWatches.find((w) => w.status.id === watchId)?.status.mode !== "failure_report") break;
         const asked = this.stepRequests.get(`${watchId}|${day}`) ?? new Set<number>();
         if (!asked.has(run.run_id) && asked.size >= STEP_FETCHES_PER_DAY) break;
         asked.add(run.run_id);
@@ -935,32 +936,35 @@ export class MemoryBackend implements Backend {
       }
     }
   }
-  private digestTime = DEFAULT_DIGEST_TIME;
   private digests: Array<{ id: string; watch_id: string; window_start: string; window_end: string; total: number; failed: number;
     newest_result: string; is_read: boolean; created_at: string; auto_pending: boolean; auto_requested_at?: number }> = [];
-  /** Posts a digest to the store (E2E seam): `pipeline_digests` and the time setting come back on the snapshot. */
-  async setPipelineDigestTime(time: string): Promise<string> {
-    if (!isDigestTime(time)) throw new Error(`The digest time must be HH:MM (24-hour); got "${time}"`);
-    this.digestTime = time.trim();
-    this.persistInboxSettings();
-    return this.digestTime;
+  /** As pipeline_digest::set_schedule: only a Failure-report pipeline has one. */
+  async setPipelineReportSchedule(id: string, schedule: string): Promise<void> {
+    const parsed = parseSchedule(schedule);
+    if (!parsed.ok) throw new Error(parsed.error);
+    const watch = this.pipelineWatches.find((w) => w.status.id === id);
+    if (!watch) throw new Error("That pipeline isn't watched");
+    if (watch.status.mode !== "failure_report") {
+      throw new Error("A schedule can only be set for a pipeline in Failure report mode; switch its mode to failure_report first");
+    }
+    watch.schedule = parsed.value;
   }
   /**
-   * As pipeline_digest::run_due on a poller tick: every Daily-failures
-   * pipeline whose window began before the latest digest time gets one entry
-   * when it had a failed run (at most the last 7 days), and its next window
-   * starts now. A due digest is dropped while the Inbox is muted.
+   * As pipeline_digest::run_due on a poller tick: every Failure-report
+   * pipeline whose next slot (after its window began) has come gets one entry
+   * when it had a failed run (at most the larger of 7 days and its period),
+   * and its next window starts now. A due report is dropped while muted.
    */
   runDigestPass(): string[] {
     const now = this.digestClock();
-    const slot = lastSlot(now, this.digestTime);
-    const oldest = new Date(now.getTime() - MAX_WINDOW_DAYS * 24 * 60 * 60 * 1000);
     const muted = this.isInboxMuted();
     const posted: string[] = [];
     for (const watch of this.pipelineWatches) {
-      if (watch.status.mode !== "daily_failures") continue;
+      if (watch.status.mode !== "failure_report") continue;
       if (!watch.digestSince) { watch.digestSince = now.toISOString(); continue; }
-      if (new Date(watch.digestSince).getTime() >= slot.getTime()) continue;
+      const schedule = watch.schedule ?? DEFAULT_SCHEDULE;
+      if (nextSlot(schedule, new Date(watch.digestSince)).getTime() > now.getTime()) continue;
+      const oldest = new Date(now.getTime() - maxWindowMs(schedule));
       const runs = (this.digestRuns.get(watch.status.id) ?? [])
         .filter((r) => r.digest_id === null && new Date(r.finished_at).getTime() >= oldest.getTime())
         .sort((a, b) => compareTimes(a.finished_at, b.finished_at) || a.run_id - b.run_id);
@@ -1036,7 +1040,7 @@ export class MemoryBackend implements Backend {
   async setPipelineAutoInvestigate(id: string, value: AutoInvestigate): Promise<void> {
     const watch = this.pipelineWatches.find((w) => w.status.id === id);
     if (!watch) throw new Error("That pipeline isn't watched");
-    if (watch.status.mode !== "daily_failures") {
+    if (watch.status.mode !== "failure_report") {
       throw new Error("Auto-investigate can only be set for a pipeline in Daily failures mode; switch its mode to daily_failures first");
     }
     watch.status.auto_investigate = value;
@@ -1081,7 +1085,8 @@ export class MemoryBackend implements Backend {
       const investigation = this.investigations.get(d.id);
       return [{
         id: d.id, pipeline_id: d.watch_id, pipeline_name: status.name, project: status.project, organization: status.organization,
-        repo: this.pipelineWithRepo(watch).repo_label, window_start: d.window_start, window_end: d.window_end, total: d.total,
+        repo: this.pipelineWithRepo(watch).repo_label, window_start: d.window_start, window_end: d.window_end,
+        period: periodLabel(d.window_start, d.window_end), total: d.total,
         failed: d.failed, state: d.newest_result === "succeeded" ? "passed_since" as const : "still_failing" as const, runs,
         is_read: d.is_read, created_at: d.created_at,
         investigation: investigation && this.workstreams.has(investigation.workstream_id) ? investigation.workstream_id : null,
@@ -1146,22 +1151,21 @@ export class MemoryBackend implements Backend {
     const at = effective.toISOString();
     for (const watch of this.pipelineWatches) {
       if (compareTimes(watch.notifyAfter, at) < 0) watch.notifyAfter = at;
-      if (watch.status.mode === "daily_failures") watch.digestSince = at;
+      if (watch.status.mode === "failure_report") watch.digestSince = at;
       this.dropUndigested(watch.status.id);
     }
   }
   private inboxSettingsStore: Pick<Storage, "getItem" | "setItem"> | null = null;
-  /** Keeps the digest time and the mute across reloads (E2E: localStorage), as the native settings table does. */
+  /** Keeps the mute across reloads (E2E: localStorage), as the native settings table does. */
   useInboxSettingsStore(store: Pick<Storage, "getItem" | "setItem">): void {
     this.inboxSettingsStore = store;
     try {
-      const saved = JSON.parse(store.getItem("ws-memory-inbox-settings") ?? "null") as { digestTime?: string; mute?: InboxMuteState } | null;
-      if (saved?.digestTime && isDigestTime(saved.digestTime)) this.digestTime = saved.digestTime;
+      const saved = JSON.parse(store.getItem("ws-memory-inbox-settings") ?? "null") as { mute?: InboxMuteState } | null;
       if (saved?.mute) this.inboxMute = { muted: !!saved.mute.muted, until: saved.mute.until ?? null };
     } catch { /* a damaged entry is ignored */ }
   }
   private persistInboxSettings(): void {
-    this.inboxSettingsStore?.setItem("ws-memory-inbox-settings", JSON.stringify({ digestTime: this.digestTime, mute: this.inboxMute }));
+    this.inboxSettingsStore?.setItem("ws-memory-inbox-settings", JSON.stringify({ mute: this.inboxMute }));
   }
   private dropUndigested(watchId: string): void {
     for (const run of this.digestRuns.get(watchId) ?? []) {
@@ -1217,8 +1221,12 @@ export class MemoryBackend implements Backend {
   }
 
   /** A pipeline's status with its repos worked out now, as the native side does on every read. */
-  private pipelineWithRepo(watch: { status: PipelineStatus; adoRepo: AdoRepoRef | null; override: string | null }): PipelineStatus {
-    return { ...watch.status, ado_repo: watch.adoRepo, ...pipelineRepoView(watch.adoRepo, watch.override, [...this.projects.values()]) };
+  private pipelineWithRepo(watch: { status: PipelineStatus; adoRepo: AdoRepoRef | null; override: string | null; schedule?: string | null }): PipelineStatus {
+    const schedule = watch.status.mode === "failure_report" ? watch.schedule ?? DEFAULT_SCHEDULE : null;
+    return {
+      ...watch.status, ado_repo: watch.adoRepo, ...pipelineRepoView(watch.adoRepo, watch.override, [...this.projects.values()]),
+      report_schedule: schedule, schedule_label: schedule ? scheduleLabel(schedule) : null,
+    };
   }
 
   // ── Pipeline investigations (mirror of src-tauri/src/pipeline_investigate.rs) ──
@@ -1429,19 +1437,23 @@ export class MemoryBackend implements Backend {
       ado_repo: null, repos: [], auto_repos: [], repo_source: "auto", repo_label: null, auto_investigate: "off",
     };
     const at = this.digestClock().toISOString();
-    const watch = { status, notifyAfter: at, adoRepo: definition.repository ?? null, override: null, digestSince: mode === "daily_failures" ? at : null };
+    const watch = { status, notifyAfter: at, adoRepo: definition.repository ?? null, override: null, digestSince: mode === "failure_report" ? at : null,
+      schedule: mode === "failure_report" ? DEFAULT_SCHEDULE : null };
     this.pipelineWatches.push(watch);
     this.pipelineWatches.sort((a, b) => a.status.name.localeCompare(b.status.name));
     return this.pipelineWithRepo(watch);
   }
 
-  async setPipelineWatchMode(id: string, mode: PipelineMode): Promise<void> {
+  async setPipelineWatchMode(id: string, mode: PipelineMode, schedule?: string | null): Promise<void> {
+    const parsed = schedule ? parseSchedule(schedule) : null;
+    if (parsed && !parsed.ok) throw new Error(parsed.error);
     const watch = this.pipelineWatches.find((w) => w.status.id === id);
     if (!watch) throw new Error("That pipeline isn't watched");
     watch.status.mode = mode;
-    if (mode !== "daily_failures") watch.status.auto_investigate = "off";
+    if (mode === "failure_report") watch.schedule = (parsed?.ok ? parsed.value : null) ?? watch.schedule ?? DEFAULT_SCHEDULE;
+    if (mode !== "failure_report") watch.status.auto_investigate = "off";
     watch.notifyAfter = this.digestClock().toISOString();
-    watch.digestSince = mode === "daily_failures" ? watch.notifyAfter : null;
+    watch.digestSince = mode === "failure_report" ? watch.notifyAfter : null;
     this.dropUndigested(id);
   }
 
@@ -1493,7 +1505,7 @@ export class MemoryBackend implements Backend {
     if (compareTimes(run.finished_at, watch.notifyAfter) <= 0) return;
     if (this.isInboxMuted()) return;
     if (!branchScopeIncludes(status.branches, run.branch ?? "main", status.default_branch)) return;
-    if (status.mode === "daily_failures") {
+    if (status.mode === "failure_report") {
       this.keepDigestRun(id, run);
       return;
     }

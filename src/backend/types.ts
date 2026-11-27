@@ -109,8 +109,10 @@ export interface Backend {
   resetPrInboxMutes(): Promise<number>;
   /** Watches the ADO pipeline a pipeline or run link points at (ADR 038). Default mode: failures. */
   addPipelineWatch(url: string, mode?: PipelineMode): Promise<PipelineStatus>;
-  /** Changes what a watched pipeline notifies; runs that finished before never replay. */
-  setPipelineWatchMode(id: string, mode: PipelineMode): Promise<void>;
+  /** Changes what a watched pipeline notifies; runs that finished before never replay. `schedule` is for failure_report (ADR 047). */
+  setPipelineWatchMode(id: string, mode: PipelineMode, schedule?: string | null): Promise<void>;
+  /** Sets a Failure-report pipeline's schedule (`hours:4`, `days:2@09:00`, `weekly:mon,thu@09:00`); refused in other modes. */
+  setPipelineReportSchedule(id: string, schedule: string): Promise<void>;
   /** Whose runs notify: the repo's default branch, or every branch. */
   setPipelineWatchBranches(id: string, branches: BranchScope): Promise<void>;
   /** Stops watching a pipeline and drops its notifications. */
@@ -125,8 +127,6 @@ export interface Backend {
   pendingInvestigationFollowups(): Promise<PendingInvestigation[]>;
   /** Mute all (ADR 045): on, until turned off or until `until` (ISO 8601), or off. */
   setInboxMute(muted: boolean, until?: string | null): Promise<InboxMuteState>;
-  /** Sets the global time Daily-failures pipelines post their digest (HH:MM local); returns it. */
-  setPipelineDigestTime(time: string): Promise<string>;
   /** Makes (or returns) the investigation workstream of a failed run (by notification id). */
   startPipelineInvestigation(item: string): Promise<InvestigationStarted>;
   /** Investigations whose Copilot session hasn't been started yet. */

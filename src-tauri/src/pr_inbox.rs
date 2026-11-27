@@ -312,12 +312,9 @@ pub struct InboxSnapshot {
     /// Messages agents sent (ADR 041).
     #[serde(default)]
     pub agent_messages: Vec<crate::inbox_messages::AgentMessage>,
-    /// Daily failure digests of Daily-failures pipelines (ADR 045).
+    /// Failure reports of Failure-report pipelines (ADR 045, ADR 047).
     #[serde(default)]
     pub pipeline_digests: Vec<crate::pipeline_digest::PipelineDigest>,
-    /// The global digest time, HH:MM local.
-    #[serde(default)]
-    pub digest_time: String,
     /// Mute all (ADR 045).
     #[serde(default)]
     pub mute: crate::inbox_mute::MuteState,
@@ -1071,7 +1068,6 @@ pub fn snapshot(db: &Connection) -> Result<InboxSnapshot, String> {
         pipeline_items: crate::pipeline_inbox::items(db)?,
         agent_messages: crate::inbox_messages::list(db)?,
         pipeline_digests: crate::pipeline_digest::digests(db)?,
-        digest_time: crate::pipeline_digest::digest_time(db)?,
         mute: crate::inbox_mute::state(db)?,
     })
 }

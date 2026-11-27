@@ -587,15 +587,15 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "inbox.pipeline_add",
         log_params: &["mode"],
-        summary: "Watch the ADO pipeline a link points at (params: url = a pipeline or run link, mode=off|failures|successes|both|daily_failures, default failures)",
+        summary: "Watch the ADO pipeline a link points at (params: url = a pipeline or run link, mode=off|failures|successes|both|failure_report, default failures; failure_report starts every day at 09:00)",
         requires_identity: true,
         destructive: false,
         handler: inbox_pipeline_add,
     },
     Command {
         id: "inbox.pipeline_mode",
-        log_params: &["id", "mode"],
-        summary: "Change what a watched pipeline notifies (params: id, mode=off|failures|successes|both|daily_failures; daily_failures posts one digest entry per day instead of one per failed run)",
+        log_params: &["pipeline", "id", "mode", "every"],
+        summary: "Change what a watched pipeline notifies (params: pipeline = its id (or id=), mode=off|failures|successes|both|failure_report, every = the report schedule for failure_report: 4h (every 1-23 hours), 2d@09:00 (every 1-14 days at a local time) or weekly:mon,thu@09:00; failure_report posts one report entry per slot with failures instead of one per failed run; with every= on a pipeline already in failure_report only its schedule changes)",
         requires_identity: true,
         destructive: false,
         handler: inbox_pipeline_mode,
@@ -639,14 +639,6 @@ pub const COMMANDS: &[Command] = &[
         requires_identity: true,
         destructive: false,
         handler: inbox_pipeline_auto_investigate,
-    },
-    Command {
-        id: "inbox.digest_time",
-        log_params: &["time"],
-        summary: "Read or set the global time Daily-failures pipelines post their digest (params: time=HH:MM, 24-hour local; omit to read; default 09:00)",
-        requires_identity: true,
-        destructive: false,
-        handler: inbox_digest_time,
     },
     Command {
         id: "inbox.pipeline_set_repo",
@@ -1009,7 +1001,7 @@ fn pipeline_mode_param(
                 AgentError::new(
                     "INVALID_PARAM",
                     e,
-                    "Pass mode=off, mode=failures, mode=successes, mode=both or mode=daily_failures.",
+                    "Pass mode=off, mode=failures, mode=successes, mode=both or mode=failure_report.",
                 )
             })
         })
@@ -1050,17 +1042,55 @@ fn inbox_pipeline_mode(
     context: &CommandContext,
     params: &serde_json::Value,
 ) -> Result<CommandOutcome, AgentError> {
-    let id = required_str(params, "id")?;
+    let id = match optional_str(params, "pipeline") {
+        Some(id) => id,
+        None => required_str(params, "id")?,
+    };
     let mode = pipeline_mode_param(params)?.ok_or_else(|| {
         AgentError::new(
             "INVALID_PARAM",
             "mode is required",
-            "Pass mode=off, mode=failures, mode=successes, mode=both or mode=daily_failures.",
+            "Pass mode=off, mode=failures, mode=successes, mode=both or mode=failure_report.",
         )
     })?;
-    crate::pipeline_inbox::set_mode(context.db, &id, mode).map_err(inbox_error)?;
+    let schedule = optional_str(params, "every")
+        .map(|every| {
+            if mode != crate::pipeline_inbox::PipelineMode::FailureReport {
+                return Err(AgentError::new(
+                    "INVALID_PARAM",
+                    "every= is only for mode=failure_report",
+                    "Drop every=, or pass mode=failure_report.",
+                ));
+            }
+            crate::pipeline_digest::Schedule::parse(&every).map_err(|e| {
+                AgentError::new(
+                    "INVALID_PARAM",
+                    e,
+                    "Pass every=4h (1-23 hours), every=2d@09:00 (1-14 days at HH:MM) or every=weekly:mon,thu@09:00.",
+                )
+            })
+        })
+        .transpose()?;
+    let current = crate::pipeline_inbox::list(context.db)
+        .map_err(inbox_error)?
+        .into_iter()
+        .find(|p| p.id == id)
+        .map(|p| p.mode);
+    match (&schedule, current) {
+        // Already reporting: only its schedule changes; its window and kept runs stay.
+        (Some(schedule), Some(crate::pipeline_inbox::PipelineMode::FailureReport)) => {
+            crate::pipeline_digest::set_schedule(context.db, &id, schedule).map_err(inbox_error)?
+        }
+        _ => crate::pipeline_inbox::set_mode_with(context.db, &id, mode, schedule.as_ref())
+            .map_err(inbox_error)?,
+    }
+    let schedule = crate::pipeline_inbox::list(context.db)
+        .map_err(inbox_error)?
+        .into_iter()
+        .find(|p| p.id == id)
+        .and_then(|p| p.report_schedule);
     Ok(CommandOutcome::changed(
-        serde_json::json!({"id":id,"mode":mode}),
+        serde_json::json!({"id":id,"mode":mode,"report_schedule":schedule}),
         StateChange::new("pr_inbox", id, "pipeline_mode"),
     ))
 }
@@ -1159,31 +1189,6 @@ fn inbox_mute_all_off(
         serde_json::json!(state),
         StateChange::new("pr_inbox", "mute", "unmuted"),
     ))
-}
-
-fn inbox_digest_time(
-    context: &CommandContext,
-    params: &serde_json::Value,
-) -> Result<CommandOutcome, AgentError> {
-    match optional_str(params, "time") {
-        None => {
-            let time = crate::pipeline_digest::digest_time(context.db).map_err(inbox_error)?;
-            Ok(CommandOutcome::read(serde_json::json!({"time": time})))
-        }
-        Some(time) => {
-            let time = crate::pipeline_digest::set_digest_time(context.db, &time).map_err(|e| {
-                AgentError::new(
-                    "INVALID_PARAM",
-                    e,
-                    "Pass time=HH:MM, for example time=09:00.",
-                )
-            })?;
-            Ok(CommandOutcome::changed(
-                serde_json::json!({"time": time}),
-                StateChange::new("pr_inbox", "digest_time", "digest_time"),
-            ))
-        }
-    }
 }
 
 fn inbox_pipeline_set_repo(
@@ -5738,10 +5743,10 @@ mod tests {
             &db,
             &caller,
             "inbox.pipeline_mode",
-            serde_json::json!({"id":with_mode.data["id"],"mode":"daily_failures"}),
+            serde_json::json!({"id":with_mode.data["id"],"mode":"failure_report"}),
         )
         .unwrap();
-        assert_eq!(daily.data["mode"], "daily_failures");
+        assert_eq!(daily.data["mode"], "failure_report");
         let wrong = call(
             &db,
             &caller,
@@ -5749,7 +5754,7 @@ mod tests {
             serde_json::json!({"id":id,"mode":"sometimes"}),
         )
         .unwrap_err();
-        assert!(wrong.hint.contains("daily_failures"), "{}", wrong.hint);
+        assert!(wrong.hint.contains("failure_report"), "{}", wrong.hint);
         let scoped = call(
             &db,
             &caller,
@@ -6271,36 +6276,60 @@ mod tests {
         assert_eq!(reset.data["cleared"], 1);
     }
 
+    /// US-9: failure_report takes its schedule with every=, validated; the
+    /// global digest time is gone.
     #[test]
-    fn the_digest_time_is_read_and_set_through_the_agent_channel() {
+    fn failure_report_schedules_are_set_and_validated_through_the_agent_channel() {
         let db = memory_db();
         let caller = agent("tile-1", "ws-own");
-        let read = call(&db, &caller, "inbox.digest_time", serde_json::Value::Null).unwrap();
-        assert_eq!(read.data["time"], "09:00");
-        assert!(read.change.is_none());
+        let added = call(
+            &db,
+            &caller,
+            "inbox.pipeline_add",
+            serde_json::json!({"url":"https://dev.azure.com/skype/SCC/_build?definitionId=1"}),
+        )
+        .unwrap();
+        let id = added.data["id"].clone();
         let set = call(
             &db,
             &caller,
-            "inbox.digest_time",
-            serde_json::json!({"time":"17:30"}),
+            "inbox.pipeline_mode",
+            serde_json::json!({"pipeline": id, "mode": "failure_report", "every": "2d@09:00"}),
         )
         .unwrap();
-        assert_eq!(set.data["time"], "17:30");
-        assert!(set.change.is_some());
-        let bad = call(
+        assert_eq!(set.data["report_schedule"], "days:2@09:00");
+        for bad in ["30h", "20d@09:00", "weekly:@09:00"] {
+            let refused = call(
+                &db,
+                &caller,
+                "inbox.pipeline_mode",
+                serde_json::json!({"pipeline": id, "mode": "failure_report", "every": bad}),
+            )
+            .unwrap_err();
+            assert_eq!(refused.code, "INVALID_PARAM", "{bad}");
+        }
+        let weekly = call(
             &db,
             &caller,
-            "inbox.digest_time",
-            serde_json::json!({"time":"5pm"}),
+            "inbox.pipeline_mode",
+            serde_json::json!({"pipeline": id, "mode": "failure_report", "every": "weekly:mon,thu@09:00"}),
+        )
+        .unwrap();
+        assert_eq!(weekly.data["report_schedule"], "weekly:mon,thu@09:00");
+        let listed = call(&db, &caller, "inbox.pipelines", serde_json::Value::Null).unwrap();
+        assert_eq!(listed.data[0]["schedule_label"], "Mon, Thu at 09:00");
+        let off = call(
+            &db,
+            &caller,
+            "inbox.pipeline_mode",
+            serde_json::json!({"pipeline": id, "mode": "failures", "every": "4h"}),
         )
         .unwrap_err();
-        assert_eq!(bad.code, "INVALID_PARAM");
+        assert!(off.message.contains("failure_report"), "{}", off.message);
+        let gone = call(&db, &caller, "inbox.digest_time", serde_json::Value::Null).unwrap_err();
+        assert_eq!(gone.code, "UNKNOWN_COMMAND");
         let listed = call(&db, &caller, "inbox.list", serde_json::Value::Null).unwrap();
-        assert_eq!(listed.data["digest_time"], "17:30");
-        assert!(listed.data["pipeline_digests"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(listed.data.get("digest_time").is_none());
     }
 
     #[test]
@@ -6308,7 +6337,7 @@ mod tests {
         let db = memory_db();
         let caller = agent("tile-1", "ws-own");
         let daily = call(&db, &caller, "inbox.pipeline_add",
-            serde_json::json!({"url":"https://dev.azure.com/skype/SCC/_build?definitionId=1","mode":"daily_failures"})).unwrap();
+            serde_json::json!({"url":"https://dev.azure.com/skype/SCC/_build?definitionId=1","mode":"failure_report"})).unwrap();
         let other = call(
             &db,
             &caller,
@@ -6348,7 +6377,7 @@ mod tests {
         let rows = listed.data.as_array().unwrap();
         assert!(rows
             .iter()
-            .any(|r| r["mode"] == "daily_failures" && r["auto_investigate"] == "digest"));
+            .any(|r| r["mode"] == "failure_report" && r["auto_investigate"] == "digest"));
         assert!(rows
             .iter()
             .any(|r| r["mode"] == "failures" && r["auto_investigate"] == "off"));

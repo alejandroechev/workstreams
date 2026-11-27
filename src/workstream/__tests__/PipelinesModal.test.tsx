@@ -47,33 +47,23 @@ describe("Pipelines manager", () => {
     expect(screen.queryByTestId("pipeline-error-p1")).toBeNull();
   });
 
-  it("offers exactly Off, Failures, Successes, Both and Daily failures", () => {
+  it("offers exactly Off, Failures, Successes, Both and Failure report", () => {
     const props = setup();
     const options = [...screen.getByTestId("pipeline-mode-p1").querySelectorAll("option")].map((o) => o.textContent);
-    expect(options).toEqual(["Off", "Failures", "Successes", "Both", "Daily failures"]);
-    fireEvent.change(screen.getByTestId("pipeline-mode-p1"), { target: { value: "daily_failures" } });
-    expect(props.onSetMode).toHaveBeenCalledWith("p1", "daily_failures");
+    expect(options).toEqual(["Off", "Failures", "Successes", "Both", "Failure report"]);
+    fireEvent.change(screen.getByTestId("pipeline-mode-p1"), { target: { value: "failure_report" } });
+    expect(props.onSetMode).toHaveBeenCalledWith("p1", "failure_report");
   });
 
   it("offers Auto-investigate only to Daily-failures pipelines", async () => {
     const onSetAutoInvestigate = vi.fn().mockResolvedValue(undefined);
-    setup([pipeline({ id: "p1", mode: "daily_failures", auto_investigate: "off" }), pipeline({ id: "p2", mode: "failures" })], { onSetAutoInvestigate });
+    setup([pipeline({ id: "p1", mode: "failure_report", auto_investigate: "off" }), pipeline({ id: "p2", mode: "failures" })], { onSetAutoInvestigate });
     const daily = screen.getByTestId("pipeline-auto-p1");
     expect([...daily.querySelectorAll("option")].map((o) => o.textContent)).toEqual(["Auto-investigate: Off", "Auto-investigate: With digest"]);
     expect(daily).toBeEnabled();
     expect(screen.getByTestId("pipeline-auto-p2")).toBeDisabled();
     fireEvent.change(daily, { target: { value: "digest" } });
     await waitFor(() => expect(onSetAutoInvestigate).toHaveBeenCalledWith("p1", "digest"));
-  });
-
-  it("sets the one digest time in the header", async () => {
-    const onSetDigestTime = vi.fn().mockResolvedValue(undefined);
-    setup([pipeline({ mode: "daily_failures" })], { digestTime: "09:00", onSetDigestTime });
-    const input = screen.getByTestId("pipeline-digest-time");
-    expect(input).toHaveValue("09:00");
-    fireEvent.change(input, { target: { value: "17:30" } });
-    fireEvent.blur(input);
-    await waitFor(() => expect(onSetDigestTime).toHaveBeenCalledWith("17:30"));
   });
 
   it("adds a pasted link, clears the field, and shows a refusal without clearing it", async () => {

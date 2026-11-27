@@ -17,7 +17,7 @@ async function setup() {
   b.seedPipelineDefinition({ organization: "skype", project: "SCC", definition_id: 1, name: "CI" });
   b.seedPipelineDefinition({ organization: "skype", project: "SCC", definition_id: 2, name: "Daily" });
   const ci = await b.addPipelineWatch("https://dev.azure.com/skype/SCC/_build?definitionId=1", "failures");
-  const daily = await b.addPipelineWatch("https://dev.azure.com/skype/SCC/_build?definitionId=2", "daily_failures");
+  const daily = await b.addPipelineWatch("https://dev.azure.com/skype/SCC/_build?definitionId=2", "failure_report");
   b.recordPrInboxEvent(comment("before", { project_id: repo.id }));
   return { b, repo, ws, tile, ci, daily, setNow: (d: Date) => { now = d; } };
 }

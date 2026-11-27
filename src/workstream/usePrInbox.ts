@@ -62,8 +62,8 @@ export function usePrInbox(backend: Backend) {
     return added;
   }, [backend]);
 
-  const setPipelineMode = useCallback(async (id: string, mode: PipelineMode) => {
-    await backend.setPipelineWatchMode(id, mode);
+  const setPipelineMode = useCallback(async (id: string, mode: PipelineMode, schedule?: string | null) => {
+    await backend.setPipelineWatchMode(id, mode, schedule);
     setRevision((value) => value + 1);
   }, [backend]);
 
@@ -88,9 +88,9 @@ export function usePrInbox(backend: Backend) {
     setRevision((value) => value + 1);
   }, [backend]);
 
-  /** The global time Daily-failures digests post (ADR 045). */
-  const setDigestTime = useCallback(async (time: string) => {
-    await backend.setPipelineDigestTime(time);
+  /** A Failure-report pipeline's own schedule (ADR 047). */
+  const setPipelineSchedule = useCallback(async (id: string, schedule: string) => {
+    await backend.setPipelineReportSchedule(id, schedule);
     setRevision((value) => value + 1);
   }, [backend]);
 
@@ -109,5 +109,5 @@ export function usePrInbox(backend: Backend) {
   /** Re-reads now, e.g. when an agent posted a message (ADR 041). */
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
 
-  return { snapshot, error, loading, refresh, configure, setRead, mute, resetMutes, addPipeline, setPipelineMode, setPipelineBranches, setPipelineRepo, setPipelineAutoInvestigate, setDigestTime, setMute, removePipeline, investigate };
+  return { snapshot, error, loading, refresh, configure, setRead, mute, resetMutes, addPipeline, setPipelineMode, setPipelineBranches, setPipelineRepo, setPipelineAutoInvestigate, setPipelineSchedule, setMute, removePipeline, investigate };
 }

@@ -1433,7 +1433,7 @@ pub(crate) mod tests {
             db,
             812,
             "CI-Main",
-            crate::pipeline_inbox::PipelineMode::DailyFailures,
+            crate::pipeline_inbox::PipelineMode::FailureReport,
         );
         digest::since(db, &id, "2026-03-01T12:00:00.000Z");
         let mut feature = digest::run(5, "failed", "2026-03-01T15:00:00Z");

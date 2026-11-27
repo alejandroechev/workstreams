@@ -174,7 +174,7 @@ describe("auto-started investigation sessions are rechecked at dispatch (f4)", (
     let now = new Date(2100, 2, 1, 9, 30);
     backend.setDigestClock(() => now);
     backend.seedPipelineDefinition({ organization: "skype", project: "SCC", definition_id: 1, name: "CI-Main" });
-    const watch = await backend.addPipelineWatch("https://dev.azure.com/skype/SCC/_build?definitionId=1", "daily_failures");
+    const watch = await backend.addPipelineWatch("https://dev.azure.com/skype/SCC/_build?definitionId=1", "failure_report");
     await backend.setPipelineAutoInvestigate(watch.id, "digest");
     backend.finishPipelineRun(watch.id, { id: 1, number: "1", result: "failed", branch: "main", finished_at: new Date(2100, 2, 1, 12).toISOString() });
     now = new Date(2100, 2, 2, 9, 0);
@@ -196,7 +196,7 @@ describe("sending a digest's follow-up into an existing investigation (ADR 045)"
     let now = new Date(2100, 2, 1, 9, 30);
     backend.setDigestClock(() => now);
     backend.seedPipelineDefinition({ organization: "skype", project: "SCC", definition_id: 1, name: "CI-Main" });
-    const watch = await backend.addPipelineWatch("https://dev.azure.com/skype/SCC/_build?definitionId=1", "daily_failures");
+    const watch = await backend.addPipelineWatch("https://dev.azure.com/skype/SCC/_build?definitionId=1", "failure_report");
     await backend.setPipelineAutoInvestigate(watch.id, "digest");
     backend.finishPipelineRun(watch.id, { id: 1, number: "1", result: "failed", branch: "main", finished_at: new Date(2100, 2, 1, 12).toISOString() });
     now = new Date(2100, 2, 2, 9, 0);

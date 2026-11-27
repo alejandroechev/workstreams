@@ -98,12 +98,14 @@ describe("pipelines through the inbox hook", () => {
     expect(result.current.snapshot.agent_messages!.map((m) => m.title)).toEqual(["Benchmarks finished"]);
   });
 
-  it("sets the digest time and re-reads", async () => {
+  it("sets a pipeline's report schedule and re-reads", async () => {
     const backend = new MemoryBackend();
+    backend.seedPipelineDefinition({ organization: "o", project: "P", definition_id: 1, name: "CI" });
+    const { id } = await backend.addPipelineWatch("https://dev.azure.com/o/P/_build?definitionId=1", "failure_report");
     const { result } = renderHook(() => usePrInbox(backend));
     await act(async () => {});
-    await act(async () => { await result.current.setDigestTime("17:30"); });
-    expect(result.current.snapshot.digest_time).toBe("17:30");
+    await act(async () => { await result.current.setPipelineSchedule(id, "4h"); });
+    expect(result.current.snapshot.pipelines![0].schedule_label).toBe("every 4 h");
   });
 
   it("mutes and unmutes the Inbox and re-reads", async () => {
@@ -119,7 +121,7 @@ describe("pipelines through the inbox hook", () => {
   it("sets a pipeline's auto-investigate and re-reads", async () => {
     const backend = new MemoryBackend();
     backend.seedPipelineDefinition({ organization: "o", project: "P", definition_id: 1, name: "CI" });
-    const p = await backend.addPipelineWatch("https://dev.azure.com/o/P/_build?definitionId=1", "daily_failures");
+    const p = await backend.addPipelineWatch("https://dev.azure.com/o/P/_build?definitionId=1", "failure_report");
     const { result } = renderHook(() => usePrInbox(backend));
     await act(async () => {});
     await act(async () => { await result.current.setPipelineAutoInvestigate(p.id, "digest"); });

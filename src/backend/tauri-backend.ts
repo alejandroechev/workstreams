@@ -155,8 +155,8 @@ export class TauriBackend implements Backend {
     return invoke<OrphanHidden>("planning_unhide_orphan", { kind, id });
   }
 
-  async setPipelineWatchMode(id: string, mode: PipelineMode): Promise<void> {
-    await invoke("set_pipeline_watch_mode", { id, mode });
+  async setPipelineWatchMode(id: string, mode: PipelineMode, schedule?: string | null): Promise<void> {
+    await invoke("set_pipeline_watch_mode", { id, mode, schedule: schedule ?? null });
   }
 
   async setPipelineWatchBranches(id: string, branches: BranchScope): Promise<void> {
@@ -191,8 +191,8 @@ export class TauriBackend implements Backend {
     return invoke<InboxMuteState>("set_inbox_mute", { muted, until: until ?? null });
   }
 
-  async setPipelineDigestTime(time: string): Promise<string> {
-    return invoke<string>("set_pipeline_digest_time", { time });
+  async setPipelineReportSchedule(id: string, schedule: string): Promise<void> {
+    await invoke("set_pipeline_report_schedule", { id, schedule });
   }
 
   async setPipelineWatchRepo(id: string, repo: string): Promise<void> {

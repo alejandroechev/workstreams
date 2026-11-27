@@ -1189,10 +1189,15 @@ fn set_pipeline_watch_mode(
     state: State<'_, AppState>,
     id: String,
     mode: String,
+    schedule: Option<String>,
 ) -> Result<(), String> {
     let mode = pipeline_inbox::PipelineMode::parse(&mode)?;
+    let schedule = schedule
+        .as_deref()
+        .map(pipeline_digest::Schedule::parse)
+        .transpose()?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    pipeline_inbox::set_mode(&db, &id, mode)
+    pipeline_inbox::set_mode_with(&db, &id, mode, schedule.as_ref())
 }
 
 #[tauri::command]
@@ -1414,11 +1419,16 @@ fn set_inbox_mute(
     }
 }
 
-/// Sets the global time Daily-failures digests post (ADR 045).
+/// Sets a Failure-report pipeline's schedule (ADR 047).
 #[tauri::command]
-fn set_pipeline_digest_time(state: State<'_, AppState>, time: String) -> Result<String, String> {
+fn set_pipeline_report_schedule(
+    state: State<'_, AppState>,
+    id: String,
+    schedule: String,
+) -> Result<(), String> {
+    let schedule = pipeline_digest::Schedule::parse(&schedule)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    pipeline_digest::set_digest_time(&db, &time)
+    pipeline_digest::set_schedule(&db, &id, &schedule)
 }
 
 #[tauri::command]
@@ -7335,7 +7345,7 @@ pub fn run() {
             pipeline_investigation_pending,
             pipeline_investigation_session_started,
             remove_pipeline_watch,
-            set_pipeline_digest_time,
+            set_pipeline_report_schedule,
             set_inbox_mute,
             run_auto_investigations,
             pipeline_investigation_followups,

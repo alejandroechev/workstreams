@@ -307,7 +307,7 @@ function createBackend(): Backend {
     removePipelineWatch: vi.fn(async () => {}),
     setPipelineWatchRepo: vi.fn(async () => {}),
     startPipelineInvestigation: vi.fn(),
-    setPipelineDigestTime: vi.fn(),
+    setPipelineReportSchedule: vi.fn(),
     setInboxMute: vi.fn(),
     setPipelineAutoInvestigate: vi.fn(),
     runAutoInvestigations: vi.fn().mockResolvedValue(0),

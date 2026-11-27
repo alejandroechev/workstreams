@@ -40,10 +40,10 @@ describe("pipeline modes", () => {
     expect(isPipelineMode("sometimes")).toBe(false);
   });
 
-  it("offers Daily failures, which notifies no single run", () => {
-    expect(PIPELINE_MODES.map((m) => PIPELINE_MODE_LABELS[m])).toEqual(["Off", "Failures", "Successes", "Both", "Daily failures"]);
-    expect(isPipelineMode("daily_failures")).toBe(true);
-    expect(["failed", "succeeded"].map((r) => pipelineModeWatches("daily_failures", r))).toEqual([false, false]);
+  it("offers Failure report, which notifies no single run", () => {
+    expect(PIPELINE_MODES.map((m) => PIPELINE_MODE_LABELS[m])).toEqual(["Off", "Failures", "Successes", "Both", "Failure report"]);
+    expect(isPipelineMode("failure_report")).toBe(true);
+    expect(["failed", "succeeded"].map((r) => pipelineModeWatches("failure_report", r))).toEqual([false, false]);
   });
 
   it("names results the way the inbox shows them", () => {

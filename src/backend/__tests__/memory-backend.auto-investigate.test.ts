@@ -10,7 +10,7 @@ async function setup(count: number) {
   const ids: string[] = [];
   for (let n = 1; n <= count; n++) {
     b.seedPipelineDefinition({ organization: "skype", project: "SCC", definition_id: n, name: `P${n}` });
-    ids.push((await b.addPipelineWatch(`https://dev.azure.com/skype/SCC/_build?definitionId=${n}`, "daily_failures")).id);
+    ids.push((await b.addPipelineWatch(`https://dev.azure.com/skype/SCC/_build?definitionId=${n}`, "failure_report")).id);
   }
   const fail = (runId: number, d: number) => ids.forEach((id, i) =>
     b.finishPipelineRun(id, { id: runId + i, number: `${runId + i}`, result: "failed", branch: "main", finished_at: local(d, 12).toISOString() }));
@@ -89,7 +89,7 @@ describe("MemoryBackend auto-investigate", () => {
     await b.setPipelineAutoInvestigate(ids[3], "digest");
     b.finishPipelineRun(ids[3], { id: 50, number: "50", result: "failed", branch: "main", finished_at: local(2, 12).toISOString() });
     // A digest later the same day (the time changed) still meets the cap.
-    await b.setPipelineDigestTime("20:00");
+    await b.setPipelineReportSchedule(ids[3], "1d@20:00");
     setNow(local(2, 20, 0));
     b.runDigestPass();
     expect((await b.getPrInbox()).pipeline_digests!.some((d) => d.auto_pending)).toBe(true);

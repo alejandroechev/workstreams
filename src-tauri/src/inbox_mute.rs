@@ -194,7 +194,7 @@ fn lift_inside(db: &Connection, was: &MuteState, at: DateTime<Utc>) -> Result<()
         )
         .map_err(|e| e.to_string())?;
         db.execute(
-            "UPDATE pipeline_watches SET digest_since=?1 WHERE mode='daily_failures'",
+            "UPDATE pipeline_watches SET digest_since=?1 WHERE mode='failure_report'",
             [&at],
         )
         .map_err(|e| e.to_string())?;

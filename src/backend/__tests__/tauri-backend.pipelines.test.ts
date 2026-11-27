@@ -19,15 +19,17 @@ describe("TauriBackend pipelines", () => {
     expect(invoke.mock.calls).toEqual([
       ["add_pipeline_watch", { url: "https://dev.azure.com/o/P/_build?definitionId=1", mode: "both" }],
       ["add_pipeline_watch", { url: "https://dev.azure.com/o/P/_build?definitionId=2", mode: null }],
-      ["set_pipeline_watch_mode", { id: "p1", mode: "off" }],
+      ["set_pipeline_watch_mode", { id: "p1", mode: "off", schedule: null }],
       ["remove_pipeline_watch", { id: "p1" }],
     ]);
   });
 
-  it("sets the digest time through the native command", async () => {
-    invoke.mockResolvedValue("17:30");
-    expect(await backend.setPipelineDigestTime("17:30")).toBe("17:30");
-    expect(invoke).toHaveBeenCalledWith("set_pipeline_digest_time", { time: "17:30" });
+  it("sets a pipeline's report schedule, and a mode with its schedule, through the native commands", async () => {
+    invoke.mockResolvedValue(undefined);
+    await backend.setPipelineReportSchedule("p1", "weekly:mon,thu@09:00");
+    expect(invoke).toHaveBeenCalledWith("set_pipeline_report_schedule", { id: "p1", schedule: "weekly:mon,thu@09:00" });
+    await backend.setPipelineWatchMode("p1", "failure_report", "4h");
+    expect(invoke).toHaveBeenCalledWith("set_pipeline_watch_mode", { id: "p1", mode: "failure_report", schedule: "4h" });
   });
 
   it("mutes and unmutes the Inbox through the native command", async () => {

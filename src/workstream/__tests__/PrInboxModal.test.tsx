@@ -510,7 +510,7 @@ describe("Inbox, daily digests (ADR 045)", () => {
   });
   const digest = (over: Partial<PipelineDigest> = {}): PipelineDigest => ({
     id: "d1", pipeline_id: "p1", pipeline_name: "CI-Main", project: "SCC", organization: "skype", repo: "media_components",
-    window_start: "2026-03-01T12:00:00Z", window_end: "2026-03-02T12:00:00Z", total: 12, failed: 5, state: "still_failing",
+    window_start: "2026-03-01T12:00:00Z", window_end: "2026-03-02T12:00:00Z", period: "last 24 h", total: 12, failed: 5, state: "still_failing",
     runs: [run(12), run(10), run(8, { step: null, step_state: "not_fetched" }), run(5), run(3)],
     is_read: false, created_at: "2026-03-02T12:00:00Z", investigation: null, auto_pending: false, ...over,
   });

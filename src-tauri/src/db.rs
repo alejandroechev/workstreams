@@ -757,6 +757,11 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         // digest also starts an investigation.
         "ALTER TABLE pipeline_watches ADD COLUMN digest_since TEXT",
         "ALTER TABLE pipeline_watches ADD COLUMN auto_investigate TEXT NOT NULL DEFAULT 'off'",
+        // Failure reports (ADR 047): a pipeline's own schedule (`hours:N`,
+        // `days:N@HH:MM`, `weekly:mon,thu@HH:MM`), and whether a due report
+        // with failures is triaged headlessly first (`off` or `on`).
+        "ALTER TABLE pipeline_watches ADD COLUMN report_schedule TEXT",
+        "ALTER TABLE pipeline_watches ADD COLUMN triage TEXT NOT NULL DEFAULT 'off'",
         // Investigations of a whole digest (ADR 045): the pipeline, whether the
         // digest started it by itself, and follow-up prompts for an existing one.
         "ALTER TABLE pipeline_investigations ADD COLUMN watch_id TEXT",

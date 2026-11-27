@@ -58,18 +58,18 @@ describe("MemoryBackend pipelines", () => {
   it("Daily failures notifies no run, and runs before the switch never count", async () => {
     const b = backend();
     const p = await b.addPipelineWatch(PAGE, "failures");
-    await b.setPipelineWatchMode(p.id, "daily_failures");
+    await b.setPipelineWatchMode(p.id, "failure_report");
     b.finishPipelineRun(p.id, { id: 1, number: "1", result: "failed", branch: "main", finished_at: "2100-10-27T08:00:00Z" });
     b.finishPipelineRun(p.id, { id: 2, number: "2", result: "succeeded", branch: "main", finished_at: "2100-10-27T09:00:00Z" });
     const inbox = await b.getPrInbox();
     expect(inbox.pipeline_items).toEqual([]);
-    expect(inbox.pipelines![0]).toMatchObject({ mode: "daily_failures", last_result: "succeeded" });
+    expect(inbox.pipelines![0]).toMatchObject({ mode: "failure_report", last_result: "succeeded" });
   });
 
   it("keeps Daily-failures runs for the digest, twenty step fetches a day", async () => {
     const b = backend();
     b.setDigestClock(() => new Date("2100-10-27T00:00:00Z"));
-    const p = await b.addPipelineWatch(PAGE, "daily_failures");
+    const p = await b.addPipelineWatch(PAGE, "failure_report");
     for (let i = 1; i <= 22; i++) {
       b.finishPipelineRun(p.id, { id: i, number: `${i}`, result: "failed", branch: "main", finished_at: `2100-10-27T08:${String(i).padStart(2, "0")}:00Z`, commit: `sha${i}` });
     }
@@ -87,7 +87,7 @@ describe("MemoryBackend pipelines", () => {
   it("fetches a failed run's step once, only in Daily failures, retrying an error", async () => {
     const b = backend();
     b.setDigestClock(() => new Date("2100-10-27T00:00:00Z"));
-    const daily = await b.addPipelineWatch(PAGE, "daily_failures");
+    const daily = await b.addPipelineWatch(PAGE, "failure_report");
     const both = await b.addPipelineWatch("https://dev.azure.com/skype/SCC/_build?definitionId=33995", "both");
     b.finishPipelineRun(both.id, { id: 50, number: "50", result: "failed", branch: "main", finished_at: "2100-10-27T08:00:00Z", step: "Build" });
     b.failNextTimeline(2);
@@ -105,7 +105,7 @@ describe("MemoryBackend pipelines", () => {
     const b = backend();
     let now = new Date(2100, 9, 27, 0, 0);
     b.setDigestClock(() => now);
-    const p = await b.addPipelineWatch(PAGE, "daily_failures");
+    const p = await b.addPipelineWatch(PAGE, "failure_report");
     b.failNextTimeline(3);
     for (let i = 1; i <= 20; i++) b.finishPipelineRun(p.id, { id: i, number: `${i}`, result: "failed", branch: "main", finished_at: new Date(2100, 9, 27, 8, i).toISOString() });
     expect(b.timelineRequests()).toHaveLength(20);
@@ -123,7 +123,7 @@ describe("MemoryBackend pipelines", () => {
   it("drops buffered runs a narrower branch scope no longer covers (r2-f8)", async () => {
     const b = backend();
     b.setDigestClock(() => new Date(2100, 9, 27, 0, 0));
-    const p = await b.addPipelineWatch(PAGE, "daily_failures");
+    const p = await b.addPipelineWatch(PAGE, "failure_report");
     await b.setPipelineWatchBranches(p.id, "all");
     b.finishPipelineRun(p.id, { id: 1, number: "1", result: "failed", branch: "feature/x", finished_at: new Date(2100, 9, 27, 8).toISOString() });
     b.finishPipelineRun(p.id, { id: 2, number: "2", result: "failed", branch: "main", finished_at: new Date(2100, 9, 27, 9).toISOString() });

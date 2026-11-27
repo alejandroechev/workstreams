@@ -10,7 +10,7 @@ async function setup() {
   const ids: Record<string, string> = {};
   for (const [n, name] of [[1, "CI-Main"], [2, "Deploy-PPE"], [3, "Docs"]] as const) {
     b.seedPipelineDefinition({ organization: "skype", project: "SCC", definition_id: n, name });
-    ids[name] = (await b.addPipelineWatch(`https://dev.azure.com/skype/SCC/_build?definitionId=${n}`, "daily_failures")).id;
+    ids[name] = (await b.addPipelineWatch(`https://dev.azure.com/skype/SCC/_build?definitionId=${n}`, "failure_report")).id;
   }
   const at = (minute: number) => new Date(local(1, 10).getTime() + minute * 60_000).toISOString();
   const run = (id: number, result: string) => ({ id, number: `${id}`, result, branch: "main", finished_at: at(id), commit: `sha${id}`, step: `Step ${id}` });
@@ -45,17 +45,18 @@ describe("MemoryBackend daily digest", () => {
     expect((await b.getPrInbox()).pipeline_digests!.find((d) => d.id === ci.id)!.is_read).toBe(true);
   });
 
-  it("follows the digest time and covers a missed day once, at most 7 days back (AT-3, AT-4)", async () => {
+  it("follows each pipeline's schedule and covers a missed gap once, capped (US-1, US-2)", async () => {
     const { b, setNow, ids } = await setup();
-    expect(await b.setPipelineDigestTime("17:30")).toBe("17:30");
-    await expect(b.setPipelineDigestTime("5pm")).rejects.toThrow("HH:MM");
+    await b.setPipelineReportSchedule(ids["CI-Main"], "1d@17:30");
+    await b.setPipelineReportSchedule(ids["Deploy-PPE"], "1d@17:30");
+    await expect(b.setPipelineReportSchedule(ids["CI-Main"], "30h")).rejects.toThrow("1 to 23");
+    expect((await b.getPrInbox()).pipelines!.find((p) => p.id === ids["CI-Main"])!.schedule_label).toBe("every day at 17:30");
     setNow(local(1, 17, 29));
     b.runDigestPass();
     expect((await b.getPrInbox()).pipeline_digests).toEqual([]);
     setNow(local(1, 17, 30));
     b.runDigestPass();
     expect((await b.getPrInbox()).pipeline_digests).toHaveLength(2);
-    expect((await b.getPrInbox()).digest_time).toBe("17:30");
     // Closed from day 1 18:00 until day 12: one entry, only the last 7 days.
     b.finishPipelineRun(ids["CI-Main"], { id: 98, number: "98", result: "failed", branch: "main", finished_at: local(3, 12).toISOString() });
     b.finishPipelineRun(ids["CI-Main"], { id: 99, number: "99", result: "failed", branch: "main", finished_at: local(10, 12).toISOString() });
@@ -63,19 +64,17 @@ describe("MemoryBackend daily digest", () => {
     b.runDigestPass();
     b.runDigestPass();
     const digests = (await b.getPrInbox()).pipeline_digests!;
-    expect(digests.map((d) => [d.pipeline_name, d.runs.map((r) => r.run_id)])[0]).toEqual(["CI-Main", [99]]);
+    expect(digests.map((d) => [d.pipeline_name, d.runs.map((r) => r.run_id), d.period])[0]).toEqual(["CI-Main", [99], "last 7 days"]);
     expect(digests).toHaveLength(3);
-  });
-
-  it("keeps the digest time across a reload when given a store", async () => {
-    const saved = new Map<string, string>();
-    const store = { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => { saved.set(k, v); } };
-    const first = new MemoryBackend();
-    first.useInboxSettingsStore(store);
-    await first.setPipelineDigestTime("17:30");
-    const reloaded = new MemoryBackend();
-    reloaded.useInboxSettingsStore(store);
-    expect((await reloaded.getPrInbox()).digest_time).toBe("17:30");
+    // Every 4 hours from entering the mode.
+    await b.setPipelineWatchMode(ids["Docs"], "failure_report", "4h");
+    b.finishPipelineRun(ids["Docs"], { id: 120, number: "120", result: "failed", branch: "main", finished_at: local(12, 11).toISOString() });
+    setNow(local(12, 13, 59));
+    b.runDigestPass();
+    expect((await b.getPrInbox()).pipeline_digests).toHaveLength(3);
+    setNow(local(12, 14, 0));
+    b.runDigestPass();
+    expect((await b.getPrInbox()).pipeline_digests![0]).toMatchObject({ pipeline_name: "Docs", period: "last 4 h" });
   });
 
   it("investigates one run of a digest on its own", async () => {
