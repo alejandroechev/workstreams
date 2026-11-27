@@ -267,7 +267,26 @@ impl TriageGit for SystemGit {
     }
 
     fn remove_worktree(&self, repo: &str, path: &str, branch: &str) -> Result<(), String> {
-        crate::rollback_worktree_inner(repo, path, branch)
+        let git = |args: &[&str]| {
+            crate::git_cmd()
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .map_err(|e| format!("git {} failed: {e}", args[0]))
+        };
+        // Not forced: a worktree with changes stays.
+        let removed = git(&["worktree", "remove", path])?;
+        if !removed.status.success() {
+            return Err(format!(
+                "git worktree remove failed: {}",
+                String::from_utf8_lossy(&removed.stderr).trim()
+            ));
+        }
+        let own = git(&["rev-list", "--count", branch, "--not", "--remotes"])?;
+        if own.status.success() && String::from_utf8_lossy(&own.stdout).trim() == "0" {
+            git(&["branch", "-D", branch])?;
+        }
+        Ok(())
     }
 }
 
@@ -900,15 +919,6 @@ fn removal(db: &Connection, id: &str) -> Result<Option<Removal>, String> {
     .map_err(|e| e.to_string())
 }
 
-pub fn mark_removed(db: &Connection, id: &str) -> Result<(), String> {
-    db.execute(
-        "UPDATE pipeline_triages SET worktree_removed=1 WHERE id=?1",
-        [id],
-    )
-    .map(|_| ())
-    .map_err(|e| e.to_string())
-}
-
 /// Triages still running when the app starts died with it: inconclusive.
 pub fn interrupt_running(db: &Connection, clock: &Clock) -> Result<usize, String> {
     let in_inbox = !crate::inbox_mute::is_muted_at(db, clock.now)?;
@@ -920,51 +930,83 @@ pub fn interrupt_running(db: &Connection, clock: &Clock) -> Result<usize, String
     .map_err(|e| e.to_string())
 }
 
-/// Hidden worktrees of triages never opened as a workstream, older than
-/// [`WORKTREE_DAYS`]. Only paths `<root>/<triage id>` recorded here qualify.
-pub fn stale_worktrees(
-    db: &Connection,
-    root: &Path,
-    clock: &Clock,
-) -> Result<Vec<Removal>, String> {
-    let mut stmt = db
-        .prepare(
-            "SELECT id, repo_dir, worktree_path, branch FROM pipeline_triages
-            WHERE worktree_path IS NOT NULL AND repo_dir IS NOT NULL AND branch IS NOT NULL
-            AND worktree_removed=0 AND workstream_id IS NULL AND status<>'running'
-            AND julianday(started_at) <= julianday(?1) - ?2",
+/// Claims the hidden worktrees of triages never opened as a workstream,
+/// older than [`WORKTREE_DAYS`], for removal: under the database lock, so an
+/// open from now on doesn't attach them (it falls back to home), and an open
+/// before makes them ineligible. Only paths `<root>/<triage id>` recorded
+/// here qualify. Each claim ends with [`finish_cleanup`].
+pub fn claim_stale(db: &Connection, root: &Path, clock: &Clock) -> Result<Vec<Removal>, String> {
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let rows = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, repo_dir, worktree_path, branch FROM pipeline_triages
+                WHERE worktree_path IS NOT NULL AND repo_dir IS NOT NULL AND branch IS NOT NULL
+                AND worktree_removed=0 AND cleanup_claimed=0 AND workstream_id IS NULL AND status<>'running'
+                AND julianday(started_at) <= julianday(?1) - ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![clock.stamp(), WORKTREE_DAYS], |r| {
+                Ok(Removal {
+                    id: r.get(0)?,
+                    repo_dir: r.get(1)?,
+                    path: r.get(2)?,
+                    branch: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        rows.into_iter()
+            .filter(|r| Path::new(&r.path) == root.join(&r.id))
+            .collect::<Vec<_>>()
+    };
+    for removal in &rows {
+        tx.execute(
+            "UPDATE pipeline_triages SET cleanup_claimed=1 WHERE id=?1",
+            [&removal.id],
         )
         .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![clock.stamp(), WORKTREE_DAYS], |r| {
-            Ok(Removal {
-                id: r.get(0)?,
-                repo_dir: r.get(1)?,
-                path: r.get(2)?,
-                branch: r.get(3)?,
-            })
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(rows
-        .into_iter()
-        .filter(|r| Path::new(&r.path) == root.join(&r.id))
-        .collect())
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(rows)
 }
 
-/// Removes a hidden worktree: through git, and if git can't, the folder
-/// itself, but only when it is `<root>/<id>`.
-pub fn remove(git: &dyn TriageGit, root: &Path, removal: &Removal) {
-    if Path::new(&removal.path) != root.join(&removal.id) {
-        return;
-    }
-    if let Err(error) = git.remove_worktree(&removal.repo_dir, &removal.path, &removal.branch) {
-        eprintln!("[triage] Could not remove a triage worktree with git: {error}");
-        if Path::new(&removal.path).exists() {
-            let _ = std::fs::remove_dir_all(&removal.path);
+/// Ends a cleanup claim: the worktree is marked removed only when it was;
+/// otherwise (git refused, e.g. it has changes) it is kept and the claim given
+/// back.
+pub fn finish_cleanup(
+    db: &Connection,
+    removal: &Removal,
+    removed: Result<(), String>,
+) -> Result<(), String> {
+    let gone = match removed {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!(
+                "[triage] Kept the triage worktree {}: {error}",
+                removal.path
+            );
+            false
         }
+    };
+    db.execute(
+        "UPDATE pipeline_triages SET cleanup_claimed=0, worktree_removed=MAX(worktree_removed, ?2) WHERE id=?1",
+        params![removal.id, gone],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// Removes a hidden worktree through git (never forced: a triage's worktree
+/// should be clean, and one with changes is kept), only when it is
+/// `<root>/<id>`.
+pub fn remove(git: &dyn TriageGit, root: &Path, removal: &Removal) -> Result<(), String> {
+    if Path::new(&removal.path) != root.join(&removal.id) {
+        return Err("not a triage worktree".into());
     }
+    git.remove_worktree(&removal.repo_dir, &removal.path, &removal.branch)
 }
 
 /// What running a triage needs; tests substitute fakes.
@@ -1059,9 +1101,9 @@ pub fn run(db: &Mutex<Connection>, id: &str, deps: &Deps) -> Result<(), String> 
         finish(&db, id, &outcome, &Clock::system())?
     };
     if let Some(removal) = removal {
-        remove(deps.git, &deps.root, &removal);
+        let removed = remove(deps.git, &deps.root, &removal);
         let db = db.lock().map_err(|e| e.to_string())?;
-        mark_removed(&db, id)?;
+        finish_cleanup(&db, &removal, removed)?;
     }
     Ok(())
 }
@@ -1119,13 +1161,15 @@ pub fn clean_stale(db: &Mutex<Connection>, git: &dyn TriageGit, root: &Path, clo
     let stale = db
         .lock()
         .map_err(|e| e.to_string())
-        .and_then(|db| stale_worktrees(&db, root, clock));
+        .and_then(|db| claim_stale(&db, root, clock));
     match stale {
         Ok(stale) => {
             for removal in stale {
-                remove(git, root, &removal);
+                let removed = remove(git, root, &removal);
                 if let Ok(db) = db.lock() {
-                    let _ = mark_removed(&db, &removal.id);
+                    if let Err(error) = finish_cleanup(&db, &removal, removed) {
+                        eprintln!("[triage] Could not record a cleanup: {error}");
+                    }
                 }
             }
         }
@@ -1292,8 +1336,8 @@ fn open_inside(db: &Connection, id: &str, home: &str) -> Result<Opened, String> 
     );
     let row: Option<Row> = db
         .query_row(
-            "SELECT t.status, t.session_id, w.name, t.worktree_path, t.project_id, t.branch, t.worktree_removed,
-            ws.id, t.started_at
+            "SELECT t.status, t.session_id, w.name, t.worktree_path, t.project_id, t.branch,
+            t.worktree_removed OR t.cleanup_claimed, ws.id, t.started_at
             FROM pipeline_triages t JOIN pipeline_watches w ON w.id=t.watch_id
             LEFT JOIN workstreams ws ON ws.id=t.workstream_id WHERE t.id=?1",
             [id],
@@ -1620,6 +1664,8 @@ mod tests {
     struct FakeGit {
         calls: Mutex<Vec<String>>,
         fail_add: bool,
+        /// A worktree with changes: git refuses to remove it.
+        fail_remove: bool,
     }
 
     impl TriageGit for FakeGit {
@@ -1651,6 +1697,9 @@ mod tests {
         }
         fn remove_worktree(&self, _: &str, path: &str, _: &str) -> Result<(), String> {
             self.calls.lock().unwrap().push(format!("remove {path}"));
+            if self.fail_remove {
+                return Err("fatal: contains modified or untracked files".into());
+            }
             std::fs::remove_dir_all(path).map_err(|e| e.to_string())
         }
     }
@@ -2256,6 +2305,93 @@ mod tests {
 
     /// AT-6: Open in new workstream makes one workstream on the worktree
     /// (or standalone at home), resuming the triage's session; again, the same.
+    /// r1-f1: cleanup claims a stale worktree under the lock before git runs;
+    /// an open meanwhile falls back to home instead of attaching the path, an
+    /// open first makes it ineligible, and a worktree git won't remove (it has
+    /// changes) is kept and claimable again.
+    #[test]
+    fn cleanup_and_open_never_share_a_worktree() {
+        let zone = TestZone::fixed(-3);
+        let conn = db();
+        let ci = reporting(&conn, 1, "CI-Main", true);
+        link_repo(&conn, &ci, None);
+        let rig = Rig::new("true");
+        let root = rig.dir.join("triage-worktrees");
+        let mut ids = vec![];
+        for _ in 0..3 {
+            let id = insert(
+                &conn,
+                &ci,
+                &digest_like(&conn, &ci),
+                "report",
+                false,
+                &slot(&zone),
+            )
+            .unwrap();
+            let path = root.join(&id);
+            std::fs::create_dir_all(&path).unwrap();
+            conn.execute(
+                "UPDATE pipeline_triages SET status='issue', worktree_path=?2, repo_dir='/repos/media', branch='triage/x',
+                project_id='r1', started_at='2026-02-20T12:00:00.000Z' WHERE id=?1",
+                params![id, path.to_string_lossy()],
+            )
+            .unwrap();
+            ids.push(id);
+        }
+        // Opened first: never claimed.
+        let first = open_workstream(&conn, &ids[0], "/home").unwrap();
+        assert_eq!(Path::new(&first.directory), root.join(&ids[0]));
+        let claimed = claim_stale(&conn, &root, &slot(&zone)).unwrap();
+        assert_eq!(
+            claimed
+                .iter()
+                .map(|r| r.id.clone())
+                .collect::<Vec<_>>()
+                .len(),
+            2
+        );
+        assert!(claimed.iter().all(|r| r.id != ids[0]));
+        // Claimed, then opened before git ran: the workstream goes home.
+        let second = open_workstream(&conn, &ids[1], "/home").unwrap();
+        assert_eq!(second.directory, "/home");
+        let failing = FakeGit {
+            fail_remove: true,
+            ..Default::default()
+        };
+        for removal in &claimed {
+            let git: &dyn TriageGit = if removal.id == ids[2] {
+                &failing
+            } else {
+                &rig.git
+            };
+            finish_cleanup(&conn, removal, remove(git, &root, removal)).unwrap();
+        }
+        assert!(root.join(&ids[0]).exists(), "the opened one stays");
+        assert!(!root.join(&ids[1]).exists(), "the claimed one went");
+        assert!(
+            root.join(&ids[2]).exists(),
+            "a worktree with changes is kept"
+        );
+        let removed: Vec<bool> = ids
+            .iter()
+            .map(|id| {
+                conn.query_row(
+                    "SELECT worktree_removed FROM pipeline_triages WHERE id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            })
+            .collect();
+        assert_eq!(removed, vec![false, true, false]);
+        // Kept: claimable again later.
+        let again = claim_stale(&conn, &root, &slot(&zone)).unwrap();
+        assert_eq!(
+            again.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+            vec![ids[2].clone()]
+        );
+    }
+
     /// r1-f7: concurrent opens (as the app's commands, each under the lock)
     /// make one workstream and one resume tile.
     #[test]
@@ -2385,7 +2521,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            stale_worktrees(&conn, &rig.dir.join("triage-worktrees"), &slot(&zone))
+            claim_stale(&conn, &rig.dir.join("triage-worktrees"), &slot(&zone))
                 .unwrap()
                 .is_empty()
         );

@@ -666,6 +666,7 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             worktree_path TEXT,
             branch TEXT,
             worktree_removed INTEGER NOT NULL DEFAULT 0,
+            cleanup_claimed INTEGER NOT NULL DEFAULT 0,
             workstream_id TEXT,
             events_path TEXT,
             in_inbox INTEGER NOT NULL DEFAULT 0,
@@ -802,6 +803,8 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         "ALTER TABLE pipeline_watches ADD COLUMN triage TEXT NOT NULL DEFAULT 'off'",
         // A report that went to a triage instead of the Inbox (ADR 047).
         "ALTER TABLE pipeline_digests ADD COLUMN triage_id TEXT",
+        // A triage worktree claimed for cleanup: an open meanwhile doesn't attach it.
+        "ALTER TABLE pipeline_triages ADD COLUMN cleanup_claimed INTEGER NOT NULL DEFAULT 0",
         // Investigations of a whole digest (ADR 045): the pipeline, whether the
         // digest started it by itself, and follow-up prompts for an existing one.
         "ALTER TABLE pipeline_investigations ADD COLUMN watch_id TEXT",
