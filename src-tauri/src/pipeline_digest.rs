@@ -381,6 +381,40 @@ pub fn set_schedule(db: &Connection, watch_id: &str, schedule: &Schedule) -> Res
     }
 }
 
+/// Moves Daily-failures pipelines (ADR 045) to Failure report, once: every 1
+/// day at the old global digest time (09:00 when none was set), keeping their
+/// window and kept runs; auto-investigate becomes triage. The global time is
+/// then forgotten. Idempotent: a second run finds nothing to move.
+pub(crate) fn migrate_daily_failures(db: &Connection) -> Result<usize, String> {
+    let time: Option<String> = db
+        .query_row(
+            "SELECT value FROM settings WHERE key=?1",
+            [LEGACY_TIME_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten();
+    let time = time
+        .as_deref()
+        .and_then(parse_hhmm)
+        .unwrap_or_else(|| NaiveTime::from_hms_opt(9, 0, 0).expect("valid"));
+    let schedule = Schedule::Days { every: 1, at: time }.as_str();
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let moved = tx
+        .execute(
+            "UPDATE pipeline_watches SET mode='failure_report', report_schedule=?1,
+            triage=CASE WHEN auto_investigate='digest' THEN 'on' ELSE 'off' END, auto_investigate='off'
+            WHERE mode='daily_failures'",
+            [&schedule],
+        )
+        .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM settings WHERE key=?1", [LEGACY_TIME_KEY])
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(moved)
+}
+
 /// "last 4 h", "last 30 h", "last 7 days": the period a report's window covers.
 pub fn period_label(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
     let minutes = (end - start).num_minutes().max(0);
@@ -1696,6 +1730,88 @@ pub(crate) mod tests {
             .map(|p| p.event_id)
             .collect();
         assert_eq!(sessions, vec!["manual-run".to_string()]);
+    }
+
+    // ── Migrating Daily failures (US-3) ──
+
+    /// AT-3b: a database from before Failure report, started twice: Daily
+    /// failures becomes every 1 day at the old global time, auto-investigate
+    /// becomes triage, kept runs stay, and the second start changes nothing.
+    #[test]
+    fn daily_failures_migrates_once_to_failure_report_at_the_old_time() {
+        let db = db();
+        let a = watch(&db, 1, "A", PipelineMode::Failures);
+        let b = watch(&db, 2, "B", PipelineMode::Failures);
+        watch(&db, 3, "C", PipelineMode::Both);
+        // The schema before this change.
+        db.execute_batch(
+            "ALTER TABLE pipeline_watches DROP COLUMN report_schedule;
+            ALTER TABLE pipeline_watches DROP COLUMN triage;",
+        )
+        .unwrap();
+        db.execute_batch(&format!(
+            "UPDATE pipeline_watches SET mode='daily_failures', digest_since='2026-03-01T12:00:00.000Z' WHERE id IN ('{a}','{b}');
+            UPDATE pipeline_watches SET auto_investigate='digest' WHERE id='{a}';
+            INSERT INTO settings (key, value) VALUES ('pipeline_digest_time', '08:30');"
+        ))
+        .unwrap();
+        for n in 1..=3 {
+            db.execute(
+                "INSERT INTO pipeline_digest_runs (watch_id,run_id,run_number,result,branch,trigger_label,finished_at,seen_at)
+                VALUES (?1, ?2, 'n', 'failed', 'main', 'x', '2026-03-01T13:00:00Z', 'x')",
+                params![a, n],
+            )
+            .unwrap();
+        }
+        let state =
+            |db: &Connection| -> Vec<(String, String, Option<String>, String, Option<String>)> {
+                let mut stmt = db
+                .prepare("SELECT name, mode, report_schedule, triage, digest_since FROM pipeline_watches ORDER BY name")
+                .unwrap();
+                stmt.query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+            };
+        crate::db::init_db(&db).unwrap();
+        let first = state(&db);
+        let window = Some("2026-03-01T12:00:00.000Z".to_string());
+        assert_eq!(
+            first[..2],
+            [
+                (
+                    "A".into(),
+                    "failure_report".into(),
+                    Some("days:1@08:30".into()),
+                    "on".into(),
+                    window.clone()
+                ),
+                (
+                    "B".into(),
+                    "failure_report".into(),
+                    Some("days:1@08:30".into()),
+                    "off".into(),
+                    window
+                ),
+            ]
+        );
+        assert_eq!((first[2].1.as_str(), first[2].2.as_deref()), ("both", None));
+        assert_eq!(undigested(&db, &a).unwrap().len(), 3, "kept runs stay");
+        crate::db::init_db(&db).unwrap();
+        assert_eq!(state(&db), first, "the second start changes nothing");
+        assert_eq!(undigested(&db, &a).unwrap().len(), 3);
+        // Without a stored time, 09:00.
+        let db = super::tests::db();
+        let d = watch(&db, 4, "D", PipelineMode::Failures);
+        db.execute(
+            "UPDATE pipeline_watches SET mode='daily_failures' WHERE id=?1",
+            [&d],
+        )
+        .unwrap();
+        crate::db::init_db(&db).unwrap();
+        assert_eq!(state(&db)[0].2.as_deref(), Some("days:1@09:00"));
     }
 
     // ── Report schedules ──

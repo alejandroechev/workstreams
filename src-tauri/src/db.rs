@@ -795,6 +795,14 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     }
 
     migrate_pr_inbox_events(conn)?;
+    // Daily failures becomes Failure report, once (ADR 047).
+    match crate::pipeline_digest::migrate_daily_failures(conn) {
+        Ok(0) => {}
+        Ok(n) => {
+            eprintln!("[pipeline-digest] moved {n} Daily-failures pipeline(s) to Failure report")
+        }
+        Err(error) => eprintln!("[pipeline-digest] couldn't migrate Daily failures: {error}"),
+    }
     // Schedules on ordinary Copilot tiles move to Periodic session tiles (ADR 046).
     match crate::periodic_schedules::migrate_to_periodic_tiles(conn) {
         Ok(0) => {}
