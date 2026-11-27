@@ -122,8 +122,9 @@ JSONL events, and `--session-id=<uuid>` creates a session with a chosen id
   `resume` and `delete` (which removes the tile) keep working with the same
   error codes.
 
-Pipeline-investigation follow-ups (ADR 045) still resume an interactive tile;
-moving them to the headless runner is a later change.
+Pipeline-investigation follow-ups (ADR 045) were removed by
+[ADR 047](047-failure-reports-and-headless-triage.md); its headless pipeline
+triage reuses this runner.
 
 ## Rejected
 

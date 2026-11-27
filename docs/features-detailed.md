@@ -179,7 +179,7 @@ Workstreams.
 | Failures (default) | Runs that finish `failed` |
 | Successes | Runs that finish `succeeded` |
 | Both | Either |
-| Daily failures | No single run; one daily digest entry per failing pipeline (below) |
+| Failure report | No single run; one report per failing pipeline on its own schedule, optionally triaged first (below) |
 
 Partially succeeded and canceled runs never notify. By default only runs of the
 repo's **default branch** notify (the branch menu on each row names it, e.g.
@@ -194,68 +194,87 @@ its result, run number, branch, trigger and finish time; clicking it opens the
 run in ADO and marks it read. See
 [ADR 038](adrs/038-pipeline-notifications.md).
 
-A failed run has an **Investigate** button. It creates a workstream named
-`Investigate <pipeline> #<run>`: a worktree of the pipeline's repo on
-`investigate/<pipeline>-<run>`, branched from the failed run's branch, or a
-standalone workstream when there's no repo or the worktree can't be made. A
-Copilot session starts there in the background with the run's details. It
-fetches the logs with `az`, then reports a diagnosis without changing anything.
-The Inbox stays open, so you can investigate several failures in a row. Once a
-run has an investigation, its button reads **Open investigation**.
+A failed run has a **Triage now** button: a headless Copilot run reads the
+failure and says whether it needs you (see *Triage* below). Failed runs
+investigated before triage existed keep their **Open investigation** button,
+which switches to that workstream.
 
 ```sh
 workstreams agent call inbox.pipeline_add url='https://dev.azure.com/<org>/<project>/_build/results?buildId=<n>' mode=failures
 workstreams agent call inbox.pipelines
-workstreams agent call inbox.pipeline_mode id=<pipeline-id> mode=both
+workstreams agent call inbox.pipeline_mode pipeline=<pipeline-id> mode=both
 workstreams agent call inbox.pipeline_remove id=<pipeline-id>
 workstreams agent call inbox.pipeline_set_repo pipeline=<pipeline-id> repo=<repo-id|none|auto>
-workstreams agent call inbox.investigate item=<notification-id>
+workstreams agent call inbox.triage pipeline=<notification-id>
 ```
 
 `inbox.list` returns `pipelines` and `pipeline_items` next to the PR events,
 and `inbox.read id=<notification-id> read=true` works for both kinds.
 
-#### Daily failures and the daily digest
+#### Failure reports
 
-A noisy or flaky pipeline can be set to **Daily failures**. Its runs no longer
-notify one by one. Instead, once a day at the **digest time** (one for all
-pipelines, 09:00 by default, set at the top of the Pipelines manager), each
-such pipeline that had a failed run since its previous digest gets **one**
-Inbox entry: "5 of 12 failed", *Still failing* or *Passed since* (the newest
-run succeeded), and the last failed run as a link. Expand it to see each failed
-run's number, branch, finish time, link and **failing step**. A pipeline with
-no failures gets no entry. If Workstreams was closed at the digest time, the
-digest arrives within a poll after the next start, covering the gap (at most 7
-days). The failing step costs one ADO request per failed run, at most 20 per
-pipeline per day; later runs say "step not fetched".
+A noisy or flaky pipeline can be set to **Failure report**. Its runs no longer
+notify one by one. Instead each such pipeline reports on **its own schedule**,
+picked on its row in the Pipelines manager: every N hours (1–23, counted from
+entering the mode or the last report), every N days at a time (1–14), or on
+chosen weekdays at a time (local time, DST-safe). Out-of-range values are
+refused with a message. At each slot, a pipeline that had a failed run since
+its previous report gets **one** Inbox entry, titled with the period it covers
+("Failure report — CI-Main · last 4 h"): "5 of 12 failed", *Still failing* or
+*Passed since* (the newest run succeeded), and the last failed run as a link.
+Expand it to see each failed run's number, branch, finish time, link and
+**failing step**. A pipeline with no failures gets no entry. If Workstreams was
+closed at a slot, the report arrives within a poll after the next start,
+covering the gap (at most the larger of 7 days and the period). The failing
+step costs one ADO request per failed run, at most 20 per pipeline per day;
+later runs say "step not fetched". Pipelines that were in Daily failures moved
+to Failure report every day at the old digest time.
 
-**Investigate** on a digest starts one Copilot session for all its failed runs,
-in a new workstream (a worktree from the tip of the default branch on origin
-when the repo is known, `investigate/<pipeline>-failures-<date>`). It groups
-the runs by root cause, says whether each group looks flaky or broken, proposes
-fixes, changes nothing until you ask, and sends its conclusion to the Inbox.
-Each expanded run keeps its own Investigate.
+#### Triage
 
-**Auto-investigate** (Off / With digest, next to the mode; only in Daily
-failures) does that by itself when the digest is posted. If the pipeline
-already has an investigation workstream, the new failed runs are sent to that
-session instead (skipped while it is mid-turn); at most 3 new ones start in any
-24 hours. See [ADR 045](adrs/045-pipeline-digest-and-inbox-mute.md).
+With **Triage: On** (next to the schedule; only in Failure report), a due
+report with failures isn't posted: a **headless Copilot run** triages it first,
+and the row shows **Triaging…**. It runs your configured Copilot command as it
+is, with `-p`, a new session id, `--no-ask-user` and `--output-format json`, no
+terminal, in a hidden worktree of the pipeline's repo (fresh from the default
+branch on origin) or your home folder. It reads the logs with `az`, changes
+nothing, and answers `VERDICT: ISSUE` or `VERDICT: NO_ISSUE` with a summary
+(NO_ISSUE only when every failure is transient or already resolved).
+
+- **No issue**: nothing reaches the Inbox; the row shows a green **No issue ·
+  time** chip whose popover shows the summary. The worktree is removed.
+- **Issue found**: one Inbox entry "Issue found — CI-Main" with the summary,
+  the report collapsed below, and **Open in new workstream**, which opens a
+  workstream on the triage's worktree with a Copilot session resuming the
+  triage (a second click goes back to it). The chip is red.
+- **Triage inconclusive** (no verdict, a failed run, 60 minutes without an
+  end, a question for you, or the app closed meanwhile): one entry with the
+  reason, the report and Open in new workstream. The chip is amber.
+
+**Triage now** on a failed run, a report or a pipeline row starts the same
+triage by hand. One triage runs per pipeline at a time (a slot due meanwhile
+waits for the next one); at most the **triage cap** (Pipelines header,
+default 10) start automatically in any 24 hours, beyond it the plain report is
+posted; while the Inbox is muted none starts. Each row's chip lists its last
+10 triages, and worktrees of triages never opened are removed after 7 days.
+See [ADR 047](adrs/047-failure-reports-and-headless-triage.md).
 
 ```sh
-workstreams agent call inbox.pipeline_mode id=<pipeline-id> mode=daily_failures
-workstreams agent call inbox.pipeline_auto_investigate pipeline=<pipeline-id> value=digest
-workstreams agent call inbox.digest_time time=17:30
-workstreams agent call inbox.investigate item=<digest-id>
+workstreams agent call inbox.pipeline_mode pipeline=<pipeline-id> mode=failure_report every=4h
+workstreams agent call inbox.pipeline_mode pipeline=<pipeline-id> mode=failure_report every=weekly:mon,thu@09:00
+workstreams agent call inbox.pipeline_triage pipeline=<pipeline-id> value=on
+workstreams agent call inbox.triage pipeline=<pipeline-id>
+workstreams agent call inbox.triage_cap value=5
 ```
 
-`inbox.list` returns `pipeline_digests` and `digest_time`; `inbox.pipelines`
-returns each pipeline's `auto_investigate`.
+`inbox.list` returns `pipeline_digests`, `pipeline_triages` and `triage_cap`;
+`inbox.pipelines` returns each pipeline's `report_schedule`, `schedule_label`,
+`triage` and `last_triage`.
 
 ### Mute all
 
 **Mute all** in the Inbox header stops recording new entries from every
-source (pull requests, pipelines, digests, agent messages, schedule notices,
+source (pull requests, pipelines, reports and triages, agent messages, schedule notices,
 sync alerts) until you turn it off, or until a date and time you pick. Muted
 events are dropped, not saved for later, and nothing from the muted time shows
 up after you unmute. While muted, the Inbox shows a *Muted* banner and the

@@ -12,6 +12,15 @@ Accepted (2026-11-25). Amends [ADR 038](038-pipeline-notifications.md) (a new
 pipeline mode, digest entries, batch investigations) and adds an Inbox-wide
 mute next to the per-kind PR mutes of [ADR 036](036-pr-inbox-mutes.md).
 
+**Partly superseded by [ADR 047](047-failure-reports-and-headless-triage.md)
+(2026-11-27):** Daily failures became **Failure report**, on each pipeline's
+own schedule (the global digest time and `inbox.digest_time` are gone, and
+existing Daily-failures pipelines migrated once to every 1 day at that time);
+investigating a digest as one batch and Auto-investigate (follow-ups, claims,
+reservations, the spawn gate, `inbox.pipeline_auto_investigate`) are replaced
+by headless **triage** and **Triage now**. Kept runs, the consumed ledger, the
+failing-step fetch cap, fenced untrusted ADO text and Mute all still hold.
+
 ## Context
 
 A watched pipeline notified on every failed run (ADR 038), so a noisy or flaky

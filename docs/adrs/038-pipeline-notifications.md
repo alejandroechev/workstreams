@@ -10,6 +10,8 @@ date: 2026-10-26
 
 Accepted (2026-10-26). Extends [ADR 030](030-ado-pr-inbox.md) and
 [ADR 031](031-pr-inbox-event-stream.md); the PR inbox becomes the **Inbox**.
+Its Investigate amendment is superseded by
+[ADR 047](047-failure-reports-and-headless-triage.md).
 
 ## Context
 
@@ -122,6 +124,12 @@ never a requirement, and there's no per-repo pipeline view.
   `inbox.pipeline_set_repo pipeline= repo=<id|none|auto>` sets the override.
 
 ## Amendment (2026-11-06): Investigate a failed run
+
+**Superseded by [ADR 047](047-failure-reports-and-headless-triage.md)
+(2026-11-27):** a failed run now offers **Triage now**, a headless triage that
+reaches the Inbox only with an issue or an unclear result, instead of an
+interactive investigation workstream. Investigations made before stay linked
+as **Open investigation**; `inbox.investigate` is removed.
 
 A failed run in the Inbox has an **Investigate** button. One click makes a
 workstream for that run and starts a Copilot session in it, with a prompt

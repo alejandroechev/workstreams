@@ -1,6 +1,6 @@
 /**
  * Mute all (ADR 045), in the browser build: the in-memory backend plays every
- * Inbox source (PR poll, pipeline poller, digest, agent and app messages,
+ * Inbox source (PR poll, pipeline poller, report and triage, agent and app messages,
  * sync alerts) on a clock the spec drives. Covers AT-9 and the UI half of
  * AT-10 of files/features/pipeline-digest-and-inbox-mute/acceptance.md; the
  * agent CLI half is agent_cli_scenario.rs and each native writer's gate has
@@ -72,8 +72,8 @@ test("AT-9: Mute all drops every source, keeps the old entries, and nothing repl
   await call(page, "seedPipelineDefinition", { organization: "skype", project: "SCC", definition_id: 1, name: "CI", default_branch: "main" });
   await call(page, "seedPipelineDefinition", { organization: "skype", project: "SCC", definition_id: 2, name: "Daily", default_branch: "main" });
   const ci = (await call<{ id: string }>(page, "addPipelineWatch", "https://dev.azure.com/skype/SCC/_build?definitionId=1", "failures")).id;
-  const daily = (await call<{ id: string }>(page, "addPipelineWatch", "https://dev.azure.com/skype/SCC/_build?definitionId=2", "daily_failures")).id;
-  await call(page, "setPipelineAutoInvestigate", daily, "digest");
+  const daily = (await call<{ id: string }>(page, "addPipelineWatch", "https://dev.azure.com/skype/SCC/_build?definitionId=2", "failure_report")).id;
+  await call(page, "setPipelineTriage", daily, "on");
   const periodicTile = await call<{ id: string }>(page, "createTile", ws.id, "periodic_session", "Check", "{}");
   const schedule = await call<{ id: string; revision: number }>(page, "createSchedule", {
     tileId: periodicTile.id, workstreamId: ws.id, prompt: "Check", frequency: { kind: "interval", minutes: 30 }, notifyInbox: true, notifyPhone: false, nextRunAt: null, createdAt: 1,
@@ -101,8 +101,8 @@ test("AT-9: Mute all drops every source, keeps the old entries, and nothing repl
   await call(page, "companionSendForTests", tile.id, "result", "Done, sent to the phone");
 
   expect(await inboxCount(page)).toBe(3);
-  expect(await call<number>(page, "runAutoInvestigations")).toBe(0);
-  expect((await call<Array<{ name: string }>>(page, "listWorkstreams")).filter((w) => w.name.startsWith("Investigate "))).toEqual([]);
+  // No triage starts while muted (ADR 047).
+  expect(await call<unknown[]>(page, "triageSpawns")).toEqual([]);
   const phone = await call<Array<{ messages: Array<{ text: string }> }>>(page, "companionListSessions");
   expect(phone.flatMap((s) => s.messages.map((m) => m.text))).toContain("Done, sent to the phone");
   await expect(page.getByTestId("pr-inbox-summary")).toHaveText("3 unread of 3 notifications");

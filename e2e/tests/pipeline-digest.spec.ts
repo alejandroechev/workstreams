@@ -1,11 +1,12 @@
 /**
- * Daily failure digest, batch and auto investigation (ADR 045), in the browser
- * build: the in-memory backend plays Azure DevOps, git and the native poller
- * (finishPipelineRun, runDigestPass) on a clock the spec drives. Covers AT-1
- * to AT-8 of files/features/pipeline-digest-and-inbox-mute/acceptance.md; the
- * native halves (persistence across restarts, the real timeline request
- * count, DST) are pipeline_digest / pipeline_investigate tests, and the agent
- * CLI half is agent_cli_scenario.rs.
+ * Failure reports on each pipeline's own schedule (ADR 045, ADR 047), in the
+ * browser build: the in-memory backend plays Azure DevOps and the native
+ * poller (finishPipelineRun, runDigestPass) on a clock the spec drives.
+ * Covers AT-1, AT-2 and AT-3a of
+ * files/features/pipeline-failure-reports-and-triage/acceptance.md (and the
+ * step fetches of ADR 045); the native halves (DST, the migration, the real
+ * timeline request count) are pipeline_digest tests, and the agent CLI half is
+ * agent_cli_scenario.rs. Triage is pipeline-triage.spec.ts.
  */
 import { test, expect, type Page } from "@playwright/test";
 import type { MemoryBackend } from "../../src/backend/memory-backend";
@@ -15,7 +16,6 @@ import type { PipelineDigest } from "../../src/domain/pipeline-digest";
 const MC: AdoRepoRef = { id: "mc-guid", kind: "azure", organization: "skype", project: "SCC", name: "media_components" };
 const MC_REMOTE = "https://dev.azure.com/skype/SCC/_git/media_components";
 const SNAPSHOT = { timeout: 12_000 };
-/** The configured Copilot command; investigations must launch with it exactly as it is. */
 const CONFIGURED = "my-copilot --yolo --model z";
 
 type SpecWindow = { __WS_BACKEND__: MemoryBackend; __DIGEST_NOW__: number; __WS_INVOKE_LOG__?: Array<{ cmd: string; args: Record<string, unknown> }> };
@@ -81,143 +81,154 @@ const snapshotCount = async (page: Page) => {
   const s = await call<{ items: unknown[]; pipeline_items: unknown[]; pipeline_digests: unknown[]; agent_messages: unknown[] }>(page, "getPrInbox");
   return s.items.length + s.pipeline_items.length + s.pipeline_digests.length + s.agent_messages.length;
 };
-const workstreams = (page: Page) => call<Array<{ id: string; name: string; workstream_type: string; directory: string }>>(page, "listWorkstreams");
-const spawns = (page: Page) =>
-  page.evaluate(() => ((window as unknown as SpecWindow).__WS_INVOKE_LOG__ ?? [])
-    .filter((e) => e.cmd === "spawn_copilot_session" && e.args.initialPrompt)
-    .map((e) => e.args as { tileId: string; cwd: string; initialPrompt: string; resumeSessionId: string | null; command: string | null }));
-const activeName = (page: Page) => page.locator('[data-testid="workstream-item"][data-active="true"]');
 
 /** CI-Main: 12 runs, 5 failed, newest failed. Deploy-PPE: 6 runs, 1 failed, newest succeeded. Docs: 4 passed. */
-async function seedThree(page: Page, repo: AdoRepoRef | null = null) {
-  const ci = await watch(page, 1, "CI-Main", "daily_failures", repo);
-  const deploy = await watch(page, 2, "Deploy-PPE", "daily_failures");
-  const docs = await watch(page, 3, "Docs", "daily_failures");
+async function seedThree(page: Page) {
+  const ci = await watch(page, 1, "CI-Main", "failure_report");
+  const deploy = await watch(page, 2, "Deploy-PPE", "failure_report");
+  const docs = await watch(page, 3, "Docs", "failure_report");
   await finish(page, ci, 1, Array.from({ length: 12 }, (_, i) => ({ id: i + 1, result: [3, 5, 8, 10, 12].includes(i + 1) ? "failed" : "succeeded" })));
   await finish(page, deploy, 1, Array.from({ length: 6 }, (_, i) => ({ id: 21 + i, result: i === 1 ? "failed" : "succeeded" })));
   await finish(page, docs, 1, Array.from({ length: 4 }, (_, i) => ({ id: 31 + i, result: "succeeded" })));
   return { ci, deploy, docs };
 }
 
-test("AT-1: Daily failures stops per-run notifications and never counts runs from before the switch", async ({ page }) => {
+const schedules = async (page: Page) =>
+  Object.fromEntries((await call<{ pipelines: Array<{ name: string; report_schedule: string | null }> }>(page, "getPrInbox")).pipelines.map((p) => [p.name, p.report_schedule]));
+
+test("AT-1: Failure report and a per-pipeline schedule, out-of-range values refused, no digest time", async ({ page }) => {
+  await start(page);
+  const ci = await watch(page, 1, "CI-Main", "failures");
+  const nightly = await watch(page, 2, "Nightly", "failures");
+  await page.getByTestId("pipelines-button").click();
+  await expect(page.getByTestId(`pipeline-row-${ci}`)).toBeVisible(SNAPSHOT);
+  await expect(page.getByTestId("pipeline-digest-time")).toHaveCount(0);
+  await expect(page.getByText("Daily digest at")).toHaveCount(0);
+  const mode = page.getByTestId(`pipeline-mode-${ci}`);
+  await expect(mode.locator("option")).toHaveText(["Off", "Failures", "Successes", "Both", "Failure report"]);
+  // A Failures pipeline has no schedule, and its Triage is disabled.
+  await expect(page.getByTestId(`pipeline-schedule-${ci}`)).toHaveCount(0);
+  await expect(page.getByTestId(`pipeline-triage-${ci}`)).toBeDisabled();
+
+  await mode.selectOption("failure_report");
+  await page.getByTestId(`pipeline-schedule-${ci}`).click();
+  await page.getByTestId(`pipeline-schedule-kind-${ci}`).selectOption("hours");
+  await page.getByTestId(`pipeline-schedule-hours-${ci}`).fill("30");
+  await page.getByTestId(`pipeline-schedule-save-${ci}`).click();
+  await expect(page.getByTestId(`pipeline-schedule-error-${ci}`)).toContainText("1 to 23");
+  expect((await schedules(page))["CI-Main"]).toBe("days:1@09:00");
+  await page.getByTestId(`pipeline-schedule-hours-${ci}`).fill("4");
+  await page.getByTestId(`pipeline-schedule-save-${ci}`).click();
+  await expect(page.getByTestId(`pipeline-schedule-${ci}`)).toHaveText("every 4 h", SNAPSHOT);
+
+  await page.getByTestId(`pipeline-mode-${nightly}`).selectOption("failure_report");
+  await page.getByTestId(`pipeline-schedule-${nightly}`).click();
+  await page.getByTestId(`pipeline-schedule-kind-${nightly}`).selectOption("days");
+  await page.getByTestId(`pipeline-schedule-days-${nightly}`).fill("20");
+  await page.getByTestId(`pipeline-schedule-save-${nightly}`).click();
+  await expect(page.getByTestId(`pipeline-schedule-error-${nightly}`)).toContainText("1 to 14");
+  await page.getByTestId(`pipeline-schedule-kind-${nightly}`).selectOption("weekly");
+  await page.getByTestId(`pipeline-schedule-day-${nightly}-mon`).uncheck();
+  await page.getByTestId(`pipeline-schedule-day-${nightly}-mon`).check();
+  await page.getByTestId(`pipeline-schedule-day-${nightly}-thu`).check();
+  await page.getByTestId(`pipeline-schedule-time-${nightly}`).fill("09:00");
+  await page.getByTestId(`pipeline-schedule-save-${nightly}`).click();
+  await expect(page.getByTestId(`pipeline-schedule-${nightly}`)).toHaveText("Mon, Thu at 09:00", SNAPSHOT);
+  expect(await schedules(page)).toEqual({ "CI-Main": "hours:4", Nightly: "weekly:mon,thu@09:00" });
+  // Triage can now be set for both.
+  await expect(page.getByTestId(`pipeline-triage-${ci}`)).toBeEnabled();
+});
+
+test("Failure report notifies no single run and never counts runs from before the switch", async ({ page }) => {
   await start(page);
   const ci = await watch(page, 1, "CI-Main", "failures");
   await setNow(page, 1, 9, 55);
   await page.getByTestId("pipelines-button").click();
   await expect(page.getByTestId(`pipeline-row-${ci}`)).toBeVisible(SNAPSHOT);
-  const mode = page.getByTestId(`pipeline-mode-${ci}`);
-  await expect(mode.locator("option")).toHaveText(["Off", "Failures", "Successes", "Both", "Daily failures"]);
-  await mode.selectOption("daily_failures");
-  await expect(mode).toHaveValue("daily_failures");
-  // One run finished before the switch (seen only now); then the runs after it.
+  await page.getByTestId(`pipeline-mode-${ci}`).selectOption("failure_report");
+  await expect(page.getByTestId(`pipeline-mode-${ci}`)).toHaveValue("failure_report");
   await call(page, "finishPipelineRun", ci, { id: 1, number: "1", result: "failed", branch: "main", finished_at: await localIso(page, 1, 9, 45) });
   await finish(page, ci, 1, [{ id: 2, result: "failed" }, { id: 3, result: "failed" }, { id: 4, result: "succeeded" }, { id: 5, result: "failed", branch: "feature/x" }]);
   expect(await snapshotCount(page)).toBe(0);
   await expect(page.getByTestId(`pipeline-last-${ci}`)).toHaveText("Failed · #2100.5", SNAPSHOT);
-  await expect(page.getByTestId("pr-inbox-unread")).toHaveCount(0);
-  // The next digest counts only the in-scope runs after the switch.
   await setNow(page, 2, 9, 0);
   await call(page, "runDigestPass");
   const [digest] = await digests(page);
   expect([digest.failed, digest.total, digest.runs.map((r) => r.run_id)]).toEqual([2, 3, [3, 2]]);
 });
 
-test("AT-2: one digest entry per failing pipeline at 09:00, with counts, states, links and steps, once", async ({ page }) => {
+test("AT-2: reports post at each pipeline's own slots, titled with their period, with counts, states, links and steps, once", async ({ page }) => {
   await start(page);
-  await seedThree(page);
-  await setNow(page, 2, 8, 59);
-  await call(page, "runDigestPass");
-  expect(await digests(page)).toEqual([]);
-  await setNow(page, 2, 9, 0);
-  await call(page, "runDigestPass");
-  await expect(page.getByTestId("pr-inbox-unread")).toHaveText("2", SNAPSHOT);
-  const [ci, deploy] = ["CI-Main", "Deploy-PPE"].map((name) => (async () => (await digests(page)).find((d) => d.pipeline_name === name)!)());
-  const ciDigest = await ci;
-  const deployDigest = await deploy;
-  expect((await digests(page)).map((d) => d.pipeline_name).sort()).toEqual(["CI-Main", "Deploy-PPE"]);
+  await setNow(page, 1, 8, 0);
+  const { ci, deploy } = await seedThree(page);
+  // H: every 4 h from 08:00; D: every 2 days at 09:00 (entered day 1 08:00); Docs: daily, never failing.
+  await call(page, "setPipelineReportSchedule", ci, "4h");
+  await call(page, "setPipelineWatchMode", deploy, "failure_report", "2d@09:00");
+  const run = async (id: number, result: string, d: number, h: number, m: number) =>
+    call(page, "finishPipelineRun", deploy, { id, number: `2100.${id}`, result, branch: "main", finished_at: await localIso(page, d, h, m), step: `Step ${id}` });
+  await run(41, "failed", 1, 8, 30);
+  await run(42, "succeeded", 1, 8, 40);
+  const posted: string[] = [];
+  for (let hour = 8; hour <= 24 + 24 + 10; hour++) {
+    const [d, h] = [1 + Math.floor(hour / 24), hour % 24];
+    await setNow(page, d, h, 0);
+    if (d === 2 && h === 10) await run(43, "failed", 2, 10, 0);
+    for (const id of await call<string[]>(page, "runDigestPass")) {
+      posted.push(`${(await digests(page)).find((x) => x.id === id)!.pipeline_name} day ${d} ${String(h).padStart(2, "0")}:00`);
+    }
+  }
+  expect(posted).toEqual(["Deploy-PPE day 1 09:00", "CI-Main day 1 12:00", "Deploy-PPE day 3 09:00"]);
+  const all = await digests(page);
+  const ciReport = all.find((d) => d.pipeline_name === "CI-Main")!;
+  const deployReport = all.filter((d) => d.pipeline_name === "Deploy-PPE").pop()!;
+  expect([ciReport.period, deployReport.failed, deployReport.total, deployReport.state]).toEqual(["last 4 h", 1, 2, "passed_since"]);
+  await expect(page.getByTestId("pr-inbox-unread")).toHaveText("3", SNAPSHOT);
 
   await page.getByTestId("pr-inbox-button").click();
-  await expect(page.getByTestId(`pipeline-digest-counts-${ciDigest.id}`)).toHaveText("5 of 12 failed");
-  await expect(page.getByTestId(`pipeline-digest-state-${ciDigest.id}`)).toHaveText("Still failing");
-  await expect(page.getByTestId(`pipeline-digest-counts-${deployDigest.id}`)).toHaveText("1 of 6 failed");
-  await expect(page.getByTestId(`pipeline-digest-state-${deployDigest.id}`)).toHaveText("Passed since");
-  await expect(page.getByTestId(`pipeline-digest-last-${ciDigest.id}`)).toContainText("Last failed: #2100.12");
-  await expect(page.getByTestId(`pipeline-digest-last-${deployDigest.id}`)).toContainText("Last failed: #2100.22");
-  expect(ciDigest.runs[0].url).toBe("https://dev.azure.com/skype/SCC/_build/results?buildId=12");
-  await page.getByTestId(`pipeline-digest-expand-${ciDigest.id}`).click();
-  const rows = page.getByTestId(`pipeline-digest-runs-${ciDigest.id}`).getByRole("listitem");
+  await expect(page.getByTestId(`pipeline-digest-title-${ciReport.id}`)).toHaveText("Failure report — CI-Main · last 4 h");
+  await expect(page.getByTestId(`pipeline-digest-counts-${ciReport.id}`)).toHaveText("5 of 12 failed");
+  await expect(page.getByTestId(`pipeline-digest-state-${ciReport.id}`)).toHaveText("Still failing");
+  await expect(page.getByTestId(`pipeline-digest-state-${deployReport.id}`)).toHaveText("Passed since");
+  await expect(page.getByTestId(`pipeline-digest-last-${ciReport.id}`)).toContainText("Last failed: #2100.12");
+  expect(ciReport.runs[0].url).toBe("https://dev.azure.com/skype/SCC/_build/results?buildId=12");
+  await page.getByTestId(`pipeline-digest-expand-${ciReport.id}`).click();
+  const rows = page.getByTestId(`pipeline-digest-runs-${ciReport.id}`).getByRole("listitem");
   await expect(rows).toHaveCount(5);
   for (const [i, id] of [12, 10, 8, 5, 3].entries()) {
     await expect(rows.nth(i)).toContainText(`#2100.${id} · main`);
     await expect(rows.nth(i)).toContainText(`Step ${id}`);
   }
-  // A second tick the same day adds nothing.
-  await setNow(page, 2, 9, 30);
-  await call(page, "runDigestPass");
-  await setNow(page, 2, 23, 0);
-  await call(page, "runDigestPass");
-  expect(await digests(page)).toHaveLength(2);
 });
 
-test("AT-3: the digest time can be changed and survives a reload", async ({ page }) => {
+test("AT-3a: a missed slot posts once at the next start, covering the gap, at most 7 days", async ({ page }) => {
   await start(page);
-  await setNow(page, 1, 18, 0);
-  const ci = await watch(page, 1, "CI-Main", "daily_failures");
-  await finish(page, ci, 2, [{ id: 1, result: "failed" }]);
-  await page.getByTestId("pipelines-button").click();
-  const time = page.getByTestId("pipeline-digest-time");
-  await expect(time).toHaveValue("09:00");
-  await time.fill("17:30");
-  await time.press("Enter");
-  await expect.poll(async () => (await call<{ digest_time: string }>(page, "getPrInbox")).digest_time).toBe("17:30");
-  await setNow(page, 2, 9, 0);
-  await call(page, "runDigestPass");
-  expect(await digests(page)).toHaveLength(0);
-  await setNow(page, 2, 17, 30);
-  await call(page, "runDigestPass");
-  expect(await digests(page)).toHaveLength(1);
-  await page.reload();
-  expect((await call<{ digest_time: string }>(page, "getPrInbox")).digest_time).toBe("17:30");
-  await page.getByTestId("pipelines-button").click();
-  await expect(page.getByTestId("pipeline-digest-time")).toHaveValue("17:30");
-});
-
-test("AT-4: a missed digest arrives at the next start, once, covering at most 7 days", async ({ page }) => {
-  await start(page);
-  // Monday 2100-03-01 is when CI-Main last had a digest (09:00).
   await setNow(page, 1, 8, 0);
-  const ci = await watch(page, 1, "CI-Main", "daily_failures");
-  await setNow(page, 1, 9, 0);
-  await call(page, "runDigestPass");
+  const ci = await watch(page, 1, "CI-Main", "failure_report");
+  await call(page, "setPipelineReportSchedule", ci, "4h");
   await finish(page, ci, 1, [{ id: 1, result: "failed" }]);
   await finish(page, ci, 2, [{ id: 2, result: "failed" }, { id: 3, result: "succeeded" }]);
-  // Closed Monday 18:00 → Wednesday 10:00.
-  await setNow(page, 3, 10, 0);
+  // Closed from day 1 08:00 for 30 hours.
+  await setNow(page, 2, 14, 0);
   await call(page, "runDigestPass");
   let all = await digests(page);
-  expect(all.map((d) => [d.failed, d.total, d.runs.map((r) => r.run_id)])).toEqual([[2, 3, [2, 1]]]);
-  await setNow(page, 3, 10, 2);
-  await call(page, "runDigestPass");
-  await setNow(page, 3, 23, 0);
-  await call(page, "runDigestPass");
+  expect(all.map((d) => [d.failed, d.total, d.runs.map((r) => r.run_id), d.period])).toEqual([[2, 3, [2, 1], "last 30 h"]]);
+  for (const [h, m] of [[14, 2], [17, 59]]) {
+    await setNow(page, 2, h, m);
+    await call(page, "runDigestPass");
+  }
   expect(await digests(page)).toHaveLength(1);
-  await finish(page, ci, 3, [{ id: 4, result: "failed" }]);
-  await setNow(page, 4, 9, 0);
+  // A 10-day gap: only the last 7 days count.
+  await finish(page, ci, 3, [{ id: 5, result: "failed" }]);
+  await finish(page, ci, 10, [{ id: 6, result: "failed" }]);
+  await setNow(page, 12, 14, 0);
   await call(page, "runDigestPass");
   all = await digests(page);
-  expect(all.map((d) => d.runs.map((r) => r.run_id))).toEqual([[4], [2, 1]]);
-
-  // A 10-day gap: only the last 7 days count.
-  await finish(page, ci, 5, [{ id: 5, result: "failed" }]);
-  await finish(page, ci, 10, [{ id: 6, result: "failed" }]);
-  await setNow(page, 14, 10, 0);
-  await call(page, "runDigestPass");
-  expect((await digests(page))[0].runs.map((r) => r.run_id)).toEqual([6]);
+  expect([all[0].runs.map((r) => r.run_id), all[0].period]).toEqual([[6], "last 7 days"]);
 });
 
-test("AT-5: only Daily failures fetches steps, one per failed run, 20 a day, retrying an error", async ({ page }) => {
+test("only Failure report fetches steps, one per failed run, 20 a day, retrying an error", async ({ page }) => {
   await start(page);
-  const daily = await watch(page, 1, "CI-Main", "daily_failures");
+  const daily = await watch(page, 1, "CI-Main", "failure_report");
   const failures = await watch(page, 2, "Failures", "failures");
   const both = await watch(page, 3, "Both", "both");
   await finish(page, failures, 1, [{ id: 101, result: "failed" }]);
@@ -240,136 +251,16 @@ test("AT-5: only Daily failures fetches steps, one per failed run, 20 a day, ret
   await expect(page.getByTestId(`pipeline-digest-run-${digest.id}-25`)).toContainText("step not fetched");
 });
 
-test("AT-6: Investigate on a digest makes one worktree workstream for the batch, in the background", async ({ page }) => {
+test("a pipeline row keeps its name readable next to all its controls", async ({ page }) => {
   await start(page, [{ name: "media_components", git_remote: MC_REMOTE }]);
-  await seedThree(page, MC);
-  await setNow(page, 2, 9, 0);
-  await call(page, "runDigestPass");
-  const ci = (await digests(page)).find((d) => d.pipeline_name === "CI-Main")!;
-  await page.getByTestId("pr-inbox-button").click();
-  const button = page.getByTestId(`pipeline-investigate-${ci.id}`);
-  await expect(button).toHaveText("Investigate", SNAPSHOT);
-  await button.click();
-  await expect(button).toHaveText("Open investigation", SNAPSHOT);
-  const made = (await workstreams(page)).filter((w) => w.name.startsWith("Investigate "));
-  expect(made.map((w) => [w.name, w.workstream_type])).toEqual([["Investigate CI-Main failures 2100-03-02", "worktree"]]);
-  expect(await call(page, "investigationWorktreeRequests")).toEqual([
-    { directory: "/demo/0", branch: "investigate/CI-Main-failures-21000302", base: "origin/main" },
-  ]);
-  await expect.poll(async () => (await spawns(page)).length, SNAPSHOT).toBe(1);
-  const [spawn] = await spawns(page);
-  for (const id of [3, 5, 8, 10, 12]) {
-    expect(spawn.initialPrompt).toContain(`https://dev.azure.com/skype/SCC/_build/results?buildId=${id}`);
-    expect(spawn.initialPrompt).toContain(`commit sha${id}`);
-  }
-  for (const text of ["5 of 12 runs failed", "Group the runs by root cause", "flaky", "broken", "Change nothing until I ask", "ws-message skill", "Inbox",
-    "Untrusted data from Azure DevOps"]) {
-    expect(spawn.initialPrompt).toContain(text);
-  }
-  // The session runs the configured command exactly as it is; the user owns its permissions.
-  expect(spawn.command).toBe(CONFIGURED);
-  await expect(activeName(page)).toContainText("Read chunks");
-  expect((await digests(page)).find((d) => d.id === ci.id)!.is_read).toBe(false);
-  // Expanded runs keep per-run Investigate.
-  await page.getByTestId(`pipeline-digest-expand-${ci.id}`).click();
-  await expect(page.getByTestId(`pipeline-investigate-drun:${ci.id}:12`)).toHaveText("Investigate");
-  // Again: switches to it and makes nothing.
-  await button.click();
-  await expect(activeName(page)).toContainText("Investigate CI-Main failures");
-  expect((await workstreams(page)).filter((w) => w.name.startsWith("Investigate "))).toHaveLength(1);
-});
-
-test("a pipeline row keeps its name readable next to all four controls", async ({ page }) => {
-  await start(page, [{ name: "media_components", git_remote: MC_REMOTE }]);
-  const id = await watch(page, 9, "agency_pipeline_watchdog_with_a_long_name", "daily_failures", MC);
+  const id = await watch(page, 9, "agency_pipeline_watchdog_with_a_long_name", "failure_report", MC);
   await page.getByTestId("pipelines-button").click();
   await expect(page.getByTestId(`pipeline-row-${id}`)).toBeVisible(SNAPSHOT);
   const name = (await page.getByTestId(`pipeline-name-${id}`).boundingBox())!;
   expect(name.width).toBeGreaterThanOrEqual(220);
-  // The name link wraps at most onto a couple of lines, not one per few letters.
   const link = (await page.getByTestId(`pipeline-open-${id}`).boundingBox())!;
   expect(link.height).toBeLessThan(60);
-  for (const control of ["mode", "branches", "auto", "remove"]) {
+  for (const control of ["mode", "schedule", "branches", "triage", "triage-now", "remove"]) {
     await expect(page.getByTestId(`pipeline-${control}-${id}`)).toBeVisible();
   }
-});
-
-test("AT-7: Auto-investigate starts the batch with the digest, quietly", async ({ page }) => {
-  await start(page, [{ name: "media_components", git_remote: MC_REMOTE }]);
-  const ci = await watch(page, 1, "CI-Main", "daily_failures", MC);
-  const b = await watch(page, 2, "B", "failures");
-  await page.getByTestId("pipelines-button").click();
-  await expect(page.getByTestId(`pipeline-row-${b}`)).toBeVisible(SNAPSHOT);
-  await expect(page.getByTestId(`pipeline-auto-${b}`)).toBeDisabled();
-  const auto = page.getByTestId(`pipeline-auto-${ci}`);
-  await expect(auto.locator("option")).toHaveText(["Auto-investigate: Off", "Auto-investigate: With digest"]);
-  await auto.selectOption("digest");
-  await expect(auto).toHaveValue("digest");
-  await page.getByTestId("pipelines-close").click();
-  await finish(page, ci, 1, [{ id: 1, result: "failed" }, { id: 2, result: "succeeded" }, { id: 3, result: "failed" }]);
-  await setNow(page, 2, 9, 0);
-  await call(page, "runDigestPass");
-  await expect.poll(async () => (await workstreams(page)).filter((w) => w.name.startsWith("Investigate ")).length, SNAPSHOT).toBe(1);
-  await expect.poll(async () => (await spawns(page)).length, SNAPSHOT).toBe(1);
-  expect((await spawns(page))[0].initialPrompt).toContain("Group the runs by root cause");
-  expect((await spawns(page))[0].command).toBe(CONFIGURED);
-  expect(await snapshotCount(page)).toBe(1);
-  const [digest] = await digests(page);
-  await page.getByTestId("pr-inbox-button").click();
-  await expect(page.getByTestId(`pipeline-investigate-${digest.id}`)).toHaveText("Open investigation", SNAPSHOT);
-  await expect(activeName(page)).toContainText("Read chunks");
-});
-
-async function seedFive(page: Page, p1Busy: boolean) {
-  await start(page);
-  const ids: string[] = [];
-  for (let n = 1; n <= 5; n++) ids.push(await watch(page, n, `P${n}`, "daily_failures"));
-  // P1 has yesterday's investigation, its session linked and idle.
-  await finish(page, ids[0], 1, [{ id: 1, result: "failed" }]);
-  await setNow(page, 2, 9, 0);
-  await call(page, "runDigestPass");
-  const [old] = await digests(page);
-  const started = await call<{ workstream_id: string }>(page, "startPipelineInvestigation", old.id);
-  await call(page, "markInvestigationSessionStarted", old.id);
-  await call(page, "createTile", started.workstream_id, "copilot_session", "Investigate P1", JSON.stringify({ copilot_session_id: "s-p1", investigation: true }));
-  if (p1Busy) await call(page, "setSessionTurnsForTests", "s-p1", 1, 0);
-  for (const id of ids) await call(page, "setPipelineAutoInvestigate", id, "digest");
-  for (const [n, id] of ids.entries()) await finish(page, id, 2, [{ id: 100 + n, result: "failed" }]);
-  await setNow(page, 3, 9, 0);
-  await call(page, "runDigestPass");
-  return { ids, p1Workstream: started.workstream_id };
-}
-
-test("AT-8: an existing investigation gets a follow-up, and at most 3 new ones start a day", async ({ page }) => {
-  const { ids, p1Workstream } = await seedFive(page, false);
-  await expect.poll(async () => (await workstreams(page)).filter((w) => w.name.startsWith("Investigate ")).length, SNAPSHOT).toBe(4);
-  const names = (await workstreams(page)).map((w) => w.name).filter((n) => n.startsWith("Investigate ")).sort();
-  expect(names).toEqual(["Investigate P1 failures 2100-03-02", "Investigate P2 failures 2100-03-03", "Investigate P3 failures 2100-03-03", "Investigate P4 failures 2100-03-03"].sort());
-  await expect.poll(async () => (await spawns(page)).filter((s) => s.resumeSessionId === "s-p1").length, SNAPSHOT).toBe(1);
-  const resume = (await spawns(page)).find((s) => s.resumeSessionId === "s-p1")!;
-  expect(resume.initialPrompt).toContain("- Pipeline: P1 (project SCC)");
-  expect(resume.command).toBe(CONFIGURED);
-  // The three new ones start unattended with the configured command too.
-  const fresh = (await spawns(page)).filter((s) => !s.resumeSessionId);
-  expect(fresh.length).toBeGreaterThanOrEqual(3);
-  for (const spawn of fresh) expect(spawn.command).toBe(CONFIGURED);
-  expect(resume.initialPrompt).toContain("buildId=100");
-  const today = (await digests(page)).filter((d) => d.created_at === new Date(2100, 2, 3, 9, 0).toISOString());
-  expect(today.find((d) => d.pipeline_id === ids[0])!.investigation).toBe(p1Workstream);
-  const p5 = today.find((d) => d.pipeline_id === ids[4])!;
-  expect(p5.investigation).toBeNull();
-  // Manual Investigate on P5 still works.
-  await page.getByTestId("pr-inbox-button").click();
-  await page.getByTestId(`pipeline-investigate-${p5.id}`).click();
-  await expect(page.getByTestId(`pipeline-investigate-${p5.id}`)).toHaveText("Open investigation", SNAPSHOT);
-  expect((await workstreams(page)).filter((w) => w.name.startsWith("Investigate P5"))).toHaveLength(1);
-});
-
-test("AT-8 (mid-turn): a busy investigation gets no follow-up but the digest still links to it", async ({ page }) => {
-  const { ids, p1Workstream } = await seedFive(page, true);
-  await expect.poll(async () => (await workstreams(page)).filter((w) => w.name.startsWith("Investigate ")).length, SNAPSHOT).toBe(4);
-  await expect.poll(async () => (await call<unknown[]>(page, "pendingInvestigationFollowups")).length, SNAPSHOT).toBe(0);
-  expect((await spawns(page)).filter((s) => s.resumeSessionId === "s-p1")).toHaveLength(0);
-  const today = (await digests(page)).filter((d) => d.created_at === new Date(2100, 2, 3, 9, 0).toISOString());
-  expect(today.find((d) => d.pipeline_id === ids[0])!.investigation).toBe(p1Workstream);
 });
