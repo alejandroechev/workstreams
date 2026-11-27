@@ -141,7 +141,14 @@ test("AT-5: NO_ISSUE leaves no trace but a green chip with its summary", async (
   await expect(chip).toHaveText(/^No issue · /, SNAPSHOT);
   await expect(chip).toHaveAttribute("data-tone", "green");
   await chip.click();
-  await expect(page.getByTestId(`pipeline-triage-summary-${spawn.id}`)).toHaveText("All three failures were the agent pool outage; passed since.");
+  const summary = page.getByTestId(`pipeline-triage-summary-${spawn.id}`);
+  await expect(summary).toHaveText("All three failures were the agent pool outage; passed since.");
+  // Actually on screen, not clipped by the panel: the summary's centre hits the summary itself.
+  await expect(summary).toBeInViewport({ ratio: 1 });
+  expect(await summary.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+  })).toBe(true);
   expect(await inboxCount(page)).toBe(before.inbox);
   await expect(page.getByTestId("pr-inbox-unread")).toHaveCount(0);
   expect((await workstreams(page)).length).toBe(before.workstreams);

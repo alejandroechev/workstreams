@@ -215,6 +215,39 @@ const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-di
 /** A pipeline's last triage as a chip; clicking it shows its summary and the last 10 triages. */
 function TriageChip({ pipeline, onOpenTriage, onShowInbox }: { pipeline: PipelineStatus; onOpenTriage?: (id: string) => Promise<void>; onShowInbox?: () => void }) {
   const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const [at, setAt] = useState<{ top: number; left: number } | null>(null);
+  // In a portal at a fixed position, like the repo menu, so the manager's
+  // scroll area and edges can't clip it; kept inside the window, flipped
+  // above the chip when there's no room below.
+  useLayoutEffect(() => {
+    if (!open || !button.current) { setAt(null); return; }
+    const place = () => {
+      const anchor = button.current!.getBoundingClientRect();
+      const size = panel.current?.getBoundingClientRect() ?? { width: 320, height: 0 };
+      const margin = 8;
+      const below = anchor.bottom + 4;
+      const top = below + size.height > window.innerHeight - margin ? Math.max(margin, anchor.top - 4 - size.height) : below;
+      const left = Math.max(margin, Math.min(anchor.right - size.width, window.innerWidth - size.width - margin));
+      setAt({ top, left });
+    };
+    place();
+    const raf = requestAnimationFrame(place);
+    const close = (event: Event) => {
+      if (event.type === "mousedown" && (panel.current?.contains(event.target as Node) || button.current?.contains(event.target as Node))) return;
+      setOpen(false);
+    };
+    window.addEventListener("mousedown", close, true);
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("mousedown", close, true);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [open]);
   const chip = triageChip(pipeline.last_triage, time);
   if (!chip) return null;
   const color = CHIP_COLORS[chip.tone];
@@ -222,6 +255,7 @@ function TriageChip({ pipeline, onOpenTriage, onShowInbox }: { pipeline: Pipelin
   return (
     <span style={{ position: "relative", display: "inline-flex" }}>
       <button
+        ref={button}
         data-testid={`pipeline-triage-chip-${pipeline.id}`}
         data-tone={chip.tone}
         aria-expanded={open}
@@ -232,8 +266,13 @@ function TriageChip({ pipeline, onOpenTriage, onShowInbox }: { pipeline: Pipelin
         {chip.tone === "running" ? <ClockIcon aria-hidden="true" width={11} height={11} /> : <MagnifyingGlassIcon aria-hidden="true" width={11} height={11} />}
         {chip.label}
       </button>
-      {open && (
-        <div data-testid={`pipeline-triage-history-${pipeline.id}`} style={{ ...menuStyle, position: "absolute", top: "100%", right: 0, minWidth: 320, maxWidth: 420, marginTop: 4 }}>
+      {open && createPortal(
+        <div
+          ref={panel}
+          data-testid={`pipeline-triage-history-${pipeline.id}`}
+          onClick={(event) => event.stopPropagation()}
+          style={{ ...menuStyle, minWidth: 320, maxWidth: 420, maxHeight: "60vh", overflowY: "auto", top: at?.top ?? -9999, left: at?.left ?? -9999, visibility: at ? "visible" : "hidden" }}
+        >
           <div style={{ color: "#6c7086", fontSize: 10, padding: "2px 6px" }}>Last {history.length} triage{history.length === 1 ? "" : "s"}</div>
           {history.map((t) => (
             <div key={t.id} data-testid={`pipeline-triage-entry-${t.id}`} style={{ padding: "4px 6px", borderTop: "1px solid #313244", fontSize: 11, display: "grid", gap: 2 }}>
@@ -254,7 +293,8 @@ function TriageChip({ pipeline, onOpenTriage, onShowInbox }: { pipeline: Pipelin
               {t.reason && <div style={{ color: "#f9e2af" }}>{t.reason}{t.question ? ` — ${t.question}` : ""}</div>}
             </div>
           ))}
-        </div>
+        </div>,
+        document.body,
       )}
     </span>
   );
