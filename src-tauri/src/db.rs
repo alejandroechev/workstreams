@@ -805,6 +805,14 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         "ALTER TABLE pipeline_digests ADD COLUMN triage_id TEXT",
         // A triage worktree claimed for cleanup: an open meanwhile doesn't attach it.
         "ALTER TABLE pipeline_triages ADD COLUMN cleanup_claimed INTEGER NOT NULL DEFAULT 0",
+        // The ADO pipeline a triage is of, so one runs per pipeline whatever its watch.
+        "ALTER TABLE pipeline_triages ADD COLUMN ado_organization TEXT",
+        "ALTER TABLE pipeline_triages ADD COLUMN ado_project TEXT",
+        "ALTER TABLE pipeline_triages ADD COLUMN ado_definition INTEGER",
+        "UPDATE pipeline_triages SET ado_organization=(SELECT organization FROM pipeline_watches w WHERE w.id=watch_id),
+            ado_project=(SELECT project_id FROM pipeline_watches w WHERE w.id=watch_id),
+            ado_definition=(SELECT definition_id FROM pipeline_watches w WHERE w.id=watch_id)
+        WHERE ado_definition IS NULL",
         // Investigations of a whole digest (ADR 045): the pipeline, whether the
         // digest started it by itself, and follow-up prompts for an existing one.
         "ALTER TABLE pipeline_investigations ADD COLUMN watch_id TEXT",

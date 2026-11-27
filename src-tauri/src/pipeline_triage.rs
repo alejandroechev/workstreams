@@ -529,21 +529,27 @@ pub enum Admit {
     Cap,
 }
 
-/// One triage per pipeline at a time; automatic ones within the cap.
+/// Whether a triage of this watch's ADO pipeline (organization, project and
+/// definition, whatever watch started it) is running.
+pub fn running_for(db: &Connection, watch_id: &str) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pipeline_triages t JOIN pipeline_watches w ON w.id=?1
+        WHERE t.status='running' AND t.ado_organization=w.organization COLLATE NOCASE
+        AND t.ado_project=w.project_id COLLATE NOCASE AND t.ado_definition=w.definition_id)",
+        [watch_id],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// One triage per ADO pipeline at a time; automatic ones within the cap.
 pub fn admit(
     db: &Connection,
     watch_id: &str,
     automatic: bool,
     clock: &Clock,
 ) -> Result<Admit, String> {
-    let running: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pipeline_triages WHERE watch_id=?1 AND status='running')",
-            [watch_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if running {
+    if running_for(db, watch_id)? {
         return Ok(Admit::Running);
     }
     if automatic {
@@ -578,8 +584,10 @@ pub fn insert(
 ) -> Result<String, String> {
     let id = uuid::Uuid::new_v4().to_string();
     db.execute(
-        "INSERT INTO pipeline_triages (id, watch_id, source, automatic, status, session_id, report_json, started_at)
-        VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6, ?7)",
+        "INSERT INTO pipeline_triages (id, watch_id, source, automatic, status, session_id, report_json, started_at,
+        ado_organization, ado_project, ado_definition)
+        SELECT ?1, ?2, ?3, ?4, 'running', ?5, ?6, ?7, organization, project_id, definition_id
+        FROM pipeline_watches WHERE id=?2",
         params![
             id,
             watch_id,
@@ -2574,6 +2582,44 @@ mod tests {
             .unwrap();
         assert_eq!(starts, 0, "its place in the cap is given back");
         assert!(!rig.dir.join("triage-worktrees").join(&id).exists());
+    }
+
+    /// r1-f6: one triage per ADO pipeline, whatever its watch: a plain report
+    /// waits while a manual triage runs, and re-adding the pipeline doesn't
+    /// allow a second one.
+    #[test]
+    fn one_triage_per_ado_pipeline_across_watches_and_plain_reports() {
+        let zone = TestZone::fixed(-3);
+        let db = db();
+        let ci = reporting(&db, 1, "CI-Main", false);
+        failures(&db, &ci, 1, 2);
+        let manual = begin_now(&db, &ci, &slot(&zone)).unwrap();
+        // Triage off, a manual one running: the due report posts nothing; its runs wait.
+        assert!(run_due(&db, &slot(&zone)).unwrap().is_empty());
+        assert_eq!(
+            crate::pipeline_digest::undigested(&db, &ci).unwrap().len(),
+            2
+        );
+        // Removed and watched again (a new watch id): still the same pipeline.
+        inbox::remove(&db, &ci).unwrap();
+        let again = reporting(&db, 1, "CI-Main", true);
+        failures(&db, &again, 10, 1);
+        assert!(begin_now(&db, &again, &slot(&zone))
+            .unwrap_err()
+            .contains("already running"));
+        assert!(run_due(&db, &slot(&zone)).unwrap().is_empty());
+        assert!(triages(&db, &again).is_empty());
+        db.execute(
+            "UPDATE pipeline_triages SET status='no_issue' WHERE id=?1",
+            [&manual],
+        )
+        .unwrap();
+        let later = local_clock(&zone, "2026-03-02 16:00");
+        let posted = run_due(&db, &later).unwrap();
+        assert!(
+            posted[0].triage.is_some(),
+            "it may start once the other ended"
+        );
     }
 
     /// r1-f7: concurrent opens (as the app's commands, each under the lock)

@@ -973,7 +973,7 @@ export class MemoryBackend implements Backend {
       // As natively: Triage on sends a due report to a headless triage, unless the cap is reached;
       // while one runs, the slot posts and starts nothing, and its runs wait for the next one.
       let triaged = false;
-      if (!muted && failed > 0 && watch.triage === "on") {
+      if (!muted && failed > 0 && (watch.triage === "on" || this.triageRunning(watch.status.id))) {
         const admitted = this.admitTriage(watch.status.id, true);
         if (admitted === "running") { watch.digestSince = now.toISOString(); continue; }
         triaged = admitted === "go";
@@ -1155,7 +1155,7 @@ export class MemoryBackend implements Backend {
   }
 
   // ── Triage (mirror of src-tauri/src/pipeline_triage.rs, ADR 047) ──
-  private triages: Array<TriageBrief & { watch_id: string; source: string; session_id: string; report: PipelineDigest; cwd: string;
+  private triages: Array<TriageBrief & { watch_id: string; ado: string; source: string; session_id: string; report: PipelineDigest; cwd: string;
     worktree: { path: string; repo_dir: string; project_id: string; branch: string } | null; worktree_removed: boolean; is_read: boolean;
     opened: string | null; prompt: string }> = [];
   /** As pipeline_triage_starts: automatic starts, for the rolling cap. */
@@ -1192,9 +1192,21 @@ export class MemoryBackend implements Backend {
     return value;
   }
 
+  /** A watch's ADO pipeline (organization, project, definition), whatever its watch id. */
+  private adoKey(watchId: string): string {
+    const s = this.pipelineWatches.find((w) => w.status.id === watchId)?.status;
+    return s ? `${s.organization}|${s.project}|${s.definition_id}`.toLowerCase() : `watch:${watchId}`;
+  }
+
+  /** As pipeline_triage::running_for: a triage of this ADO pipeline runs. */
+  private triageRunning(watchId: string): boolean {
+    const key = this.adoKey(watchId);
+    return this.triages.some((t) => t.ado === key && t.status === "running");
+  }
+
   /** As pipeline_triage::admit. */
   private admitTriage(watchId: string, automatic: boolean): "go" | "running" | "cap" {
-    if (this.triages.some((t) => t.watch_id === watchId && t.status === "running")) return "running";
+    if (this.triageRunning(watchId)) return "running";
     if (!automatic) return "go";
     const dayAgo = this.digestClock().getTime() - 24 * 60 * 60 * 1000;
     this.triageStarts = this.triageStarts.filter((at) => at > dayAgo);
@@ -1230,7 +1242,7 @@ export class MemoryBackend implements Backend {
     const sessionId = crypto.randomUUID();
     const { program, args } = headlessArgv(resolveCopilotCommand(project ?? null), composeRunPrompt(prompt), sessionId, true);
     this.triages.push({
-      id, watch_id: watchId, source, automatic, status: "running", verdict: null, reason: null, question: null, summary: null,
+      id, watch_id: watchId, ado: this.adoKey(watchId), source, automatic, status: "running", verdict: null, reason: null, question: null, summary: null,
       started_at: now.toISOString(), ended_at: null, in_inbox: false, workstream_id: null, session_id: sessionId, report, cwd,
       worktree, worktree_removed: false, is_read: false, opened: null, prompt,
     });

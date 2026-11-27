@@ -482,8 +482,17 @@ pub fn run_due(db: &Connection, clock: &Clock) -> Result<Vec<Posted>, String> {
         // triage of the pipeline still runs, the slot posts and starts
         // nothing, and its runs wait for the next one.
         let mut triaged = false;
-        if !muted && failed > 0 && crate::pipeline_triage::is_on(&tx, &watch_id)? {
-            match crate::pipeline_triage::admit(&tx, &watch_id, true, clock)? {
+        if !muted && failed > 0 {
+            // While any triage of this ADO pipeline runs (automatic or Triage
+            // now), the slot posts and starts nothing; its runs wait.
+            let admitted = if crate::pipeline_triage::running_for(&tx, &watch_id)? {
+                crate::pipeline_triage::Admit::Running
+            } else if crate::pipeline_triage::is_on(&tx, &watch_id)? {
+                crate::pipeline_triage::admit(&tx, &watch_id, true, clock)?
+            } else {
+                crate::pipeline_triage::Admit::Cap
+            };
+            match admitted {
                 crate::pipeline_triage::Admit::Running => {
                     tx.execute(
                         "UPDATE pipeline_watches SET digest_since=?2 WHERE id=?1",

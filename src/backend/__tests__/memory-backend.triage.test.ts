@@ -223,3 +223,20 @@ describe("MemoryBackend triage edges", () => {
     expect((await b.getPrInbox()).pipeline_triages).toEqual([]);
   });
 });
+
+describe("MemoryBackend one triage per ADO pipeline (r1-f6)", () => {
+  it("holds a plain report while a manual triage runs, and across re-adding the pipeline", async () => {
+    const { b, ids, fail, setNow } = await setup(["CI-Main"], false);
+    fail(ids[0], 2);
+    const manual = await b.triagePipelineNow(ids[0]);
+    setNow(new Date(2100, 2, 1, 12));
+    expect(b.runDigestPass()).toEqual([]);
+    expect(b.digestRunsFor(ids[0])).toHaveLength(2);
+    await b.removePipelineWatch(ids[0]);
+    const again = (await b.addPipelineWatch("https://dev.azure.com/skype/SCC/_build?definitionId=1", "failure_report")).id;
+    b.finishPipelineRun(again, { id: 50, number: "50", result: "failed", branch: "main", finished_at: new Date(2100, 2, 1, 12, 1).toISOString() });
+    await expect(b.triagePipelineNow(again)).rejects.toThrow("already running");
+    b.finishTriage(manual, { answer: "VERDICT: NO_ISSUE\nok" });
+    await b.triagePipelineNow(again);
+  });
+});
