@@ -258,34 +258,15 @@ fn is_image_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Reads a regular file that is not a symbolic link, opened without
-/// following one, refusing anything over `cap` bytes (r1-f5, r1-f7).
-pub fn read_regular_file(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+/// Reads an opened file: it must be a regular file (by `fstat`, so not a
+/// FIFO or device) of at most `cap` bytes.
+fn read_opened(file: std::fs::File, shown: &str, cap: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let shown = path.display();
-    let meta =
-        std::fs::symlink_metadata(path).map_err(|e| format!("Could not read {shown}: {e}"))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!("{shown} is a symbolic link; pass the file itself"));
-    }
-    if !meta.is_file() {
-        return Err(format!("{shown} is not a file"));
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options
-        .open(path)
-        .map_err(|e| format!("Could not read {shown}: {e}"))?;
     let opened = file
         .metadata()
         .map_err(|e| format!("Could not read {shown}: {e}"))?;
     if !opened.is_file() {
-        return Err(format!("{shown} is not a file"));
+        return Err(format!("{shown} is not a regular file"));
     }
     if opened.len() > cap {
         return Err(format!("{shown} is larger than {} MB", cap / (1024 * 1024)));
@@ -300,58 +281,163 @@ pub fn read_regular_file(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Whether `path` is a regular file (not a symlink) whose canonical path is
-/// inside the canonical `dir`.
-fn contained(dir: &Path, path: &Path) -> bool {
-    let regular = std::fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_file())
-        .unwrap_or(false);
-    regular
-        && match (std::fs::canonicalize(path), std::fs::canonicalize(dir)) {
-            (Ok(file), Ok(dir)) => file.starts_with(dir),
-            _ => false,
-        }
-}
-
-/// Reads a file of a session's images folder: a regular file inside it,
-/// never through a symlink, at most `cap` bytes.
-pub fn read_contained(dir: &Path, path: &Path, cap: u64) -> Result<Vec<u8>, String> {
-    if !contained(dir, path) {
+/// Windows: a reparse point (symlink, junction) is refused, never followed.
+#[cfg(windows)]
+fn refuse_reparse(path: &Path) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(format!(
-            "{} is not a file in the session's images folder",
+            "{} is a link; pass the file itself",
             path.display()
         ));
     }
-    read_regular_file(path, cap)
+    Ok(())
 }
 
-/// The run's image: the file its completed call reports, when that is a
-/// regular file in the session's images folder; otherwise the newest regular
-/// image file there written since the run started. Symlinks never count.
+/// Opens a path without following a final symbolic link, and without
+/// blocking on a FIFO.
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
+/// Reads a regular file that is not a symbolic link, opened without
+/// following one, refusing anything over `cap` bytes (an agent's `file=`).
+pub fn read_regular_file(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    let shown = path.display().to_string();
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("Could not read {shown}: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{shown} is a symbolic link; pass the file itself"));
+    }
+    if !meta.is_file() {
+        return Err(format!("{shown} is not a file"));
+    }
+    #[cfg(windows)]
+    refuse_reparse(path)?;
+    let file = open_no_follow(path).map_err(|e| format!("Could not read {shown}: {e}"))?;
+    read_opened(file, &shown, cap)
+}
+
+/// A single file name: no separator, not `.` or `..`.
+fn is_plain_name(name: &std::ffi::OsStr) -> bool {
+    let path = Path::new(name);
+    let mut parts = path.components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+/// Reads `name` in a session's images folder (r2-f2). On Unix the folder is
+/// opened itself without following a link (`O_DIRECTORY|O_NOFOLLOW`) and the
+/// file is opened relative to that handle (`openat` with
+/// `O_NOFOLLOW|O_NONBLOCK`), so neither can be swapped for a link between
+/// the check and the read; `fstat` then requires a regular file. On Windows
+/// a reparse point (folder or file) is refused and the file is opened with
+/// `FILE_FLAG_OPEN_REPARSE_POINT`.
+pub fn read_session_image(dir: &Path, name: &std::ffi::OsStr, cap: u64) -> Result<Vec<u8>, String> {
+    let shown = Path::new(name).display().to_string();
+    if !is_plain_name(name) {
+        return Err(format!("{shown} is not a file name"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let folder = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dir)
+            .map_err(|e| format!("The session's images folder can't be opened: {e}"))?;
+        let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
+        // SAFETY: a valid directory fd and a NUL-terminated name; the result is checked.
+        let fd = unsafe {
+            libc::openat(
+                folder.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "Could not read {shown}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `fd` was just opened and is owned by nothing else.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        read_opened(file, &shown, cap)
+    }
+    #[cfg(not(unix))]
+    {
+        let dir_meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("The session's images folder can't be opened: {e}"))?;
+        if !dir_meta.is_dir() {
+            return Err("The session's images folder is not a folder".into());
+        }
+        #[cfg(windows)]
+        refuse_reparse(dir)?;
+        read_regular_file(&dir.join(name), cap)
+    }
+}
+
+/// The run's image, as a path in the session's images folder: the file its
+/// completed call reports, when it sits directly in that folder (its parent
+/// is the folder); otherwise the newest regular image file there written
+/// since the run started. Only a file name is ever used to read it
+/// (`read_session_image`), and symlinks never count.
 pub fn find_image(dir: &Path, saved_to: Option<&str>, since: SystemTime) -> Option<PathBuf> {
     if let Some(path) = saved_to.map(PathBuf::from) {
-        if is_image_file(&path) && contained(dir, &path) {
-            return Some(path);
+        let same_folder = match (
+            path.parent().map(std::fs::canonicalize),
+            std::fs::canonicalize(dir),
+        ) {
+            (Some(Ok(parent)), Ok(dir)) => parent == dir,
+            _ => false,
+        };
+        if let Some(name) = path.file_name().filter(|_| same_folder) {
+            // A pre-check only: the read itself (by name, via the folder's
+            // handle) is what refuses a link, FIFO or anything swapped in.
+            let regular = std::fs::symlink_metadata(dir.join(name))
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false);
+            if regular && is_plain_name(name) && is_image_file(&path) {
+                return Some(dir.join(name));
+            }
         }
     }
     let mut newest: Option<(SystemTime, PathBuf)> = None;
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
-        // `file_type` doesn't follow symlinks: a link is never a file here.
+        // `file_type` doesn't follow symlinks: a link or FIFO is never a file here.
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) || !is_image_file(&path) {
             continue;
         }
-        if !contained(dir, &path) {
-            continue;
-        }
-        let Ok(modified) = std::fs::symlink_metadata(&path).and_then(|m| m.modified()) else {
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
             continue;
         };
         if modified + std::time::Duration::from_secs(1) < since {
             continue;
         }
         if newest.as_ref().is_none_or(|(at, _)| modified > *at) {
-            newest = Some((modified, path));
+            newest = Some((modified, dir.join(entry.file_name())));
         }
     }
     newest.map(|(_, path)| path)
@@ -413,6 +499,17 @@ pub fn stored_png(bytes: &[u8]) -> Result<StoredImage, String> {
             "The image is too large ({width}x{height}); at most {MAX_DECODE_SIDE} px a side"
         ));
     }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_PIXELS * 4 + 64 * 1024 * 1024);
+    let mut decoder = reader();
+    decoder.limits(limits);
+    // Always decoded (bounded): a truncated or corrupt file with a good
+    // header is refused even when its bytes would be kept (r2-f7).
+    let decoded = decoder
+        .decode()
+        .map_err(|e| format!("The image could not be read: {e}"))?;
     if width.max(height) <= MAX_STORED_SIDE
         && format == image::ImageFormat::Png
         && bytes.len() <= MAX_STORED_BYTES
@@ -423,15 +520,6 @@ pub fn stored_png(bytes: &[u8]) -> Result<StoredImage, String> {
             height,
         });
     }
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_DECODE_SIDE);
-    limits.max_image_height = Some(MAX_DECODE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_PIXELS * 4 + 64 * 1024 * 1024);
-    let mut decoder = reader();
-    decoder.limits(limits);
-    let decoded = decoder
-        .decode()
-        .map_err(|e| format!("The image could not be read: {e}"))?;
     let mut side = MAX_STORED_SIDE.min(width.max(height));
     loop {
         let resized = if decoded.width().max(decoded.height()) > side {
@@ -507,6 +595,71 @@ pub fn classify(run: &RunOutcome, events: &ImageEvents, image: Option<PathBuf>) 
     }
 }
 
+/// Where run folders live: one app-owned root next to the database
+/// (`<app data>/diagram-image-runs`), swept at start.
+pub fn runs_root() -> PathBuf {
+    crate::db::resolve_db_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("diagram-image-runs")
+}
+
+/// A run's private folder: the root and the folder itself are real
+/// directories (not links), owner-only (0700), and the folder is new. A
+/// leftover of the same name (a crashed run) is removed first.
+fn make_run_dir(work_dir: &Path) -> std::io::Result<()> {
+    let root = work_dir
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no parent"))?;
+    std::fs::create_dir_all(root)?;
+    if !std::fs::symlink_metadata(root)?.file_type().is_dir() {
+        return Err(std::io::Error::other("the runs folder is not a directory"));
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
+        builder.mode(0o700);
+    }
+    if std::fs::symlink_metadata(work_dir).is_ok() {
+        remove_entry(work_dir)?;
+    }
+    builder.create(work_dir)
+}
+
+/// Removes a path without following a link: a link is removed itself.
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path)?.file_type().is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// At start, no run is going: whatever is left in the runs root (a run the
+/// app didn't get to clean up) goes. Only that root's own entries are
+/// touched; a root that is itself a link is left alone.
+pub fn sweep_runs(root: &Path) -> Result<usize, String> {
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return Ok(0);
+    };
+    if !meta.file_type().is_dir() {
+        return Err(format!("{} is not a directory; not swept", root.display()));
+    }
+    let mut removed = 0;
+    for entry in std::fs::read_dir(root)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        if remove_entry(&entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// One generation to run.
 #[derive(Debug, Clone)]
 pub struct ImageRequest {
@@ -556,15 +709,8 @@ pub fn generate(
         cwd: work_dir.to_string_lossy().into(),
         env: vec![],
     };
-    if let Err(e) = std::fs::create_dir_all(work_dir) {
+    if let Err(e) = make_run_dir(work_dir) {
         return fail(empty, format!("Could not make the run's folder: {e}"));
-    }
-    // The run's own folder: a real directory, never a link to elsewhere.
-    if !std::fs::symlink_metadata(work_dir)
-        .map(|m| m.file_type().is_dir())
-        .unwrap_or(false)
-    {
-        return fail(empty, "The run's folder is not a directory".into());
     }
     let reference = match &request.reference {
         Some(bytes) => {
@@ -625,7 +771,8 @@ pub fn generate(
     let mut outcome = classify(&run, &events, found);
     let mut image = None;
     if let Some(path) = &outcome.image_path {
-        match read_contained(&dir, path, MAX_INPUT_BYTES).and_then(|bytes| stored_png(&bytes)) {
+        let name = path.file_name().unwrap_or_default();
+        match read_session_image(&dir, name, MAX_INPUT_BYTES).and_then(|bytes| stored_png(&bytes)) {
             Ok(stored) => image = Some(stored),
             Err(e) => {
                 outcome.status = "error".into();
@@ -648,6 +795,8 @@ pub const LIMIT_MESSAGE: &str =
 #[derive(Default)]
 pub struct ImageJobs {
     jobs: Mutex<HashMap<String, Job>>,
+    /// Set at app exit: nothing new starts (r2-f4).
+    closing: std::sync::atomic::AtomicBool,
 }
 
 struct Job {
@@ -674,6 +823,9 @@ impl ImageJobs {
     /// Claims a slot for `id`; refused when the tile already runs three.
     pub fn reserve(&self, tile_id: &str, id: &str) -> Result<(), String> {
         let mut jobs = self.jobs.lock().unwrap();
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("The app is closing.".into());
+        }
         if jobs.contains_key(id) {
             return Err("This image is already generating.".into());
         }
@@ -726,13 +878,62 @@ impl ImageJobs {
         job.pid
     }
 
-    pub fn kill_all(&self) {
-        for job in self.jobs.lock().unwrap().values() {
+    /// Whether a job was cancelled (checked right before it launches).
+    pub fn is_cancelled(&self, id: &str) -> bool {
+        self.jobs
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|job| job.cancelled)
+    }
+
+    /// Cancels every generation of a tile (it, or its workstream, is being
+    /// deleted): runs killed by PID, slots freed (r2-f3).
+    pub fn cancel_tile(&self, tile_id: &str) -> usize {
+        let mut jobs = self.jobs.lock().unwrap();
+        let mut n = 0;
+        for job in jobs.values_mut().filter(|j| j.tile_id == tile_id) {
+            job.cancelled = true;
+            if let Some(pid) = job.pid {
+                periodic_runner::kill_tree(pid);
+            }
+            n += 1;
+        }
+        n
+    }
+
+    /// App exit (r2-f4): nothing new starts, every reservation and run is
+    /// cancelled (running children killed by PID; one not spawned yet never
+    /// launches, or is killed as it does), then waits up to `wait` for the
+    /// workers to clean up their run folders. True when all did.
+    pub fn shutdown(&self, wait: std::time::Duration) -> bool {
+        self.closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for job in self.jobs.lock().unwrap().values_mut() {
+            job.cancelled = true;
             if let Some(pid) = job.pid {
                 periodic_runner::kill_tree(pid);
             }
         }
+        let until = std::time::Instant::now() + wait;
+        loop {
+            if self.jobs.lock().unwrap().is_empty() {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
+}
+
+/// Cancels the generations of tiles about to be deleted (a Diagram tile, or
+/// every Diagram tile of a workstream). Call with the database lock held, as
+/// `start` reserves under it: a run either started before (and is killed
+/// here) or finds its row gone.
+pub fn cancel_tiles(jobs: &ImageJobs, tile_ids: &[String]) -> usize {
+    tile_ids.iter().map(|id| jobs.cancel_tile(id)).sum()
 }
 
 /// The app's generations.
@@ -759,7 +960,7 @@ impl Runtime {
             launcher: Arc::new(periodic_runner::SystemLauncher),
             clock: Arc::new(periodic_runner::SystemClock),
             state_root: default_state_root().unwrap_or_else(|| PathBuf::from(".copilot-state")),
-            work_root: std::env::temp_dir(),
+            work_root: runs_root(),
             timeout_ms: IMAGE_TIMEOUT_MS,
         }
     }
@@ -829,6 +1030,12 @@ pub fn start(
     let board_id = addition.board_id.clone();
     std::thread::spawn(move || {
         let work = runtime.work_root.join(format!("workstreams-image-{id}"));
+        // Cancelled (or the app closing) before it launched: it never does.
+        if jobs.is_cancelled(&id) {
+            jobs.release(&id);
+            notify(&tile_id);
+            return;
+        }
         let done = generate(
             runtime.launcher.as_ref(),
             runtime.clock.as_ref(),
@@ -1131,51 +1338,159 @@ mod tests {
         assert_eq!(args.last().unwrap(), "--available-tools=image_generation");
     }
 
-    /// r1-f5: nothing outside the session's images folder is ever read, a
-    /// symlink is never followed, and reads are capped.
+    /// r1-f5, r2-f2: only plain regular files directly in the session's
+    /// images folder are read, through a handle on that folder; links (the
+    /// file or the folder) and FIFOs are refused, reads are capped.
     #[cfg(unix)]
     #[test]
-    fn symlinks_and_files_outside_the_folder_are_never_read() {
+    fn only_regular_files_directly_in_the_images_folder_are_read() {
         let root = scratch();
         let dir = root.join("images");
         std::fs::create_dir_all(&dir).unwrap();
         let secret = root.join("secret.png");
         std::fs::write(&secret, png(4, 4)).unwrap();
         let before = SystemTime::now() - std::time::Duration::from_secs(60);
-        let link = dir.join("evil.png");
-        std::os::unix::fs::symlink(&secret, &link).unwrap();
-        assert_eq!(find_image(&dir, link.to_str(), before), None);
+        let name = |n: &str| std::ffi::OsString::from(n);
+        std::os::unix::fs::symlink(&secret, dir.join("evil.png")).unwrap();
+        let fifo = std::ffi::CString::new(dir.join("pipe.png").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        // A link, a FIFO and a file elsewhere are never the image.
+        assert_eq!(
+            find_image(&dir, dir.join("evil.png").to_str(), before),
+            None
+        );
         assert_eq!(find_image(&dir, secret.to_str(), before), None);
-        assert!(read_contained(&dir, &link, MAX_INPUT_BYTES).is_err());
-        assert!(read_contained(&dir, &secret, MAX_INPUT_BYTES).is_err());
+        assert_eq!(
+            find_image(&dir, dir.join("pipe.png").to_str(), before),
+            None
+        );
+        assert!(read_session_image(&dir, &name("evil.png"), MAX_INPUT_BYTES).is_err());
+        let started = std::time::Instant::now();
+        let fifo_read = read_session_image(&dir, &name("pipe.png"), MAX_INPUT_BYTES).unwrap_err();
+        assert!(fifo_read.contains("not a regular file"), "{fifo_read}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "a FIFO must not block"
+        );
+        assert!(read_session_image(&dir, &name("../secret.png"), MAX_INPUT_BYTES).is_err());
         let real = dir.join("real.png");
         std::fs::write(&real, png(4, 4)).unwrap();
         assert_eq!(find_image(&dir, None, before), Some(real.clone()));
+        // A reported path whose folder isn't the images folder isn't taken
+        // (and with nothing new since, there is no fallback either).
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        assert_eq!(find_image(&dir, real.to_str(), later), Some(real.clone()));
         assert_eq!(
-            read_contained(&dir, &real, MAX_INPUT_BYTES).unwrap(),
+            find_image(&dir, dir.join("x/../real.png").to_str(), later),
+            None
+        );
+        assert_eq!(
+            read_session_image(&dir, &name("real.png"), MAX_INPUT_BYTES).unwrap(),
             png(4, 4)
         );
-        assert!(read_contained(&dir, &real, 10)
+        assert!(read_session_image(&dir, &name("real.png"), 10)
             .unwrap_err()
             .contains("larger than"));
-        assert!(read_regular_file(&link, MAX_INPUT_BYTES)
+        // The folder itself being a link (or swapped for one) is refused.
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        assert!(read_session_image(&alias, &name("real.png"), MAX_INPUT_BYTES).is_err());
+        std::fs::rename(&dir, root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(root.join("moved"), &dir).unwrap();
+        assert!(read_session_image(&dir, &name("real.png"), MAX_INPUT_BYTES).is_err());
+        // An agent's file: a link is refused, a regular file is read.
+        assert!(read_regular_file(&alias, MAX_INPUT_BYTES)
             .unwrap_err()
             .contains("symbolic link"));
-        assert!(read_regular_file(&dir, MAX_INPUT_BYTES)
+        assert!(read_regular_file(&root.join("moved"), MAX_INPUT_BYTES)
             .unwrap_err()
             .contains("not a file"));
+        assert!(
+            read_regular_file(&root.join("moved/pipe.png"), MAX_INPUT_BYTES)
+                .unwrap_err()
+                .contains("not a file")
+        );
         assert_eq!(
             read_regular_file(&secret, MAX_INPUT_BYTES).unwrap(),
             png(4, 4)
         );
-        // A symlinked images folder is resolved, then held to the same rules.
-        let alias = root.join("alias");
-        std::os::unix::fs::symlink(&dir, &alias).unwrap();
-        assert_eq!(
-            read_contained(&alias, &real, MAX_INPUT_BYTES).unwrap(),
-            png(4, 4)
-        );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// r2-f7: a PNG with a valid header but truncated data is refused even
+    /// when its bytes would be kept as they are.
+    #[test]
+    fn a_truncated_png_is_refused() {
+        let whole = noise(64, 64);
+        assert!(stored_png(&whole).is_ok());
+        let cut = &whole[..whole.len() / 2];
+        assert!(stored_png(cut).unwrap_err().contains("could not be read"));
+    }
+
+    /// r2-f4: only the runs root's own entries are swept, links removed
+    /// themselves (never followed); a root that is a link isn't swept.
+    #[cfg(unix)]
+    #[test]
+    fn leftover_runs_are_swept_from_the_runs_root_only() {
+        let base = scratch();
+        let root = base.join("runs");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("workstreams-image-a")).unwrap();
+        std::fs::write(root.join("workstreams-image-a/reference.png"), "x").unwrap();
+        std::fs::write(root.join("stray.txt"), "x").unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        assert_eq!(sweep_runs(&root).unwrap(), 3);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        assert!(outside.join("keep.txt").is_file());
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&outside, &alias).unwrap();
+        assert!(sweep_runs(&alias).is_err());
+        assert!(outside.join("keep.txt").is_file());
+        assert_eq!(sweep_runs(&base.join("none")).unwrap(), 0);
+        // A run's folder is private and new.
+        let run = root.join("workstreams-image-b");
+        make_run_dir(&run).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&run).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// r2-f3, r2-f4: a deleted tile's jobs and app exit cancel everything.
+    #[test]
+    fn tiles_and_shutdown_cancel_their_jobs() {
+        let jobs = ImageJobs::new();
+        jobs.reserve("t1", "a").unwrap();
+        jobs.reserve("t1", "b").unwrap();
+        jobs.reserve("t2", "c").unwrap();
+        assert_eq!(cancel_tiles(&jobs, &["t1".to_string()]), 2);
+        assert_eq!((jobs.running("t1"), jobs.running("t2")), (0, 1));
+        assert!(jobs.is_cancelled("a") && !jobs.is_cancelled("c"));
+        for id in ["a", "b"] {
+            jobs.release(id);
+        }
+        // Exit: "c" was reserved, never spawned; its worker releases it a bit later.
+        let jobs = Arc::new(jobs);
+        let worker = Arc::clone(&jobs);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            worker.release("c");
+        });
+        assert!(jobs.shutdown(std::time::Duration::from_secs(2)));
+        assert!(jobs.reserve("t2", "d").unwrap_err().contains("closing"));
+        let stuck = ImageJobs::new();
+        stuck.reserve("t", "x").unwrap();
+        let at = std::time::Instant::now();
+        assert!(!stuck.shutdown(std::time::Duration::from_millis(100)));
+        assert!(at.elapsed() < std::time::Duration::from_secs(1));
     }
 
     fn noise(width: u32, height: u32) -> Vec<u8> {
@@ -1668,6 +1983,104 @@ mod tests {
             std::fs::remove_dir_all(&root).ok();
         }
 
+        /// r2-f3: deleting a Diagram tile, or its workstream, stops its runs
+        /// (as `delete_tile` / `delete_workstream` do, under the DB lock).
+        #[test]
+        fn deleting_a_tile_or_its_workstream_kills_its_runs() {
+            let root = scratch();
+            let db = store(&root);
+            let jobs = Arc::new(ImageJobs::new());
+            let launcher = Arc::new(Waiting {
+                state: root.join("state"),
+                launched: Mutex::new(vec![]),
+            });
+            let runtime = Runtime {
+                launcher,
+                clock: Arc::new(periodic_runner::SystemClock),
+                state_root: root.join("state"),
+                work_root: root.join("work"),
+                timeout_ms: IMAGE_TIMEOUT_MS,
+            };
+            let quiet = || Box::new(|_: &str| {}) as Box<dyn Fn(&str) + Send>;
+            let pid_of = |id: &str| {
+                wait_for("a pid", || {
+                    jobs.jobs
+                        .lock()
+                        .unwrap()
+                        .get(id)
+                        .and_then(|j| j.pid)
+                        .is_some()
+                });
+                jobs.jobs.lock().unwrap()[id].pid.unwrap()
+            };
+            // The tile.
+            let a = queue_and_start(
+                &db,
+                &jobs,
+                &runtime,
+                "b1",
+                "one",
+                Shape::Square,
+                None,
+                quiet(),
+            )
+            .unwrap();
+            let pid = pid_of(&a.id);
+            {
+                let conn = db.lock().unwrap();
+                cancel_tiles(&jobs, &["t1".to_string()]);
+                crate::remove_tile_row(&conn, "t1").unwrap();
+            }
+            assert_eq!(jobs.running("t1"), 0);
+            wait_for("the tile's run to die", || unsafe {
+                libc::kill(pid as i32, 0) != 0
+            });
+            assert!(
+                start(&db, &jobs, &runtime, &a.id, quiet()).is_err(),
+                "its row is gone"
+            );
+
+            // The workstream: every tile of it.
+            {
+                let conn = db.lock().unwrap();
+                conn.execute_batch(
+                    "INSERT INTO tiles (id, workstream_id, tile_type, created_at, updated_at) VALUES ('t3','w1','diagram','t','t');",
+                )
+                .unwrap();
+                crate::diagrams::create_board(&conn, "b3", "t3", "Board", "1").unwrap();
+            }
+            let b = queue_and_start(
+                &db,
+                &jobs,
+                &runtime,
+                "b3",
+                "two",
+                Shape::Square,
+                None,
+                quiet(),
+            )
+            .unwrap();
+            let pid = pid_of(&b.id);
+            {
+                let conn = db.lock().unwrap();
+                let tiles: Vec<String> = conn
+                    .prepare("SELECT id FROM tiles WHERE workstream_id = 'w1'")
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .flatten()
+                    .collect();
+                assert_eq!(cancel_tiles(&jobs, &tiles), 1);
+                conn.execute("DELETE FROM workstreams WHERE id = 'w1'", [])
+                    .unwrap();
+            }
+            assert_eq!(jobs.running("t3"), 0);
+            wait_for("the workstream's run to die", || unsafe {
+                libc::kill(pid as i32, 0) != 0
+            });
+            std::fs::remove_dir_all(&root).ok();
+        }
+
         /// r1-f4: deleting a board stops its runs, frees their slots, and
         /// lets the tile start another board's queued request.
         #[test]
@@ -1775,7 +2188,7 @@ mod tests {
             assert!(!jobs.release("a"));
             assert!(jobs.reserve("t", "b").is_ok());
             assert!(jobs.reserve("t", "b").is_err());
-            jobs.kill_all();
+            jobs.shutdown(std::time::Duration::ZERO);
         }
 
         /// Each reading moves a minute on: 3 minutes pass in 3 polls.

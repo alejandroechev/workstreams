@@ -1897,6 +1897,8 @@ fn delete_workstream(state: State<'_, AppState>, id: String) -> Result<(), Strin
             .filter_map(|r| r.ok())
             .collect();
         drop(all_tiles);
+        // Its Diagram tiles' generations stop, under the same DB lock.
+        diagram_image::cancel_tiles(&diagram_image::jobs(), &every_tile);
         for tid in &every_tile {
             state.agent_identities.forget_tile(tid);
         }
@@ -2156,6 +2158,8 @@ fn delete_tile(state: State<'_, AppState>, tile_id: String) -> Result<(), String
     // leftover process act as a tile that no longer exists.
     state.agent_identities.forget_tile(&tile_id);
     let db = state.db.lock().unwrap();
+    // Under the DB lock, as generations start under it (ADR 048).
+    diagram_image::cancel_tiles(&diagram_image::jobs(), std::slice::from_ref(&tile_id));
     remove_tile_row(&db, &tile_id)
 }
 
@@ -7188,6 +7192,10 @@ pub fn run() {
                 if let Err(error) = diagrams::interrupt_running_images(&conn) {
                     eprintln!("[diagram] Startup reconciliation failed: {error}");
                 }
+                // No run is going yet: any run folder left behind goes.
+                if let Err(error) = diagram_image::sweep_runs(&diagram_image::runs_root()) {
+                    eprintln!("[diagram] Run folder sweep failed: {error}");
+                }
             }
             // Open the agent channel. A failure here must not stop the app:
             // everything else still works, the agent surface is simply absent,
@@ -7474,7 +7482,9 @@ pub fn run() {
                 }
                 state.pty.close_all();
                 state.periodic_runs.kill_all();
-                diagram_image::jobs().kill_all();
+                // Nothing new starts, every generation is cancelled, and their
+                // workers get up to 2 s to remove their run folders (ADR 048).
+                diagram_image::jobs().shutdown(std::time::Duration::from_secs(2));
                 pipeline_triage::kill_all();
             }
         });

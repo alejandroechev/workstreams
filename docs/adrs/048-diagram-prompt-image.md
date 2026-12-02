@@ -63,14 +63,25 @@ turn per image and places the result without blocking the canvas.**
   2 MB, shrunk until it fits). The original stays in the session's images
   folder.
 - **Files are read defensively.** Image files (the generated one, an agent's
-  `file=`) are read at most 20 MB, as regular files opened without following
-  a symbolic link; a generated image must also resolve inside the canonical
-  session `images/` folder, for the path the CLI reports and for the
-  fallback scan alike, and a symlink there never counts. An agent's
-  `file=` that is itself a symlink is refused (not followed). The header's
-  size is checked before decoding (at most 8192 px a side, 50 M pixels) and
-  the decoder runs under the same limits. The run's reference file is created
-  new in its own folder. An agent's file is read and decoded before the
+  `file=`) are read at most 20 MB, as regular files (checked with `fstat` on
+  the opened handle, so never a FIFO or device), opened without following a
+  symbolic link and without blocking. A generated image is only ever read by
+  its file name relative to a handle on the session's `images/` folder: on
+  Unix the folder is opened with `O_DIRECTORY|O_NOFOLLOW` and the file with
+  `openat(…, O_NOFOLLOW|O_NONBLOCK)`, so a folder or file swapped for a link
+  is refused. The path the CLI reports is taken only when its parent is that
+  folder; the fallback scan only considers regular files. On Windows a
+  reparse point (folder or file) is refused and files are opened with
+  `FILE_FLAG_OPEN_REPARSE_POINT` (not handle-relative). An agent's `file=` that
+  is itself a symlink is refused (not followed). The header's size is checked
+  before decoding (at most 8192 px a side, 50 M pixels) and every image is
+  then fully decoded under the same limits, even when its original bytes are
+  kept, so a truncated or corrupt file is refused.
+- **Run folders.** Each run gets a new owner-only (0700) folder under one
+  app-owned root, `<app data>/diagram-image-runs/`, holding its reference
+  image and JSONL; the worker removes it when the run ends, and anything left
+  there (a crash) is swept at start. The sweep touches only that root's own
+  entries and never follows a link. An agent's file is read and decoded before the
   app's database lock is taken (`agent_registry::prepare`).
 - **Through the queued-addition path.** `diagram_additions` gains `kind`
   (`mermaid`, `prompt_image`, `image`) and a JSON `payload`. A generation goes
@@ -102,7 +113,11 @@ turn per image and places the result without blocking the canvas.**
 - **Three per tile.** A fourth request is refused with a message and starts no
   process; an agent's request waits until a slot frees. Cancel kills the run by
   PID and deletes the addition; a late result of a cancelled run is dropped.
-  Deleting a board kills its runs and frees their slots; a freed slot (a
+  Deleting a board, a Diagram tile or its workstream kills its runs and frees
+  their slots (the tile and workstream cases under the same database lock as
+  a start, so a run either started before and is killed or finds its row
+  gone). At app exit nothing new starts, every reservation and run is
+  cancelled, and the workers get up to 2 s to clean up. A freed slot (a
   cancel, or a run whose board is gone) notifies the tile, which then starts
   queued requests on its other boards.
   Runs die with the app, and one still marked running at start becomes failed.
