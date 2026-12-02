@@ -38,7 +38,7 @@ export function shapeLabel(shape: PromptImageShape): string {
   return shape[0].toUpperCase() + shape.slice(1);
 }
 
-/** The relay agent's instructions around the user's prompt (as `wrap_prompt` in Rust). */
+/** The relay agent's instructions around the user's prompt; mirrors `wrap_prompt` in Rust. */
 export function wrapPrompt(prompt: string, shape: PromptImageShape, referencePath: string | null): string {
   let out =
     'Workstreams "Prompt image" request.\n\n' +

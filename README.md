@@ -74,8 +74,10 @@ instead of buried behind tabs.
 - **A whiteboard for thinking** — a Diagram tile (`Alt+G`) built on Excalidraw,
   with several boards per tile, Mermaid import into editable shapes, a software
   shape palette, copy/export as PNG, SVG or Excalidraw, and `.excalidraw` files
-  opening as a canvas in the Repo Explorer. Boards stay out of your repos until
-  you save one, and Copilot sessions can read a board and add to it.
+  opening as a canvas in the Repo Explorer. **✨ Prompt image** makes an image
+  from a prompt with Copilot's image tool (or refines a selected one) while you
+  keep drawing. Boards stay out of your repos until you save one, and Copilot
+  sessions can read a board, add to it, and put images on it.
 - **Diffs in a reading order** — ask the workstream's agent to "order my diff"
   and the Repo Explorer diff sorts by its recommendation, numbered, with a
   Recommended / Name toggle. The app checks the order covers every changed file

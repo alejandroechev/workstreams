@@ -18,7 +18,7 @@ graph TB
             AcceptanceReview["AcceptanceReviewView (ADR 037)<br/>domain/acceptance: parse + one-line mark writers<br/>storyboards from acceptance-assets/ (sandboxed)<br/>validation screenshots read-only; no writes once approved"]
             GrillAnswer["GrillAnswerView (ADR 034)<br/>domain/grill: parse + one-slot writers<br/>CAS write + 2s poll; sandboxed srcdoc prototypes<br/>assets only from grill-assets/"]
             CodeReview["CodeReviewTile — hidden by default (ADR 035)<br/>diff-first PR-style review (ADR 014)<br/>inline comments + in-place edit<br/>reviewer↔agent via session.db, no MCP<br/>manual Sync (no poll)"]
-            DiagramTile["DiagramTile (ADR 043)<br/>Excalidraw boards, lazy-loaded<br/>Mermaid import + software palette<br/>Save to file / export / copy<br/>draws queued agent additions"]
+            DiagramTile["DiagramTile (ADR 043)<br/>Excalidraw boards, lazy-loaded<br/>Mermaid import + software palette<br/>Save to file / export / copy<br/>draws queued agent additions<br/>Prompt image: dialog, placeholders, swap-in (ADR 048)"]
             LoopControl["LoopControlTile (ADR 021/022/023) — hidden by default (ADR 035)<br/>Definitions: shared YAML editor<br/>Run: catalog + controls/evidence<br/>human Approve/Revise/Reject"]
             InlineComments["Inline File Comments (ADR 009)<br/>view zones in FileEditorView + comments-toggle<br/>reviewer↔agent via session.db, no MCP<br/>requires a linked session"]
             TaskBoard["TaskBoard (ADR 020, sunset by ADR 028)<br/>hidden behind the tasks flag; code + data kept<br/>global board, not a tile<br/>7 columns + label swimlanes<br/>subtasks / labels / event feed"]
@@ -49,6 +49,7 @@ graph TB
             LearningRS["learning_jobs.rs + learning_runner.rs (ADR 042)<br/>Rust Pocket job ledger, one lock-free worker<br/>fixed rustc / cargo test --offline per job dir<br/>harness + content version travel with each request<br/>learning_ai.rs: tutor via tool-less copilot -p"]
             CompanionMsgRS["companion_messages.rs (ADR 033, 044)<br/>phone sessions + prompts + agent messages<br/>any session opens a thread on first send, 20/hour per tile<br/>200 per session, pruned after 3 days"]
             SchedulesRS["periodic_schedules.rs (ADR 044/046)<br/>periodic_schedules: one per Periodic session tile + its session id<br/>validates presets (at least 5 min); archive pauses; one-time migration"]
+            ImageRS["diagram_image.rs (ADR 048)<br/>Prompt image: headless copilot -p via periodic_runner<br/>temp folder, 3-min timeout, ≤3 per tile, cancel by PID<br/>ok / not_available / blocked / timed_out / error<br/>PNG ≤ 1024 (image crate)"]
             RunnerRS["periodic_runner.rs + periodic_runs.rs (ADR 046)<br/>headless copilot -p child process, JSONL parser<br/>ok / failed / timed_out (60 min, kill process group) / needs_input<br/>run log: newest 50 per tile + events files"]
             DiffOrderRS["diff_order.rs (ADR 032)<br/>exact-file-set check<br/>file-set + content fingerprints<br/>freshness: current / content / files"]
             WorkLanesRS["work_lanes + lane_id<br/>named folders for related workstreams<br/>unique names, ON DELETE SET NULL"]
@@ -162,7 +163,10 @@ graph TB
     TileGrid --> DiagramTile
     RepoExplorer -- ".excalidraw files as a canvas" --> DiagramTile
     DiagramTile -- "diagram_list/save_scene/additions" --> AppDB
-    AgentRegistryRS -- "diagram.list/get/add (queue Mermaid)" --> AppDB
+    AgentRegistryRS -- "diagram.list/get/add (queue Mermaid)<br/>diagram.prompt_image / add_image" --> AppDB
+    DiagramTile -- "Tauri: diagram_prompt_image / image_start / image_cancel" --> ImageRS
+    ImageRS -- "copilot -p ... --session-id=U --model …<br/>reads ~/.copilot/session-state/U/images" --> CopilotCLI
+    ImageRS -- "diagram_additions (ready / failed)<br/>event: state-changed" --> AppDB
     App --> StatusBar
     App -- "close-requested / switch guard" --> FileBuffers
 

@@ -153,6 +153,38 @@ test.describe("Prompt image", () => {
     expect(ph[0]).toMatchObject({ type: "rectangle", strokeStyle: "dashed" });
     await expect(card.getByTestId("prompt-image-status")).toHaveText(/^Generating… 0:0[1-9]$/, { timeout: 4_000 });
   });
+  test("AT-2: each generation is one headless run of the configured command, in a temp folder, with the prompt verbatim; --model only when the command has none", async ({ page }) => {
+    await start(page, { projects: [{ name: "Repo", directory: "/demo/draw", copilot_command: "my-copilot --yolo" }] });
+    await canvasBox(page);
+    await prompt(page, "a red fox, flat icon", "Landscape");
+    await expect.poll(async () => (await spawns(page)).length).toBe(1);
+    const [first] = await spawns(page);
+    const args = first.args.args as string[];
+    expect(first.args.program).toBe("my-copilot");
+    expect(args[0]).toBe("--yolo");
+    expect(args[1]).toBe("-p");
+    expect(args[3]).toMatch(/^--session-id=[0-9a-f-]{36}$/);
+    expect(args.slice(4)).toEqual(["--no-ask-user", "--output-format", "json", "--model", "gpt-6-luna"]);
+    expect(String(first.args.cwd)).toMatch(/^\/tmp\/workstreams-image-/);
+    const wrapped = args[2];
+    expect(wrapped).toContain("<<<PROMPT\na red fox, flat icon\nPROMPT>>>");
+    expect(wrapped).toContain("landscape (3:2)");
+    expect(wrapped).toContain("image_generation tool exactly once");
+    expect(wrapped).toContain("do not create, change or delete any files");
+
+    await page.evaluate(async () => {
+      const b = (window as unknown as { __WS_BACKEND__: { listProjects(): Promise<Array<{ id: string }>>; updateProject(id: string, p: unknown): Promise<unknown> } }).__WS_BACKEND__;
+      const [project] = await b.listProjects();
+      await b.updateProject(project.id, { copilot_command: "my-copilot --model x" });
+    });
+    await prompt(page, "a red fox, flat icon", "Landscape");
+    await expect.poll(async () => (await spawns(page)).length).toBe(2);
+    const second = (await spawns(page))[1].args.args as string[];
+    expect(second.slice(0, 2)).toEqual(["--model", "x"]);
+    expect(second.filter((a) => a === "--model")).toHaveLength(1);
+    expect(second).not.toContain("gpt-6-luna");
+  });
+
   test("AT-3: the image replaces its placeholder on its own board while another shows, selected there, ≤ 1024 stored, and survives a restart", async ({ page }) => {
     await start(page, { tiles: [{ type: "diagram", title: "Diagram", boards: [{ name: "Ideas" }, { name: "Architecture", scene: { elements: [{ id: "arch", type: "ellipse", x: 0, y: 0, width: 80, height: 80 }], files: {} } }] }] });
     const box = await canvasBox(page);

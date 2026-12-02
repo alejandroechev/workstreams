@@ -1015,6 +1015,52 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// AT-9, against the real Copilot CLI (costs AI credits, so ignored):
+    /// `WS_REAL_COPILOT="copilot --allow-all-tools" cargo test -p workstreams --lib real_copilot -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_copilot_makes_an_image() {
+        let command =
+            std::env::var("WS_REAL_COPILOT").unwrap_or_else(|_| "copilot --allow-all-tools".into());
+        let work = scratch();
+        let request = ImageRequest {
+            prompt: "a paper airplane app icon, flat, white on blue".into(),
+            shape: Shape::Square,
+            reference: None,
+            command: Some(command),
+            model: DEFAULT_IMAGE_MODEL.into(),
+            session_id: uuid::Uuid::new_v4().to_string(),
+        };
+        let started = std::time::Instant::now();
+        let done = generate(
+            &periodic_runner::SystemLauncher,
+            &periodic_runner::SystemClock,
+            &request,
+            &work,
+            &default_state_root().unwrap(),
+            IMAGE_TIMEOUT_MS,
+            &mut |_| {},
+        );
+        println!("argv: {} {:?}", done.spec.program, done.spec.args);
+        println!("outcome after {:?}: {:?}", started.elapsed(), done.outcome);
+        assert_eq!(done.outcome.status, "ok");
+        let original = done.outcome.image_path.unwrap();
+        assert!(original.starts_with(images_dir(
+            &default_state_root().unwrap(),
+            &request.session_id
+        )));
+        let stored = done.image.unwrap();
+        println!(
+            "original {} -> stored {}x{} ({} bytes)",
+            original.display(),
+            stored.width,
+            stored.height,
+            stored.png.len()
+        );
+        assert!(stored.width.max(stored.height) <= MAX_STORED_SIDE);
+        std::fs::remove_dir_all(&work).ok();
+    }
+
     #[cfg(unix)]
     mod process {
         use super::super::*;

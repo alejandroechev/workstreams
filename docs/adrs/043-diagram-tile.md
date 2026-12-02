@@ -83,6 +83,13 @@ embedded as a React component. It is not a mode of an existing tile.
   hash as the text reader) rather than the 1 MiB text reader, since pasted
   images make drawings large. A reload drops edits queued for the old copy.
 
+### Amendment (2026-12-02): images
+
+[ADR 048](048-diagram-prompt-image.md) adds **Prompt image** (an image from a
+prompt, made by a headless Copilot turn) and two more kinds of queued
+addition, `prompt_image` and `image`, applied by the open tile through the same
+path as Mermaid (`diagram.prompt_image`, `diagram.add_image`).
+
 ## Consequences
 
 - The app bundle gains Excalidraw and Mermaid as lazy chunks (a few MB).

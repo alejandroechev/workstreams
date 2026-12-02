@@ -633,6 +633,26 @@ A whiteboard for thinking next to your sessions and code, built on Excalidraw
 - **Import Mermaid** turns a flowchart, sequence, class or state diagram into
   ordinary shapes, arrows and text beside your drawing — edit or move any part.
   Invalid Mermaid shows its error and adds nothing.
+- **✨ Prompt image** (next to Import Mermaid, ADR 048) makes an image from a
+  prompt with Copilot's built-in image tool (GPT Image). Pick a shape (Square,
+  Landscape or Portrait) and **Generate**: the dialog closes at once and a
+  dashed "Generating… m:ss" placeholder appears at the centre of the view, with
+  **Cancel**. Keep drawing or switch boards; after about a minute the image
+  replaces the placeholder on the board you asked from (at most 512 px on
+  screen, stored as a PNG of at most 1024 px) and is selected. Up to three run
+  at once per tile. If it fails, the placeholder turns red with the reason
+  (for example, image generation isn't available for your Copilot plan or
+  organisation policy), **Retry** and **Dismiss**.
+  - Each image is one headless Copilot turn with your configured Copilot
+    command, in a temporary folder, plus `--model gpt-6-luna` unless your
+    command sets a model (change it in Settings → Copilot CLI → Prompt image
+    model). Your prompt is passed unchanged; it costs AI credits.
+  - With exactly one image selected, tick **Use selected image as reference**
+    to edit it ("make the background darker"): the result is placed to its
+    right and the original is kept.
+  - Selecting a generated image shows "Prompt image: …" with **Copy prompt**
+    and **Regenerate** (the dialog pre-filled). The original full-size image
+    stays in the Copilot session's `images` folder.
 - **Palette** offers hand-drawn starting shapes in four groups: Flow
   (component, database, decision, actor, note), Sequence (actor with lifeline,
   message, reply, activation), Class (class box, interface, inheritance,
@@ -649,7 +669,10 @@ A whiteboard for thinking next to your sessions and code, built on Excalidraw
   as text: labelled shapes and connections) and
   `diagram.add board=<name> mermaid=@-`. An addition is drawn beside your
   shapes when the board's tile is open; agents never delete or move what you
-  drew.
+  drew. `diagram.prompt_image board=<name> prompt=@- [shape=]` asks the tile
+  to generate an image exactly as Prompt image does, and
+  `diagram.add_image board=<name> file=<png|jpeg>` places a picture the agent
+  already has to the right of the drawing.
 
 ## Workbench tile
 
