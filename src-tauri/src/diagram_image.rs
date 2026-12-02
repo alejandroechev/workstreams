@@ -789,7 +789,7 @@ pub fn start(
     addition_id: &str,
     notify: Box<dyn Fn(&str) + Send>,
 ) -> Result<crate::diagrams::Addition, String> {
-    let (addition, request) = {
+    let (addition, request, tile_id) = {
         let conn = db.lock().map_err(|e| e.to_string())?;
         let addition = crate::diagrams::get_addition(&conn, addition_id)?
             .ok_or_else(|| format!("No addition {addition_id}"))?;
@@ -815,7 +815,7 @@ pub fn start(
         jobs.reserve(&tile_id, addition_id)?;
         match crate::diagrams::mark_image_running(&conn, addition_id, &request.session_id, now_ms())
         {
-            Ok(running) => (running, request),
+            Ok(running) => (running, request, tile_id),
             Err(error) => {
                 jobs.release(addition_id);
                 return Err(error);
@@ -840,6 +840,8 @@ pub fn start(
         );
         std::fs::remove_dir_all(&work).ok();
         if jobs.release(&id) {
+            // Cancelled: its slot is free, so the tile looks at its queue.
+            notify(&tile_id);
             return;
         }
         let stored = db.lock().ok().and_then(|conn| {
@@ -852,11 +854,39 @@ pub fn start(
             )
             .ok()
         });
-        if stored == Some(true) {
-            notify(&board_id);
-        }
+        // Stored: its board takes it. Gone meanwhile (its board was deleted):
+        // the tile still hears a slot freed, so queued requests start.
+        notify(if stored == Some(true) {
+            &board_id
+        } else {
+            &tile_id
+        });
     });
     Ok(addition)
+}
+
+/// Deletes a board, first cancelling its running generations (their runs
+/// are killed by PID and their slots freed), then tells the tile so its
+/// other boards' queued requests can start (r1-f4).
+pub fn delete_board(
+    db: &Arc<Mutex<Connection>>,
+    jobs: &Arc<ImageJobs>,
+    board_id: &str,
+    notify: Box<dyn Fn(&str) + Send>,
+) -> Result<(), String> {
+    let tile_id = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        let tile_id = crate::diagrams::board_tile(&conn, board_id)?;
+        for addition in crate::diagrams::additions(&conn, board_id)? {
+            jobs.cancel(&addition.id);
+        }
+        crate::diagrams::delete_board(&conn, board_id)?;
+        tile_id
+    };
+    if let Some(tile_id) = tile_id {
+        notify(&tile_id);
+    }
+    Ok(())
 }
 
 /// The UI's Generate: queues a generation and starts it at once. Refused
@@ -1602,9 +1632,13 @@ mod tests {
 
             // The others finish: two images, ready for the tile.
             std::fs::write(root.join("work").join("go"), "").unwrap();
-            let mut boards = vec![rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap()];
-            boards.push(rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap());
-            assert_eq!(boards, ["b1", "b1"]);
+            // The cancelled run tells the tile once ("t1"); each finished one its board.
+            let heard: Vec<String> = (0..3)
+                .map(|_| rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap())
+                .collect();
+            let mut sorted = heard.clone();
+            sorted.sort();
+            assert_eq!(sorted, ["b1", "b1", "t1"], "{heard:?}");
             let left = crate::diagrams::additions(&db.lock().unwrap(), "b1").unwrap();
             assert_eq!(
                 left.iter().map(|a| a.status.as_str()).collect::<Vec<_>>(),
@@ -1631,6 +1665,97 @@ mod tests {
             });
             // A ready generation can't be started again; a failed one can (Retry).
             assert!(start(&db, &jobs, &runtime, &left[0].id, notify()).is_err());
+            std::fs::remove_dir_all(&root).ok();
+        }
+
+        /// r1-f4: deleting a board stops its runs, frees their slots, and
+        /// lets the tile start another board's queued request.
+        #[test]
+        fn deleting_a_board_kills_its_runs_and_frees_their_slots() {
+            let root = scratch();
+            let db = store(&root);
+            crate::diagrams::create_board(&db.lock().unwrap(), "b2", "t1", "Other", "2").unwrap();
+            let jobs = Arc::new(ImageJobs::new());
+            let launcher = Arc::new(Waiting {
+                state: root.join("state"),
+                launched: Mutex::new(vec![]),
+            });
+            let runtime = Runtime {
+                launcher: launcher.clone(),
+                clock: Arc::new(periodic_runner::SystemClock),
+                state_root: root.join("state"),
+                work_root: root.join("work"),
+                timeout_ms: IMAGE_TIMEOUT_MS,
+            };
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let notify = || {
+                let tx = Mutex::new(tx.clone());
+                Box::new(move |id: &str| {
+                    let _ = tx.lock().unwrap().send(id.to_string());
+                }) as Box<dyn Fn(&str) + Send>
+            };
+            let ids: Vec<String> = ["1", "2", "3"]
+                .iter()
+                .map(|p| {
+                    queue_and_start(&db, &jobs, &runtime, "b1", p, Shape::Square, None, notify())
+                        .unwrap()
+                        .id
+                })
+                .collect();
+            crate::diagrams::queue_prompt_image(
+                &db.lock().unwrap(),
+                "waiting",
+                "b2",
+                "a lighthouse",
+                Shape::Portrait,
+                None,
+                "t",
+            )
+            .unwrap();
+            assert_eq!(
+                start(&db, &jobs, &runtime, "waiting", notify()).unwrap_err(),
+                LIMIT_MESSAGE
+            );
+            wait_for("three pids", || {
+                ids.iter().all(|id| {
+                    jobs.jobs
+                        .lock()
+                        .unwrap()
+                        .get(id)
+                        .and_then(|j| j.pid)
+                        .is_some()
+                })
+            });
+            let pids: Vec<u32> = ids
+                .iter()
+                .map(|id| jobs.jobs.lock().unwrap()[id].pid.unwrap())
+                .collect();
+
+            delete_board(&db, &jobs, "b1", notify()).unwrap();
+            assert_eq!(jobs.running("t1"), 0, "the slots are free at once");
+            assert_eq!(
+                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+                "t1"
+            );
+            for pid in pids {
+                wait_for("a killed run", || unsafe { libc::kill(pid as i32, 0) != 0 });
+            }
+            assert!(crate::diagrams::get_board(&db.lock().unwrap(), "b1")
+                .unwrap()
+                .is_none());
+            let started = start(&db, &jobs, &runtime, "waiting", notify()).unwrap();
+            assert_eq!(started.status, "running");
+            std::fs::write(root.join("work").join("go"), "").unwrap();
+            // Each killed run tells the tile its slot is free; the survivor finishes on b2.
+            let mut heard = vec![];
+            while let Ok(id) = rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                heard.push(id);
+                if heard.contains(&"b2".to_string()) {
+                    break;
+                }
+            }
+            assert!(heard.contains(&"b2".to_string()), "{heard:?}");
+            assert!(heard.iter().all(|id| id == "t1" || id == "b2"), "{heard:?}");
             std::fs::remove_dir_all(&root).ok();
         }
 

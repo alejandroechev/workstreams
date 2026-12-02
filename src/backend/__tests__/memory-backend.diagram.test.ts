@@ -126,6 +126,22 @@ describe("MemoryBackend diagram boards", () => {
       await expect(backend.diagramImageStart(late.id)).rejects.toThrow(/already running/);
     });
 
+    it("deleting a board kills its runs, frees their slots and tells the tile (r1-f4)", async () => {
+      const emitted: unknown[] = [];
+      (window as unknown as { __WS_EMIT__: (e: string, p?: unknown) => void }).__WS_EMIT__ = (_e, p) => emitted.push(p);
+      const { backend, board, tile } = await setup();
+      const other = await backend.diagramCreateBoard(tile.id, "Other");
+      const ids = [];
+      for (const p of ["1", "2", "3"]) ids.push((await backend.diagramPromptImage(board.id, p, "square", null)).id);
+      const waiting = backend.queueDiagramPromptImage(other.id, "a lighthouse", "portrait");
+      await expect(backend.diagramImageStart(waiting.id)).rejects.toThrow(/3 images/);
+      const pids = log().filter((e) => e.cmd === "diagram_image_start").map((e) => e.args.pid);
+      await backend.diagramDeleteBoard(board.id);
+      expect(log().filter((e) => e.cmd === "diagram_image_kill").map((e) => [e.args.additionId, e.args.pid])).toEqual(ids.map((id, i) => [id, pids[i]]));
+      expect(emitted).toContainEqual({ entity: "diagram", id: tile.id, action: "board_deleted" });
+      expect((await backend.diagramImageStart(waiting.id)).status).toBe("running");
+    });
+
     it("an agent's generation waits for the tile, and an agent's image is queued", async () => {
       const emitted: unknown[] = [];
       (window as unknown as { __WS_EMIT__: (e: string, p?: unknown) => void }).__WS_EMIT__ = (_e, p) => emitted.push(p);

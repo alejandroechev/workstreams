@@ -772,10 +772,14 @@ fn diagram_rename_board(
     diagrams::rename_board(&db, &id, &name, &now())
 }
 
+/// Deletes a board; its running Prompt image runs are killed first (ADR 048).
 #[tauri::command]
-fn diagram_delete_board(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    diagrams::delete_board(&db, &id)
+fn diagram_delete_board(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    diagram_image::delete_board(&state.db, &diagram_image::jobs(), &id, image_notifier(app))
 }
 
 #[tauri::command]

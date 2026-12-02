@@ -24,6 +24,12 @@ export interface DiagramCanvasProps {
   initialSelection?: readonly string[];
   onSceneChange: (scene: DiagramScene) => void;
   onApi?: (api: ExcalidrawImperativeAPI | null) => void;
+  /**
+   * Hands over a function that drops the pending debounced save (null when
+   * the canvas goes). Called when the tile writes the scene itself, so a
+   * snapshot older than that write can never land after it.
+   */
+  onDiscarder?: (discard: (() => void) | null) => void;
   /** Every change, view-only ones included (scroll, zoom, selection). */
   onViewChange?: (elements: readonly SceneElement[], appState: ViewState) => void;
   /** Key under which the canvas is listed in `window.__WS_DIAGRAMS__`. */
@@ -46,7 +52,7 @@ export interface ViewState {
   selectedElementIds?: Readonly<Record<string, boolean>>;
 }
 
-export function DiagramCanvas({ initialScene, initialSelection, onSceneChange, onViewChange, onApi, registryKey, debounceMs = 300 }: DiagramCanvasProps) {
+export function DiagramCanvas({ initialScene, initialSelection, onSceneChange, onDiscarder, onViewChange, onApi, registryKey, debounceMs = 300 }: DiagramCanvasProps) {
   const [mod, setMod] = useState<ExcalidrawModule | null>(null);
   const [error, setError] = useState<string | null>(null);
   const changeRef = useRef(onSceneChange);
@@ -83,8 +89,14 @@ export function DiagramCanvas({ initialScene, initialSelection, onSceneChange, o
         changeRef.current(scene);
       }
     };
+    onDiscarder?.(() => {
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = null;
+      pending.current = null;
+    });
     return () => {
       flush();
+      onDiscarder?.(null);
       const registry = window.__WS_DIAGRAMS__;
       if (registry && apiRef.current && registry[registryKey] === apiRef.current) delete registry[registryKey];
       onApi?.(null);

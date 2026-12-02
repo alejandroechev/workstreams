@@ -413,4 +413,28 @@ test.describe("Prompt image", () => {
     expect(scene.elements.find((e) => e.id === "mine")).toMatchObject({ x: 0, y: 0, width: 120, height: 60 });
     expect(await additions(page, board.id)).toEqual([]);
   });
+  test("r1-f1: an image applied just before switching boards, inside the save debounce, survives", async ({ page }) => {
+    await start(page, { tiles: [{ type: "diagram", title: "Diagram", boards: [{ name: "Ideas" }, { name: "Architecture" }] }] });
+    const box = await canvasBox(page);
+    const [ideas] = await stored(page);
+    await prompt(page, "a red fox");
+    await expect(page.getByTestId("prompt-image-placeholder")).toHaveCount(1);
+    const [g] = await additions(page, ideas.id);
+    const dataURL = await png(page, 300, 300);
+    // Draw, then at once place the image and switch: the drawing's save is still pending.
+    await page.mouse.click(box.x + box.width - 120, box.y + 300);
+    await page.keyboard.press("r");
+    await page.mouse.move(box.x + box.width - 200, box.y + 200);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width - 100, box.y + 260, { steps: 4 });
+    await page.mouse.up();
+    await finish(page, g.id, { image: { dataURL, width: 300, height: 300 } });
+    await expect.poll(async () => images((await onScreen(page)).elements).length, { timeout: 5_000, intervals: [10] }).toBe(1);
+    await page.getByTestId("diagram-board-tab").filter({ hasText: "Architecture" }).click();
+    await page.waitForTimeout(800);
+    const scene = (await stored(page)).find((b) => b.id === ideas.id)!.scene;
+    expect(scene.elements.map((e) => e.type).sort()).toEqual(["image", "rectangle"]);
+    expect(scene.elements.some(isPlaceholder)).toBe(false);
+    expect(await additions(page, ideas.id)).toEqual([]);
+  });
 });

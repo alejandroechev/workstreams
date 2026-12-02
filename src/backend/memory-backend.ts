@@ -2913,8 +2913,17 @@ export class MemoryBackend implements Backend {
   private diagramSeq = 0;
 
   private dropDiagramBoard(id: string): void {
-    for (const a of this.diagramAdditionList) if (a.board_id === id) this.imageJobs.delete(a.id);
+    // As `diagram_image::delete_board`: its runs are killed and their slots freed.
+    for (const a of this.diagramAdditionList) {
+      const job = a.board_id === id ? this.imageJobs.get(a.id) : undefined;
+      if (job) {
+        this.imageJobs.delete(a.id);
+        this.logInvoke("diagram_image_kill", { additionId: a.id, pid: job.pid });
+      }
+    }
+    const tileId = this.diagramBoards.get(id)?.tile_id;
     this.diagramBoards.delete(id);
+    if (tileId) this.emitDiagram(tileId, "board_deleted");
     this.diagramAdditionList = this.diagramAdditionList.filter((a) => a.board_id !== id);
   }
 

@@ -90,9 +90,21 @@ turn per image and places the result without blocking the canvas.**
   placeholder, centred in it, at most 512 px on screen, selected (a board not
   showing opens with it selected). Placeholder changes and the swap are not on
   the undo stack.
+- **One write path per board.** The canvas's debounced saves and the tile's
+  own edits (placeholders, swapped-in images, agent additions) go through one
+  serial chain per board; an edit drops the canvas's pending save first (it
+  predates the edit and already-current elements are read from the canvas),
+  so a save flushed by a board switch can never put back a scene without the
+  image after its addition was resolved. Cancel and Dismiss are recorded the
+  moment they are clicked: a placement already queued checks that record at
+  the moment it places and does nothing. The dialog closes when the board
+  changes, so a reference from one board is never sent to another.
 - **Three per tile.** A fourth request is refused with a message and starts no
   process; an agent's request waits until a slot frees. Cancel kills the run by
   PID and deletes the addition; a late result of a cancelled run is dropped.
+  Deleting a board kills its runs and frees their slots; a freed slot (a
+  cancel, or a run whose board is gone) notifies the tile, which then starts
+  queued requests on its other boards.
   Runs die with the app, and one still marked running at start becomes failed.
 - **Refine a selected image.** With exactly one image selected, the dialog
   offers "Use selected image as reference": its file is written into the run's

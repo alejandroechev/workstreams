@@ -53,6 +53,21 @@ describe("DiagramCanvas", () => {
     expect((state.props!.initialData as unknown as { appState: { selectedElementIds: unknown } }).appState.selectedElementIds).toEqual({ img: true });
   });
 
+  it("r1-f1: a discarded pending save is never written, not even on unmount", async () => {
+    const onSceneChange = vi.fn();
+    let discard: (() => void) | null = null;
+    const view = render(<DiagramCanvas registryKey="t:d" initialScene={{ elements: [], files: {} }} onSceneChange={onSceneChange} onDiscarder={(d) => { discard = d; }} />);
+    await act(async () => { await Promise.resolve(); });
+    act(() => state.props!.onChange([{ id: "a", version: 2 }], {}, {}));
+    act(() => discard!());
+    act(() => { vi.advanceTimersByTime(1000); });
+    act(() => state.props!.onChange([{ id: "a", version: 3 }], {}, {}));
+    act(() => discard!());
+    view.unmount();
+    expect(onSceneChange).not.toHaveBeenCalled();
+    expect(discard).toBeNull();
+  });
+
   it("reports every change of view and selection to onViewChange", async () => {
     const onViewChange = vi.fn();
     render(<DiagramCanvas registryKey="t:v" initialScene={{ elements: [], files: {} }} onSceneChange={vi.fn()} onViewChange={onViewChange} />);

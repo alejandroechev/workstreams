@@ -147,6 +147,9 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
   const [generations, setGenerations] = useState<Map<string, Generation>>(new Map());
   const [overlay, setOverlay] = useState<Overlay | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  /** Generations the user cancelled or dismissed: never placed, even when placement was already queued. */
+  const cancelled = useRef(new Set<string>());
+  const [cancelling, setCancelling] = useState<ReadonlySet<string>>(new Set());
   /** Images placed on a board that wasn't showing, selected when it opens. */
   const [selectOnOpen, setSelectOnOpen] = useState<ReadonlyMap<string, string[]>>(new Map());
   const scenes = useRef(new Map<string, DiagramScene>());
@@ -180,15 +183,27 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
     latest.current = { ...latest.current, activeId: id };
     setActiveId(id);
     setConfirmDelete(null);
+    // The dialog belongs to the board it was opened on (and its reference).
+    setPromptDialog(null);
     const cfg = readConfig(latest.current.configJson);
     if (cfg.activeBoardId !== id) onConfigChange?.(JSON.stringify({ ...cfg, activeBoardId: id }));
   }, [onConfigChange]);
 
-  /** Stores a board's scene; rejects when it was not saved. */
+  /**
+   * Stores a board's scene; rejects when it was not saved. Every write of a
+   * board (the canvas's saves and the tile's own edits) goes through one
+   * chain per board, so they land in the order they were made.
+   */
+  const writes = useRef(new Map<string, Promise<unknown>>());
   const persistScene = useCallback((boardId: string, scene: DiagramScene) => {
     scenes.current.set(boardId, scene);
-    return backend.diagramSaveScene(boardId, serializeScene(scene));
+    const json = serializeScene(scene);
+    const next = (writes.current.get(boardId) ?? Promise.resolve()).catch(() => {}).then(() => backend.diagramSaveScene(boardId, json));
+    writes.current.set(boardId, next);
+    return next;
   }, [backend]);
+  /** Drops a board canvas's pending debounced save (see DiagramCanvas). */
+  const discarders = useRef(new Map<string, () => void>());
 
   const saveScene = useCallback((boardId: string, scene: DiagramScene) => {
     return persistScene(boardId, scene).catch((e) => {
@@ -286,15 +301,21 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
    * behind the canvas's back), else its stored scene. False when the board is
    * on screen but its canvas isn't ready yet.
    */
-  const editBoard = useCallback(async (boardId: string, edit: SceneEdit): Promise<boolean> => {
+  const editBoard = useCallback(async function editBoard(boardId: string, edit: SceneEdit): Promise<boolean> {
     const { activeId: active, canvas: c, boards: list } = latest.current;
     if (boardId === active) {
       if (!c || c.boardId !== boardId) return false;
+      // Loaded first: from reading the canvas to queuing the write nothing awaits,
+      // so no save of the canvas can slip in between.
+      const ex = await loadExcalidraw();
+      const now = latest.current;
+      if (now.activeId !== boardId || now.canvas !== c) return editBoard(boardId, edit);
       const a = c.api;
       const files = a.getFiles() as Record<string, unknown>;
       const result = edit({ elements: a.getSceneElementsIncludingDeleted() as unknown as SceneElement[], files });
       if (!result) return true;
-      const ex = await loadExcalidraw();
+      // The canvas's pending save predates this edit: it must never land after it.
+      discarders.current.get(boardId)?.();
       const fresh = Object.entries(result.scene.files).filter(([id]) => !(id in files)).map(([, f]) => f);
       if (fresh.length > 0) a.addFiles(fresh as never);
       a.updateScene({
@@ -357,6 +378,7 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
         for (const addition of all) {
           if (!mounted.current) return;
           if (isGeneration(addition)) {
+            if (cancelled.current.has(addition.id)) continue;
             let g = addition;
             // An agent's request starts here, when the tile has a free slot.
             if (g.status === "pending" && [...gens.values()].filter((x) => x.status === "running").length < MAX_RUNNING_PER_TILE) {
@@ -368,11 +390,15 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
             }
             if (g.status === "ready") {
               const ready = g;
+              let placed = false;
               const done = await editBoard(board.id, (scene) => {
+                // Checked at the moment of placing: a Cancel clicked until now wins.
+                if (cancelled.current.has(ready.id)) return null;
+                placed = true;
                 const r = applyImageResult(scene, ready);
                 return { scene: r.scene, select: [r.imageId] };
               });
-              if (done) {
+              if (done && placed) {
                 await backend.diagramResolveAddition(g.id, null);
                 gens.delete(g.id);
                 publish();
@@ -438,10 +464,11 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
   useEffect(() => {
     const unlisten = listen<{ entity?: string; id?: string }>("state-changed", (event) => {
       if (event.payload?.entity !== "diagram") return;
-      if (latest.current.boards?.some((b) => b.id === event.payload.id)) processAdditions();
+      // A board of this tile, or the tile itself (a generation slot freed).
+      if (event.payload.id === tileId || latest.current.boards?.some((b) => b.id === event.payload.id)) processAdditions();
     });
     return () => { void unlisten.then((stop) => stop()); };
-  }, [processAdditions]);
+  }, [processAdditions, tileId]);
 
   // ─── Boards ───
   const addBoard = async () => {
@@ -630,6 +657,9 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
   /** Cancel (a running one) or Dismiss (a failed one): nothing is inserted and the placeholder goes. */
   const stopGeneration = (id: string, how: "cancel" | "dismiss") => {
     const boardId = generations.get(id)?.board_id ?? latest.current.activeId;
+    // Recorded at once, so a placement queued before this can't happen.
+    cancelled.current.add(id);
+    setCancelling((s) => new Set(s).add(id));
     void enqueue(async () => {
       if (how === "cancel") await backend.diagramImageCancel(id);
       else await backend.diagramResolveAddition(id, null);
@@ -764,6 +794,11 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
             initialSelection={selectOnOpen.get(activeId)}
             onSceneChange={(scene) => void saveScene(activeId, scene)}
             onViewChange={scheduleOverlay}
+            onDiscarder={(discard) => {
+              const boardId = activeId;
+              if (discard) discarders.current.set(boardId, discard);
+              else discarders.current.delete(boardId);
+            }}
             onApi={(a) => {
               const boardId = activeId;
               // It opened with its waiting selection; that is used up.
@@ -816,7 +851,7 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
         )}
         {overlay && overlay.boardId === activeId && overlay.placeholders.map((p) => {
           const g = generations.get(p.id);
-          const state = g ? g.status : "missing";
+          const state = cancelling.has(p.id) ? "cancelling" : g ? g.status : "missing";
           const failed = state === "failed" || state === "missing";
           const button: React.CSSProperties = { ...pill, pointerEvents: "auto", padding: "1px 6px", fontSize: 11 };
           return (
@@ -827,13 +862,13 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
               data-state={state}
               style={{ position: "absolute", left: p.left, top: p.top, width: p.width, height: p.height, zIndex: 5, pointerEvents: "none", boxSizing: "border-box", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 6, padding: 8, overflow: "hidden", borderRadius: 4, border: failed ? "2px dashed #e03131" : "none", background: failed ? "#ffe3e3cc" : "transparent", color: failed ? "#c92a2a" : "#495057", fontSize: 12, textAlign: "center" }}
             >
-              {state === "running" || state === "pending" || state === "ready" ? (
+              {state === "running" || state === "pending" || state === "ready" || state === "cancelling" ? (
                 <>
                   <span data-testid="prompt-image-status" style={{ display: "flex", alignItems: "center", gap: 4 }}>
                     <SparklesIcon style={{ width: 14, height: 14 }} />
-                    {state === "running" ? `Generating… ${formatElapsed(now - (g?.payload.startedAt ?? now))}` : state === "pending" ? "Waiting to start…" : "Placing…"}
+                    {state === "running" ? `Generating… ${formatElapsed(now - (g?.payload.startedAt ?? now))}` : state === "pending" ? "Waiting to start…" : state === "cancelling" ? "Cancelling…" : "Placing…"}
                   </span>
-                  {state !== "ready" && <button data-testid="prompt-image-cancel" onClick={() => stopGeneration(p.id, "cancel")} style={button}>Cancel</button>}
+                  {(state === "running" || state === "pending") && <button data-testid="prompt-image-cancel" onClick={() => stopGeneration(p.id, "cancel")} style={button}>Cancel</button>}
                 </>
               ) : (
                 <>

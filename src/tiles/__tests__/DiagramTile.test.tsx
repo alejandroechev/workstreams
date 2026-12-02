@@ -38,6 +38,8 @@ vi.mock("../../diagram/excalidraw-loader", () => ({
 
 /** A stand-in Excalidraw: holds elements and exposes the imperative API the tile uses. */
 interface FakeApi {
+  /** A debounced snapshot not saved yet; flushed on unmount like the real canvas. */
+  pending: DiagramScene | null;
   elements: SceneElement[];
   selected: Record<string, boolean>;
   files: Record<string, unknown>;
@@ -62,6 +64,7 @@ vi.mock("../../diagram/DiagramCanvas", () => ({
         getSceneElements() { return this.elements.filter((e) => !e.isDeleted); },
         getSceneElementsIncludingDeleted() { return this.elements; },
         files: {},
+        pending: null,
         getFiles() { return this.files; },
         getAppState() { return { selectedElementIds: this.selected, scrollX: 0, scrollY: 0, width: 800, height: 600, zoom: { value: 1 } }; },
         updateScene: vi.fn(),
@@ -72,9 +75,14 @@ vi.mock("../../diagram/DiagramCanvas", () => ({
         if (scene.appState?.selectedElementIds) api.selected = scene.appState.selectedElementIds;
       });
       canvases.push({ props, api });
+      props.onDiscarder?.(() => { api.pending = null; });
       if (hold.on) hold.release.push(() => props.onApi?.(api as never));
       else props.onApi?.(api as never);
-      return () => props.onApi?.(null);
+      return () => {
+        if (api.pending) props.onSceneChange(api.pending);
+        props.onDiscarder?.(null);
+        props.onApi?.(null);
+      };
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
     return <div data-testid="fake-canvas" data-key={props.registryKey} data-count={sceneOf(props.initialScene).elements.length} />;
@@ -493,6 +501,84 @@ describe("DiagramTile", () => {
       expect(screen.getAllByTestId("prompt-image-shape").find((b) => b.getAttribute("aria-pressed") === "true")?.getAttribute("data-shape")).toBe("landscape");
       expect(screen.getByTestId("prompt-image-reference")).toBeTruthy();
       expect(screen.queryByTestId("prompt-image-strip")).toBeNull();
+    });
+
+    it("r1-f1: an image applied just before a board switch survives the canvas's stale pending save", async () => {
+      const backend = new MemoryBackend();
+      await renderTile(backend);
+      const [ideas] = await backend.diagramListBoards("t1");
+      await promptFor("a red fox");
+      await waitFor(() => expect(placeholders()).toHaveLength(1));
+      const api = lastCanvas().api;
+      // The user draws; the debounced snapshot (without the image) is still pending.
+      api.elements = [...api.elements, rect("drawn", -900)];
+      api.pending = { elements: api.elements, files: {} };
+      const [g] = await backend.diagramAdditions(ideas.id);
+      await backend.finishDiagramImage(g.id, { image });
+      announce(ideas.id);
+      await waitFor(async () => expect(await backend.diagramAdditions(ideas.id)).toEqual([]));
+      expect(api.pending).toBeNull();
+      fireEvent.click(screen.getByTestId("diagram-board-add"));
+      await waitFor(() => expect(lastCanvas().props.registryKey).not.toBe(`t1:${ideas.id}`));
+      await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+      const stored = JSON.parse((await backend.diagramListBoards("t1"))[0].scene_json);
+      expect(stored.elements.map((e: SceneElement) => e.type)).toEqual(["rectangle", "image"]);
+      expect(stored.elements[0].id).toBe("drawn");
+    });
+
+    it("r1-f2: a Cancel clicked before the image is placed wins, even when placement was already queued", async () => {
+      const backend = new MemoryBackend();
+      await renderTile(backend);
+      const [board] = await backend.diagramListBoards("t1");
+      await promptFor("a red fox");
+      await waitFor(() => expect(placeholders()).toHaveLength(1));
+      // Keep the tile busy converting an agent's Mermaid.
+      let release!: (s: DiagramScene) => void;
+      mermaidToScene.mockReturnValueOnce(new Promise<DiagramScene>((r) => { release = r; }));
+      backend.queueDiagramAddition(board.id, "flowchart LR\nA-->B");
+      announce(board.id);
+      await waitFor(() => expect(mermaidToScene).toHaveBeenCalled());
+      const [g] = (await backend.diagramAdditions(board.id)).filter((a) => a.kind === "prompt_image");
+      await backend.finishDiagramImage(g.id, { image });
+      announce(board.id);
+      fireEvent.click(screen.getByTestId("prompt-image-cancel"));
+      // The intent shows at once: no second Cancel.
+      expect(screen.queryByTestId("prompt-image-cancel")).toBeNull();
+      expect(screen.getByTestId("prompt-image-status").textContent).toContain("Cancelling");
+      await act(async () => { release({ elements: [rect("m")], files: {} }); });
+      await waitFor(async () => expect((await backend.diagramAdditions(board.id)).map((a) => a.id)).not.toContain(g.id));
+      await waitFor(() => expect(placeholders()).toHaveLength(0));
+      await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+      expect(lastCanvas().api.elements.filter((e) => e.type === "image")).toEqual([]);
+    });
+
+    it("r1-f3: switching boards closes the Prompt image dialog, so it can't send one board's reference to another", async () => {
+      const backend = new MemoryBackend();
+      await backend.diagramCreateBoard("t1", "A");
+      await backend.diagramCreateBoard("t1", "B");
+      await renderTile(backend);
+      fireEvent.click(screen.getByTestId("diagram-prompt-image-open"));
+      expect(screen.getByTestId("prompt-image-dialog")).toBeTruthy();
+      fireEvent.click(screen.getAllByTestId("diagram-board-tab")[1]);
+      expect(screen.queryByTestId("prompt-image-dialog")).toBeNull();
+    });
+
+    it("r1-f4: deleting a board with three running frees the slots for another board's queued request", async () => {
+      const backend = new MemoryBackend();
+      await backend.diagramCreateBoard("t1", "A");
+      const other = await backend.diagramCreateBoard("t1", "B");
+      await renderTile(backend);
+      for (const p of ["1", "2", "3"]) await promptFor(p);
+      await waitFor(() => expect(spawns()).toHaveLength(3));
+      backend.queueDiagramPromptImage(other.id, "a lighthouse", "portrait");
+      announce(other.id);
+      await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+      expect(spawns()).toHaveLength(3);
+      fireEvent.click(screen.getByTestId("diagram-board-delete"));
+      fireEvent.click(screen.getByTestId("diagram-board-delete-confirm"));
+      await waitFor(() => expect(spawns()).toHaveLength(4));
+      expect(log().filter((e) => e.cmd === "diagram_image_kill")).toHaveLength(3);
+      expect((await backend.diagramAdditions(other.id)).map((a) => a.status)).toEqual(["running"]);
     });
 
     it("starts an agent's queued generation with a placeholder, and places an agent's image beside the drawing", async () => {
