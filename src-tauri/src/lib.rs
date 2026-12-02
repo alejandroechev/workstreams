@@ -7192,9 +7192,10 @@ pub fn run() {
                 if let Err(error) = diagrams::interrupt_running_images(&conn) {
                     eprintln!("[diagram] Startup reconciliation failed: {error}");
                 }
-                // No run is going yet: any run folder left behind goes.
-                if let Err(error) = diagram_image::sweep_runs(&diagram_image::runs_root()) {
-                    eprintln!("[diagram] Run folder sweep failed: {error}");
+                // This instance's runs root, locked for its lifetime; whatever a
+                // crashed run left there goes. Held by another instance: not swept.
+                if let Err(error) = diagram_image::claim_app_runs_root() {
+                    eprintln!("[diagram] Run folder claim failed: {error}");
                 }
             }
             // Open the agent channel. A failure here must not stop the app:

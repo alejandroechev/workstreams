@@ -43,6 +43,8 @@ tauri-plugin-notification = "2"
 chrono = "0.4"
 # Downscales Prompt image results and agent-placed images (ADR 048); already in the tree via tauri.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Checks a PNG is whole to its IEND chunk (ADR 048); the version `image` uses.
+png = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_Threading", "Win32_Foundation"] }

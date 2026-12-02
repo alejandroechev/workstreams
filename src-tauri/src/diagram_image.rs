@@ -344,57 +344,83 @@ fn is_plain_name(name: &std::ffi::OsStr) -> bool {
     )
 }
 
-/// Reads `name` in a session's images folder (r2-f2). On Unix the folder is
-/// opened itself without following a link (`O_DIRECTORY|O_NOFOLLOW`) and the
-/// file is opened relative to that handle (`openat` with
-/// `O_NOFOLLOW|O_NONBLOCK`), so neither can be swapped for a link between
-/// the check and the read; `fstat` then requires a regular file. On Windows
-/// a reparse point (folder or file) is refused and the file is opened with
-/// `FILE_FLAG_OPEN_REPARSE_POINT`.
-pub fn read_session_image(dir: &Path, name: &std::ffi::OsStr, cap: u64) -> Result<Vec<u8>, String> {
+/// Opens `name` relative to the directory `parent`, never following a link;
+/// `dir` asks for a directory, otherwise a non-blocking read.
+#[cfg(unix)]
+fn open_at(
+    parent: &std::fs::File,
+    name: &std::ffi::OsStr,
+    dir: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let c_name = std::ffi::CString::new(name.as_bytes())?;
+    let flags = libc::O_RDONLY
+        | libc::O_NOFOLLOW
+        | libc::O_CLOEXEC
+        | if dir {
+            libc::O_DIRECTORY
+        } else {
+            libc::O_NONBLOCK
+        };
+    // SAFETY: a valid directory fd and a NUL-terminated name; the result is checked.
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), c_name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and is owned by nothing else.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Reads `name` from `<state_root>/<session_id>/images/` (r2-f2, r3-f5). The
+/// state root (`~/.copilot/session-state`) is opened as the trusted anchor;
+/// on Unix the session folder, its `images` folder and the file are each
+/// opened relative to the one before with `O_NOFOLLOW` (folders with
+/// `O_DIRECTORY`, the file non-blocking), so no step can be a link or be
+/// swapped for one; `fstat` then requires a regular file, read capped. On
+/// Windows a reparse point at any of those steps is refused and the file is
+/// opened with `FILE_FLAG_OPEN_REPARSE_POINT`.
+pub fn read_session_image(
+    state_root: &Path,
+    session_id: &str,
+    name: &std::ffi::OsStr,
+    cap: u64,
+) -> Result<Vec<u8>, String> {
     let shown = Path::new(name).display().to_string();
-    if !is_plain_name(name) {
+    let session = std::ffi::OsStr::new(session_id);
+    if !is_plain_name(name) || !is_plain_name(session) {
         return Err(format!("{shown} is not a file name"));
     }
+    let folder_error =
+        |e: std::io::Error| format!("The session's images folder can't be opened: {e}");
     #[cfg(unix)]
     {
-        use std::os::fd::{AsRawFd, FromRawFd};
-        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::OpenOptionsExt;
-        let folder = std::fs::OpenOptions::new()
+        let root = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(dir)
-            .map_err(|e| format!("The session's images folder can't be opened: {e}"))?;
-        let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
-        // SAFETY: a valid directory fd and a NUL-terminated name; the result is checked.
-        let fd = unsafe {
-            libc::openat(
-                folder.as_raw_fd(),
-                c_name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(format!(
-                "Could not read {shown}: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        // SAFETY: `fd` was just opened and is owned by nothing else.
-        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(state_root)
+            .map_err(folder_error)?;
+        let session = open_at(&root, session, true).map_err(folder_error)?;
+        let images =
+            open_at(&session, std::ffi::OsStr::new("images"), true).map_err(folder_error)?;
+        let file =
+            open_at(&images, name, false).map_err(|e| format!("Could not read {shown}: {e}"))?;
         read_opened(file, &shown, cap)
     }
     #[cfg(not(unix))]
     {
-        let dir_meta = std::fs::symlink_metadata(dir)
-            .map_err(|e| format!("The session's images folder can't be opened: {e}"))?;
-        if !dir_meta.is_dir() {
-            return Err("The session's images folder is not a folder".into());
+        let session_dir = state_root.join(session);
+        let images = session_dir.join("images");
+        for step in [&session_dir, &images] {
+            let meta = std::fs::symlink_metadata(step).map_err(folder_error)?;
+            if !meta.is_dir() {
+                return Err("The session's images folder is not a folder".into());
+            }
+            #[cfg(windows)]
+            refuse_reparse(step)?;
         }
-        #[cfg(windows)]
-        refuse_reparse(dir)?;
-        read_regular_file(&dir.join(name), cap)
+        read_regular_file(&images.join(name), cap)
     }
 }
 
@@ -510,6 +536,15 @@ pub fn stored_png(bytes: &[u8]) -> Result<StoredImage, String> {
     let decoded = decoder
         .decode()
         .map_err(|e| format!("The image could not be read: {e}"))?;
+    // …and a PNG must be whole to its IEND chunk (r3-f7).
+    if format == image::ImageFormat::Png {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .map_err(|e| format!("The image could not be read: {e}"))?;
+        reader
+            .finish()
+            .map_err(|e| format!("The image could not be read: {e}"))?;
+    }
     if width.max(height) <= MAX_STORED_SIDE
         && format == image::ImageFormat::Png
         && bytes.len() <= MAX_STORED_BYTES
@@ -598,11 +633,67 @@ pub fn classify(run: &RunOutcome, events: &ImageEvents, image: Option<PathBuf>) 
 /// Where run folders live: one app-owned root next to the database
 /// (`<app data>/diagram-image-runs`), swept at start.
 pub fn runs_root() -> PathBuf {
-    crate::db::resolve_db_path()
+    runs_root_for(&crate::db::resolve_db_path())
+}
+
+/// The runs root of one database (r3-f6): `<db folder>/diagram-image-runs/`
+/// plus a short hash of the database's path, so instances on different
+/// databases never share (or sweep) each other's runs.
+pub fn runs_root_for(db_path: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let id = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let hash = Sha256::digest(id.to_string_lossy().as_bytes());
+    let short: String = hash.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    db_path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("diagram-image-runs")
+        .join(short)
+}
+
+const LOCK_FILE: &str = ".lock";
+
+/// Takes a runs root for this instance: an exclusive lock on its `.lock`
+/// file, held as long as the returned file lives (the app keeps it for its
+/// lifetime). With the lock, what is left in the root (a crashed run) is
+/// swept; when another instance holds it, None and nothing is swept.
+pub fn claim_runs_root(root: &Path) -> Result<Option<std::fs::File>, String> {
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    if !std::fs::symlink_metadata(root)
+        .map_err(|e| e.to_string())?
+        .file_type()
+        .is_dir()
+    {
+        return Err(format!("{} is not a directory", root.display()));
+    }
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(LOCK_FILE))
+        .map_err(|e| e.to_string())?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.to_string()),
+    }
+    sweep_runs(root)?;
+    Ok(Some(lock))
+}
+
+/// The app's claim on its runs root, kept for its lifetime; true when this
+/// instance holds it (and so swept it).
+pub fn claim_app_runs_root() -> Result<bool, String> {
+    static CLAIM: OnceLock<Option<std::fs::File>> = OnceLock::new();
+    if let Some(claim) = CLAIM.get() {
+        return Ok(claim.is_some());
+    }
+    let claim = claim_runs_root(&runs_root())?;
+    let held = claim.is_some();
+    let _ = CLAIM.set(claim);
+    Ok(held)
 }
 
 /// A run's private folder: the root and the folder itself are real
@@ -653,6 +744,9 @@ pub fn sweep_runs(root: &Path) -> Result<usize, String> {
         .map_err(|e| e.to_string())?
         .flatten()
     {
+        if entry.file_name() == LOCK_FILE {
+            continue;
+        }
         if remove_entry(&entry.path()).is_ok() {
             removed += 1;
         }
@@ -772,7 +866,9 @@ pub fn generate(
     let mut image = None;
     if let Some(path) = &outcome.image_path {
         let name = path.file_name().unwrap_or_default();
-        match read_session_image(&dir, name, MAX_INPUT_BYTES).and_then(|bytes| stored_png(&bytes)) {
+        match read_session_image(state_root, &request.session_id, name, MAX_INPUT_BYTES)
+            .and_then(|bytes| stored_png(&bytes))
+        {
             Ok(stored) => image = Some(stored),
             Err(e) => {
                 outcome.status = "error".into();
@@ -1141,10 +1237,11 @@ pub fn cancel(
     jobs: &Arc<ImageJobs>,
     addition_id: &str,
 ) -> Result<Option<u32>, String> {
-    let pid = jobs.cancel(addition_id);
+    // The row goes first, under the lock runs start under: if that fails,
+    // nothing is killed, so a killed run is never left marked running (r3-f3).
     let conn = db.lock().map_err(|e| e.to_string())?;
     crate::diagrams::delete_addition(&conn, addition_id)?;
-    Ok(pid)
+    Ok(jobs.cancel(addition_id))
 }
 
 #[cfg(test)]
@@ -1345,7 +1442,8 @@ mod tests {
     #[test]
     fn only_regular_files_directly_in_the_images_folder_are_read() {
         let root = scratch();
-        let dir = root.join("images");
+        let state = root.join("state");
+        let dir = images_dir(&state, "S");
         std::fs::create_dir_all(&dir).unwrap();
         let secret = root.join("secret.png");
         std::fs::write(&secret, png(4, 4)).unwrap();
@@ -1364,15 +1462,16 @@ mod tests {
             find_image(&dir, dir.join("pipe.png").to_str(), before),
             None
         );
-        assert!(read_session_image(&dir, &name("evil.png"), MAX_INPUT_BYTES).is_err());
+        assert!(read_session_image(&state, "S", &name("evil.png"), MAX_INPUT_BYTES).is_err());
         let started = std::time::Instant::now();
-        let fifo_read = read_session_image(&dir, &name("pipe.png"), MAX_INPUT_BYTES).unwrap_err();
+        let fifo_read =
+            read_session_image(&state, "S", &name("pipe.png"), MAX_INPUT_BYTES).unwrap_err();
         assert!(fifo_read.contains("not a regular file"), "{fifo_read}");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "a FIFO must not block"
         );
-        assert!(read_session_image(&dir, &name("../secret.png"), MAX_INPUT_BYTES).is_err());
+        assert!(read_session_image(&state, "S", &name("../secret.png"), MAX_INPUT_BYTES).is_err());
         let real = dir.join("real.png");
         std::fs::write(&real, png(4, 4)).unwrap();
         assert_eq!(find_image(&dir, None, before), Some(real.clone()));
@@ -1385,19 +1484,28 @@ mod tests {
             None
         );
         assert_eq!(
-            read_session_image(&dir, &name("real.png"), MAX_INPUT_BYTES).unwrap(),
+            read_session_image(&state, "S", &name("real.png"), MAX_INPUT_BYTES).unwrap(),
             png(4, 4)
         );
-        assert!(read_session_image(&dir, &name("real.png"), 10)
+        assert!(read_session_image(&state, "S", &name("real.png"), 10)
             .unwrap_err()
             .contains("larger than"));
-        // The folder itself being a link (or swapped for one) is refused.
-        let alias = root.join("alias");
+        // The images folder being a link is refused…
+        std::fs::create_dir_all(state.join("S2")).unwrap();
+        let alias = images_dir(&state, "S2");
         std::os::unix::fs::symlink(&dir, &alias).unwrap();
-        assert!(read_session_image(&alias, &name("real.png"), MAX_INPUT_BYTES).is_err());
+        assert!(read_session_image(&state, "S2", &name("real.png"), MAX_INPUT_BYTES).is_err());
+        // …so is the session folder (r3-f5), and a session id that isn't a name.
+        std::os::unix::fs::symlink(state.join("S"), state.join("S3")).unwrap();
+        assert!(read_session_image(&state, "S3", &name("real.png"), MAX_INPUT_BYTES).is_err());
+        assert!(
+            read_session_image(&state, "../state/S", &name("real.png"), MAX_INPUT_BYTES).is_err()
+        );
+        assert!(read_session_image(&state, "S", &name("real.png"), MAX_INPUT_BYTES).is_ok());
+        // …and so is a folder swapped for a link.
         std::fs::rename(&dir, root.join("moved")).unwrap();
         std::os::unix::fs::symlink(root.join("moved"), &dir).unwrap();
-        assert!(read_session_image(&dir, &name("real.png"), MAX_INPUT_BYTES).is_err());
+        assert!(read_session_image(&state, "S", &name("real.png"), MAX_INPUT_BYTES).is_err());
         // An agent's file: a link is refused, a regular file is read.
         assert!(read_regular_file(&alias, MAX_INPUT_BYTES)
             .unwrap_err()
@@ -1425,6 +1533,47 @@ mod tests {
         assert!(stored_png(&whole).is_ok());
         let cut = &whole[..whole.len() / 2];
         assert!(stored_png(cut).unwrap_err().contains("could not be read"));
+    }
+
+    /// r3-f7: a PNG must be whole to its IEND chunk.
+    #[test]
+    fn a_png_cut_in_its_final_chunk_is_refused() {
+        let whole = png(8, 8);
+        assert_eq!(&whole[whole.len() - 8..whole.len() - 4], b"IEND");
+        assert!(stored_png(&whole).is_ok());
+        for cut in [1, 4, 8] {
+            let err = stored_png(&whole[..whole.len() - cut]).unwrap_err();
+            assert!(err.contains("could not be read"), "{cut}: {err}");
+        }
+    }
+
+    /// r3-f6: each database gets its own runs root, and only the instance
+    /// holding the root's lock sweeps it.
+    #[test]
+    fn the_runs_root_is_per_database_and_swept_only_under_its_lock() {
+        let base = scratch();
+        let a = runs_root_for(&base.join("one/workstreams.db"));
+        let b = runs_root_for(&base.join("two/workstreams.db"));
+        assert_ne!(a, b);
+        assert_eq!(a, runs_root_for(&base.join("one/workstreams.db")));
+        assert!(a.starts_with(base.join("one/diagram-image-runs")));
+        std::fs::create_dir_all(a.join("workstreams-image-live")).unwrap();
+        // The first instance takes the lock and sweeps.
+        let first = claim_runs_root(&a).unwrap().expect("the lock");
+        assert!(!a.join("workstreams-image-live").exists());
+        assert!(a.join(".lock").is_file(), "the lock file is never swept");
+        // A second instance on the same database: no lock, no sweep.
+        std::fs::create_dir_all(a.join("workstreams-image-running")).unwrap();
+        assert!(claim_runs_root(&a).unwrap().is_none());
+        assert!(a.join("workstreams-image-running").exists());
+        // Another database is another root, with its own lock.
+        assert!(claim_runs_root(&b).unwrap().is_some());
+        drop(first);
+        assert!(
+            claim_runs_root(&a).unwrap().is_some(),
+            "free again once released"
+        );
+        std::fs::remove_dir_all(&base).ok();
     }
 
     /// r2-f4: only the runs root's own entries are swept, links removed
@@ -2076,6 +2225,72 @@ mod tests {
             }
             assert_eq!(jobs.running("t3"), 0);
             wait_for("the workstream's run to die", || unsafe {
+                libc::kill(pid as i32, 0) != 0
+            });
+            std::fs::remove_dir_all(&root).ok();
+        }
+
+        /// r3-f3: Cancel deletes the row first; when that fails nothing is killed.
+        #[test]
+        fn a_cancel_that_cant_delete_its_row_kills_nothing() {
+            let root = scratch();
+            let db = store(&root);
+            let jobs = Arc::new(ImageJobs::new());
+            let runtime = Runtime {
+                launcher: Arc::new(Waiting {
+                    state: root.join("state"),
+                    launched: Mutex::new(vec![]),
+                }),
+                clock: Arc::new(periodic_runner::SystemClock),
+                state_root: root.join("state"),
+                work_root: root.join("work"),
+                timeout_ms: IMAGE_TIMEOUT_MS,
+            };
+            let quiet = || Box::new(|_: &str| {}) as Box<dyn Fn(&str) + Send>;
+            let g = queue_and_start(
+                &db,
+                &jobs,
+                &runtime,
+                "b1",
+                "x",
+                Shape::Square,
+                None,
+                quiet(),
+            )
+            .unwrap();
+            wait_for("a pid", || {
+                jobs.jobs
+                    .lock()
+                    .unwrap()
+                    .get(&g.id)
+                    .and_then(|j| j.pid)
+                    .is_some()
+            });
+            let pid = jobs.jobs.lock().unwrap()[&g.id].pid.unwrap();
+            db.lock()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER no_delete BEFORE DELETE ON diagram_additions BEGIN SELECT RAISE(FAIL, 'disk I/O error'); END;",
+                )
+                .unwrap();
+            assert!(cancel(&db, &jobs, &g.id)
+                .unwrap_err()
+                .contains("disk I/O error"));
+            assert!(!jobs.is_cancelled(&g.id));
+            assert_eq!(unsafe { libc::kill(pid as i32, 0) }, 0, "still running");
+            assert_eq!(
+                crate::diagrams::get_addition(&db.lock().unwrap(), &g.id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "running"
+            );
+            db.lock()
+                .unwrap()
+                .execute_batch("DROP TRIGGER no_delete;")
+                .unwrap();
+            assert_eq!(cancel(&db, &jobs, &g.id).unwrap(), Some(pid));
+            wait_for("the run to die", || unsafe {
                 libc::kill(pid as i32, 0) != 0
             });
             std::fs::remove_dir_all(&root).ok();

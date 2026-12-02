@@ -66,22 +66,28 @@ turn per image and places the result without blocking the canvas.**
   `file=`) are read at most 20 MB, as regular files (checked with `fstat` on
   the opened handle, so never a FIFO or device), opened without following a
   symbolic link and without blocking. A generated image is only ever read by
-  its file name relative to a handle on the session's `images/` folder: on
-  Unix the folder is opened with `O_DIRECTORY|O_NOFOLLOW` and the file with
-  `openat(…, O_NOFOLLOW|O_NONBLOCK)`, so a folder or file swapped for a link
-  is refused. The path the CLI reports is taken only when its parent is that
+  its file name, walking from a handle on the Copilot state root
+  (`~/.copilot/session-state`): on Unix the session folder and its `images/`
+  folder are opened relative to the previous handle with
+  `openat(…, O_DIRECTORY|O_NOFOLLOW)` and the file with
+  `openat(…, O_NOFOLLOW|O_NONBLOCK)`, so no step can be a link or be swapped
+  for one. The path the CLI reports is taken only when its parent is that
   folder; the fallback scan only considers regular files. On Windows a
-  reparse point (folder or file) is refused and files are opened with
+  reparse point (session folder, `images/` folder or file) is refused and files are opened with
   `FILE_FLAG_OPEN_REPARSE_POINT` (not handle-relative). An agent's `file=` that
   is itself a symlink is refused (not followed). The header's size is checked
   before decoding (at most 8192 px a side, 50 M pixels) and every image is
   then fully decoded under the same limits, even when its original bytes are
-  kept, so a truncated or corrupt file is refused.
+  kept, and a PNG is read through to its IEND chunk (`png::Reader::finish`),
+  so a truncated or corrupt file is refused.
 - **Run folders.** Each run gets a new owner-only (0700) folder under one
-  app-owned root, `<app data>/diagram-image-runs/`, holding its reference
-  image and JSONL; the worker removes it when the run ends, and anything left
-  there (a crash) is swept at start. The sweep touches only that root's own
-  entries and never follows a link. An agent's file is read and decoded before the
+  root per database, `<db folder>/diagram-image-runs/<short hash of the
+  database path>/`, holding its reference image and JSONL; the worker removes
+  it when the run ends. At start the instance takes an exclusive lock on the
+  root's `.lock` file (held for the app's lifetime) and only then sweeps what
+  a crashed run left there; an instance that can't get the lock (another one
+  on the same database) sweeps nothing. The sweep touches only that root's
+  own entries (never the lock file) and never follows a link. An agent's file is read and decoded before the
   app's database lock is taken (`agent_registry::prepare`).
 - **Through the queued-addition path.** `diagram_additions` gains `kind`
   (`mermaid`, `prompt_image`, `image`) and a JSON `payload`. A generation goes
@@ -116,8 +122,9 @@ turn per image and places the result without blocking the canvas.**
   board's canvas is ready (the placeholder reads "Cancelling…" until then). The dialog closes when the board
   changes, so a reference from one board is never sent to another.
 - **Three per tile.** A fourth request is refused with a message and starts no
-  process; an agent's request waits until a slot frees. Cancel kills the run by
-  PID and deletes the addition; a late result of a cancelled run is dropped.
+  process; an agent's request waits until a slot frees. Cancel deletes the
+  addition (under the lock runs start under) and only then kills the run by
+  PID, so a failed delete kills nothing; a late result of a cancelled run is dropped.
   Deleting a board, a Diagram tile or its workstream kills its runs and frees
   their slots (the tile and workstream cases under the same database lock as
   a start, so a run either started before and is killed or finds its row
