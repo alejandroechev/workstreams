@@ -927,6 +927,16 @@ mod tests {
         assert_eq!(events.refusal, None);
     }
 
+    #[test]
+    fn a_reference_data_url_is_read_as_bytes() {
+        assert_eq!(
+            data_url_bytes("data:image/png;base64,AQID"),
+            Some(vec![1, 2, 3])
+        );
+        assert_eq!(data_url_bytes("data:image/png,raw"), None);
+        assert_eq!(data_url_bytes("data:image/png;base64,!!"), None);
+    }
+
     fn png(width: u32, height: u32) -> Vec<u8> {
         let img = image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 200, 255]));
         let mut out = Vec::new();

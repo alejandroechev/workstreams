@@ -29,7 +29,9 @@ import {
   placeholderFor,
   placeholderId,
   placeholderRect,
+  promptImageMeta,
   removePlaceholder,
+  type PromptImageMeta,
 } from "../diagram/prompt-image";
 import { loadExcalidraw, mermaidToScene, paletteElements } from "../diagram/excalidraw-loader";
 import { PALETTE, type PaletteItem, type PaletteKind } from "../diagram/palette";
@@ -69,7 +71,12 @@ interface Overlay {
   boardId: string;
   placeholders: Array<{ id: string; left: number; top: number; width: number; height: number }>;
   selected: string[];
+  /** The one selected element, when it is an image: its id and, if generated, how it was made. */
+  image: { id: string; meta: PromptImageMeta | null } | null;
 }
+
+/** A selected image given to the image tool to edit (US-5). */
+type Reference = { elementId: string; dataURL: string };
 
 type SceneEdit = (scene: DiagramScene) => { scene: DiagramScene; select?: string[] } | null;
 
@@ -135,7 +142,8 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
   const [notice, setNotice] = useState<Notice>(null);
   // The canvas on screen and the board it belongs to.
   const [canvas, setCanvas] = useState<{ boardId: string; api: ExcalidrawImperativeAPI } | null>(null);
-  const [promptDialog, setPromptDialog] = useState<{ prompt: string; shape: PromptImageShape } | null | false>(false);
+  /** The open Prompt image dialog: its pre-filled values and the image it may edit. */
+  const [promptDialog, setPromptDialog] = useState<{ initial: { prompt: string; shape: PromptImageShape } | null; reference: Reference | null } | null>(null);
   const [generations, setGenerations] = useState<Map<string, Generation>>(new Map());
   const [overlay, setOverlay] = useState<Overlay | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -246,7 +254,9 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
         return pid ? [{ id: pid, left: (e.x + s.scrollX) * zoom, top: (e.y + s.scrollY) * zoom, width: e.width * zoom, height: e.height * zoom }] : [];
       });
       const selected = Object.entries(s.selectedElementIds ?? {}).filter(([, on]) => on).map(([sid]) => sid);
-      next = { boardId: c.boardId, placeholders, selected };
+      const one = selected.length === 1 ? (c.api.getSceneElements() as unknown as SceneElement[]).find((e) => e.id === selected[0]) : undefined;
+      const image = one && one.type === "image" ? { id: one.id, meta: promptImageMeta(one) } : null;
+      next = { boardId: c.boardId, placeholders, selected, image };
     }
     const key = JSON.stringify(next);
     if (key === overlayKey.current) return;
@@ -580,14 +590,28 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
   };
 
   // ─── Prompt image (ADR 048) ───
-  const generate = (prompt: string, shape: PromptImageShape) => {
-    setPromptDialog(false);
+  /** Opens the dialog, offering the selected image as a reference when exactly one image is selected. */
+  const openPromptDialog = (initial: { prompt: string; shape: PromptImageShape } | null) => {
+    const c = latest.current.canvas;
+    let reference: Reference | null = null;
+    if (c && c.boardId === latest.current.activeId) {
+      const ids = Object.entries(c.api.getAppState().selectedElementIds ?? {}).filter(([, on]) => on).map(([id]) => id);
+      const one = ids.length === 1 ? (c.api.getSceneElements() as unknown as SceneElement[]).find((e) => e.id === ids[0]) : undefined;
+      const file = one?.type === "image" && typeof one.fileId === "string" ? (c.api.getFiles() as Record<string, { dataURL?: string }>)[one.fileId] : undefined;
+      if (one && file?.dataURL) reference = { elementId: one.id, dataURL: file.dataURL };
+    }
+    setPromptDialog({ initial, reference });
+  };
+
+  const generate = (prompt: string, shape: PromptImageShape, useReference: boolean) => {
+    const reference = useReference ? promptDialog?.reference ?? null : null;
+    setPromptDialog(null);
     const boardId = latest.current.activeId;
     if (!boardId) return;
     void enqueue(async () => {
       let g: Generation;
       try {
-        g = (await backend.diagramPromptImage(boardId, prompt, shape, null)) as Generation;
+        g = (await backend.diagramPromptImage(boardId, prompt, shape, reference)) as Generation;
       } catch (e) {
         setNotice({ kind: "error", text: errorText(e) });
         return;
@@ -708,7 +732,7 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
         <button data-testid="diagram-mermaid-open" onClick={() => setMermaid({ text: "", error: null, busy: false })} style={pill} title="Turn Mermaid text into editable shapes">
           <CodeBracketIcon style={{ width: 13, height: 13 }} /> Import Mermaid
         </button>
-        <button data-testid="diagram-prompt-image-open" onClick={() => setPromptDialog(null)} style={pill} title="Generate an image from a prompt with Copilot">
+        <button data-testid="diagram-prompt-image-open" onClick={() => openPromptDialog(null)} style={pill} title="Generate an image from a prompt with Copilot">
           <SparklesIcon style={{ width: 13, height: 13 }} /> Prompt image
         </button>
         <button data-testid="diagram-palette-toggle" aria-pressed={paletteOpen} onClick={() => setPaletteOpen((v) => !v)} style={{ ...pill, borderColor: paletteOpen ? "#cba6f7" : "#45475a" }} title="Software shapes">
@@ -823,12 +847,26 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
             </div>
           );
         })}
-        {promptDialog !== false && (
+        {overlay && overlay.boardId === activeId && overlay.image?.meta && !promptDialog && (
+          <div data-testid="prompt-image-strip" style={{ position: "absolute", left: "50%", transform: "translateX(-50%)", bottom: 12, zIndex: 20, display: "flex", alignItems: "center", gap: 8, maxWidth: "70%", padding: "4px 8px", borderRadius: 6, background: "#181825", border: "1px solid #45475a", color: "#cdd6f4", fontSize: 12 }}>
+            <SparklesIcon style={{ width: 13, height: 13, flexShrink: 0 }} />
+            <span data-testid="prompt-image-strip-text" title={overlay.image.meta.sentPrompt ? `Sent to the image tool: ${overlay.image.meta.sentPrompt}` : undefined} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              Prompt image: {overlay.image.meta.prompt}
+            </span>
+            <button data-testid="prompt-image-copy" onClick={() => void writeTextToClipboard(overlay.image!.meta!.prompt).then(() => setNotice({ kind: "ok", text: "Prompt copied" }), (e) => setNotice({ kind: "error", text: errorText(e) }))} style={{ ...pill, flexShrink: 0 }}>
+              Copy prompt
+            </button>
+            <button data-testid="prompt-image-regenerate" onClick={() => openPromptDialog({ prompt: overlay.image!.meta!.prompt, shape: overlay.image!.meta!.shape })} style={{ ...pill, flexShrink: 0 }}>
+              Regenerate
+            </button>
+          </div>
+        )}
+        {promptDialog && (
           <PromptImageDialog
-            initial={promptDialog}
-            referenceAvailable={false}
-            onCancel={() => setPromptDialog(false)}
-            onGenerate={(prompt, shape) => generate(prompt, shape)}
+            initial={promptDialog.initial}
+            referenceAvailable={promptDialog.reference !== null}
+            onCancel={() => setPromptDialog(null)}
+            onGenerate={generate}
           />
         )}
         {notice && (

@@ -40,6 +40,7 @@ vi.mock("../../diagram/excalidraw-loader", () => ({
 interface FakeApi {
   elements: SceneElement[];
   selected: Record<string, boolean>;
+  files: Record<string, unknown>;
   getSceneElements(): SceneElement[];
   getSceneElementsIncludingDeleted(): SceneElement[];
   getFiles(): Record<string, unknown>;
@@ -60,10 +61,11 @@ vi.mock("../../diagram/DiagramCanvas", () => ({
         selected: Object.fromEntries((props.initialSelection ?? []).map((id) => [id, true])),
         getSceneElements() { return this.elements.filter((e) => !e.isDeleted); },
         getSceneElementsIncludingDeleted() { return this.elements; },
-        getFiles: () => ({}),
+        files: {},
+        getFiles() { return this.files; },
         getAppState() { return { selectedElementIds: this.selected, scrollX: 0, scrollY: 0, width: 800, height: 600, zoom: { value: 1 } }; },
         updateScene: vi.fn(),
-        addFiles: vi.fn(),
+        addFiles: vi.fn((list: Array<{ id: string }>) => { for (const f of list) api.files[f.id] = f; }),
       };
       api.updateScene.mockImplementation((scene: { elements?: SceneElement[]; appState?: { selectedElementIds?: Record<string, boolean> } }) => {
         if (scene.elements) api.elements = scene.elements;
@@ -436,6 +438,61 @@ describe("DiagramTile", () => {
       fireEvent.click(screen.getAllByTestId("diagram-board-tab")[0]);
       await waitFor(() => expect(lastCanvas().props.registryKey).toBe(`t1:${ideas.id}`));
       await waitFor(() => expect(lastCanvas().api.selected).toEqual({ [stored.elements[0].id]: true }));
+    });
+
+    it("offers the one selected image as a reference; the run edits it and the result sits right of the untouched original", async () => {
+      const backend = new MemoryBackend();
+      await renderTile(backend);
+      const [board] = await backend.diagramListBoards("t1");
+      const api = lastCanvas().api;
+      const original = { id: "pic", type: "image", x: 10, y: 20, width: 200, height: 100, fileId: "f1" } as SceneElement;
+      api.elements = [original, { ...original, id: "pic2", x: 900, fileId: "f2" }];
+      api.files = { f1: { id: "f1", dataURL: "data:image/png;base64,REF=" }, f2: { id: "f2", dataURL: "data:image/png;base64,TWO=" } };
+      const open = () => fireEvent.click(screen.getByTestId("diagram-prompt-image-open"));
+      for (const selection of [{}, { pic: true, pic2: true }] as Array<Record<string, boolean>>) {
+        api.selected = selection;
+        open();
+        expect(screen.queryByTestId("prompt-image-reference")).toBeNull();
+        fireEvent.click(screen.getByTestId("prompt-image-dialog-cancel"));
+      }
+      api.selected = { pic: true };
+      open();
+      fireEvent.click(screen.getByTestId("prompt-image-reference"));
+      fireEvent.change(screen.getByTestId("prompt-image-input"), { target: { value: "make the background darker" } });
+      fireEvent.click(screen.getByTestId("prompt-image-generate"));
+      await waitFor(() => expect(spawns()).toHaveLength(1));
+      expect(spawns()[0].args.reference).toBe("data:image/png;base64,REF=");
+      await waitFor(() => expect(placeholders()).toHaveLength(1));
+      expect(placeholders()[0]).toMatchObject({ x: 250, y: 20 });
+      const [g] = await backend.diagramAdditions(board.id);
+      expect(g.kind === "prompt_image" && g.payload.reference).toEqual({ elementId: "pic", dataURL: "data:image/png;base64,REF=" });
+      await backend.finishDiagramImage(g.id, { image: { dataURL: "data:image/png;base64,NEW=", width: 512, height: 512 } });
+      announce(board.id);
+      await waitFor(async () => expect(await backend.diagramAdditions(board.id)).toEqual([]));
+      const now = lastCanvas().api.elements;
+      expect(now.find((e) => e.id === "pic")).toEqual(original);
+      const made = now.find((e) => (e.customData as { wsAdditionId?: string } | undefined)?.wsAdditionId === g.id)!;
+      expect(made.x).toBeGreaterThan(original.x + original.width);
+      expect(made.y).toBe(20);
+      expect(lastCanvas().api.files.f1).toEqual({ id: "f1", dataURL: "data:image/png;base64,REF=" });
+    });
+
+    it("shows a generated image's prompt with Copy prompt and Regenerate (pre-filled)", async () => {
+      const backend = new MemoryBackend();
+      await renderTile(backend);
+      const [board] = await backend.diagramListBoards("t1");
+      await promptFor("a red fox, flat icon", "landscape");
+      const [g] = await backend.diagramAdditions(board.id);
+      await backend.finishDiagramImage(g.id, { image });
+      announce(board.id);
+      expect((await screen.findByTestId("prompt-image-strip-text")).textContent).toBe("Prompt image: a red fox, flat icon");
+      fireEvent.click(screen.getByTestId("prompt-image-copy"));
+      await waitFor(() => expect(clipboardText.value).toBe("a red fox, flat icon"));
+      fireEvent.click(screen.getByTestId("prompt-image-regenerate"));
+      expect((screen.getByTestId("prompt-image-input") as HTMLTextAreaElement).value).toBe("a red fox, flat icon");
+      expect(screen.getAllByTestId("prompt-image-shape").find((b) => b.getAttribute("aria-pressed") === "true")?.getAttribute("data-shape")).toBe("landscape");
+      expect(screen.getByTestId("prompt-image-reference")).toBeTruthy();
+      expect(screen.queryByTestId("prompt-image-strip")).toBeNull();
     });
 
     it("starts an agent's queued generation with a placeholder, and places an agent's image beside the drawing", async () => {

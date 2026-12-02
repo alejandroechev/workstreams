@@ -105,6 +105,15 @@ async function prompt(page: Page, text: string, shape: "Square" | "Landscape" | 
   await page.getByTestId("prompt-image-generate").click();
 }
 
+/** Selects elements on the open canvas, as a click would. */
+async function select(page: Page, ids: string[]) {
+  const key = await page.getByTestId("diagram-canvas").getAttribute("data-diagram-key");
+  await page.evaluate(({ key, ids }) => {
+    const api = (window as unknown as { __WS_DIAGRAMS__: Record<string, { updateScene(s: unknown): void }> }).__WS_DIAGRAMS__[key!];
+    api.updateScene({ appState: { selectedElementIds: Object.fromEntries(ids.map((id) => [id, true])) } });
+  }, { key, ids });
+}
+
 const isPlaceholder = (e: El) => typeof e.customData?.promptImagePending === "string";
 const images = (els: El[]) => els.filter((e) => e.type === "image");
 
@@ -265,5 +274,76 @@ test.describe("Prompt image", () => {
     const after = (await onScreen(page)).elements;
     expect(after.filter((e) => e.type !== "image").map((e) => e.id)).toEqual(before);
     expect(await additions(page, board.id)).toEqual([]);
+  });
+  test("AT-6: with exactly one image selected the run edits it, and the result sits right of the untouched original", async ({ page }) => {
+    await start(page);
+    await canvasBox(page);
+    const [board] = await stored(page);
+    const ref = await png(page, 400, 200, "#e8590c");
+    const other = await png(page, 100, 100, "#2f9e44");
+    const key = await page.getByTestId("diagram-canvas").getAttribute("data-diagram-key");
+    await page.evaluate(({ key, ref, other }) => {
+      const api = (window as unknown as { __WS_DIAGRAMS__: Record<string, { addFiles(f: unknown[]): void; updateScene(s: unknown): void }> }).__WS_DIAGRAMS__[key!];
+      api.addFiles([{ id: "f-ref", mimeType: "image/png", dataURL: ref, created: 1 }, { id: "f-other", mimeType: "image/png", dataURL: other, created: 1 }]);
+      const img = (id: string, fileId: string, x: number, w: number, h: number) => ({ id, type: "image", fileId, x, y: 0, width: w, height: h, angle: 0, strokeColor: "transparent", backgroundColor: "transparent", fillStyle: "solid", strokeWidth: 1, strokeStyle: "solid", roughness: 0, opacity: 100, groupIds: [], frameId: null, roundness: null, seed: 1, version: 1, versionNonce: 1, isDeleted: false, boundElements: null, updated: 1, link: null, locked: false, status: "saved", scale: [1, 1], crop: null });
+      api.updateScene({ elements: [img("fox", "f-ref", -300, 200, 100), img("leaf", "f-other", -500, 100, 100)] });
+    }, { key, ref, other });
+    await page.waitForTimeout(500);
+    const before = await stored(page);
+    const original = before[0].scene.elements.find((e) => e.id === "fox")!;
+
+    for (const ids of [[], ["fox", "leaf"]]) {
+      await select(page, ids);
+      await page.getByTestId("diagram-prompt-image-open").click();
+      await expect(page.getByTestId("prompt-image-input")).toBeVisible();
+      await expect(page.getByTestId("prompt-image-reference")).toHaveCount(0);
+      await page.getByTestId("prompt-image-dialog-cancel").click();
+    }
+    await select(page, ["fox"]);
+    await page.getByTestId("diagram-prompt-image-open").click();
+    await expect(page.getByTestId("prompt-image-reference")).toBeVisible();
+    await expect(page.getByTestId("prompt-image-reference")).toHaveText("");
+    await page.getByTestId("prompt-image-reference").check();
+    await page.getByTestId("prompt-image-input").fill("make the background darker");
+    await page.getByTestId("prompt-image-generate").click();
+
+    await expect.poll(async () => (await spawns(page)).length).toBe(1);
+    const run = (await spawns(page))[0].args;
+    expect(run.reference).toBe(before[0].scene.files["f-ref"].dataURL);
+    const wrapped = (run.args as string[])[(run.args as string[]).indexOf("-p") + 1];
+    expect(wrapped).toContain('input_images [{"path": "/tmp/workstreams-image-');
+    expect(wrapped).toContain("<<<PROMPT\nmake the background darker\nPROMPT>>>");
+    const [g] = await additions(page, board.id);
+    await finish(page, g.id, { image: { dataURL: await png(page, 512, 512, "#862e9c"), width: 512, height: 512 } });
+    await expect.poll(async () => images((await onScreen(page)).elements).length, { timeout: 10_000 }).toBe(3);
+
+    await page.waitForTimeout(500);
+    const after = (await stored(page))[0].scene;
+    const fox = after.elements.find((e) => e.id === "fox")!;
+    expect({ x: fox.x, y: fox.y, width: fox.width, height: fox.height, fileId: fox.fileId }).toEqual({ x: original.x, y: original.y, width: original.width, height: original.height, fileId: original.fileId });
+    expect(after.files["f-ref"].dataURL).toBe(before[0].scene.files["f-ref"].dataURL);
+    const made = images(after.elements).find((e) => !["fox", "leaf"].includes(e.id))!;
+    expect(made.x).toBeGreaterThan(fox.x + fox.width);
+    expect(Math.abs(made.y - fox.y)).toBeLessThan(fox.height);
+  });
+
+  test("AT-7: a generated image shows its prompt, copies it, and Regenerate pre-fills the dialog", async ({ page }) => {
+    await start(page);
+    await canvasBox(page);
+    const [board] = await stored(page);
+    await prompt(page, "a red fox, flat icon", "Landscape");
+    const [g] = await additions(page, board.id);
+    await finish(page, g.id, { image: { dataURL: await png(page, 1536, 1024), width: 1536, height: 1024 }, sentPrompt: "a red fox, flat icon (landscape)" });
+    await expect.poll(async () => images((await onScreen(page)).elements).length, { timeout: 10_000 }).toBe(1);
+    const [img] = images((await onScreen(page)).elements);
+    expect(img.customData?.promptImage).toEqual({ prompt: "a red fox, flat icon", sentPrompt: "a red fox, flat icon (landscape)", shape: "landscape", at: expect.any(String), sessionId: expect.any(String) });
+    expect(Date.parse((img.customData!.promptImage as { at: string }).at)).toBeGreaterThan(0);
+
+    await expect(page.getByTestId("prompt-image-strip-text")).toHaveText("Prompt image: a red fox, flat icon");
+    await page.getByTestId("prompt-image-copy").click();
+    await expect.poll(() => page.evaluate(() => (window as unknown as { __WS_CLIPBOARD_TEXT__?: string }).__WS_CLIPBOARD_TEXT__)).toBe("a red fox, flat icon");
+    await page.getByTestId("prompt-image-regenerate").click();
+    await expect(page.getByTestId("prompt-image-input")).toHaveValue("a red fox, flat icon");
+    await expect(page.getByTestId("prompt-image-shape").filter({ hasText: "Landscape" })).toHaveAttribute("aria-pressed", "true");
   });
 });
