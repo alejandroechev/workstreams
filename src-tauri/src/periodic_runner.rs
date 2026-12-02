@@ -398,9 +398,10 @@ pub fn execute(
         drop(tx);
     }
     let stderr = Arc::new(Mutex::new(String::new()));
+    let mut stderr_reader: Option<std::thread::JoinHandle<()>> = None;
     if let Some(mut pipe) = child.stderr.take() {
         let sink = Arc::clone(&stderr);
-        std::thread::spawn(move || {
+        stderr_reader = Some(std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while let Ok(n) = pipe.read(&mut buf) {
                 if n == 0 {
@@ -416,7 +417,7 @@ pub fn execute(
                     text.drain(..cut);
                 }
             }
-        });
+        }));
     }
     let mut take = |line: String, parser: &mut RunParser| {
         if let Some(file) = file.as_mut() {
@@ -470,6 +471,16 @@ pub fn execute(
                 }
                 break;
             }
+        }
+    }
+    // Error output can still be arriving after stdout closed: wait for its
+    // reader within the same deadline, so a failure keeps its detail.
+    if let Some(reader) = stderr_reader {
+        while !reader.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if reader.is_finished() {
+            let _ = reader.join();
         }
     }
     let text = stderr.lock().map(|s| s.clone()).unwrap_or_default();
@@ -800,6 +811,32 @@ mod tests {
                 cwd: cwd.to_string_lossy().into(),
                 env: vec![("WORKSTREAMS_ACTIVE_TILE".into(), "t1".into())],
             }
+        }
+
+        #[test]
+        fn a_failed_run_keeps_error_output_that_arrives_just_after_it_exits() {
+            let dir = dir();
+            // A child (with stdout closed) writes to stderr 300 ms after the run
+            // exits: the runner must wait for that output, not read it early.
+            let fake = Fake::new("(exec 1>&-; sleep 0.3; echo 'Error: late detail' >&2) & exit 1");
+            let outcome = execute(
+                &fake,
+                &SystemClock,
+                &spec(&dir),
+                RUN_TIMEOUT_MS,
+                None,
+                &mut |_| {},
+            );
+            assert_eq!(outcome.status, "failed");
+            assert!(
+                outcome
+                    .error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("Error: late detail"),
+                "{:?}",
+                outcome.error
+            );
         }
 
         #[test]
