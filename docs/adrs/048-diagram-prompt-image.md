@@ -103,12 +103,17 @@ turn per image and places the result without blocking the canvas.**
   the undo stack.
 - **One write path per board.** The canvas's debounced saves and the tile's
   own edits (placeholders, swapped-in images, agent additions) go through one
-  serial chain per board; an edit drops the canvas's pending save first (it
+  serial chain per board, kept at module scope so it outlives a mount: a tile
+  that opens waits for its boards' writes still in flight (a closing tile's
+  flush included) before it reads them; an edit drops the canvas's pending save first (it
   predates the edit and already-current elements are read from the canvas),
   so a save flushed by a board switch can never put back a scene without the
   image after its addition was resolved. Cancel and Dismiss are recorded the
   moment they are clicked: a placement already queued checks that record at
-  the moment it places and does nothing. The dialog closes when the board
+  the moment it places and does nothing. If the request to the app fails, the
+  record is dropped, the placeholder gets its buttons back and the error is
+  shown; once it succeeds, removing the placeholder is retried until its
+  board's canvas is ready (the placeholder reads "Cancelling…" until then). The dialog closes when the board
   changes, so a reference from one board is never sent to another.
 - **Three per tile.** A fourth request is refused with a message and starts no
   process; an agent's request waits until a slot frees. Cancel kills the run by

@@ -3058,6 +3058,8 @@ export class MemoryBackend implements Backend {
       this.logInvoke("diagram_image_kill", { additionId: id, pid: job.pid });
     }
     this.diagramAdditionList = this.diagramAdditionList.filter((a) => a.id !== id);
+    // As the native worker: a freed slot tells the tile, so queued requests start.
+    if (job) this.emitDiagram(job.tileId, "image_cancelled");
   }
 
   /**

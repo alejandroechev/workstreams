@@ -581,6 +581,81 @@ describe("DiagramTile", () => {
       expect((await backend.diagramAdditions(other.id)).map((a) => a.status)).toEqual(["running"]);
     });
 
+    it("r2-f1: a reopened tile waits for the closed one's save before it applies an image, so the image survives", async () => {
+      const backend = new MemoryBackend();
+      const board = await backend.diagramCreateBoard("t1", "Ideas");
+      await renderTile(backend);
+      // The user drew; the tile closes with that save still pending, and the write is slow.
+      lastCanvas().api.pending = { elements: [rect("drawn", -900)], files: {} };
+      const realSave = backend.diagramSaveScene.bind(backend);
+      let release!: () => void;
+      const held = new Promise<void>((r) => { release = r; });
+      vi.spyOn(backend, "diagramSaveScene").mockImplementationOnce(async (id: string, json: string) => { await held; return realSave(id, json); });
+      cleanup();
+      await backend.queueDiagramImage(board.id, { dataURL: "data:image/png;base64,AA==", width: 20, height: 10 }, "a.png");
+      render(<BackendProvider backend={backend}><DiagramTile tileId="t1" workstreamDir="/ws" configJson="{}" onConfigChange={vi.fn()} /></BackendProvider>);
+      await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+      release();
+      await waitFor(async () => expect(await backend.diagramAdditions(board.id)).toEqual([]));
+      await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+      const stored = JSON.parse((await backend.diagramListBoards("t1"))[0].scene_json);
+      expect(stored.elements.map((e: SceneElement) => e.type)).toEqual(["rectangle", "image"]);
+    });
+
+    it("r2-f5: a Cancel the backend refuses gives the placeholder its actions back and says why", async () => {
+      const backend = new MemoryBackend();
+      await renderTile(backend);
+      await promptFor("a red fox");
+      await screen.findByTestId("prompt-image-cancel");
+      vi.spyOn(backend, "diagramImageCancel").mockRejectedValueOnce(new Error("socket closed"));
+      fireEvent.click(screen.getByTestId("prompt-image-cancel"));
+      expect((await screen.findByTestId("diagram-notice")).textContent).toContain("socket closed");
+      expect(await screen.findByTestId("prompt-image-cancel")).toBeTruthy();
+      expect(screen.getByTestId("prompt-image-status").textContent).toMatch(/^Generating…/);
+      expect(placeholders()).toHaveLength(1);
+    });
+
+    it("r2-f5: a placeholder Cancel couldn't remove while its board's canvas loaded is removed once it is ready", async () => {
+      const backend = new MemoryBackend();
+      await renderTile(backend);
+      const [board] = await backend.diagramListBoards("t1");
+      await promptFor("a red fox");
+      await waitFor(() => expect(placeholders()).toHaveLength(1));
+      let releaseMermaid!: (s: DiagramScene) => void;
+      mermaidToScene.mockReturnValueOnce(new Promise<DiagramScene>((r) => { releaseMermaid = r; }));
+      backend.queueDiagramAddition(board.id, "flowchart LR\nA-->B");
+      announce(board.id);
+      await waitFor(() => expect(mermaidToScene).toHaveBeenCalled());
+      fireEvent.click(screen.getByTestId("prompt-image-cancel"));
+      // Away and back while the canvas is still loading.
+      hold.on = true;
+      fireEvent.click(screen.getByTestId("diagram-board-add"));
+      await waitFor(() => expect(screen.getAllByTestId("diagram-board-tab")).toHaveLength(2));
+      fireEvent.click(screen.getAllByTestId("diagram-board-tab")[0]);
+      await waitFor(() => expect(lastCanvas().props.registryKey).toBe(`t1:${board.id}`));
+      await act(async () => { releaseMermaid({ elements: [rect("m")], files: {} }); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+      hold.on = false;
+      act(() => hold.release.splice(0).forEach((f) => f()));
+      await waitFor(() => expect(placeholders()).toHaveLength(0));
+      await waitFor(async () => expect(JSON.parse((await backend.diagramListBoards("t1"))[0].scene_json).elements.some((e: SceneElement) => (e.customData as { promptImagePending?: string } | undefined)?.promptImagePending)).toBe(false));
+    });
+
+    it("r2-f6: Cancel alone starts a queued fourth request", async () => {
+      const backend = new MemoryBackend();
+      (window as unknown as { __WS_EMIT__: (e: string, p?: unknown) => void }).__WS_EMIT__ = (_e, p) => listeners.forEach((l) => l({ payload: p }));
+      await renderTile(backend);
+      const [board] = await backend.diagramListBoards("t1");
+      for (const p of ["1", "2", "3"]) await promptFor(p);
+      await waitFor(() => expect(spawns()).toHaveLength(3));
+      backend.queueDiagramPromptImage(board.id, "a fourth", "square");
+      await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+      expect(spawns()).toHaveLength(3);
+      fireEvent.click(screen.getAllByTestId("prompt-image-cancel")[0]);
+      await waitFor(() => expect(spawns()).toHaveLength(4));
+      delete (window as unknown as { __WS_EMIT__?: unknown }).__WS_EMIT__;
+    });
+
     it("starts an agent's queued generation with a placeholder, and places an agent's image beside the drawing", async () => {
       const backend = new MemoryBackend();
       const board = await backend.diagramCreateBoard("t1", "Ideas");

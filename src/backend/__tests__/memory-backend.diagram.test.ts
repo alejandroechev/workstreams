@@ -142,6 +142,15 @@ describe("MemoryBackend diagram boards", () => {
       expect((await backend.diagramImageStart(waiting.id)).status).toBe("running");
     });
 
+    it("Cancel tells the tile a slot is free (r2-f6)", async () => {
+      const emitted: unknown[] = [];
+      (window as unknown as { __WS_EMIT__: (e: string, p?: unknown) => void }).__WS_EMIT__ = (_e, p) => emitted.push(p);
+      const { backend, board, tile } = await setup();
+      const g = await backend.diagramPromptImage(board.id, "1", "square", null);
+      await backend.diagramImageCancel(g.id);
+      expect(emitted).toContainEqual({ entity: "diagram", id: tile.id, action: "image_cancelled" });
+    });
+
     it("an agent's generation waits for the tile, and an agent's image is queued", async () => {
       const emitted: unknown[] = [];
       (window as unknown as { __WS_EMIT__: (e: string, p?: unknown) => void }).__WS_EMIT__ = (_e, p) => emitted.push(p);

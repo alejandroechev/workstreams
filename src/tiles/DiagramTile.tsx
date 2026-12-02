@@ -111,12 +111,31 @@ const loading = new Map<string, Promise<DiagramBoard[]>>();
  * loads, so it never starts from a scene that is about to change.
  */
 const additionChains = new Map<string, Promise<void>>();
+/**
+ * Every write of a board's scene, across mounts (r2-f1): the canvas's saves
+ * (an unmount's flush included) and the tile's own edits land in the order
+ * they were made, and a tile loading a board first waits for them.
+ */
+const boardWrites = new Map<string, Promise<unknown>>();
+function writeBoard(boardId: string, write: () => Promise<void>): Promise<void> {
+  const next = (boardWrites.get(boardId) ?? Promise.resolve()).catch(() => {}).then(write);
+  boardWrites.set(boardId, next);
+  void next.catch(() => {}).finally(() => { if (boardWrites.get(boardId) === next) boardWrites.delete(boardId); });
+  return next;
+}
+const boardSettled = (boardId: string) => (boardWrites.get(boardId) ?? Promise.resolve()).catch(() => {});
+
 function loadBoards(backend: ReturnType<typeof useBackend>, tileId: string): Promise<DiagramBoard[]> {
   let p = loading.get(tileId);
   if (!p) {
     p = (async () => {
       await additionChains.get(tileId);
-      const list = await backend.diagramListBoards(tileId);
+      let list = await backend.diagramListBoards(tileId);
+      // A closing mount may still be writing these boards: read after it.
+      if (list.some((b) => boardWrites.has(b.id))) {
+        await Promise.all(list.map((b) => boardSettled(b.id)));
+        list = await backend.diagramListBoards(tileId);
+      }
       return list.length > 0 ? list : [await backend.diagramCreateBoard(tileId, nextBoardName([]))];
     })().finally(() => loading.delete(tileId));
     loading.set(tileId, p);
@@ -149,6 +168,8 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
   const [now, setNow] = useState(() => Date.now());
   /** Generations the user cancelled or dismissed: never placed, even when placement was already queued. */
   const cancelled = useRef(new Set<string>());
+  /** Cancelled or dismissed generations whose placeholder is still to be removed (board id). */
+  const cleanups = useRef(new Map<string, string>());
   const [cancelling, setCancelling] = useState<ReadonlySet<string>>(new Set());
   /** Images placed on a board that wasn't showing, selected when it opens. */
   const [selectOnOpen, setSelectOnOpen] = useState<ReadonlyMap<string, string[]>>(new Map());
@@ -192,15 +213,13 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
   /**
    * Stores a board's scene; rejects when it was not saved. Every write of a
    * board (the canvas's saves and the tile's own edits) goes through one
-   * chain per board, so they land in the order they were made.
+   * chain per board, shared across mounts (`writeBoard`), so they land in
+   * the order they were made.
    */
-  const writes = useRef(new Map<string, Promise<unknown>>());
   const persistScene = useCallback((boardId: string, scene: DiagramScene) => {
     scenes.current.set(boardId, scene);
     const json = serializeScene(scene);
-    const next = (writes.current.get(boardId) ?? Promise.resolve()).catch(() => {}).then(() => backend.diagramSaveScene(boardId, json));
-    writes.current.set(boardId, next);
-    return next;
+    return writeBoard(boardId, () => backend.diagramSaveScene(boardId, json));
   }, [backend]);
   /** Drops a board canvas's pending debounced save (see DiagramCanvas). */
   const discarders = useRef(new Map<string, () => void>());
@@ -352,6 +371,24 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
   const dropPlaceholder = useCallback((boardId: string, id: string) =>
     editBoard(boardId, (scene) => (placeholderFor(scene.elements, id) ? { scene: { ...scene, elements: removePlaceholder(scene.elements, id) } } : null)), [editBoard]);
 
+  /** Removes the placeholders of stopped generations; one whose board's canvas is loading waits for it. */
+  const cleanUp = useCallback(async () => {
+    for (const [id, boardId] of [...cleanups.current]) {
+      if (!(latest.current.boards ?? []).some((b) => b.id === boardId)) {
+        cleanups.current.delete(id);
+        continue;
+      }
+      if (await dropPlaceholder(boardId, id)) {
+        cleanups.current.delete(id);
+        if (mounted.current) setCancelling((s) => {
+          const next = new Set(s);
+          next.delete(id);
+          return next;
+        });
+      }
+    }
+  }, [dropPlaceholder]);
+
   /** Runs after the tile's other writes, so placing, swapping and saving never interleave. */
   const enqueue = useCallback((work: () => Promise<void>, failure = "") => {
     const next = (additionChains.get(tileId) ?? Promise.resolve())
@@ -368,6 +405,8 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
     const run = async () => {
       const list = latest.current.boards;
       if (!list || !mounted.current) return;
+      // Placeholders of stopped generations whose canvas wasn't ready before.
+      await cleanUp();
       const perBoard: Array<[DiagramBoard, DiagramAddition[]]> = [];
       for (const board of list) perBoard.push([board, await backend.diagramAdditions(board.id)]);
       // Generations, for the placeholders' state (running, failed…).
@@ -445,7 +484,7 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
       }
     };
     void enqueue(run, "Could not draw an agent's addition: ");
-  }, [backend, addToCanvas, persistScene, currentScene, editBoard, ensurePlaceholder, enqueue]);
+  }, [backend, addToCanvas, persistScene, currentScene, editBoard, ensurePlaceholder, enqueue, cleanUp]);
 
   useEffect(() => {
     if (boards) processAdditions();
@@ -660,13 +699,31 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
     // Recorded at once, so a placement queued before this can't happen.
     cancelled.current.add(id);
     setCancelling((s) => new Set(s).add(id));
+    const stillCancelling = (on: boolean) => setCancelling((s) => {
+      const next = new Set(s);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
     void enqueue(async () => {
-      if (how === "cancel") await backend.diagramImageCancel(id);
-      else await backend.diagramResolveAddition(id, null);
+      try {
+        if (how === "cancel") await backend.diagramImageCancel(id);
+        else await backend.diagramResolveAddition(id, null);
+      } catch (e) {
+        // Not cancelled after all: the placeholder gets its actions back.
+        cancelled.current.delete(id);
+        if (mounted.current) {
+          stillCancelling(false);
+          setNotice({ kind: "error", text: `Could not ${how} the image: ${errorText(e)}` });
+        }
+        return;
+      }
       forget(id);
-      if (boardId) await dropPlaceholder(boardId, id);
+      if (boardId) cleanups.current.set(id, boardId);
+      await cleanUp();
     });
   };
+
 
   const retryGeneration = (id: string) => {
     void enqueue(async () => {
