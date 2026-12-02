@@ -63,7 +63,10 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             let Some((name, pairs)) = rest.split_first() else {
                 return Err(USAGE.to_string());
             };
-            let params = parse_params_with(pairs, &mut std::io::stdin().lock())?;
+            let mut params = parse_params_with(pairs, &mut std::io::stdin().lock())?;
+            if let Ok(cwd) = std::env::current_dir() {
+                absolutize_files(&mut params, &cwd);
+            }
             dispatch_and_report(AgentRequest {
                 cmd: name.clone(),
                 params,
@@ -124,6 +127,17 @@ fn parse_params_with(
         map.insert(key.to_string(), serde_json::Value::String(value));
     }
     Ok(serde_json::Value::Object(map))
+}
+
+/// A relative `file=` is the caller's, not the app's: it is made absolute
+/// against the CLI's own folder before it is sent.
+fn absolutize_files(params: &mut serde_json::Value, cwd: &std::path::Path) {
+    if let Some(file) = params.get("file").and_then(|f| f.as_str()) {
+        let path = std::path::Path::new(file);
+        if !file.is_empty() && path.is_relative() {
+            params["file"] = cwd.join(path).to_string_lossy().into_owned().into();
+        }
+    }
 }
 
 fn dispatch_and_report(request: AgentRequest) -> Result<(), String> {
@@ -275,6 +289,23 @@ mod tests {
         .expect("parse");
         assert_eq!(params["text"], "# Result\n\n- it's \"quoted\" $HOME\n");
         assert_eq!(params["kind"], "result");
+    }
+
+    #[test]
+    fn a_relative_file_is_the_callers() {
+        let cwd = std::path::Path::new("/work/here");
+        let mut params = serde_json::json!({"board": "b", "file": "img/a.png"});
+        absolutize_files(&mut params, cwd);
+        assert_eq!(
+            params["file"],
+            cwd.join("img/a.png").to_string_lossy().as_ref()
+        );
+        let mut absolute = serde_json::json!({"file": "/abs/a.png"});
+        absolutize_files(&mut absolute, cwd);
+        assert_eq!(absolute["file"], "/abs/a.png");
+        let mut none = serde_json::json!({"board": "b"});
+        absolutize_files(&mut none, cwd);
+        assert_eq!(none, serde_json::json!({"board": "b"}));
     }
 
     #[test]

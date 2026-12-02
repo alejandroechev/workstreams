@@ -1,13 +1,14 @@
 ---
 name: diagram
-description: 'Read and add to the user''s Workstreams Diagram boards (Excalidraw whiteboards) from a Copilot session running inside Workstreams. Uses the `workstreams agent` CLI over a local socket; no MCP, no secrets. Only works inside a Workstreams session tile, gated on $WORKSTREAMS_SOCKET. Trigger phrases - "/diagram", "read my diagram", "look at my Ideas board", "draw this as a diagram", "add a sequence diagram to my board", "sketch the architecture on my whiteboard".'
+description: 'Read and add to the user''s Workstreams Diagram boards (Excalidraw whiteboards) from a Copilot session running inside Workstreams. Uses the `workstreams agent` CLI over a local socket; no MCP, no secrets. Only works inside a Workstreams session tile, gated on $WORKSTREAMS_SOCKET. Trigger phrases - "/diagram", "read my diagram", "look at my Ideas board", "draw this as a diagram", "add a sequence diagram to my board", "sketch the architecture on my whiteboard", "put an image of X on my board", "place this picture on my board".'
 ---
 
 # Diagram boards (agent side)
 
 The user sketches in **Diagram tiles**: Excalidraw whiteboards inside their
 workstream, each holding named **boards**. You can read a board as text (to use
-the sketch as context) and add a diagram to it (to sketch something for them).
+the sketch as context), add a diagram to it (to sketch something for them), and
+put images on it (generated from a prompt, or a picture you already have).
 You never delete or move what the user drew: additions are only ever appended,
 placed to the right of the existing drawing.
 
@@ -74,12 +75,47 @@ END_OF_MERMAID
 - It never deletes, moves or edits the user's shapes, and there is no command
   that does. To change something the user drew, ask them.
 
+## Generate an image on a board
+
+```sh
+workstreams agent call diagram.prompt_image board=Ideas shape=landscape prompt=@- <<'END_OF_PROMPT'
+A friendly isometric illustration of a server rack syncing with a phone, flat pastel style
+END_OF_PROMPT
+```
+
+- Exactly like the tile's **✨ Prompt image**: the board's open Diagram tile
+  runs a headless Copilot turn that calls the `image_generation` tool once
+  with this prompt unchanged, shows a "Generating…" placeholder, and swaps the
+  image in (at most 512 px on screen, stored as a PNG of at most 1024 px).
+- `shape=` is `square` (the default), `landscape` or `portrait`.
+- It is **queued** and returns `addition_id`: nothing is generated until the
+  board's tile is open, and a tile runs at most three at a time (more wait
+  their turn). It takes about a minute and costs AI credits.
+- `diagram.get` lists it under `additions` (`pending`, `running`, `ready`, or
+  `failed` with the reason, e.g. image generation isn't available for this
+  Copilot account). Don't describe it as drawn until it is gone from there.
+
+## Place an image you already have
+
+```sh
+workstreams agent call diagram.add_image board=Ideas file=out/chart.png
+```
+
+- `file=` is a PNG or JPEG (a relative path is from your working directory).
+  It is downscaled to at most 1024 px and placed to the right of the drawing
+  when the board's tile is open.
+- Use it for an image you generated yourself, a chart you rendered, a
+  screenshot. A missing, unreadable or non-image file is refused.
+
 ## Errors
 
 | Code | Meaning |
 | --- | --- |
 | `DIAGRAM` | No such board in this workstream, or the name is ambiguous. Run `diagram.list`. |
-| `MISSING_PARAM` | `board` or `mermaid` was not given (or the Mermaid text is empty). |
+| `MISSING_PARAM` | `board`, `mermaid`, `prompt` or `file` was not given (or the text is empty). |
 | `BAD_MERMAID` | The Mermaid text could not be queued. |
+| `BAD_SHAPE` | `shape=` is not `square`, `landscape` or `portrait`. |
+| `BAD_FILE` | `file=` is missing, not a file, unreadable or over 50 MB. |
+| `BAD_IMAGE` | `file=` is not a PNG or JPEG image. |
 | `NO_WORKSTREAM` | This session is not a workstream's session tile. |
 | exit code 3 or 4 | Workstreams is not running, or this is not a Workstreams session. Answer in the terminal. |

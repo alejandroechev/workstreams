@@ -346,4 +346,39 @@ test.describe("Prompt image", () => {
     await expect(page.getByTestId("prompt-image-input")).toHaveValue("a red fox, flat icon");
     await expect(page.getByTestId("prompt-image-shape").filter({ hasText: "Landscape" })).toHaveAttribute("aria-pressed", "true");
   });
+  test("AT-8: the tile runs an agent's prompt_image like the UI and places an agent's add_image beside the drawing, ≤ 1024 stored", async ({ page }) => {
+    await start(page, { tiles: [{ type: "diagram", title: "Diagram", boards: [{ name: "B", scene: { elements: [{ id: "mine", type: "rectangle", x: 0, y: 0, width: 120, height: 60 }], files: {} } }] }] });
+    await canvasBox(page);
+    const [board] = await stored(page);
+    const wide = await png(page, 2000, 1000);
+    const ids = await page.evaluate(async ({ id, wide }) => {
+      const b = (window as unknown as { __WS_BACKEND__: { queueDiagramPromptImage(id: string, p: string, s: string): { id: string }; queueDiagramImage(id: string, i: unknown, n: string): Promise<{ id: string }> } }).__WS_BACKEND__;
+      const g = b.queueDiagramPromptImage(id, "a lighthouse", "portrait");
+      const p = await b.queueDiagramImage(id, { dataURL: wide, width: 2000, height: 1000 }, "wide.png");
+      return [g.id, p.id];
+    }, { id: board.id, wide });
+    await expect(page.getByTestId("prompt-image-placeholder")).toHaveCount(1);
+    await expect(page.getByTestId("prompt-image-status")).toHaveText(/^Generating…/);
+    expect(await spawns(page)).toHaveLength(1);
+    await expect.poll(async () => images((await onScreen(page)).elements).length).toBe(1);
+    await expect.poll(async () => (await additions(page, board.id)).map((a) => [a.kind, a.status])).toEqual([["prompt_image", "running"]]);
+    await finish(page, ids[0], { image: { dataURL: await png(page, 1024, 1536), width: 1024, height: 1536 } });
+    await expect.poll(async () => images((await onScreen(page)).elements).length, { timeout: 10_000 }).toBe(2);
+    await expect(page.getByTestId("prompt-image-placeholder")).toHaveCount(0);
+
+    await page.waitForTimeout(500);
+    const scene = (await stored(page))[0].scene;
+    const pics = images(scene.elements);
+    expect(pics).toHaveLength(2);
+    for (const p of pics) {
+      const [w, h] = await pngSize(page, scene.files[p.fileId!].dataURL);
+      expect(Math.max(w, h)).toBeLessThanOrEqual(1024);
+      expect(Math.max(p.width, p.height)).toBeLessThanOrEqual(512);
+    }
+    const placed = pics.find((p) => p.customData?.wsAdditionId === ids[1])!;
+    expect(placed.x).toBeGreaterThan(120);
+    expect(await pngSize(page, scene.files[placed.fileId!].dataURL)).toEqual([1024, 512]);
+    expect(scene.elements.find((e) => e.id === "mine")).toMatchObject({ x: 0, y: 0, width: 120, height: 60 });
+    expect(await additions(page, board.id)).toEqual([]);
+  });
 });

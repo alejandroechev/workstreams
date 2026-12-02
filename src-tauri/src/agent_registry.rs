@@ -814,6 +814,23 @@ pub const COMMANDS: &[Command] = &[
         handler: diagram_add,
     },
     Command {
+        id: "diagram.prompt_image",
+        log_params: &["board", "shape"],
+        summary: "Generate an image from a prompt with Copilot's image tool and place it on a board, as the tile's Prompt image does (params: board = id or name, prompt; prompt=@- reads stdin; shape = square|landscape|portrait, default square). Queued for the board's open tile; returns the addition id",
+        requires_identity: true,
+        // Only appends an image; nothing on the board is touched.
+        destructive: false,
+        handler: diagram_prompt_image,
+    },
+    Command {
+        id: "diagram.add_image",
+        log_params: &["board", "file"],
+        summary: "Place a PNG or JPEG you already have on a board, to the right of the drawing, downscaled to at most 1024 px (params: board = id or name, file = path)",
+        requires_identity: true,
+        destructive: false,
+        handler: diagram_add_image,
+    },
+    Command {
         id: "learning.check",
         log_params: &[],
         summary: "Queue a Rust Pocket check on this Mac (params: request = JSON {card_id, card_version, harness {before, after, cases|tests, constraints, serde}, source, toolchain?}; request=@- reads stdin). Returns the job; read its result with learning.jobs",
@@ -3335,7 +3352,7 @@ fn diagram_list(
             "tile_title": b.tile_title,
             "shapes": summary.shapes.len(),
             "connections": summary.connections.len(),
-            "pending_additions": additions.iter().filter(|a| a.status == "pending").count(),
+            "pending_additions": additions.iter().filter(|a| crate::diagrams::is_pending(a)).count(),
         }));
     }
     Ok(CommandOutcome::read(serde_json::json!({ "boards": out })))
@@ -3351,22 +3368,117 @@ fn diagram_get(
         .ok_or_else(|| diagram_error(format!("No board {}", b.id)))?;
     let summary = crate::diagrams::summarize(&board.scene_json);
     let additions = crate::diagrams::additions(context.db, &b.id).map_err(diagram_error)?;
-    let pending = additions.iter().filter(|a| a.status == "pending").count();
+    let pending = additions
+        .iter()
+        .filter(|a| crate::diagrams::is_pending(a))
+        .count();
     let failed: Vec<_> = additions
         .iter()
-        .filter(|a| a.status == "failed")
-        .cloned()
+        .filter(|a| !crate::diagrams::is_pending(a))
+        .map(crate::diagrams::addition_view)
         .collect();
     Ok(CommandOutcome::read(serde_json::json!({
         "id": board.id,
         "name": board.name,
-        "text": crate::diagrams::summary_text(&board.name, &summary, pending, &failed),
+        "text": crate::diagrams::summary_text(&board.name, &summary, &additions),
         "shapes": summary.shapes,
         "connections": summary.connections,
         "images": summary.images,
         "pending_additions": pending,
         "failed_additions": failed,
+        "additions": additions.iter().map(crate::diagrams::addition_view).collect::<Vec<_>>(),
     })))
+}
+
+/// The bytes of a picture an agent asks to place: refused when missing,
+/// unreadable or over 50 MB.
+fn read_image_file(path: &str) -> Result<(Vec<u8>, String), AgentError> {
+    const MAX_BYTES: u64 = 50 * 1024 * 1024;
+    let bad = |message: String| {
+        AgentError::new(
+            "BAD_FILE",
+            message,
+            "Pass file=<absolute path to a PNG or JPEG>.",
+        )
+    };
+    let file = std::path::Path::new(path);
+    let meta = std::fs::metadata(file).map_err(|e| bad(format!("Could not read {path}: {e}")))?;
+    if !meta.is_file() {
+        return Err(bad(format!("{path} is not a file")));
+    }
+    if meta.len() > MAX_BYTES {
+        return Err(bad(format!("{path} is larger than 50 MB")));
+    }
+    let bytes = std::fs::read(file).map_err(|e| bad(format!("Could not read {path}: {e}")))?;
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "image.png".into());
+    Ok((bytes, name))
+}
+
+fn diagram_prompt_image(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let b = own_board(context, params)?;
+    let prompt = required_str(params, "prompt")?;
+    let shape =
+        crate::diagram_image::Shape::parse(&optional_str(params, "shape").unwrap_or_default())
+            .map_err(|e| {
+                AgentError::new("BAD_SHAPE", e, "Use shape=square, landscape or portrait.")
+            })?;
+    let id = uuid::Uuid::new_v4().to_string();
+    crate::diagrams::queue_prompt_image(
+        context.db,
+        &id,
+        &b.id,
+        &prompt,
+        shape,
+        None,
+        &crate::now(),
+    )
+    .map_err(|e| AgentError::new("BAD_PROMPT", e, "Send the prompt as prompt=@- on stdin."))?;
+    Ok(CommandOutcome::changed(
+        serde_json::json!({
+            "addition_id": id,
+            "board": b.id,
+            "shape": shape.as_str(),
+            "status": "pending",
+            "note": "Generated by the board's open Diagram tile (a headless Copilot run with image_generation, about a minute) and placed on the board; diagram.get shows it until then, or why it failed.",
+        }),
+        StateChange::new("diagram", b.id, "addition_queued"),
+    ))
+}
+
+fn diagram_add_image(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let b = own_board(context, params)?;
+    let path = required_str(params, "file")?;
+    let (bytes, name) = read_image_file(&path)?;
+    let image = crate::diagram_image::stored_png(&bytes).map_err(|e| {
+        AgentError::new(
+            "BAD_IMAGE",
+            format!("{path}: {e}"),
+            "Only PNG and JPEG images can be placed.",
+        )
+    })?;
+    let id = uuid::Uuid::new_v4().to_string();
+    crate::diagrams::queue_image(context.db, &id, &b.id, &image, &name, &crate::now())
+        .map_err(diagram_error)?;
+    Ok(CommandOutcome::changed(
+        serde_json::json!({
+            "addition_id": id,
+            "board": b.id,
+            "status": "pending",
+            "width": image.width,
+            "height": image.height,
+            "note": "Placed to the right of the drawing when the board's Diagram tile is open; stored as a PNG of at most 1024 px.",
+        }),
+        StateChange::new("diagram", b.id, "addition_queued"),
+    ))
 }
 
 fn diagram_add(
@@ -7345,6 +7457,204 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(foreign.code, "DIAGRAM");
+    }
+
+    fn png_file(dir: &std::path::Path, name: &str, width: u32, height: u32) -> std::path::PathBuf {
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba([1, 2, 3, 255]));
+        let path = dir.join(name);
+        image::DynamicImage::ImageRgba8(img)
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        path
+    }
+
+    fn scratch_dir() -> std::path::PathBuf {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("ws-agent-img-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn diagram_prompt_image_queues_a_generation_for_the_tile() {
+        let db = diagram_fixture();
+        let me = agent("tile-1", "w1");
+        let queued = call(
+            &db,
+            &me,
+            "diagram.prompt_image",
+            serde_json::json!({"board": "Flow", "prompt": "a lighthouse\n", "shape": "portrait"}),
+        )
+        .unwrap();
+        let id = queued.data["addition_id"].as_str().unwrap().to_string();
+        assert_eq!(queued.data["status"], "pending");
+        assert_eq!(
+            queued
+                .change
+                .as_ref()
+                .map(|c| (c.entity.as_str(), c.id.as_str())),
+            Some(("diagram", "b1"))
+        );
+        let added = crate::diagrams::get_addition(&db, &id).unwrap().unwrap();
+        assert_eq!(
+            (added.kind.as_str(), added.status.as_str()),
+            ("prompt_image", "pending")
+        );
+        assert_eq!(added.payload.as_ref().unwrap()["prompt"], "a lighthouse\n");
+        assert_eq!(added.payload.as_ref().unwrap()["shape"], "portrait");
+        let square = call(
+            &db,
+            &me,
+            "diagram.prompt_image",
+            serde_json::json!({"board": "b1", "prompt": "x"}),
+        )
+        .unwrap();
+        let square =
+            crate::diagrams::get_addition(&db, square.data["addition_id"].as_str().unwrap())
+                .unwrap()
+                .unwrap();
+        assert_eq!(square.payload.unwrap()["shape"], "square");
+
+        for (params, code) in [
+            (
+                serde_json::json!({"board": "b1", "prompt": "  "}),
+                "MISSING_PARAM",
+            ),
+            (
+                serde_json::json!({"board": "b1", "prompt": "x", "shape": "round"}),
+                "BAD_SHAPE",
+            ),
+            (
+                serde_json::json!({"board": "Secret", "prompt": "x"}),
+                "DIAGRAM",
+            ),
+            (
+                serde_json::json!({"board": "nope", "prompt": "x"}),
+                "DIAGRAM",
+            ),
+        ] {
+            let err = call(&db, &me, "diagram.prompt_image", params).unwrap_err();
+            assert_eq!(err.code, code, "{}", err.message);
+        }
+    }
+
+    #[test]
+    fn diagram_add_image_queues_a_downscaled_png_and_refuses_bad_files() {
+        let db = diagram_fixture();
+        let me = agent("tile-1", "w1");
+        let dir = scratch_dir();
+        let big = png_file(&dir, "wide.png", 2000, 1000);
+        let added = call(
+            &db,
+            &me,
+            "diagram.add_image",
+            serde_json::json!({"board": "b1", "file": big.to_str().unwrap()}),
+        )
+        .unwrap();
+        assert_eq!(added.data["status"], "pending");
+        assert_eq!(
+            (added.data["width"].as_u64(), added.data["height"].as_u64()),
+            (Some(1024), Some(512))
+        );
+        assert!(added.change.is_some());
+        let stored =
+            crate::diagrams::get_addition(&db, added.data["addition_id"].as_str().unwrap())
+                .unwrap()
+                .unwrap();
+        assert_eq!(stored.kind, "image");
+        let payload = stored.payload.unwrap();
+        assert_eq!(payload["name"], "wide.png");
+        assert!(payload["image"]["dataURL"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+
+        std::fs::write(dir.join("notes.txt"), "hello").unwrap();
+        for (file, code) in [
+            (dir.join("missing.png"), "BAD_FILE"),
+            (dir.clone(), "BAD_FILE"),
+            (dir.join("notes.txt"), "BAD_IMAGE"),
+        ] {
+            let err = call(
+                &db,
+                &me,
+                "diagram.add_image",
+                serde_json::json!({"board": "b1", "file": file.to_str().unwrap()}),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, code, "{}", err.message);
+        }
+        let err = call(
+            &db,
+            &me,
+            "diagram.add_image",
+            serde_json::json!({"board": "Secret", "file": big.to_str().unwrap()}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "DIAGRAM");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diagram_get_lists_pending_and_failed_image_additions_without_their_pixels() {
+        let db = diagram_fixture();
+        let me = agent("tile-1", "w1");
+        let queued = call(
+            &db,
+            &me,
+            "diagram.prompt_image",
+            serde_json::json!({"board": "b1", "prompt": "a lighthouse"}),
+        )
+        .unwrap();
+        let id = queued.data["addition_id"].as_str().unwrap();
+        crate::diagrams::mark_image_running(&db, id, "S", 1).unwrap();
+        let failed = crate::diagrams::queue_prompt_image(
+            &db,
+            "f1",
+            "b1",
+            "a fox",
+            crate::diagram_image::Shape::Square,
+            Some(serde_json::json!({"elementId": "e", "dataURL": "data:image/png;base64,AAAA"})),
+            "t",
+        )
+        .unwrap();
+        crate::diagrams::mark_image_running(&db, &failed.id, "S2", 1).unwrap();
+        crate::diagrams::finish_image(
+            &db,
+            &failed.id,
+            &crate::diagram_image::ImageOutcome {
+                status: "not_available".into(),
+                error: Some(crate::diagram_image::NOT_AVAILABLE.into()),
+                sent_prompt: None,
+                image_path: None,
+            },
+            None,
+            "t",
+        )
+        .unwrap();
+        let got = call(&db, &me, "diagram.get", serde_json::json!({"board": "b1"})).unwrap();
+        assert_eq!(got.data["pending_additions"], 1);
+        let additions = got.data["additions"].as_array().unwrap();
+        assert_eq!(
+            additions
+                .iter()
+                .map(|a| (a["kind"].as_str().unwrap(), a["status"].as_str().unwrap()))
+                .collect::<Vec<_>>(),
+            [("prompt_image", "running"), ("prompt_image", "failed")]
+        );
+        assert_eq!(additions[0]["prompt"], "a lighthouse");
+        assert_eq!(got.data["failed_additions"][0]["id"], "f1");
+        let text = got.data["text"].as_str().unwrap();
+        assert!(
+            text.contains("Prompt image \"a lighthouse\" (square): generating"),
+            "{text}"
+        );
+        assert!(text.contains("plan or organisation policy"), "{text}");
+        assert!(
+            !got.data.to_string().contains("base64"),
+            "no image bytes in the agent's view"
+        );
     }
 
     // ── diff.order.* ──────────────────────────────────────────────────────

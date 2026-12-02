@@ -662,8 +662,64 @@ pub fn summarize(scene_json: &str) -> Summary {
     }
 }
 
+/// Whether an addition still waits for the tile (queued, generating, or ready to place).
+pub fn is_pending(addition: &Addition) -> bool {
+    addition.status != "failed"
+}
+
+/// An addition as an agent reads it: what it is and where it stands, never
+/// its image bytes.
+pub fn addition_view(addition: &Addition) -> serde_json::Value {
+    let payload = addition.payload.clone().unwrap_or_default();
+    let mut view = serde_json::json!({
+        "id": addition.id,
+        "kind": addition.kind,
+        "status": addition.status,
+        "error": addition.error,
+        "created_at": addition.created_at,
+    });
+    for key in ["prompt", "shape", "name", "sentPrompt", "sessionId"] {
+        if let Some(value) = payload.get(key) {
+            view[key] = value.clone();
+        }
+    }
+    if addition.kind == KIND_MERMAID {
+        view["mermaid"] = addition.mermaid.clone().into();
+    }
+    view
+}
+
+/// One line about an image addition for `diagram.get`'s text.
+fn image_line(addition: &Addition) -> String {
+    let payload = addition.payload.clone().unwrap_or_default();
+    let what = if addition.kind == KIND_PROMPT_IMAGE {
+        format!(
+            "Prompt image \"{}\" ({})",
+            payload["prompt"]
+                .as_str()
+                .unwrap_or_default()
+                .replace('\n', " ")
+                .trim(),
+            payload["shape"].as_str().unwrap_or("square")
+        )
+    } else {
+        format!("Image {}", payload["name"].as_str().unwrap_or("addition"))
+    };
+    let state = match addition.status.as_str() {
+        "running" => "generating".to_string(),
+        "ready" => "ready, placed when the Diagram tile is next open".to_string(),
+        "failed" => format!("failed: {}", addition.error.clone().unwrap_or_default()),
+        _ => "pending: started or placed when the Diagram tile is next open".to_string(),
+    };
+    format!("{what}: {state} [{}]\n", addition.id)
+}
+
 /// The summary as short readable text, one line per shape or connection.
-pub fn summary_text(name: &str, summary: &Summary, pending: usize, failed: &[Addition]) -> String {
+pub fn summary_text(name: &str, summary: &Summary, additions: &[Addition]) -> String {
+    let pending = additions
+        .iter()
+        .filter(|a| a.kind == KIND_MERMAID && is_pending(a))
+        .count();
     let mut out = format!(
         "Board \"{name}\": {} shapes, {} connections",
         summary.shapes.len(),
@@ -697,12 +753,18 @@ pub fn summary_text(name: &str, summary: &Summary, pending: usize, failed: &[Add
             "{pending} addition(s) pending: drawn when the Diagram tile is next open\n"
         ));
     }
-    for f in failed {
+    for f in additions
+        .iter()
+        .filter(|a| a.kind == KIND_MERMAID && !is_pending(a))
+    {
         out.push_str(&format!(
             "Addition {} failed: {}\n",
             f.id,
             f.error.clone().unwrap_or_default()
         ));
+    }
+    for image in additions.iter().filter(|a| a.kind != KIND_MERMAID) {
+        out.push_str(&image_line(image));
     }
     out
 }
@@ -1005,7 +1067,17 @@ mod tests {
         );
         assert_eq!(s.connections[1].to, None);
         assert_eq!(s.images, 1);
-        let text = summary_text("Flow", &s, 1, &[]);
+        let queued = Addition {
+            id: "a1".into(),
+            board_id: "b".into(),
+            mermaid: "flowchart LR".into(),
+            kind: KIND_MERMAID.into(),
+            status: "pending".into(),
+            error: None,
+            created_at: "t".into(),
+            payload: None,
+        };
+        let text = summary_text("Flow", &s, &[queued]);
         assert!(text.starts_with("Board \"Flow\": 3 shapes, 2 connections, 1 images"));
         assert!(text.contains("- \"API\" -> \"DB\" \"reads\""));
         assert!(text.contains("- \"DB\" -> (loose end)"));

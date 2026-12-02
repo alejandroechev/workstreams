@@ -1354,15 +1354,191 @@ fn diagram_boards_are_listed_read_and_added_to_through_the_cli() {
     drop(server);
 }
 
+/// Prompt image (ADR 048) through the real binary: an agent queues a
+/// generation and places a picture it has; bad requests exit non-zero.
+#[test]
+fn diagram_images_are_prompted_and_placed_through_the_cli() {
+    let dir = scratch_dir("dimg");
+    let path = socket_path_in(&dir, 13);
+    let db_path = dir.join("ws.db");
+    let db = workstreams_lib::db::open_db(&db_path).unwrap();
+    db.execute_batch(
+        "INSERT INTO workstreams (id, name, created_at, updated_at) VALUES ('w1','Mine','t','t');
+         INSERT INTO tiles (id, workstream_id, tile_type, title, created_at, updated_at) VALUES ('d1','w1','diagram','Diagram','t','t');",
+    )
+    .unwrap();
+    workstreams_lib::diagrams::create_board(&db, "b1", "d1", "Ideas", "1").unwrap();
+    drop(db);
+    let wide = image::RgbaImage::from_pixel(2000, 1000, image::Rgba([20, 40, 200, 255]));
+    image::DynamicImage::ImageRgba8(wide)
+        .save_with_format(dir.join("wide.png"), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(dir.join("notes.txt"), "not an image").unwrap();
+
+    let identities = std::sync::Arc::new(IdentityRegistry::new());
+    let mine = identities.issue("tile-1", "w1");
+    let server =
+        AgentSocketServer::start(path.clone(), serve_with_db(identities, db_path.clone())).unwrap();
+    let run = |args: &[&str], stdin: Option<&str>| {
+        use std::io::Write;
+        let mut command = cli();
+        command
+            .args(args)
+            .current_dir(&dir)
+            .env(SOCKET_ENV_VAR, &path)
+            .env(TOKEN_ENV_VAR, &mine)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        if let Some(text) = stdin {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        }
+        drop(child.stdin.take());
+        let output = child.wait_with_output().unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code().unwrap_or(-1), json)
+    };
+
+    let (code, prompted) = run(
+        &[
+            "agent",
+            "call",
+            "diagram.prompt_image",
+            "board=Ideas",
+            "prompt=@-",
+            "shape=portrait",
+        ],
+        Some("a lighthouse"),
+    );
+    assert_eq!(code, 0, "{prompted}");
+    let generation = prompted["data"]["addition_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(prompted["data"]["status"], "pending");
+    assert_eq!(prompted["data"]["shape"], "portrait");
+
+    // A relative path is the caller's.
+    let (code, placed) = run(
+        &[
+            "agent",
+            "call",
+            "diagram.add_image",
+            "board=b1",
+            "file=wide.png",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{placed}");
+    assert_eq!(
+        (
+            placed["data"]["width"].as_u64(),
+            placed["data"]["height"].as_u64()
+        ),
+        (Some(1024), Some(512))
+    );
+
+    let (code, got) = run(&["agent", "call", "diagram.get", "board=Ideas"], None);
+    assert_eq!(code, 0);
+    assert_eq!(got["data"]["pending_additions"], 2);
+    let kinds: Vec<_> = got["data"]["additions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            (
+                a["id"].as_str().unwrap().to_string(),
+                a["kind"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(kinds[0], (generation, "prompt_image".to_string()));
+    assert_eq!(kinds[1].1, "image");
+    let text = got["data"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("Prompt image \"a lighthouse\" (portrait): pending"),
+        "{text}"
+    );
+    assert!(text.contains("Image wide.png: pending"), "{text}");
+    assert!(!got.to_string().contains("base64"));
+
+    // The stored picture is a PNG of at most 1024 px.
+    let db = workstreams_lib::db::open_db(&db_path).unwrap();
+    let stored = workstreams_lib::diagrams::additions(&db, "b1").unwrap();
+    let url = stored[1].payload.as_ref().unwrap()["image"]["dataURL"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    use base64::Engine;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(url.trim_start_matches("data:image/png;base64,"))
+        .unwrap();
+    let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (1024, 512));
+    drop(db);
+
+    for (args, stdin, code_name, says) in [
+        (
+            vec!["diagram.add_image", "board=b1", "file=missing.png"],
+            None,
+            "BAD_FILE",
+            "Could not read",
+        ),
+        (
+            vec!["diagram.add_image", "board=b1", "file=notes.txt"],
+            None,
+            "BAD_IMAGE",
+            "Not a PNG or JPEG",
+        ),
+        (
+            vec!["diagram.prompt_image", "board=Nope", "prompt=@-"],
+            Some("x"),
+            "DIAGRAM",
+            "No diagram board",
+        ),
+        (
+            vec!["diagram.prompt_image", "board=b1", "prompt=@-"],
+            Some("  \n"),
+            "MISSING_PARAM",
+            "prompt",
+        ),
+    ] {
+        let mut full = vec!["agent", "call"];
+        full.extend(args);
+        let (code, err) = run(&full, stdin);
+        assert_ne!(code, 0, "{err}");
+        assert_eq!(err["code"], code_name, "{err}");
+        assert!(
+            err["error"].as_str().unwrap_or_default().contains(says)
+                || err.to_string().contains(says),
+            "{err}"
+        );
+    }
+    drop(server);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The diagram skill ships in this repository (skills/diagram) and must teach
-/// all three commands it exists for.
+/// all the commands it exists for.
 #[test]
 fn the_diagram_skill_documents_its_commands() {
     let body = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skills/diagram/SKILL.md"),
     )
     .expect("skills/diagram/SKILL.md");
-    for command in ["diagram.list", "diagram.get", "diagram.add"] {
+    for command in [
+        "diagram.list",
+        "diagram.get",
+        "diagram.add",
+        "diagram.prompt_image",
+        "diagram.add_image",
+    ] {
         assert!(
             body.contains(&format!("workstreams agent call {command}")),
             "the diagram skill must show `{command}`"
