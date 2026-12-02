@@ -28,7 +28,7 @@ vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeImage: vi.fn() }))
 vi.mock("../../domain/clipboard", () => ({ writeTextToClipboard: vi.fn(async (t: string) => { clipboardText.value = t; }) }));
 vi.mock("../../diagram/excalidraw-loader", () => ({
   loadExcalidraw: async () => ({
-    CaptureUpdateAction: { IMMEDIATELY: "IMMEDIATELY" },
+    CaptureUpdateAction: { IMMEDIATELY: "IMMEDIATELY", NEVER: "NEVER" },
     exportToSvg: async () => ({ outerHTML: "<svg/>" }),
     exportToBlob: async () => new Blob(["png"]),
   }),
@@ -39,6 +39,7 @@ vi.mock("../../diagram/excalidraw-loader", () => ({
 /** A stand-in Excalidraw: holds elements and exposes the imperative API the tile uses. */
 interface FakeApi {
   elements: SceneElement[];
+  selected: Record<string, boolean>;
   getSceneElements(): SceneElement[];
   getSceneElementsIncludingDeleted(): SceneElement[];
   getFiles(): Record<string, unknown>;
@@ -56,14 +57,18 @@ vi.mock("../../diagram/DiagramCanvas", () => ({
     useEffect(() => {
       const api: FakeApi = {
         elements: [...(initial.elements as SceneElement[])],
+        selected: Object.fromEntries((props.initialSelection ?? []).map((id) => [id, true])),
         getSceneElements() { return this.elements.filter((e) => !e.isDeleted); },
         getSceneElementsIncludingDeleted() { return this.elements; },
         getFiles: () => ({}),
-        getAppState: () => ({ selectedElementIds: {}, scrollX: 0, scrollY: 0, width: 800, height: 600, zoom: { value: 1 } }),
+        getAppState() { return { selectedElementIds: this.selected, scrollX: 0, scrollY: 0, width: 800, height: 600, zoom: { value: 1 } }; },
         updateScene: vi.fn(),
         addFiles: vi.fn(),
       };
-      api.updateScene.mockImplementation((scene: { elements: SceneElement[] }) => { api.elements = scene.elements; });
+      api.updateScene.mockImplementation((scene: { elements?: SceneElement[]; appState?: { selectedElementIds?: Record<string, boolean> } }) => {
+        if (scene.elements) api.elements = scene.elements;
+        if (scene.appState?.selectedElementIds) api.selected = scene.appState.selectedElementIds;
+      });
       canvases.push({ props, api });
       if (hold.on) hold.release.push(() => props.onApi?.(api as never));
       else props.onApi?.(api as never);
@@ -311,5 +316,143 @@ describe("DiagramTile", () => {
     fireEvent.click(screen.getByTestId("diagram-menu"));
     fireEvent.click(screen.getByTestId("diagram-copy-excalidraw"));
     await waitFor(() => expect(JSON.parse(clipboardText.value).type).toBe("excalidraw/clipboard"));
+  });
+  describe("Prompt image (ADR 048)", () => {
+    type Log = Array<{ cmd: string; args: Record<string, unknown> }>;
+    const log = () => ((window as unknown as { __WS_INVOKE_LOG__?: Log }).__WS_INVOKE_LOG__ ??= []);
+    const spawns = () => log().filter((e) => e.cmd === "diagram_image_start");
+    const announce = (boardId: string) => act(() => listeners.forEach((l) => l({ payload: { entity: "diagram", id: boardId } })));
+    const image = { dataURL: "data:image/png;base64,AA==", width: 1024, height: 683 };
+    const placeholders = () => lastCanvas().api.elements.filter((e) => (e.customData as { promptImagePending?: string } | undefined)?.promptImagePending);
+    beforeEach(() => { delete (window as unknown as { __WS_INVOKE_LOG__?: unknown }).__WS_INVOKE_LOG__; });
+
+    async function promptFor(text: string, shape = "square") {
+      fireEvent.click(screen.getByTestId("diagram-prompt-image-open"));
+      fireEvent.change(screen.getByTestId("prompt-image-input"), { target: { value: text } });
+      fireEvent.click(screen.getAllByTestId("prompt-image-shape").find((b) => b.getAttribute("data-shape") === shape)!);
+      fireEvent.click(screen.getByTestId("prompt-image-generate"));
+      await waitFor(() => expect(spawns().length).toBeGreaterThan(0));
+    }
+
+    it("generates in the background with a placeholder at the view's centre, then swaps in the image, selected and saved", async () => {
+      const backend = new MemoryBackend();
+      await renderTile(backend);
+      const [board] = await backend.diagramListBoards("t1");
+      lastCanvas().api.elements = [rect("mine", 0)];
+      await promptFor("a red fox, flat icon", "landscape");
+      expect(screen.queryByTestId("prompt-image-dialog")).toBeNull();
+      await waitFor(() => expect(placeholders()).toHaveLength(1));
+      const [ph] = placeholders();
+      expect(ph.x + ph.width / 2).toBeCloseTo(400);
+      expect(ph.y + ph.height / 2).toBeCloseTo(300);
+      expect(ph.width / ph.height).toBeCloseTo(1.5);
+      const overlay = await screen.findByTestId("prompt-image-placeholder");
+      expect(overlay.getAttribute("data-state")).toBe("running");
+      expect(screen.getByTestId("prompt-image-status").textContent).toMatch(/^Generating… 0:0\d$/);
+      expect(overlay.style.left).toBe(`${ph.x}px`);
+
+      const [g] = await backend.diagramAdditions(board.id);
+      await backend.finishDiagramImage(g.id, { image, sentPrompt: "a red fox, flat icon." });
+      announce(board.id);
+      await waitFor(async () => expect(await backend.diagramAdditions(board.id)).toEqual([]));
+      const api = lastCanvas().api;
+      expect(api.elements.map((e) => e.type)).toEqual(["rectangle", "image"]);
+      const img = api.elements[1];
+      expect(img).toMatchObject({ width: 512, height: 341.5 });
+      expect(img.customData).toMatchObject({ promptImage: { prompt: "a red fox, flat icon", sentPrompt: "a red fox, flat icon.", shape: "landscape" } });
+      expect(api.selected).toEqual({ [img.id]: true });
+      expect(api.addFiles).toHaveBeenCalledWith([expect.objectContaining({ dataURL: image.dataURL, mimeType: "image/png" })]);
+      const stored = JSON.parse((await backend.diagramListBoards("t1"))[0].scene_json);
+      expect(stored.elements.map((e: SceneElement) => e.type)).toEqual(["rectangle", "image"]);
+      expect(Object.values(stored.files)).toEqual([expect.objectContaining({ dataURL: image.dataURL })]);
+      await waitFor(() => expect(screen.queryByTestId("prompt-image-placeholder")).toBeNull());
+    });
+
+    it("refuses a fourth while three run, and Cancel kills the run and removes its placeholder", async () => {
+      const backend = new MemoryBackend();
+      await renderTile(backend);
+      const [board] = await backend.diagramListBoards("t1");
+      for (const p of ["one", "two", "three"]) await promptFor(p);
+      await waitFor(() => expect(placeholders()).toHaveLength(3));
+      fireEvent.click(screen.getByTestId("diagram-prompt-image-open"));
+      fireEvent.change(screen.getByTestId("prompt-image-input"), { target: { value: "four" } });
+      fireEvent.click(screen.getByTestId("prompt-image-generate"));
+      expect((await screen.findByTestId("diagram-notice")).textContent).toContain("3 images are already generating");
+      expect(spawns()).toHaveLength(3);
+      const second = (await backend.diagramAdditions(board.id))[1];
+      const card = screen.getAllByTestId("prompt-image-placeholder").find((el) => el.getAttribute("data-addition-id") === second.id)!;
+      fireEvent.click(card.querySelector('[data-testid="prompt-image-cancel"]')!);
+      await waitFor(() => expect(placeholders()).toHaveLength(2));
+      expect(log().filter((e) => e.cmd === "diagram_image_kill")).toEqual([{ cmd: "diagram_image_kill", args: { additionId: second.id, pid: spawns()[1].args.pid } }]);
+      expect((await backend.diagramAdditions(board.id)).map((a) => a.id)).not.toContain(second.id);
+    });
+
+    it("shows a failure in red with Retry (same prompt and shape) and Dismiss (the board as before)", async () => {
+      const backend = new MemoryBackend();
+      await renderTile(backend);
+      const [board] = await backend.diagramListBoards("t1");
+      lastCanvas().api.elements = [rect("mine", 0)];
+      await promptFor("a lighthouse", "portrait");
+      await promptFor("a boat");
+      await waitFor(() => expect(placeholders()).toHaveLength(2));
+      const [a, b] = await backend.diagramAdditions(board.id);
+      await backend.finishDiagramImage(a.id, { fail: "error", message: "The run ended with exit code 1" });
+      await backend.finishDiagramImage(b.id, { fail: "not_available" });
+      announce(board.id);
+      await waitFor(() => expect(screen.getAllByTestId("prompt-image-placeholder").map((el) => el.getAttribute("data-state"))).toEqual(["failed", "failed"]));
+      expect(screen.getAllByTestId("prompt-image-error").map((el) => el.textContent)).toEqual(["The run ended with exit code 1", expect.stringContaining("plan or organisation policy")]);
+
+      fireEvent.click(screen.getAllByTestId("prompt-image-retry")[0]);
+      await waitFor(() => expect(spawns()).toHaveLength(3));
+      const again = spawns()[2].args.args as string[];
+      expect(again[again.indexOf("-p") + 1]).toContain("<<<PROMPT\na lighthouse\nPROMPT>>>");
+      expect(again[again.indexOf("-p") + 1]).toContain("portrait");
+      await waitFor(() => expect(screen.getAllByTestId("prompt-image-placeholder")[0].getAttribute("data-state")).toBe("running"));
+
+      fireEvent.click(screen.getByTestId("prompt-image-dismiss"));
+      await waitFor(() => expect(placeholders()).toHaveLength(1));
+      await backend.finishDiagramImage(a.id, { image });
+      announce(board.id);
+      await waitFor(async () => expect(await backend.diagramAdditions(board.id)).toEqual([]));
+      expect(lastCanvas().api.elements.map((e) => e.type)).toEqual(["rectangle", "image"]);
+    });
+
+    it("puts an image that arrives for a board not on screen into its stored scene, selected when it opens", async () => {
+      const backend = new MemoryBackend();
+      await renderTile(backend);
+      const [ideas] = await backend.diagramListBoards("t1");
+      await promptFor("a red fox");
+      await waitFor(() => expect(placeholders()).toHaveLength(1));
+      fireEvent.click(screen.getByTestId("diagram-board-add"));
+      await waitFor(() => expect(screen.getAllByTestId("diagram-board-tab")).toHaveLength(2));
+      await waitFor(() => expect(lastCanvas().props.registryKey).not.toBe(`t1:${ideas.id}`));
+      const [g] = await backend.diagramAdditions(ideas.id);
+      await backend.finishDiagramImage(g.id, { image });
+      announce(ideas.id);
+      await waitFor(async () => expect(await backend.diagramAdditions(ideas.id)).toEqual([]));
+      const stored = JSON.parse((await backend.diagramListBoards("t1"))[0].scene_json);
+      expect(stored.elements.map((e: SceneElement) => e.type)).toEqual(["image"]);
+      expect(lastCanvas().api.elements).toEqual([]);
+      fireEvent.click(screen.getAllByTestId("diagram-board-tab")[0]);
+      await waitFor(() => expect(lastCanvas().props.registryKey).toBe(`t1:${ideas.id}`));
+      await waitFor(() => expect(lastCanvas().api.selected).toEqual({ [stored.elements[0].id]: true }));
+    });
+
+    it("starts an agent's queued generation with a placeholder, and places an agent's image beside the drawing", async () => {
+      const backend = new MemoryBackend();
+      const board = await backend.diagramCreateBoard("t1", "Ideas");
+      await backend.diagramSaveScene(board.id, JSON.stringify({ elements: [rect("mine", 0)], files: {} }));
+      await renderTile(backend);
+      backend.queueDiagramPromptImage(board.id, "a lighthouse", "portrait");
+      await backend.queueDiagramImage(board.id, { dataURL: "data:image/png;base64,AA==", width: 200, height: 100 }, "logo.png");
+      announce(board.id);
+      await waitFor(() => expect(spawns()).toHaveLength(1));
+      await waitFor(() => expect(lastCanvas().api.elements.map((e) => e.type)).toEqual(["rectangle", "rectangle", "image"]));
+      const [, ph, pic] = lastCanvas().api.elements;
+      expect(ph.width / ph.height).toBeCloseTo(2 / 3);
+      expect(pic).toMatchObject({ width: 200, height: 100 });
+      expect(pic.x).toBeGreaterThan(100);
+      expect((await backend.diagramAdditions(board.id)).map((a) => [a.kind, a.status])).toEqual([["prompt_image", "running"]]);
+    });
   });
 });

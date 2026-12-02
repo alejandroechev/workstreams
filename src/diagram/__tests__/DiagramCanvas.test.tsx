@@ -47,6 +47,21 @@ describe("DiagramCanvas", () => {
     expect(window.__WS_DIAGRAMS__?.["t:b"]).toBeUndefined();
   });
 
+  it("opens with the given selection", async () => {
+    render(<DiagramCanvas registryKey="t:s" initialScene={{ elements: [], files: {} }} initialSelection={["img"]} onSceneChange={vi.fn()} />);
+    await act(async () => { await Promise.resolve(); });
+    expect((state.props!.initialData as unknown as { appState: { selectedElementIds: unknown } }).appState.selectedElementIds).toEqual({ img: true });
+  });
+
+  it("reports every change of view and selection to onViewChange", async () => {
+    const onViewChange = vi.fn();
+    render(<DiagramCanvas registryKey="t:v" initialScene={{ elements: [], files: {} }} onSceneChange={vi.fn()} onViewChange={onViewChange} />);
+    await act(async () => { await Promise.resolve(); });
+    const appState = { scrollX: 5, scrollY: 6, zoom: { value: 2 }, width: 800, height: 600, selectedElementIds: { a: true } };
+    act(() => state.props!.onChange([{ id: "a", version: 1 }], appState, {}));
+    expect(onViewChange).toHaveBeenCalledWith([{ id: "a", version: 1 }], appState);
+  });
+
   it("reports drawing changes once, debounced, and ignores view-only updates", async () => {
     const { onSceneChange } = await mount();
     // Same elements and versions as the initial scene: a selection or scroll.

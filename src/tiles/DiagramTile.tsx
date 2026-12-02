@@ -13,9 +13,24 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeImage } from "@tauri-apps/plugin-clipboard-manager";
-import { PlusIcon, XMarkIcon, EllipsisHorizontalIcon, Squares2X2Icon, CodeBracketIcon } from "@heroicons/react/24/outline";
+import { PlusIcon, XMarkIcon, EllipsisHorizontalIcon, Squares2X2Icon, CodeBracketIcon, SparklesIcon } from "@heroicons/react/24/outline";
 import { useBackend } from "../backend/context";
 import { DiagramCanvas } from "../diagram/DiagramCanvas";
+import { PromptImageDialog } from "../diagram/PromptImageDialog";
+import {
+  MAX_RUNNING_PER_TILE,
+  applyAgentImage,
+  applyImageResult,
+  avoidPlaceholders,
+  formatElapsed,
+  placeholderBeside,
+  placeholderBesideDrawing,
+  placeholderElement,
+  placeholderFor,
+  placeholderId,
+  placeholderRect,
+  removePlaceholder,
+} from "../diagram/prompt-image";
 import { loadExcalidraw, mermaidToScene, paletteElements } from "../diagram/excalidraw-loader";
 import { PALETTE, type PaletteItem, type PaletteKind } from "../diagram/palette";
 import {
@@ -32,7 +47,7 @@ import {
   type DiagramScene,
   type SceneElement,
 } from "../diagram/scene";
-import type { DiagramBoard } from "../diagram/types";
+import type { DiagramAddition, DiagramBoard, PromptImageShape } from "../diagram/types";
 import { writeTextToClipboard } from "../domain/clipboard";
 import { joinPath } from "../domain/platform";
 
@@ -44,6 +59,19 @@ interface Props {
 }
 
 type Notice = { kind: "ok" | "error"; text: string } | null;
+
+/** A Prompt image generation (ADR 048). */
+type Generation = Extract<DiagramAddition, { kind: "prompt_image" }>;
+const isGeneration = (a: DiagramAddition): a is Generation => a.kind === "prompt_image";
+
+/** What is drawn over the canvas: generation placeholders (in screen px) and the selection. */
+interface Overlay {
+  boardId: string;
+  placeholders: Array<{ id: string; left: number; top: number; width: number; height: number }>;
+  selected: string[];
+}
+
+type SceneEdit = (scene: DiagramScene) => { scene: DiagramScene; select?: string[] } | null;
 
 const KINDS: PaletteKind[] = ["Flow", "Sequence", "Class", "State"];
 
@@ -107,6 +135,12 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
   const [notice, setNotice] = useState<Notice>(null);
   // The canvas on screen and the board it belongs to.
   const [canvas, setCanvas] = useState<{ boardId: string; api: ExcalidrawImperativeAPI } | null>(null);
+  const [promptDialog, setPromptDialog] = useState<{ prompt: string; shape: PromptImageShape } | null | false>(false);
+  const [generations, setGenerations] = useState<Map<string, Generation>>(new Map());
+  const [overlay, setOverlay] = useState<Overlay | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  /** Images placed on a board that wasn't showing, selected when it opens. */
+  const [selectOnOpen, setSelectOnOpen] = useState<ReadonlyMap<string, string[]>>(new Map());
   const scenes = useRef(new Map<string, DiagramScene>());
   const latest = useRef({ boards, activeId, canvas, configJson });
   useEffect(() => { latest.current = { boards, activeId, canvas, configJson }; });
@@ -199,6 +233,103 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
     return { elements: next, files: { ...(a.getFiles() as Record<string, unknown>), ...added.files } } as DiagramScene;
   }, []);
 
+  /** Redraws the placeholders and selection from the canvas on screen. */
+  const overlayKey = useRef("");
+  const refreshOverlay = useCallback(() => {
+    const { canvas: c, activeId: id } = latest.current;
+    let next: Overlay | null = null;
+    if (c && c.boardId === id) {
+      const s = c.api.getAppState();
+      const zoom = s.zoom.value;
+      const placeholders = (c.api.getSceneElements() as unknown as SceneElement[]).flatMap((e) => {
+        const pid = placeholderId(e);
+        return pid ? [{ id: pid, left: (e.x + s.scrollX) * zoom, top: (e.y + s.scrollY) * zoom, width: e.width * zoom, height: e.height * zoom }] : [];
+      });
+      const selected = Object.entries(s.selectedElementIds ?? {}).filter(([, on]) => on).map(([sid]) => sid);
+      next = { boardId: c.boardId, placeholders, selected };
+    }
+    const key = JSON.stringify(next);
+    if (key === overlayKey.current) return;
+    overlayKey.current = key;
+    setOverlay(next);
+  }, []);
+  const overlayFrame = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleOverlay = useCallback(() => {
+    if (overlayFrame.current !== null) return;
+    overlayFrame.current = setTimeout(() => {
+      overlayFrame.current = null;
+      if (mounted.current) refreshOverlay();
+    }, 16);
+  }, [refreshOverlay]);
+  useEffect(() => () => { if (overlayFrame.current !== null) clearTimeout(overlayFrame.current); }, []);
+
+  /** Where a new placeholder goes on screen: the centre of the view of `boardId`, when it shows. */
+  const viewCenter = useCallback((boardId: string): { x: number; y: number } | null => {
+    const { canvas: c, activeId: id } = latest.current;
+    if (!c || c.boardId !== boardId || id !== boardId) return null;
+    const s = c.api.getAppState();
+    return { x: -s.scrollX + s.width / 2 / s.zoom.value, y: -s.scrollY + s.height / 2 / s.zoom.value };
+  }, []);
+
+  /**
+   * Changes a board's scene: through its canvas when it is on screen (never
+   * behind the canvas's back), else its stored scene. False when the board is
+   * on screen but its canvas isn't ready yet.
+   */
+  const editBoard = useCallback(async (boardId: string, edit: SceneEdit): Promise<boolean> => {
+    const { activeId: active, canvas: c, boards: list } = latest.current;
+    if (boardId === active) {
+      if (!c || c.boardId !== boardId) return false;
+      const a = c.api;
+      const files = a.getFiles() as Record<string, unknown>;
+      const result = edit({ elements: a.getSceneElementsIncludingDeleted() as unknown as SceneElement[], files });
+      if (!result) return true;
+      const ex = await loadExcalidraw();
+      const fresh = Object.entries(result.scene.files).filter(([id]) => !(id in files)).map(([, f]) => f);
+      if (fresh.length > 0) a.addFiles(fresh as never);
+      a.updateScene({
+        elements: result.scene.elements as never,
+        ...(result.select ? { appState: { selectedElementIds: Object.fromEntries(result.select.map((id) => [id, true])) } as never } : {}),
+        captureUpdate: ex.CaptureUpdateAction.NEVER,
+      });
+      await persistScene(boardId, { elements: result.scene.elements, files: { ...files, ...result.scene.files } });
+      refreshOverlay();
+      return true;
+    }
+    const board = list?.find((b) => b.id === boardId);
+    const stored = scenes.current.get(boardId) ?? (board ? parseScene(board.scene_json) : { elements: [], files: {} });
+    const result = edit(stored);
+    if (!result) return true;
+    await persistScene(boardId, result.scene);
+    const select = result.select;
+    if (select && mounted.current) setSelectOnOpen((m) => new Map(m).set(boardId, select));
+    return true;
+  }, [persistScene, refreshOverlay]);
+
+  /** A generation shows a placeholder on its board: right of its reference, else at the view's centre, else beside the drawing. */
+  const ensurePlaceholder = useCallback((g: Generation) => {
+    const center = viewCenter(g.board_id);
+    return editBoard(g.board_id, (scene) => {
+      if (placeholderFor(scene.elements, g.id)) return null;
+      const refId = g.payload.reference?.elementId;
+      const rect = (refId && placeholderBeside(scene.elements, refId, g.payload.shape))
+        || (center ? placeholderRect(g.payload.shape, center) : placeholderBesideDrawing(scene.elements, g.payload.shape));
+      return { scene: { elements: [...scene.elements, placeholderElement(g.id, avoidPlaceholders(rect, scene.elements))], files: scene.files } };
+    });
+  }, [editBoard, viewCenter]);
+
+  const dropPlaceholder = useCallback((boardId: string, id: string) =>
+    editBoard(boardId, (scene) => (placeholderFor(scene.elements, id) ? { scene: { ...scene, elements: removePlaceholder(scene.elements, id) } } : null)), [editBoard]);
+
+  /** Runs after the tile's other writes, so placing, swapping and saving never interleave. */
+  const enqueue = useCallback((work: () => Promise<void>, failure = "") => {
+    const next = (additionChains.get(tileId) ?? Promise.resolve())
+      .then(work)
+      .catch((e) => { if (mounted.current) setNotice({ kind: "error", text: `${failure}${errorText(e)}` }); });
+    additionChains.set(tileId, next);
+    return next;
+  }, [tileId]);
+
   // Agent additions: convert queued Mermaid and append it. An addition is
   // resolved only once the scene holding it is saved; until then it stays
   // pending and is tried again on the next event or mount.
@@ -206,10 +337,50 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
     const run = async () => {
       const list = latest.current.boards;
       if (!list || !mounted.current) return;
-      for (const board of list) {
-        const pending = (await backend.diagramAdditions(board.id)).filter((x) => x.status === "pending" && (x.kind ?? "mermaid") === "mermaid");
-        for (const addition of pending) {
+      const perBoard: Array<[DiagramBoard, DiagramAddition[]]> = [];
+      for (const board of list) perBoard.push([board, await backend.diagramAdditions(board.id)]);
+      // Generations, for the placeholders' state (running, failed…).
+      const gens = new Map<string, Generation>(perBoard.flatMap(([, all]) => all.filter(isGeneration).map((g) => [g.id, g] as const)));
+      const publish = () => { if (mounted.current) setGenerations(new Map(gens)); };
+      publish();
+      for (const [board, all] of perBoard) {
+        for (const addition of all) {
           if (!mounted.current) return;
+          if (isGeneration(addition)) {
+            let g = addition;
+            // An agent's request starts here, when the tile has a free slot.
+            if (g.status === "pending" && [...gens.values()].filter((x) => x.status === "running").length < MAX_RUNNING_PER_TILE) {
+              try {
+                g = (await backend.diagramImageStart(g.id)) as Generation;
+                gens.set(g.id, g);
+                publish();
+              } catch { /* stays queued until a slot frees */ }
+            }
+            if (g.status === "ready") {
+              const ready = g;
+              const done = await editBoard(board.id, (scene) => {
+                const r = applyImageResult(scene, ready);
+                return { scene: r.scene, select: [r.imageId] };
+              });
+              if (done) {
+                await backend.diagramResolveAddition(g.id, null);
+                gens.delete(g.id);
+                publish();
+              }
+            } else {
+              await ensurePlaceholder(g);
+            }
+            continue;
+          }
+          if (addition.status !== "pending") continue;
+          if (addition.kind === "image") {
+            const done = await editBoard(board.id, (scene) => {
+              const r = applyAgentImage(scene, addition);
+              return { scene: r.scene, select: [r.imageId] };
+            });
+            if (done) await backend.diagramResolveAddition(addition.id, null);
+            continue;
+          }
           let added: DiagramScene;
           try {
             added = await mermaidToScene(addition.mermaid);
@@ -237,15 +408,22 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
         }
       }
     };
-    const next = (additionChains.get(tileId) ?? Promise.resolve())
-      .then(run)
-      .catch((e) => { if (mounted.current) setNotice({ kind: "error", text: `Could not draw an agent's addition: ${errorText(e)}` }); });
-    additionChains.set(tileId, next);
-  }, [backend, tileId, addToCanvas, persistScene, currentScene]);
+    void enqueue(run, "Could not draw an agent's addition: ");
+  }, [backend, addToCanvas, persistScene, currentScene, editBoard, ensurePlaceholder, enqueue]);
 
   useEffect(() => {
     if (boards) processAdditions();
   }, [boards, canvas, processAdditions]);
+
+  useEffect(() => { refreshOverlay(); }, [canvas, refreshOverlay]);
+
+  // The placeholders' timers.
+  const anyRunning = [...generations.values()].some((g) => g.status === "running");
+  useEffect(() => {
+    if (!anyRunning) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [anyRunning]);
 
   useEffect(() => {
     const unlisten = listen<{ entity?: string; id?: string }>("state-changed", (event) => {
@@ -401,6 +579,52 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
     }
   };
 
+  // ─── Prompt image (ADR 048) ───
+  const generate = (prompt: string, shape: PromptImageShape) => {
+    setPromptDialog(false);
+    const boardId = latest.current.activeId;
+    if (!boardId) return;
+    void enqueue(async () => {
+      let g: Generation;
+      try {
+        g = (await backend.diagramPromptImage(boardId, prompt, shape, null)) as Generation;
+      } catch (e) {
+        setNotice({ kind: "error", text: errorText(e) });
+        return;
+      }
+      if (mounted.current) setGenerations((m) => new Map(m).set(g.id, g));
+      await ensurePlaceholder(g);
+    });
+  };
+
+  const forget = (id: string) => setGenerations((m) => {
+    const next = new Map(m);
+    next.delete(id);
+    return next;
+  });
+
+  /** Cancel (a running one) or Dismiss (a failed one): nothing is inserted and the placeholder goes. */
+  const stopGeneration = (id: string, how: "cancel" | "dismiss") => {
+    const boardId = generations.get(id)?.board_id ?? latest.current.activeId;
+    void enqueue(async () => {
+      if (how === "cancel") await backend.diagramImageCancel(id);
+      else await backend.diagramResolveAddition(id, null);
+      forget(id);
+      if (boardId) await dropPlaceholder(boardId, id);
+    });
+  };
+
+  const retryGeneration = (id: string) => {
+    void enqueue(async () => {
+      try {
+        const g = (await backend.diagramImageStart(id)) as Generation;
+        if (mounted.current) setGenerations((m) => new Map(m).set(g.id, g));
+      } catch (e) {
+        setNotice({ kind: "error", text: errorText(e) });
+      }
+    });
+  };
+
   useEffect(() => {
     if (!notice || notice.kind === "error") return;
     const t = setTimeout(() => setNotice(null), 4000);
@@ -484,6 +708,9 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
         <button data-testid="diagram-mermaid-open" onClick={() => setMermaid({ text: "", error: null, busy: false })} style={pill} title="Turn Mermaid text into editable shapes">
           <CodeBracketIcon style={{ width: 13, height: 13 }} /> Import Mermaid
         </button>
+        <button data-testid="diagram-prompt-image-open" onClick={() => setPromptDialog(null)} style={pill} title="Generate an image from a prompt with Copilot">
+          <SparklesIcon style={{ width: 13, height: 13 }} /> Prompt image
+        </button>
         <button data-testid="diagram-palette-toggle" aria-pressed={paletteOpen} onClick={() => setPaletteOpen((v) => !v)} style={{ ...pill, borderColor: paletteOpen ? "#cba6f7" : "#45475a" }} title="Software shapes">
           <Squares2X2Icon style={{ width: 13, height: 13 }} /> Palette
         </button>
@@ -510,9 +737,13 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
             key={activeId}
             registryKey={`${tileId}:${activeId}`}
             initialScene={() => sceneFor(activeId)}
+            initialSelection={selectOnOpen.get(activeId)}
             onSceneChange={(scene) => void saveScene(activeId, scene)}
+            onViewChange={scheduleOverlay}
             onApi={(a) => {
               const boardId = activeId;
+              // It opened with its waiting selection; that is used up.
+              if (a) setSelectOnOpen((m) => (m.has(boardId) ? new Map([...m].filter(([id]) => id !== boardId)) : m));
               setCanvas((current) => (a ? { boardId, api: a } : current?.boardId === boardId ? null : current));
             }}
           />
@@ -558,6 +789,47 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
               </button>
             </div>
           </div>
+        )}
+        {overlay && overlay.boardId === activeId && overlay.placeholders.map((p) => {
+          const g = generations.get(p.id);
+          const state = g ? g.status : "missing";
+          const failed = state === "failed" || state === "missing";
+          const button: React.CSSProperties = { ...pill, pointerEvents: "auto", padding: "1px 6px", fontSize: 11 };
+          return (
+            <div
+              key={p.id}
+              data-testid="prompt-image-placeholder"
+              data-addition-id={p.id}
+              data-state={state}
+              style={{ position: "absolute", left: p.left, top: p.top, width: p.width, height: p.height, zIndex: 5, pointerEvents: "none", boxSizing: "border-box", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 6, padding: 8, overflow: "hidden", borderRadius: 4, border: failed ? "2px dashed #e03131" : "none", background: failed ? "#ffe3e3cc" : "transparent", color: failed ? "#c92a2a" : "#495057", fontSize: 12, textAlign: "center" }}
+            >
+              {state === "running" || state === "pending" || state === "ready" ? (
+                <>
+                  <span data-testid="prompt-image-status" style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                    <SparklesIcon style={{ width: 14, height: 14 }} />
+                    {state === "running" ? `Generating… ${formatElapsed(now - (g?.payload.startedAt ?? now))}` : state === "pending" ? "Waiting to start…" : "Placing…"}
+                  </span>
+                  {state !== "ready" && <button data-testid="prompt-image-cancel" onClick={() => stopGeneration(p.id, "cancel")} style={button}>Cancel</button>}
+                </>
+              ) : (
+                <>
+                  <span data-testid="prompt-image-error" style={{ maxWidth: "100%", overflowWrap: "anywhere" }}>{g?.error ?? "This generation is gone."}</span>
+                  <span style={{ display: "flex", gap: 6 }}>
+                    {g && <button data-testid="prompt-image-retry" onClick={() => retryGeneration(p.id)} style={button}>Retry</button>}
+                    <button data-testid="prompt-image-dismiss" onClick={() => stopGeneration(p.id, "dismiss")} style={button}>Dismiss</button>
+                  </span>
+                </>
+              )}
+            </div>
+          );
+        })}
+        {promptDialog !== false && (
+          <PromptImageDialog
+            initial={promptDialog}
+            referenceAvailable={false}
+            onCancel={() => setPromptDialog(false)}
+            onGenerate={(prompt, shape) => generate(prompt, shape)}
+          />
         )}
         {notice && (
           <div data-testid="diagram-notice" data-kind={notice.kind} onClick={() => setNotice(null)} style={{ position: "absolute", left: 8, bottom: 8, zIndex: 25, maxWidth: "80%", padding: "4px 8px", borderRadius: 4, fontSize: 12, background: "#181825", border: `1px solid ${notice.kind === "ok" ? "#a6e3a1" : "#f38ba8"}`, color: notice.kind === "ok" ? "#a6e3a1" : "#f38ba8", cursor: "pointer" }}>

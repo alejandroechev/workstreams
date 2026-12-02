@@ -20,8 +20,12 @@ declare global {
 export interface DiagramCanvasProps {
   /** The scene to start from (a function is read once, when the canvas mounts). */
   initialScene: DiagramScene | (() => DiagramScene);
+  /** Elements selected when the canvas opens (read once, like the scene). */
+  initialSelection?: readonly string[];
   onSceneChange: (scene: DiagramScene) => void;
   onApi?: (api: ExcalidrawImperativeAPI | null) => void;
+  /** Every change, view-only ones included (scroll, zoom, selection). */
+  onViewChange?: (elements: readonly SceneElement[], appState: ViewState) => void;
   /** Key under which the canvas is listed in `window.__WS_DIAGRAMS__`. */
   registryKey: string;
   debounceMs?: number;
@@ -32,16 +36,29 @@ function sceneVersion(mod: ExcalidrawModule, elements: readonly unknown[], files
   return `${mod.hashElementsVersion(elements as Parameters<ExcalidrawModule["hashElementsVersion"]>[0])}:${Object.keys(files).length}`;
 }
 
-export function DiagramCanvas({ initialScene, onSceneChange, onApi, registryKey, debounceMs = 300 }: DiagramCanvasProps) {
+/** The parts of Excalidraw's app state a tile reads to draw over the canvas. */
+export interface ViewState {
+  scrollX: number;
+  scrollY: number;
+  zoom: { value: number };
+  width: number;
+  height: number;
+  selectedElementIds?: Readonly<Record<string, boolean>>;
+}
+
+export function DiagramCanvas({ initialScene, initialSelection, onSceneChange, onViewChange, onApi, registryKey, debounceMs = 300 }: DiagramCanvasProps) {
   const [mod, setMod] = useState<ExcalidrawModule | null>(null);
   const [error, setError] = useState<string | null>(null);
   const changeRef = useRef(onSceneChange);
   useEffect(() => { changeRef.current = onSceneChange; });
+  const viewRef = useRef(onViewChange);
+  useEffect(() => { viewRef.current = onViewChange; });
   const pending = useRef<DiagramScene | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const version = useRef<string | null>(null);
   const apiRef = useRef<ExcalidrawImperativeAPI | null>(null);
   const [initial] = useState<DiagramScene>(initialScene);
+  const [selection] = useState(() => Object.fromEntries((initialSelection ?? []).map((id) => [id, true as const])));
 
   useEffect(() => {
     let alive = true;
@@ -87,7 +104,7 @@ export function DiagramCanvas({ initialScene, onSceneChange, onApi, registryKey,
         initialData={{
           elements: initial.elements as never,
           files: initial.files as never,
-          appState: { viewBackgroundColor: "#ffffff" },
+          appState: { viewBackgroundColor: "#ffffff", selectedElementIds: selection },
           scrollToContent: initial.elements.length > 0,
         }}
         UIOptions={{ canvasActions: { loadScene: false, saveToActiveFile: false, export: false, saveAsImage: false, toggleTheme: false } }}
@@ -96,7 +113,8 @@ export function DiagramCanvas({ initialScene, onSceneChange, onApi, registryKey,
           (window.__WS_DIAGRAMS__ ??= {})[registryKey] = api;
           onApi?.(api);
         }}
-        onChange={(elements, _appState, files) => {
+        onChange={(elements, appState, files) => {
+          viewRef.current?.(elements as unknown as SceneElement[], appState as unknown as ViewState);
           const v = sceneVersion(mod, elements, files as Record<string, unknown>);
           // Loading can normalise the stored elements, which at worst saves the same drawing once.
           if (v === version.current) return;

@@ -1,0 +1,269 @@
+/**
+ * Prompt image in the Diagram tile (ADR 048). Covers the browser-build side of
+ * AT-1..AT-8 in files/features/diagram-prompt-image/acceptance.md: the
+ * in-memory backend stands in for the native runner. It logs each run's argv
+ * (`diagram_image_start`) and each kill (`diagram_image_kill`), and its
+ * `finishDiagramImage` hook ends a fake run with an image, a failure or a
+ * timeout.
+ */
+import { test, expect, type Page } from "@playwright/test";
+
+type El = { id: string; type: string; x: number; y: number; width: number; height: number; fileId?: string; isDeleted?: boolean; customData?: Record<string, unknown> };
+type Scene = { elements: El[]; files: Record<string, { dataURL: string }> };
+type Log = Array<{ cmd: string; args: Record<string, unknown> }>;
+
+let pageErrors: string[] = [];
+test.beforeEach(() => { pageErrors = []; });
+test.afterEach(() => { expect(pageErrors).toEqual([]); });
+
+interface SeedTile { type: string; title: string; boards?: Array<{ name: string; scene?: unknown }> }
+
+async function start(page: Page, opts: { tiles?: SeedTile[]; projects?: Array<{ name: string; directory: string; copilot_command?: string }> } = {}) {
+  page.on("pageerror", (e) => pageErrors.push(e.message));
+  await page.addInitScript(({ tiles, projects }) => {
+    Object.assign(window, {
+      __WS_INVOKE_HANDLERS__: { get_setting: () => null, set_setting: () => null, list_git_hooks: () => [], git_current_branch: () => "main", watch_directory: () => null, unwatch_directory: () => null },
+      __WS_DEMO_SEED__: { projects, workstreams: [{ name: "Draw", directory: "/demo/draw", loaded: true, project: projects[0]?.name, tiles }] },
+    });
+  }, { tiles: opts.tiles ?? [{ type: "diagram", title: "Diagram" }], projects: opts.projects ?? [] });
+  await page.goto("/");
+  await page.getByTestId("workstream-item").filter({ hasText: "Draw" }).click();
+}
+
+async function canvasBox(page: Page) {
+  const canvas = page.getByTestId("diagram-canvas").locator("canvas.interactive");
+  await expect(canvas).toBeVisible({ timeout: 15_000 });
+  return (await canvas.boundingBox())!;
+}
+
+/** The open canvas's live elements and selection. */
+async function onScreen(page: Page): Promise<{ elements: El[]; selected: string[] }> {
+  const key = await page.getByTestId("diagram-canvas").getAttribute("data-diagram-key");
+  return page.evaluate((key) => {
+    const api = (window as unknown as { __WS_DIAGRAMS__: Record<string, { getSceneElements(): unknown[]; getAppState(): { selectedElementIds: Record<string, boolean> } }> }).__WS_DIAGRAMS__[key!];
+    if (!api) return { elements: [], selected: [] };
+    const sel = api.getAppState().selectedElementIds;
+    return { elements: JSON.parse(JSON.stringify(api.getSceneElements())), selected: Object.keys(sel).filter((k) => sel[k]) };
+  }, key);
+}
+
+/** Every board of the (only) Diagram tile, as stored. */
+async function stored(page: Page): Promise<Array<{ id: string; name: string; scene: Scene }>> {
+  return page.evaluate(async () => {
+    const b = (window as unknown as { __WS_BACKEND__: { listWorkstreams(): Promise<Array<{ id: string }>>; listTiles(id: string): Promise<Array<{ id: string; tile_type: string }>>; diagramListBoards(id: string): Promise<Array<{ id: string; name: string; scene_json: string }>> } }).__WS_BACKEND__;
+    const [ws] = await b.listWorkstreams();
+    const tile = (await b.listTiles(ws.id)).find((t) => t.tile_type === "diagram")!;
+    return (await b.diagramListBoards(tile.id)).map((x) => ({ id: x.id, name: x.name, scene: JSON.parse(x.scene_json) }));
+  });
+}
+
+async function additions(page: Page, boardId: string): Promise<Array<{ id: string; kind: string; status: string; error: string | null }>> {
+  return page.evaluate(async (id) => {
+    const b = (window as unknown as { __WS_BACKEND__: { diagramAdditions(id: string): Promise<Array<{ id: string; kind: string; status: string; error: string | null }>> } }).__WS_BACKEND__;
+    return (await b.diagramAdditions(id)).map(({ id, kind, status, error }) => ({ id, kind, status, error }));
+  }, boardId);
+}
+
+const invokeLog = (page: Page) => page.evaluate(() => (window as unknown as { __WS_INVOKE_LOG__?: Log }).__WS_INVOKE_LOG__ ?? []);
+const spawns = async (page: Page) => (await invokeLog(page)).filter((e) => e.cmd === "diagram_image_start");
+const kills = async (page: Page) => (await invokeLog(page)).filter((e) => e.cmd === "diagram_image_kill");
+
+/** A solid PNG data URL of the given size, drawn in the page. */
+async function png(page: Page, width: number, height: number, color = "#3b5bdb"): Promise<string> {
+  return page.evaluate(({ width, height, color }) => {
+    const c = document.createElement("canvas");
+    c.width = width;
+    c.height = height;
+    const g = c.getContext("2d")!;
+    g.fillStyle = color;
+    g.fillRect(0, 0, width, height);
+    return c.toDataURL("image/png");
+  }, { width, height, color });
+}
+
+async function pngSize(page: Page, dataURL: string): Promise<[number, number]> {
+  return page.evaluate(async (url) => {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    return [img.naturalWidth, img.naturalHeight] as [number, number];
+  }, dataURL);
+}
+
+/** Ends a fake run (the native runner's outcome). */
+async function finish(page: Page, id: string, result: unknown) {
+  await page.evaluate(async ({ id, result }) => {
+    const b = (window as unknown as { __WS_BACKEND__: { finishDiagramImage(id: string, r: unknown): Promise<void> } }).__WS_BACKEND__;
+    await b.finishDiagramImage(id, result);
+  }, { id, result });
+}
+
+async function prompt(page: Page, text: string, shape: "Square" | "Landscape" | "Portrait" = "Square") {
+  await page.getByTestId("diagram-prompt-image-open").click();
+  await page.getByTestId("prompt-image-input").fill(text);
+  await page.getByTestId("prompt-image-shape").filter({ hasText: shape }).click();
+  await page.getByTestId("prompt-image-generate").click();
+}
+
+const isPlaceholder = (e: El) => typeof e.customData?.promptImagePending === "string";
+const images = (els: El[]) => els.filter((e) => e.type === "image");
+
+test.describe("Prompt image", () => {
+  test("AT-1: the button sits next to Import Mermaid; the dialog generates into a centred, landscape Generating… placeholder", async ({ page }) => {
+    await start(page);
+    const box = await canvasBox(page);
+    const mermaid = (await page.getByTestId("diagram-mermaid-open").boundingBox())!;
+    const button = (await page.getByTestId("diagram-prompt-image-open").boundingBox())!;
+    expect(button.x - (mermaid.x + mermaid.width)).toBeGreaterThanOrEqual(0);
+    expect(button.x - (mermaid.x + mermaid.width)).toBeLessThan(12);
+    expect(Math.abs(button.y - mermaid.y)).toBeLessThan(2);
+    await expect(page.getByTestId("diagram-prompt-image-open")).toHaveText(/Prompt image/);
+
+    await page.getByTestId("diagram-prompt-image-open").click();
+    await expect(page.getByTestId("prompt-image-input")).toBeVisible();
+    await expect(page.getByTestId("prompt-image-shape")).toHaveText(["Square", "Landscape", "Portrait"]);
+    await expect(page.getByTestId("prompt-image-shape").filter({ hasText: "Square" })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("prompt-image-dialog-cancel")).toBeVisible();
+    await expect(page.getByTestId("prompt-image-generate")).toBeDisabled();
+    await page.getByTestId("prompt-image-input").fill("a red fox, flat icon");
+    await page.getByTestId("prompt-image-shape").filter({ hasText: "Landscape" }).click();
+    await expect(page.getByTestId("prompt-image-generate")).toBeEnabled();
+    await page.getByTestId("prompt-image-generate").click();
+
+    await expect(page.getByTestId("prompt-image-dialog")).toHaveCount(0);
+    const card = page.getByTestId("prompt-image-placeholder");
+    await expect(card).toHaveCount(1);
+    await expect(card.getByTestId("prompt-image-status")).toHaveText(/^Generating… 0:0\d$/);
+    const at = (await card.boundingBox())!;
+    const cx = at.x + at.width / 2, cy = at.y + at.height / 2;
+    expect(Math.abs(cx - (box.x + box.width / 2))).toBeLessThan(box.width * 0.1);
+    expect(Math.abs(cy - (box.y + box.height / 2))).toBeLessThan(box.height * 0.1);
+    expect(at.width / at.height).toBeCloseTo(1.5, 1);
+    const ph = (await onScreen(page)).elements.filter(isPlaceholder);
+    expect(ph).toHaveLength(1);
+    expect(ph[0]).toMatchObject({ type: "rectangle", strokeStyle: "dashed" });
+    await expect(card.getByTestId("prompt-image-status")).toHaveText(/^Generating… 0:0[1-9]$/, { timeout: 4_000 });
+  });
+  test("AT-3: the image replaces its placeholder on its own board while another shows, selected there, ≤ 1024 stored, and survives a restart", async ({ page }) => {
+    await start(page, { tiles: [{ type: "diagram", title: "Diagram", boards: [{ name: "Ideas" }, { name: "Architecture", scene: { elements: [{ id: "arch", type: "ellipse", x: 0, y: 0, width: 80, height: 80 }], files: {} } }] }] });
+    const box = await canvasBox(page);
+    const [ideas, arch] = await stored(page);
+    await prompt(page, "a red fox, flat icon");
+    await expect(page.getByTestId("prompt-image-placeholder")).toHaveCount(1);
+    const placeholder = (await onScreen(page)).elements.find(isPlaceholder)!;
+
+    // Keep drawing while it generates.
+    // Right of the placeholder, clear of the shape properties panel on the left.
+    await page.mouse.click(box.x + box.width - 120, box.y + 300);
+    await page.keyboard.press("r");
+    await page.mouse.move(box.x + box.width - 200, box.y + 200);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width - 150, box.y + 230, { steps: 4 });
+    await page.mouse.move(box.x + box.width - 100, box.y + 260, { steps: 4 });
+    await page.mouse.up();
+    await page.keyboard.press("Escape");
+    await expect.poll(async () => (await onScreen(page)).elements.filter((e) => e.type === "rectangle" && !isPlaceholder(e)).length).toBe(1);
+    const rect = (await onScreen(page)).elements.find((e) => e.type === "rectangle" && !isPlaceholder(e))!;
+
+    await page.getByTestId("diagram-board-tab").filter({ hasText: "Architecture" }).click();
+    await expect(page.getByTestId("diagram-board-tab").filter({ hasText: "Architecture" })).toHaveAttribute("data-active", "true");
+    await canvasBox(page);
+    const [g] = await additions(page, ideas.id);
+    await finish(page, g.id, { image: { dataURL: await png(page, 1254, 1254), width: 1254, height: 1254 }, sentPrompt: "a red fox, flat icon" });
+    await expect.poll(async () => (await additions(page, ideas.id)).length, { timeout: 10_000 }).toBe(0);
+
+    const boards = await stored(page);
+    const ideasScene = boards.find((b) => b.id === ideas.id)!.scene;
+    expect(ideasScene.elements.map((e) => e.type).sort()).toEqual(["image", "rectangle"]);
+    expect(ideasScene.elements.some(isPlaceholder)).toBe(false);
+    const [img] = images(ideasScene.elements);
+    expect(Math.max(img.width, img.height)).toBeLessThanOrEqual(512);
+    expect(img.x + img.width / 2).toBeCloseTo(placeholder.x + placeholder.width / 2, 0);
+    expect(img.y + img.height / 2).toBeCloseTo(placeholder.y + placeholder.height / 2, 0);
+    expect(await pngSize(page, ideasScene.files[img.fileId!].dataURL)).toEqual([1024, 1024]);
+    expect(boards.find((b) => b.id === arch.id)!.scene.elements.map((e) => e.id)).toEqual(["arch"]);
+    expect(images((await onScreen(page)).elements)).toHaveLength(0);
+
+    await page.getByTestId("diagram-board-tab").filter({ hasText: "Ideas" }).click();
+    await canvasBox(page);
+    await expect.poll(async () => (await onScreen(page)).selected).toEqual([img.id]);
+    expect((await onScreen(page)).elements.map((e) => e.id).sort()).toEqual([img.id, rect.id].sort());
+
+    // Restart: a fresh app whose storage holds what the tile saved.
+    await page.waitForTimeout(800);
+    const saved = await stored(page);
+    const fresh = await page.context().newPage();
+    await start(fresh, { tiles: [{ type: "diagram", title: "Diagram", boards: saved.map((b) => ({ name: b.name, scene: b.scene })) }] });
+    await canvasBox(fresh);
+    await expect.poll(async () => (await onScreen(fresh)).elements.map((e) => e.type).sort()).toEqual(["image", "rectangle"]);
+    await expect(fresh.getByTestId("prompt-image-placeholder")).toHaveCount(0);
+  });
+
+  test("AT-4: three run at once, a fourth is refused, and Cancel kills its run and inserts nothing", async ({ page }) => {
+    await start(page);
+    await canvasBox(page);
+    const [board] = await stored(page);
+    for (const p of ["one", "two", "three"]) await prompt(page, p);
+    await expect(page.getByTestId("prompt-image-placeholder")).toHaveCount(3);
+    await prompt(page, "four");
+    await expect(page.getByTestId("diagram-notice")).toContainText("3 images are already generating");
+    expect(await spawns(page)).toHaveLength(3);
+    const [first, second, third] = await additions(page, board.id);
+    await page.locator(`[data-testid="prompt-image-placeholder"][data-addition-id="${second.id}"]`).getByTestId("prompt-image-cancel").click();
+    await expect(page.getByTestId("prompt-image-placeholder")).toHaveCount(2);
+    const pid = (await spawns(page))[1].args.pid;
+    expect((await kills(page)).map((k) => k.args)).toEqual([{ additionId: second.id, pid }]);
+    for (const g of [first, third]) await finish(page, g.id, { image: { dataURL: await png(page, 300, 200), width: 300, height: 200 } });
+    await expect.poll(async () => images((await onScreen(page)).elements).length, { timeout: 10_000 }).toBe(2);
+    await expect(page.getByTestId("prompt-image-placeholder")).toHaveCount(0);
+    expect((await onScreen(page)).elements.filter(isPlaceholder)).toHaveLength(0);
+    expect(await additions(page, board.id)).toEqual([]);
+  });
+
+  test("AT-5: each failure shows its reason in red with Retry and Dismiss; Retry inserts one image; Dismiss restores the board", async ({ page }) => {
+    await start(page, { tiles: [{ type: "diagram", title: "Diagram", boards: [{ name: "Ideas", scene: { elements: [{ id: "mine", type: "rectangle", x: -400, y: -300, width: 100, height: 60 }], files: {} } }] }] });
+    await canvasBox(page);
+    const [board] = await stored(page);
+    const before = (await onScreen(page)).elements.map((e) => e.id);
+    await prompt(page, "a", "Square");
+    await prompt(page, "b", "Square");
+    await prompt(page, "c", "Square");
+    await expect(page.getByTestId("prompt-image-placeholder")).toHaveCount(3);
+    const [a, b, c] = await additions(page, board.id);
+    await finish(page, a.id, { fail: "not_available" });
+    await finish(page, b.id, { fail: "blocked", message: "blocked by safety" });
+    await finish(page, c.id, { timeout: true });
+    await prompt(page, "d", "Portrait");
+    await expect(page.getByTestId("prompt-image-placeholder")).toHaveCount(4);
+    const d = (await additions(page, board.id))[3];
+    await finish(page, d.id, { fail: "error", message: "The run ended with exit code 1: Error: bad flag" });
+
+    const card = (id: string) => page.locator(`[data-testid="prompt-image-placeholder"][data-addition-id="${id}"]`);
+    await expect(card(a.id).getByTestId("prompt-image-error")).toContainText("isn't available for this Copilot account (plan or organisation policy)");
+    await expect(card(b.id).getByTestId("prompt-image-error")).toContainText("blocked by safety");
+    await expect(card(c.id).getByTestId("prompt-image-error")).toContainText("3 minutes");
+    await expect(card(d.id).getByTestId("prompt-image-error")).toContainText("exit code 1");
+    for (const id of [a.id, b.id, c.id, d.id]) {
+      await expect(card(id)).toHaveAttribute("data-state", "failed");
+      await expect(card(id)).toHaveCSS("border-top-color", "rgb(224, 49, 49)");
+      await expect(card(id).getByTestId("prompt-image-retry")).toBeVisible();
+      await expect(card(id).getByTestId("prompt-image-dismiss")).toBeVisible();
+    }
+    expect((await kills(page)).map((k) => k.args.additionId)).toEqual([c.id]);
+
+    await card(d.id).getByTestId("prompt-image-retry").click();
+    await expect.poll(async () => (await spawns(page)).length).toBe(5);
+    const retry = (await spawns(page))[4].args.args as string[];
+    const sent = retry[retry.indexOf("-p") + 1];
+    expect(sent).toContain("<<<PROMPT\nd\nPROMPT>>>");
+    expect(sent).toContain("portrait (2:3)");
+    await finish(page, d.id, { image: { dataURL: await png(page, 200, 300), width: 200, height: 300 } });
+    await expect.poll(async () => images((await onScreen(page)).elements).length, { timeout: 10_000 }).toBe(1);
+
+    for (const id of [a.id, b.id, c.id]) await card(id).getByTestId("prompt-image-dismiss").click();
+    await expect(page.getByTestId("prompt-image-placeholder")).toHaveCount(0);
+    const after = (await onScreen(page)).elements;
+    expect(after.filter((e) => e.type !== "image").map((e) => e.id)).toEqual(before);
+    expect(await additions(page, board.id)).toEqual([]);
+  });
+});
