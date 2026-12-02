@@ -3076,8 +3076,14 @@ export class MemoryBackend implements Backend {
     let next: DiagramAddition;
     if ("image" in result) {
       payload.sentPrompt = result.sentPrompt ?? addition.payload.prompt;
-      payload.image = await downscaleImage(result.image, MAX_STORED_SIDE);
-      next = { ...addition, status: "ready", payload };
+      try {
+        payload.image = await downscaleImage(result.image, MAX_STORED_SIDE);
+        next = { ...addition, status: "ready", payload };
+      } catch (e) {
+        next = { ...addition, status: "failed", error: `The generated image could not be read: ${e instanceof Error ? e.message : String(e)}`, payload: { ...payload, errorKind: "error" as const } };
+      }
+      // Cancelled while the image was read: it stays gone.
+      if (!this.diagramAdditionList.some((a) => a.id === id && a.status === "running")) return;
     } else if ("timeout" in result) {
       this.logInvoke("diagram_image_kill", { additionId: id, pid: job.pid });
       next = { ...addition, status: "failed", error: TIMED_OUT, payload: { ...payload, errorKind: "timed_out" as const } };

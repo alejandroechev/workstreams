@@ -117,10 +117,17 @@ const additionChains = new Map<string, Promise<void>>();
  * they were made, and a tile loading a board first waits for them.
  */
 const boardWrites = new Map<string, Promise<unknown>>();
+/** Bumped when a board's write is queued and when it lands (r3-f2). */
+const boardRevisions = new Map<string, number>();
+const bump = (boardId: string) => boardRevisions.set(boardId, (boardRevisions.get(boardId) ?? 0) + 1);
 function writeBoard(boardId: string, write: () => Promise<void>): Promise<void> {
+  bump(boardId);
   const next = (boardWrites.get(boardId) ?? Promise.resolve()).catch(() => {}).then(write);
   boardWrites.set(boardId, next);
-  void next.catch(() => {}).finally(() => { if (boardWrites.get(boardId) === next) boardWrites.delete(boardId); });
+  void next.catch(() => {}).finally(() => {
+    bump(boardId);
+    if (boardWrites.get(boardId) === next) boardWrites.delete(boardId);
+  });
   return next;
 }
 const boardSettled = (boardId: string) => (boardWrites.get(boardId) ?? Promise.resolve()).catch(() => {});
@@ -130,11 +137,15 @@ function loadBoards(backend: ReturnType<typeof useBackend>, tileId: string): Pro
   if (!p) {
     p = (async () => {
       await additionChains.get(tileId);
-      let list = await backend.diagramListBoards(tileId);
-      // A closing mount may still be writing these boards: read after it.
-      if (list.some((b) => boardWrites.has(b.id))) {
-        await Promise.all(list.map((b) => boardSettled(b.id)));
+      // A closing mount may still be writing these boards: the list is only
+      // taken once no write was queued, in flight or landed while it was read.
+      let list: DiagramBoard[] = [];
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const before = new Map(boardRevisions);
         list = await backend.diagramListBoards(tileId);
+        const busy = list.some((b) => boardWrites.has(b.id));
+        if (busy) await Promise.all(list.map((b) => boardSettled(b.id)));
+        if (!busy && list.every((b) => boardRevisions.get(b.id) === before.get(b.id))) break;
       }
       return list.length > 0 ? list : [await backend.diagramCreateBoard(tileId, nextBoardName([]))];
     })().finally(() => loading.delete(tileId));
@@ -199,7 +210,14 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
     return () => { alive = false; };
   }, [backend, tileId]);
 
+  /** The open canvas's pending-save controls, by board (see DiagramCanvas). */
+  const controls = useRef(new Map<string, { discard: () => void; flush: () => void }>());
+
   const activate = useCallback((id: string) => {
+    // The outgoing canvas's pending save is written first, so its board's
+    // stored scene is current before anything writes it offscreen (r3-f1).
+    const outgoing = latest.current.activeId;
+    if (outgoing && outgoing !== id) controls.current.get(outgoing)?.flush();
     // Known at once, so an addition in flight never writes to a board that is opening.
     latest.current = { ...latest.current, activeId: id };
     setActiveId(id);
@@ -221,8 +239,6 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
     const json = serializeScene(scene);
     return writeBoard(boardId, () => backend.diagramSaveScene(boardId, json));
   }, [backend]);
-  /** Drops a board canvas's pending debounced save (see DiagramCanvas). */
-  const discarders = useRef(new Map<string, () => void>());
 
   const saveScene = useCallback((boardId: string, scene: DiagramScene) => {
     return persistScene(boardId, scene).catch((e) => {
@@ -334,7 +350,7 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
       const result = edit({ elements: a.getSceneElementsIncludingDeleted() as unknown as SceneElement[], files });
       if (!result) return true;
       // The canvas's pending save predates this edit: it must never land after it.
-      discarders.current.get(boardId)?.();
+      controls.current.get(boardId)?.discard();
       const fresh = Object.entries(result.scene.files).filter(([id]) => !(id in files)).map(([, f]) => f);
       if (fresh.length > 0) a.addFiles(fresh as never);
       a.updateScene({
@@ -346,6 +362,8 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
       refreshOverlay();
       return true;
     }
+    // Its canvas is still on screen (being switched away from): wait for the next pass.
+    if (c && c.boardId === boardId) return false;
     const board = list?.find((b) => b.id === boardId);
     const stored = scenes.current.get(boardId) ?? (board ? parseScene(board.scene_json) : { elements: [], files: {} });
     const result = edit(stored);
@@ -413,6 +431,16 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
       const gens = new Map<string, Generation>(perBoard.flatMap(([, all]) => all.filter(isGeneration).map((g) => [g.id, g] as const)));
       const publish = () => { if (mounted.current) setGenerations(new Map(gens)); };
       publish();
+      // Placeholders whose generation is gone (cancelled or deleted, maybe by
+      // an earlier mount) are removed quietly (r3-f4).
+      for (const [board, all] of perBoard) {
+        const known = new Set(all.map((a) => a.id));
+        await editBoard(board.id, (scene) => {
+          const stale = new Set(liveElements(scene.elements).map(placeholderId).filter((pid): pid is string => !!pid && !known.has(pid)));
+          if (stale.size === 0) return null;
+          return { scene: { ...scene, elements: scene.elements.filter((e) => !stale.has(placeholderId(e) ?? "")) } };
+        });
+      }
       for (const [board, all] of perBoard) {
         for (const addition of all) {
           if (!mounted.current) return;
@@ -474,6 +502,8 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
             const onCanvas = currentScene();
             await persistScene(board.id, has(onCanvas.elements) ? onCanvas : await addToCanvas(tagged, "beside"));
           } else {
+            // Its canvas is still on screen (being switched away from): next pass.
+            if (c && c.boardId === board.id) break;
             // A board that is not on screen: its stored scene (the cache is never older) gains the shapes.
             const stored = scenes.current.get(board.id) ?? parseScene(board.scene_json);
             const elements = has(stored.elements) ? [...stored.elements] : appendElements(stored.elements, placeBeside(liveElements(stored.elements), tagged.elements));
@@ -715,6 +745,8 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
         if (mounted.current) {
           stillCancelling(false);
           setNotice({ kind: "error", text: `Could not ${how} the image: ${errorText(e)}` });
+          // A result held back while the cancel was pending is placed now.
+          processAdditions();
         }
         return;
       }
@@ -851,10 +883,10 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
             initialSelection={selectOnOpen.get(activeId)}
             onSceneChange={(scene) => void saveScene(activeId, scene)}
             onViewChange={scheduleOverlay}
-            onDiscarder={(discard) => {
+            onControls={(c) => {
               const boardId = activeId;
-              if (discard) discarders.current.set(boardId, discard);
-              else discarders.current.delete(boardId);
+              if (c) controls.current.set(boardId, c);
+              else controls.current.delete(boardId);
             }}
             onApi={(a) => {
               const boardId = activeId;

@@ -1,5 +1,8 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryBackend } from "../memory-backend";
+
+const { downscale } = vi.hoisted(() => ({ downscale: vi.fn(async (image: unknown) => image) }));
+vi.mock("../../diagram/image-data", () => ({ downscaleImage: downscale }));
 import { applyDemoSeed } from "../demo-seed";
 
 describe("MemoryBackend diagram boards", () => {
@@ -149,6 +152,28 @@ describe("MemoryBackend diagram boards", () => {
       const g = await backend.diagramPromptImage(board.id, "1", "square", null);
       await backend.diagramImageCancel(g.id);
       expect(emitted).toContainEqual({ entity: "diagram", id: tile.id, action: "image_cancelled" });
+    });
+
+    it("an image that doesn't decode fails the generation and tells the tile, but never revives a cancelled one (r3-f8)", async () => {
+      const emitted: unknown[] = [];
+      (window as unknown as { __WS_EMIT__: (e: string, p?: unknown) => void }).__WS_EMIT__ = (_e, p) => emitted.push(p);
+      const { backend, board } = await setup();
+      const bad = await backend.diagramPromptImage(board.id, "x", "square", null);
+      downscale.mockRejectedValueOnce(new Error("EncodingError: the image could not be decoded"));
+      await backend.finishDiagramImage(bad.id, { image: { dataURL: "data:image/png;base64,iVBO", width: 4, height: 4 } });
+      const [row] = await backend.diagramAdditions(board.id);
+      expect(row).toMatchObject({ id: bad.id, status: "failed", payload: { errorKind: "error" } });
+      expect(row.error).toContain("could not be read");
+      expect(emitted).toContainEqual({ entity: "diagram", id: board.id, action: "image_finished" });
+      // Cancelled while its image was being read: it stays gone.
+      const late = await backend.diagramPromptImage(board.id, "y", "square", null);
+      let finishRead!: (v: unknown) => void;
+      downscale.mockImplementationOnce(() => new Promise((r) => { finishRead = r; }));
+      const finishing = backend.finishDiagramImage(late.id, { image: { dataURL: "data:image/png;base64,AA==", width: 4, height: 4 } });
+      await backend.diagramImageCancel(late.id);
+      finishRead({ dataURL: "data:image/png;base64,AA==", width: 4, height: 4 });
+      await finishing;
+      expect((await backend.diagramAdditions(board.id)).map((a) => a.id)).toEqual([bad.id]);
     });
 
     it("an agent's generation waits for the tile, and an agent's image is queued", async () => {

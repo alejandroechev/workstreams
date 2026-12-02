@@ -437,4 +437,22 @@ test.describe("Prompt image", () => {
     expect(scene.elements.some(isPlaceholder)).toBe(false);
     expect(await additions(page, ideas.id)).toEqual([]);
   });
+  test("r3-f8: an image that doesn't decode fails its placeholder and inserts nothing", async ({ page }) => {
+    await start(page);
+    await canvasBox(page);
+    const [board] = await stored(page);
+    await prompt(page, "a red fox");
+    await expect(page.getByTestId("prompt-image-placeholder")).toHaveCount(1);
+    const whole = await png(page, 64, 64);
+    const cut = await page.evaluate((url) => {
+      const bytes = atob(url.split(",")[1]);
+      return `data:image/png;base64,${btoa(bytes.slice(0, Math.floor(bytes.length / 2)))}`;
+    }, whole);
+    const [g] = await additions(page, board.id);
+    await finish(page, g.id, { image: { dataURL: cut, width: 64, height: 64 } });
+    const card = page.getByTestId("prompt-image-placeholder");
+    await expect(card).toHaveAttribute("data-state", "failed");
+    await expect(card.getByTestId("prompt-image-error")).toContainText("could not be read");
+    expect(images((await onScreen(page)).elements)).toHaveLength(0);
+  });
 });

@@ -25,11 +25,13 @@ export interface DiagramCanvasProps {
   onSceneChange: (scene: DiagramScene) => void;
   onApi?: (api: ExcalidrawImperativeAPI | null) => void;
   /**
-   * Hands over a function that drops the pending debounced save (null when
-   * the canvas goes). Called when the tile writes the scene itself, so a
-   * snapshot older than that write can never land after it.
+   * Hands over control of the pending debounced save (null when the canvas
+   * goes): `discard` drops it (the tile wrote the scene itself, so an older
+   * snapshot must never land after that), `flush` saves it now (the board is
+   * being switched away from, so its scene is current before anything else
+   * writes it).
    */
-  onDiscarder?: (discard: (() => void) | null) => void;
+  onControls?: (controls: { discard: () => void; flush: () => void } | null) => void;
   /** Every change, view-only ones included (scroll, zoom, selection). */
   onViewChange?: (elements: readonly SceneElement[], appState: ViewState) => void;
   /** Key under which the canvas is listed in `window.__WS_DIAGRAMS__`. */
@@ -52,7 +54,7 @@ export interface ViewState {
   selectedElementIds?: Readonly<Record<string, boolean>>;
 }
 
-export function DiagramCanvas({ initialScene, initialSelection, onSceneChange, onDiscarder, onViewChange, onApi, registryKey, debounceMs = 300 }: DiagramCanvasProps) {
+export function DiagramCanvas({ initialScene, initialSelection, onSceneChange, onControls, onViewChange, onApi, registryKey, debounceMs = 300 }: DiagramCanvasProps) {
   const [mod, setMod] = useState<ExcalidrawModule | null>(null);
   const [error, setError] = useState<string | null>(null);
   const changeRef = useRef(onSceneChange);
@@ -89,14 +91,17 @@ export function DiagramCanvas({ initialScene, initialSelection, onSceneChange, o
         changeRef.current(scene);
       }
     };
-    onDiscarder?.(() => {
-      if (timer.current) clearTimeout(timer.current);
-      timer.current = null;
-      pending.current = null;
+    onControls?.({
+      discard: () => {
+        if (timer.current) clearTimeout(timer.current);
+        timer.current = null;
+        pending.current = null;
+      },
+      flush,
     });
     return () => {
       flush();
-      onDiscarder?.(null);
+      onControls?.(null);
       const registry = window.__WS_DIAGRAMS__;
       if (registry && apiRef.current && registry[registryKey] === apiRef.current) delete registry[registryKey];
       onApi?.(null);
