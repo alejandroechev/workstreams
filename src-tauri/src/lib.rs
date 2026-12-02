@@ -15,6 +15,7 @@ mod code_review;
 pub mod companion_messages;
 pub mod db;
 mod devlog;
+pub mod diagram_image;
 pub mod diagrams;
 pub mod diff_order;
 mod file_io;

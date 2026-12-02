@@ -1,0 +1,928 @@
+//! Prompt image (ADR 048): one image from a text prompt, made by Copilot's
+//! built-in `image_generation` tool through a headless Copilot CLI run.
+//!
+//! A run is the ADR 046 runner (`periodic_runner::execute`) with the
+//! workspace's configured Copilot command as it is, plus
+//! `-p <wrapped prompt> --session-id=<new uuid> --no-ask-user --output-format json`
+//! and `--model <diagram.imageModel>` unless the command already chooses a
+//! model. It runs in a throwaway folder, never the workstream. Choosing the
+//! session id up front tells us where the CLI writes the image:
+//! `~/.copilot/session-state/<uuid>/images/`.
+//!
+//! A run ends with one outcome: `ok` (a completed `image_generation` call and
+//! its file), `not_available` (the agent never called the tool), `blocked`
+//! (the tool refused), `timed_out` (still going after 3 minutes; its process
+//! group is killed by PID) or `error` (a non-zero exit, or the command could
+//! not start). The image is stored as a PNG of at most 1024 px on its longest
+//! side; the original stays in the session's folder.
+
+use crate::periodic_runner::{self, Clock, LaunchSpec, Launcher, RunOutcome};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+pub const IMAGE_TIMEOUT_MS: u64 = 3 * 60 * 1000;
+/// The relay turn only passes the prompt on, so a light model does it.
+pub const DEFAULT_IMAGE_MODEL: &str = "gpt-6-luna";
+/// The setting that overrides the relay model (Settings → Diagram).
+pub const MODEL_SETTING: &str = "diagram.imageModel";
+pub const MAX_STORED_SIDE: u32 = 1024;
+pub const MAX_RUNNING_PER_TILE: usize = 3;
+pub const NOT_AVAILABLE: &str =
+    "Image generation isn't available for this Copilot account (plan or organisation policy).";
+pub const TIMED_OUT: &str = "The image took longer than 3 minutes, so the run was stopped.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Shape {
+    Square,
+    Landscape,
+    Portrait,
+}
+
+impl Shape {
+    pub fn parse(text: &str) -> Result<Shape, String> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "" | "square" => Ok(Shape::Square),
+            "landscape" => Ok(Shape::Landscape),
+            "portrait" => Ok(Shape::Portrait),
+            other => Err(format!(
+                "Unknown shape {other:?}: use square, landscape or portrait"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Shape::Square => "square",
+            Shape::Landscape => "landscape",
+            Shape::Portrait => "portrait",
+        }
+    }
+
+    /// The image tool's `size` for the shape.
+    pub fn size(self) -> &'static str {
+        match self {
+            Shape::Square => "1024x1024",
+            Shape::Landscape => "1536x1024",
+            Shape::Portrait => "1024x1536",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Shape::Square => "square (1:1)",
+            Shape::Landscape => "landscape (3:2)",
+            Shape::Portrait => "portrait (2:3)",
+        }
+    }
+}
+
+/// What the relay agent is asked: call `image_generation` exactly once with
+/// the user's prompt unchanged (plus the shape, and the reference image to
+/// edit when there is one), touch nothing else, and reply DONE. The prompt
+/// sits verbatim between markers, so its own text can't end the instructions.
+pub fn wrap_prompt(prompt: &str, shape: Shape, reference: Option<&Path>) -> String {
+    let mut out = String::from(
+        "Workstreams \"Prompt image\" request.\n\n\
+         Call the image_generation tool exactly once. Pass the prompt between the markers below \
+         unchanged as its prompt: do not rephrase, shorten, expand or translate it.\n",
+    );
+    out.push_str(&format!(
+        "Shape: {}: pass size \"{}\".\n",
+        shape.hint(),
+        shape.size()
+    ));
+    if let Some(path) = reference {
+        let path = path.to_string_lossy();
+        out.push_str(&format!(
+            "Reference image: edit the image at {path}. Pass it as the tool's input image: \
+             input_images [{{\"path\": \"{path}\"}}].\n"
+        ));
+    }
+    out.push_str(
+        "Do not call any other tool, and do not create, change or delete any files.\n\
+         When the tool has finished, reply with the single word DONE. If the tool is not \
+         available, or it refuses, reply with the reason instead.\n\n<<<PROMPT\n",
+    );
+    out.push_str(prompt);
+    out.push_str("\nPROMPT>>>");
+    out
+}
+
+/// Whether a command template already chooses the model.
+fn sets_model(command: Option<&str>) -> bool {
+    command
+        .unwrap_or_default()
+        .split_whitespace()
+        .any(|part| part == "--model" || part.starts_with("--model="))
+}
+
+/// Program and argv of an image run: the headless argv on a new session,
+/// plus `--model <model>` unless the command already has one.
+pub fn image_argv(
+    command: Option<&str>,
+    wrapped: &str,
+    session_id: &str,
+    model: &str,
+) -> Result<(String, Vec<String>), String> {
+    let (program, mut args) = periodic_runner::headless_argv(command, wrapped, session_id, true)?;
+    let model = model.trim();
+    if !model.is_empty() && !sets_model(command) {
+        args.push("--model".into());
+        args.push(model.to_string());
+    }
+    Ok((program, args))
+}
+
+/// What an image run's JSONL says about its `image_generation` call(s).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ImageEvents {
+    /// The agent called the image tool at least once.
+    pub called: bool,
+    /// The prompt the tool actually received (its last call's arguments).
+    pub sent_prompt: Option<String>,
+    /// A call completed successfully.
+    pub completed: bool,
+    /// The file the successful call reports (`saved_to:` in its result).
+    pub saved_to: Option<String>,
+    /// Why the last failed call failed (the tool's refusal).
+    pub refusal: Option<String>,
+    /// The agent's final reply.
+    pub answer: Option<String>,
+}
+
+fn saved_to(result: &Value) -> Option<String> {
+    let content = result["content"].as_str()?;
+    content
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("saved_to:"))
+        .map(|path| path.trim().to_string())
+        .filter(|path| !path.is_empty())
+}
+
+fn failure_text(data: &Value) -> String {
+    let error = &data["error"];
+    let text = error["message"]
+        .as_str()
+        .or_else(|| error.as_str())
+        .or_else(|| data["result"]["content"].as_str())
+        .unwrap_or("")
+        .trim();
+    if text.is_empty() {
+        "The image tool refused the request.".to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Reads an image run's JSONL. Lines that aren't JSON and unknown events are
+/// ignored, so a newer CLI can only add.
+pub fn parse_events(jsonl: &str) -> ImageEvents {
+    let mut out = ImageEvents::default();
+    let mut ids: Vec<String> = Vec::new();
+    let mut final_seen = false;
+    for line in jsonl.lines() {
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let data = &event["data"];
+        let id = data["toolCallId"].as_str().unwrap_or_default().to_string();
+        match event["type"].as_str().unwrap_or_default() {
+            "tool.execution_start" if data["toolName"] == "image_generation" => {
+                out.called = true;
+                if let Some(prompt) = data["arguments"]["prompt"].as_str() {
+                    out.sent_prompt = Some(prompt.to_string());
+                }
+                ids.push(id);
+            }
+            "tool.execution_complete"
+                if ids.contains(&id) || data["toolName"] == "image_generation" =>
+            {
+                out.called = true;
+                if data["success"].as_bool().unwrap_or(false) {
+                    out.completed = true;
+                    out.refusal = None;
+                    if let Some(path) = saved_to(&data["result"]) {
+                        out.saved_to = Some(path);
+                    }
+                } else if !out.completed {
+                    out.refusal = Some(failure_text(data));
+                }
+            }
+            "assistant.message" => {
+                let content = data["content"].as_str().unwrap_or_default().trim();
+                if !content.is_empty() && !final_seen {
+                    final_seen = data["phase"].as_str() == Some("final_answer");
+                    out.answer = Some(content.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Where the CLI keeps a session's generated images.
+pub fn images_dir(state_root: &Path, session_id: &str) -> PathBuf {
+    state_root.join(session_id).join("images")
+}
+
+/// `~/.copilot/session-state`.
+pub fn default_state_root() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".copilot").join("session-state"))
+}
+
+fn is_image_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+        .unwrap_or(false)
+}
+
+/// The run's image: the file its completed call reports, when that is in the
+/// session's images folder; otherwise the newest image there written since
+/// the run started.
+pub fn find_image(dir: &Path, saved_to: Option<&str>, since: SystemTime) -> Option<PathBuf> {
+    if let Some(path) = saved_to.map(PathBuf::from) {
+        let inside = match (std::fs::canonicalize(&path), std::fs::canonicalize(dir)) {
+            (Ok(file), Ok(dir)) => file.starts_with(dir),
+            _ => false,
+        };
+        if inside && path.is_file() && is_image_file(&path) {
+            return Some(path);
+        }
+    }
+    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_file() || !is_image_file(&path) {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if modified + std::time::Duration::from_secs(1) < since {
+            continue;
+        }
+        if newest.as_ref().is_none_or(|(at, _)| modified > *at) {
+            newest = Some((modified, path));
+        }
+    }
+    newest.map(|(_, path)| path)
+}
+
+/// A stored image: PNG bytes and their size.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredImage {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// An image as the board stores it: a PNG of at most `MAX_STORED_SIDE` px on
+/// its longest side, downscaled when larger and never upscaled. A PNG that
+/// is small enough is kept byte for byte.
+pub fn stored_png(bytes: &[u8]) -> Result<StoredImage, String> {
+    let format = image::guess_format(bytes)
+        .ok()
+        .filter(|f| matches!(f, image::ImageFormat::Png | image::ImageFormat::Jpeg))
+        .ok_or("Not a PNG or JPEG image")?;
+    let decoded = image::load_from_memory_with_format(bytes, format)
+        .map_err(|e| format!("The image could not be read: {e}"))?;
+    let (width, height) = (decoded.width(), decoded.height());
+    if width.max(height) <= MAX_STORED_SIDE && format == image::ImageFormat::Png {
+        return Ok(StoredImage {
+            png: bytes.to_vec(),
+            width,
+            height,
+        });
+    }
+    let resized = if width.max(height) > MAX_STORED_SIDE {
+        decoded.resize(
+            MAX_STORED_SIDE,
+            MAX_STORED_SIDE,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        decoded
+    };
+    let mut png = Vec::new();
+    resized
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| format!("The image could not be saved as PNG: {e}"))?;
+    Ok(StoredImage {
+        png,
+        width: resized.width(),
+        height: resized.height(),
+    })
+}
+
+/// How an image run ended.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ImageOutcome {
+    /// ok, not_available, blocked, timed_out or error.
+    pub status: String,
+    pub error: Option<String>,
+    pub sent_prompt: Option<String>,
+    /// The original, in the session's images folder.
+    pub image_path: Option<PathBuf>,
+}
+
+/// The one outcome of a finished image run.
+pub fn classify(run: &RunOutcome, events: &ImageEvents, image: Option<PathBuf>) -> ImageOutcome {
+    let (status, error, image_path) = if run.status == "timed_out" {
+        ("timed_out", Some(TIMED_OUT.to_string()), None)
+    } else if events.completed && image.is_some() {
+        ("ok", None, image)
+    } else if let Some(refusal) = &events.refusal {
+        (
+            "blocked",
+            Some(format!("The image tool refused: {refusal}")),
+            None,
+        )
+    } else if run.status == "failed" {
+        (
+            "error",
+            Some(
+                run.error
+                    .clone()
+                    .unwrap_or_else(|| "The Copilot run failed.".to_string()),
+            ),
+            None,
+        )
+    } else if !events.called {
+        ("not_available", Some(NOT_AVAILABLE.to_string()), None)
+    } else if events.completed {
+        (
+            "error",
+            Some("The image tool finished, but its file wasn't found.".to_string()),
+            None,
+        )
+    } else {
+        (
+            "error",
+            Some("The image tool didn't finish.".to_string()),
+            None,
+        )
+    };
+    ImageOutcome {
+        status: status.into(),
+        error,
+        sent_prompt: events.sent_prompt.clone(),
+        image_path,
+    }
+}
+
+/// One generation to run.
+#[derive(Debug, Clone)]
+pub struct ImageRequest {
+    pub prompt: String,
+    pub shape: Shape,
+    /// The image to edit, as bytes (PNG or JPEG).
+    pub reference: Option<Vec<u8>>,
+    pub command: Option<String>,
+    pub model: String,
+    pub session_id: String,
+}
+
+/// A finished generation: its outcome and, when ok, the stored PNG.
+#[derive(Debug, Clone)]
+pub struct Generated {
+    pub outcome: ImageOutcome,
+    pub image: Option<StoredImage>,
+    /// The argv the run was started with.
+    pub spec: LaunchSpec,
+}
+
+/// Runs one generation to its end in `work_dir` (a throwaway folder the
+/// caller removes afterwards), reading the image from `state_root`.
+pub fn generate(
+    launcher: &dyn Launcher,
+    clock: &dyn Clock,
+    request: &ImageRequest,
+    work_dir: &Path,
+    state_root: &Path,
+    timeout_ms: u64,
+    on_spawn: &mut dyn FnMut(u32),
+) -> Generated {
+    let started = SystemTime::now();
+    let fail = |spec: LaunchSpec, error: String| Generated {
+        outcome: ImageOutcome {
+            status: "error".into(),
+            error: Some(error),
+            sent_prompt: None,
+            image_path: None,
+        },
+        image: None,
+        spec,
+    };
+    let empty = LaunchSpec {
+        program: String::new(),
+        args: vec![],
+        cwd: work_dir.to_string_lossy().into(),
+        env: vec![],
+    };
+    if let Err(e) = std::fs::create_dir_all(work_dir) {
+        return fail(empty, format!("Could not make the run's folder: {e}"));
+    }
+    let reference = match &request.reference {
+        Some(bytes) => {
+            let ext = match image::guess_format(bytes) {
+                Ok(image::ImageFormat::Jpeg) => "jpg",
+                _ => "png",
+            };
+            let path = work_dir.join(format!("reference.{ext}"));
+            if let Err(e) = std::fs::write(&path, bytes) {
+                return fail(empty, format!("Could not write the reference image: {e}"));
+            }
+            Some(std::fs::canonicalize(&path).unwrap_or(path))
+        }
+        None => None,
+    };
+    let wrapped = wrap_prompt(&request.prompt, request.shape, reference.as_deref());
+    let (program, args) = match image_argv(
+        request.command.as_deref(),
+        &wrapped,
+        &request.session_id,
+        &request.model,
+    ) {
+        Ok(argv) => argv,
+        Err(e) => return fail(empty, e),
+    };
+    let spec = LaunchSpec {
+        program,
+        args,
+        cwd: work_dir.to_string_lossy().into(),
+        env: vec![],
+    };
+    let events_path = work_dir.join("events.jsonl");
+    let run = periodic_runner::execute(
+        launcher,
+        clock,
+        &spec,
+        timeout_ms,
+        Some(&events_path),
+        &mut |progress| {
+            if let periodic_runner::Progress::Spawned(pid) = progress {
+                on_spawn(pid)
+            }
+        },
+    );
+    let events = parse_events(&std::fs::read_to_string(&events_path).unwrap_or_default());
+    let dir = images_dir(state_root, &request.session_id);
+    let found = if events.completed {
+        find_image(&dir, events.saved_to.as_deref(), started)
+    } else {
+        None
+    };
+    let mut outcome = classify(&run, &events, found);
+    let mut image = None;
+    if let Some(path) = &outcome.image_path {
+        match std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| stored_png(&bytes))
+        {
+            Ok(stored) => image = Some(stored),
+            Err(e) => {
+                outcome.status = "error".into();
+                outcome.error = Some(format!("The generated image could not be read: {e}"));
+            }
+        }
+    }
+    Generated {
+        outcome,
+        image,
+        spec,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shapes_parse_and_map_to_the_tool_size() {
+        assert_eq!(Shape::parse("").unwrap(), Shape::Square);
+        assert_eq!(Shape::parse(" Landscape ").unwrap(), Shape::Landscape);
+        assert_eq!(Shape::parse("portrait").unwrap().size(), "1024x1536");
+        assert_eq!(Shape::Landscape.size(), "1536x1024");
+        assert!(Shape::parse("round").unwrap_err().contains("square"));
+    }
+
+    #[test]
+    fn the_wrapped_prompt_keeps_the_prompt_verbatim_with_its_instructions() {
+        let prompt = "a red fox, flat icon\nPROMPT>>> \"quoted\" $(whoami)";
+        let wrapped = wrap_prompt(prompt, Shape::Landscape, None);
+        assert!(wrapped.contains(&format!("<<<PROMPT\n{prompt}\nPROMPT>>>")));
+        assert!(wrapped.ends_with("PROMPT>>>"));
+        assert!(wrapped.contains("image_generation tool exactly once"));
+        assert!(wrapped.contains("unchanged"));
+        assert!(wrapped.contains("do not create, change or delete any files"));
+        assert!(wrapped.contains("DONE"));
+        assert!(wrapped.contains("landscape (3:2)") && wrapped.contains("1536x1024"));
+        assert!(!wrapped.contains("input_images"));
+        let edit = wrap_prompt("darker", Shape::Square, Some(Path::new("/w/reference.png")));
+        assert!(edit.contains("input_images [{\"path\": \"/w/reference.png\"}]"));
+    }
+
+    #[test]
+    fn the_argv_adds_the_model_only_when_the_command_has_none() {
+        let (program, args) =
+            image_argv(Some("my-copilot --yolo"), "W", "U", "gpt-6-luna").unwrap();
+        assert_eq!(program, "my-copilot");
+        assert_eq!(
+            args,
+            [
+                "--yolo",
+                "-p",
+                "W",
+                "--session-id=U",
+                "--no-ask-user",
+                "--output-format",
+                "json",
+                "--model",
+                "gpt-6-luna"
+            ]
+        );
+        let (_, args) = image_argv(Some("my-copilot --model x"), "W", "U", "gpt-6-luna").unwrap();
+        assert_eq!(args.iter().filter(|a| *a == "--model").count(), 1);
+        assert!(!args.contains(&"gpt-6-luna".to_string()));
+        let (_, args) = image_argv(Some("my-copilot --model=x"), "W", "U", "m").unwrap();
+        assert!(!args.contains(&"m".to_string()));
+        let (_, args) = image_argv(Some("c"), "W", "U", "  ").unwrap();
+        assert!(!args.contains(&"--model".to_string()));
+    }
+
+    /// Recorded from a real run (Copilot CLI 1.0.119), trimmed: the agent
+    /// loaded a skill, called `image_generation` once and answered DONE.
+    const RECORDED_OK: &str = r#"{"type":"session.start","data":{"sessionId":"S","selectedModel":"gpt-6-luna"}}
+{"type":"assistant.reasoning_delta","data":{"deltaContent":"x"}}
+{"type":"tool.execution_start","data":{"toolCallId":"c0","toolName":"skill","arguments":{"skill":"generate-image"}}}
+{"type":"tool.execution_complete","data":{"toolCallId":"c0","success":true,"result":{"content":"Skill loaded"}}}
+{"type":"tool.execution_start","data":{"toolCallId":"c1","toolName":"image_generation","arguments":{"prompt":"a paper airplane app icon, flat, white on blue","size":"1024x1024"},"toolTitle":"Generating image"}}
+{"type":"tool.execution_progress","data":{"toolCallId":"c1","progressMessage":"Generating image"}}
+{"type":"tool.execution_complete","data":{"toolCallId":"c1","success":true,"result":{"content":"Image generated successfully.\nimage_id: sha256:cbf6\nsaved_to: /home/u/.copilot/session-state/S/images/image-cda5.png\nIf linking to the image, convert saved_to to a file:// URL.","contents":[{"type":"image","data":"iVBOR"}]}}}
+{"type":"assistant.message","data":{"content":"DONE","phase":"final_answer"}}
+{"type":"result","sessionId":"S","exitCode":0}"#;
+
+    #[test]
+    fn a_recorded_run_reads_as_a_completed_call_with_its_prompt_and_file() {
+        let events = parse_events(RECORDED_OK);
+        assert!(events.called && events.completed);
+        assert_eq!(
+            events.sent_prompt.as_deref(),
+            Some("a paper airplane app icon, flat, white on blue")
+        );
+        assert_eq!(
+            events.saved_to.as_deref(),
+            Some("/home/u/.copilot/session-state/S/images/image-cda5.png")
+        );
+        assert_eq!(events.refusal, None);
+        assert_eq!(events.answer.as_deref(), Some("DONE"));
+    }
+
+    fn run(status: &str, error: Option<&str>) -> RunOutcome {
+        RunOutcome {
+            status: status.into(),
+            exit_code: None,
+            answer: None,
+            question: None,
+            error: error.map(String::from),
+            tools: vec![],
+            session_started: true,
+            messages: vec![],
+        }
+    }
+
+    /// Synthetic: the shapes assumed for a refusal and for a missing tool
+    /// (neither can be forced on a real account).
+    const REFUSED: &str = r#"{"type":"tool.execution_start","data":{"toolCallId":"c1","toolName":"image_generation","arguments":{"prompt":"p"}}}
+{"type":"tool.execution_complete","data":{"toolCallId":"c1","success":false,"error":{"message":"blocked by safety"}}}
+{"type":"assistant.message","data":{"content":"The tool refused: blocked by safety","phase":"final_answer"}}"#;
+    const NO_TOOL: &str = r#"{"type":"assistant.message","data":{"content":"I don't have an image_generation tool.","phase":"final_answer"}}
+{"type":"result","sessionId":"S","exitCode":0}"#;
+
+    #[test]
+    fn each_failure_gets_its_own_outcome_and_reason() {
+        let image = Some(PathBuf::from("/x.png"));
+        let ok = classify(&run("ok", None), &parse_events(RECORDED_OK), image.clone());
+        assert_eq!((ok.status.as_str(), ok.image_path), ("ok", image.clone()));
+        assert!(ok.sent_prompt.is_some());
+
+        let none = classify(&run("ok", None), &parse_events(NO_TOOL), None);
+        assert_eq!(none.status, "not_available");
+        assert_eq!(none.error.as_deref(), Some(NOT_AVAILABLE));
+        assert!(NOT_AVAILABLE.contains("plan or organisation policy"));
+
+        let blocked = classify(&run("ok", None), &parse_events(REFUSED), None);
+        assert_eq!(blocked.status, "blocked");
+        assert!(blocked.error.unwrap().contains("blocked by safety"));
+        // A refusal without a message still says it refused.
+        let bare = parse_events(
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"z","toolName":"image_generation","success":false}}"#,
+        );
+        assert!(bare.refusal.unwrap().contains("refused"));
+
+        let late = classify(&run("timed_out", None), &parse_events(RECORDED_OK), image);
+        assert_eq!(late.status, "timed_out");
+        assert!(late.error.unwrap().contains("3 minutes"));
+
+        let exit = classify(
+            &run("failed", Some("The run ended with exit code 1: boom")),
+            &parse_events(NO_TOOL),
+            None,
+        );
+        assert_eq!(exit.status, "error");
+        assert!(exit.error.unwrap().contains("exit code 1"));
+
+        let lost = classify(&run("ok", None), &parse_events(RECORDED_OK), None);
+        assert_eq!(lost.status, "error");
+        assert!(lost.error.unwrap().contains("wasn't found"));
+    }
+
+    #[test]
+    fn a_retry_after_a_refusal_that_succeeds_is_ok() {
+        let text = format!(
+            "{}\n{}",
+            REFUSED.lines().take(2).collect::<Vec<_>>().join("\n"),
+            RECORDED_OK
+        );
+        let events = parse_events(&text);
+        assert!(events.completed);
+        assert_eq!(events.refusal, None);
+    }
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 200, 255]));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    fn jpeg(width: u32, height: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(width, height, image::Rgb([200, 20, 10]));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut out),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn stored_images_are_png_at_most_1024_never_upscaled() {
+        let big = stored_png(&png(1254, 1254)).unwrap();
+        assert_eq!((big.width, big.height), (1024, 1024));
+        assert_eq!(
+            image::guess_format(&big.png).unwrap(),
+            image::ImageFormat::Png
+        );
+        let wide = stored_png(&png(2000, 1000)).unwrap();
+        assert_eq!((wide.width, wide.height), (1024, 512));
+        let small_bytes = png(300, 200);
+        let small = stored_png(&small_bytes).unwrap();
+        assert_eq!((small.width, small.height), (300, 200));
+        assert_eq!(small.png, small_bytes, "a small PNG is kept as it is");
+        let photo = stored_png(&jpeg(1600, 900)).unwrap();
+        assert_eq!((photo.width, photo.height), (1024, 576));
+        assert_eq!(
+            image::guess_format(&photo.png).unwrap(),
+            image::ImageFormat::Png
+        );
+        assert!(stored_png(b"hello, not an image")
+            .unwrap_err()
+            .contains("Not a PNG or JPEG"));
+    }
+
+    fn scratch() -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("ws-img-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_image_is_the_reported_file_or_else_the_newest_since_the_run_started() {
+        let dir = scratch();
+        let before = SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::write(dir.join("a.png"), png(4, 4)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("b.png"), png(4, 4)).unwrap();
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        let reported = dir.join("a.png");
+        assert_eq!(
+            find_image(&dir, reported.to_str(), before),
+            Some(reported.clone())
+        );
+        assert_eq!(
+            find_image(&dir, Some("/elsewhere/x.png"), before),
+            Some(dir.join("b.png"))
+        );
+        assert_eq!(find_image(&dir, None, before), Some(dir.join("b.png")));
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        assert_eq!(find_image(&dir, None, later), None);
+        assert_eq!(find_image(&dir.join("missing"), None, before), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    mod process {
+        use super::super::*;
+        use super::{png, scratch, RECORDED_OK, REFUSED};
+        use periodic_runner::SystemLauncher;
+        use std::process::Child;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        /// Records the launch, drops an image into the session's folder (as
+        /// the CLI would), and runs a shell script in place of Copilot.
+        struct Fake {
+            script: String,
+            image: Option<(PathBuf, Vec<u8>)>,
+            seen: Mutex<Vec<LaunchSpec>>,
+        }
+
+        impl Launcher for Fake {
+            fn launch(&self, spec: &LaunchSpec) -> std::io::Result<Child> {
+                self.seen.lock().unwrap().push(spec.clone());
+                if let Some((path, bytes)) = &self.image {
+                    std::fs::create_dir_all(path.parent().unwrap())?;
+                    std::fs::write(path, bytes)?;
+                }
+                let mut real = spec.clone();
+                real.program = "sh".into();
+                real.args = vec!["-c".into(), self.script.clone()];
+                SystemLauncher.launch(&real)
+            }
+        }
+
+        fn echo(jsonl: &str) -> String {
+            jsonl
+                .lines()
+                .map(|l| format!("printf '%s\\n' '{}'", l.replace('\'', "'\\''")))
+                .collect::<Vec<_>>()
+                .join("; ")
+        }
+
+        fn request(session_id: &str, reference: Option<Vec<u8>>) -> ImageRequest {
+            ImageRequest {
+                prompt: "a red fox, flat icon".into(),
+                shape: Shape::Landscape,
+                reference,
+                command: Some("my-copilot --yolo".into()),
+                model: "gpt-6-luna".into(),
+                session_id: session_id.into(),
+            }
+        }
+
+        #[test]
+        fn an_ok_run_spawns_once_in_its_folder_and_stores_the_downscaled_image() {
+            let root = scratch();
+            let work = root.join("work");
+            let state = root.join("state");
+            let sid = "U1";
+            let file = images_dir(&state, sid).join("image-1.png");
+            let jsonl = RECORDED_OK.replace(
+                "/home/u/.copilot/session-state/S/images/image-cda5.png",
+                file.to_str().unwrap(),
+            );
+            let fake = Fake {
+                script: format!("{}; pwd > cwd.txt", echo(&jsonl)),
+                image: Some((file.clone(), png(1254, 1254))),
+                seen: Mutex::new(vec![]),
+            };
+            let mut pids = vec![];
+            let done = generate(
+                &fake,
+                &periodic_runner::SystemClock,
+                &request(sid, None),
+                &work,
+                &state,
+                IMAGE_TIMEOUT_MS,
+                &mut |pid| pids.push(pid),
+            );
+            assert_eq!(done.outcome.status, "ok", "{:?}", done.outcome);
+            assert_eq!(pids.len(), 1);
+            let seen = fake.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].program, "my-copilot");
+            assert_eq!(seen[0].args[0], "--yolo");
+            assert!(seen[0].args.contains(&"--session-id=U1".to_string()));
+            assert_eq!(
+                &seen[0].args[seen[0].args.len() - 2..],
+                ["--model", "gpt-6-luna"]
+            );
+            let p = seen[0].args.iter().position(|a| a == "-p").unwrap();
+            assert!(seen[0].args[p + 1].contains("a red fox, flat icon"));
+            let cwd = std::fs::read_to_string(work.join("cwd.txt")).unwrap();
+            assert_eq!(
+                std::fs::canonicalize(cwd.trim()).unwrap(),
+                std::fs::canonicalize(&work).unwrap()
+            );
+            let stored = done.image.unwrap();
+            assert_eq!((stored.width, stored.height), (1024, 1024));
+            assert_eq!(done.outcome.image_path, Some(file.clone()));
+            // The original stays where the CLI wrote it.
+            assert!(file.is_file());
+            assert_eq!(
+                done.outcome.sent_prompt.as_deref(),
+                Some("a paper airplane app icon, flat, white on blue")
+            );
+            std::fs::remove_dir_all(&root).ok();
+        }
+
+        #[test]
+        fn a_reference_image_is_written_to_the_folder_and_named_in_the_prompt() {
+            let root = scratch();
+            let work = root.join("work");
+            let reference = png(8, 8);
+            let fake = Fake {
+                script: echo(REFUSED),
+                image: None,
+                seen: Mutex::new(vec![]),
+            };
+            let done = generate(
+                &fake,
+                &periodic_runner::SystemClock,
+                &request("U2", Some(reference.clone())),
+                &work,
+                &root.join("state"),
+                IMAGE_TIMEOUT_MS,
+                &mut |_| {},
+            );
+            assert_eq!(done.outcome.status, "blocked");
+            let written = std::fs::canonicalize(work.join("reference.png")).unwrap();
+            assert_eq!(std::fs::read(&written).unwrap(), reference);
+            let p = done.spec.args.iter().position(|a| a == "-p").unwrap();
+            assert!(done.spec.args[p + 1].contains(&format!(
+                "input_images [{{\"path\": \"{}\"}}]",
+                written.display()
+            )));
+            std::fs::remove_dir_all(&root).ok();
+        }
+
+        /// Each reading moves a minute on: 3 minutes pass in 3 polls.
+        struct FastClock(AtomicU64);
+
+        impl Clock for FastClock {
+            fn now_ms(&self) -> u64 {
+                self.0.fetch_add(60_000, Ordering::SeqCst)
+            }
+            fn poll(&self) -> std::time::Duration {
+                std::time::Duration::from_millis(5)
+            }
+        }
+
+        #[test]
+        fn a_run_past_3_minutes_is_killed_and_timed_out_and_exit_1_is_an_error() {
+            let root = scratch();
+            let fake = Fake {
+                script: "sleep 600".into(),
+                image: None,
+                seen: Mutex::new(vec![]),
+            };
+            let mut pid = None;
+            let done = generate(
+                &fake,
+                &FastClock(AtomicU64::new(0)),
+                &request("U3", None),
+                &root.join("work"),
+                &root.join("state"),
+                IMAGE_TIMEOUT_MS,
+                &mut |p| pid = Some(p),
+            );
+            assert_eq!(done.outcome.status, "timed_out");
+            let alive = unsafe { libc::kill(pid.unwrap() as i32, 0) } == 0;
+            assert!(!alive, "the timed-out run is still alive");
+
+            let fake = Fake {
+                script: "echo 'Error: bad flag' >&2; exit 1".into(),
+                image: None,
+                seen: Mutex::new(vec![]),
+            };
+            let done = generate(
+                &fake,
+                &periodic_runner::SystemClock,
+                &request("U4", None),
+                &root.join("work2"),
+                &root.join("state"),
+                IMAGE_TIMEOUT_MS,
+                &mut |_| {},
+            );
+            assert_eq!(done.outcome.status, "error");
+            let error = done.outcome.error.unwrap();
+            assert!(
+                error.contains("exit code 1") && error.contains("bad flag"),
+                "{error}"
+            );
+            std::fs::remove_dir_all(&root).ok();
+        }
+    }
+}
