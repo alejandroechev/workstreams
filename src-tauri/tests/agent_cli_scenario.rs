@@ -37,6 +37,7 @@ fn serve_inner(
     db_path: Option<std::path::PathBuf>,
 ) -> impl Fn(AgentRequest) -> AgentResponse {
     move |request| {
+        let prepared = workstreams_lib::agent_registry::prepare(&request);
         let db = match &db_path {
             Some(path) => workstreams_lib::db::open_db(path).expect("db"),
             None => rusqlite::Connection::open_in_memory().expect("db"),
@@ -58,6 +59,7 @@ fn serve_inner(
                 provisioner: None,
                 pipelines: None,
                 planning: None,
+                prepared: Some(&prepared),
             },
         ))
     }

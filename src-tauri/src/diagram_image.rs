@@ -35,6 +35,17 @@ pub const MAX_RUNNING_PER_TILE: usize = 3;
 pub const NOT_AVAILABLE: &str =
     "Image generation isn't available for this Copilot account (plan or organisation policy).";
 pub const TIMED_OUT: &str = "The image took longer than 3 minutes, so the run was stopped.";
+/// The only tool the relay turn gets (r1-f6): a prompt is never a way into
+/// the shell, files or MCP servers.
+pub const ONLY_IMAGE_TOOL: &str = "--available-tools=image_generation";
+/// The most an image file read (generated, reference or an agent's) may be.
+pub const MAX_INPUT_BYTES: u64 = 20 * 1024 * 1024;
+/// Images with a side longer than this, or more pixels, are refused before
+/// they are decoded.
+pub const MAX_DECODE_SIDE: u32 = 8192;
+pub const MAX_DECODE_PIXELS: u64 = 50_000_000;
+/// The stored PNG's encoded budget: one larger is re-encoded, then shrunk.
+pub const MAX_STORED_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -123,7 +134,8 @@ fn sets_model(command: Option<&str>) -> bool {
 }
 
 /// Program and argv of an image run: the headless argv on a new session,
-/// plus `--model <model>` unless the command already has one.
+/// plus `--model <model>` unless the command already has one, and only the
+/// image tool available. The configured command is otherwise kept as it is.
 pub fn image_argv(
     command: Option<&str>,
     wrapped: &str,
@@ -136,6 +148,8 @@ pub fn image_argv(
         args.push("--model".into());
         args.push(model.to_string());
     }
+    // One `=` token, last: the flag takes a list and must not swallow others.
+    args.push(ONLY_IMAGE_TOOL.into());
     Ok((program, args))
 }
 
@@ -244,26 +258,93 @@ fn is_image_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The run's image: the file its completed call reports, when that is in the
-/// session's images folder; otherwise the newest image there written since
-/// the run started.
-pub fn find_image(dir: &Path, saved_to: Option<&str>, since: SystemTime) -> Option<PathBuf> {
-    if let Some(path) = saved_to.map(PathBuf::from) {
-        let inside = match (std::fs::canonicalize(&path), std::fs::canonicalize(dir)) {
+/// Reads a regular file that is not a symbolic link, opened without
+/// following one, refusing anything over `cap` bytes (r1-f5, r1-f7).
+pub fn read_regular_file(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let shown = path.display();
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("Could not read {shown}: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{shown} is a symbolic link; pass the file itself"));
+    }
+    if !meta.is_file() {
+        return Err(format!("{shown} is not a file"));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("Could not read {shown}: {e}"))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("Could not read {shown}: {e}"))?;
+    if !opened.is_file() {
+        return Err(format!("{shown} is not a file"));
+    }
+    if opened.len() > cap {
+        return Err(format!("{shown} is larger than {} MB", cap / (1024 * 1024)));
+    }
+    let mut bytes = Vec::with_capacity(opened.len() as usize);
+    file.take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Could not read {shown}: {e}"))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!("{shown} is larger than {} MB", cap / (1024 * 1024)));
+    }
+    Ok(bytes)
+}
+
+/// Whether `path` is a regular file (not a symlink) whose canonical path is
+/// inside the canonical `dir`.
+fn contained(dir: &Path, path: &Path) -> bool {
+    let regular = std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    regular
+        && match (std::fs::canonicalize(path), std::fs::canonicalize(dir)) {
             (Ok(file), Ok(dir)) => file.starts_with(dir),
             _ => false,
-        };
-        if inside && path.is_file() && is_image_file(&path) {
+        }
+}
+
+/// Reads a file of a session's images folder: a regular file inside it,
+/// never through a symlink, at most `cap` bytes.
+pub fn read_contained(dir: &Path, path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    if !contained(dir, path) {
+        return Err(format!(
+            "{} is not a file in the session's images folder",
+            path.display()
+        ));
+    }
+    read_regular_file(path, cap)
+}
+
+/// The run's image: the file its completed call reports, when that is a
+/// regular file in the session's images folder; otherwise the newest regular
+/// image file there written since the run started. Symlinks never count.
+pub fn find_image(dir: &Path, saved_to: Option<&str>, since: SystemTime) -> Option<PathBuf> {
+    if let Some(path) = saved_to.map(PathBuf::from) {
+        if is_image_file(&path) && contained(dir, &path) {
             return Some(path);
         }
     }
     let mut newest: Option<(SystemTime, PathBuf)> = None;
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
-        if !path.is_file() || !is_image_file(&path) {
+        // `file_type` doesn't follow symlinks: a link is never a file here.
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) || !is_image_file(&path) {
             continue;
         }
-        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+        if !contained(dir, &path) {
+            continue;
+        }
+        let Ok(modified) = std::fs::symlink_metadata(&path).and_then(|m| m.modified()) else {
             continue;
         };
         if modified + std::time::Duration::from_secs(1) < since {
@@ -284,42 +365,90 @@ pub struct StoredImage {
     pub height: u32,
 }
 
-/// An image as the board stores it: a PNG of at most `MAX_STORED_SIDE` px on
-/// its longest side, downscaled when larger and never upscaled. A PNG that
-/// is small enough is kept byte for byte.
+fn encode_png(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    // An opaque image needs no alpha channel: a quarter fewer bytes.
+    let img = if img.color().has_alpha() && img.to_rgba8().pixels().all(|p| p[3] == 255) {
+        image::DynamicImage::ImageRgb8(img.to_rgb8())
+    } else {
+        img.clone()
+    };
+    let mut png = Vec::new();
+    img.write_with_encoder(PngEncoder::new_with_quality(
+        &mut png,
+        CompressionType::Best,
+        FilterType::Adaptive,
+    ))
+    .map_err(|e| format!("The image could not be saved as PNG: {e}"))?;
+    Ok(png)
+}
+
+/// An image as the board stores it (ADR 048):
+/// - a PNG or JPEG of at most `MAX_INPUT_BYTES`, whose header says at most
+///   `MAX_DECODE_SIDE` px a side and `MAX_DECODE_PIXELS` pixels, decoded
+///   under the same limits;
+/// - stored as a PNG of at most `MAX_STORED_SIDE` px on its longest side
+///   (downscaled, never upscaled) and at most `MAX_STORED_BYTES` encoded: a
+///   small PNG within both is kept byte for byte, anything else is
+///   re-encoded, and shrunk further until it fits.
 pub fn stored_png(bytes: &[u8]) -> Result<StoredImage, String> {
+    if bytes.len() as u64 > MAX_INPUT_BYTES {
+        return Err(format!(
+            "The image is larger than {} MB",
+            MAX_INPUT_BYTES / (1024 * 1024)
+        ));
+    }
     let format = image::guess_format(bytes)
         .ok()
         .filter(|f| matches!(f, image::ImageFormat::Png | image::ImageFormat::Jpeg))
         .ok_or("Not a PNG or JPEG image")?;
-    let decoded = image::load_from_memory_with_format(bytes, format)
+    let reader = || image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let (width, height) = reader()
+        .into_dimensions()
         .map_err(|e| format!("The image could not be read: {e}"))?;
-    let (width, height) = (decoded.width(), decoded.height());
-    if width.max(height) <= MAX_STORED_SIDE && format == image::ImageFormat::Png {
+    if width.max(height) > MAX_DECODE_SIDE
+        || u64::from(width) * u64::from(height) > MAX_DECODE_PIXELS
+    {
+        return Err(format!(
+            "The image is too large ({width}x{height}); at most {MAX_DECODE_SIDE} px a side"
+        ));
+    }
+    if width.max(height) <= MAX_STORED_SIDE
+        && format == image::ImageFormat::Png
+        && bytes.len() <= MAX_STORED_BYTES
+    {
         return Ok(StoredImage {
             png: bytes.to_vec(),
             width,
             height,
         });
     }
-    let resized = if width.max(height) > MAX_STORED_SIDE {
-        decoded.resize(
-            MAX_STORED_SIDE,
-            MAX_STORED_SIDE,
-            image::imageops::FilterType::Triangle,
-        )
-    } else {
-        decoded
-    };
-    let mut png = Vec::new();
-    resized
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .map_err(|e| format!("The image could not be saved as PNG: {e}"))?;
-    Ok(StoredImage {
-        png,
-        width: resized.width(),
-        height: resized.height(),
-    })
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_PIXELS * 4 + 64 * 1024 * 1024);
+    let mut decoder = reader();
+    decoder.limits(limits);
+    let decoded = decoder
+        .decode()
+        .map_err(|e| format!("The image could not be read: {e}"))?;
+    let mut side = MAX_STORED_SIDE.min(width.max(height));
+    loop {
+        let resized = if decoded.width().max(decoded.height()) > side {
+            decoded.resize(side, side, image::imageops::FilterType::Triangle)
+        } else {
+            decoded.clone()
+        };
+        let png = encode_png(&resized)?;
+        if png.len() <= MAX_STORED_BYTES || side <= 64 {
+            return Ok(StoredImage {
+                png,
+                width: resized.width(),
+                height: resized.height(),
+            });
+        }
+        side = side * 3 / 4;
+    }
 }
 
 /// How an image run ended.
@@ -337,9 +466,9 @@ pub struct ImageOutcome {
 pub fn classify(run: &RunOutcome, events: &ImageEvents, image: Option<PathBuf>) -> ImageOutcome {
     let (status, error, image_path) = if run.status == "timed_out" {
         ("timed_out", Some(TIMED_OUT.to_string()), None)
-    } else if events.completed && image.is_some() {
+    } else if run.status == "ok" && events.completed && image.is_some() {
         ("ok", None, image)
-    } else if let Some(refusal) = &events.refusal {
+    } else if let Some(refusal) = events.refusal.as_ref().filter(|_| !events.completed) {
         (
             "blocked",
             Some(format!("The image tool refused: {refusal}")),
@@ -430,6 +559,13 @@ pub fn generate(
     if let Err(e) = std::fs::create_dir_all(work_dir) {
         return fail(empty, format!("Could not make the run's folder: {e}"));
     }
+    // The run's own folder: a real directory, never a link to elsewhere.
+    if !std::fs::symlink_metadata(work_dir)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+    {
+        return fail(empty, "The run's folder is not a directory".into());
+    }
     let reference = match &request.reference {
         Some(bytes) => {
             let ext = match image::guess_format(bytes) {
@@ -437,7 +573,13 @@ pub fn generate(
                 _ => "png",
             };
             let path = work_dir.join(format!("reference.{ext}"));
-            if let Err(e) = std::fs::write(&path, bytes) {
+            // A new file: never written through something already there.
+            let written = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, bytes));
+            if let Err(e) = written {
                 return fail(empty, format!("Could not write the reference image: {e}"));
             }
             Some(std::fs::canonicalize(&path).unwrap_or(path))
@@ -483,10 +625,7 @@ pub fn generate(
     let mut outcome = classify(&run, &events, found);
     let mut image = None;
     if let Some(path) = &outcome.image_path {
-        match std::fs::read(path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| stored_png(&bytes))
-        {
+        match read_contained(&dir, path, MAX_INPUT_BYTES).and_then(|bytes| stored_png(&bytes)) {
             Ok(stored) => image = Some(stored),
             Err(e) => {
                 outcome.status = "error".into();
@@ -816,7 +955,8 @@ mod tests {
                 "--output-format",
                 "json",
                 "--model",
-                "gpt-6-luna"
+                "gpt-6-luna",
+                "--available-tools=image_generation"
             ]
         );
         let (_, args) = image_argv(Some("my-copilot --model x"), "W", "U", "gpt-6-luna").unwrap();
@@ -935,6 +1075,110 @@ mod tests {
         );
         assert_eq!(data_url_bytes("data:image/png,raw"), None);
         assert_eq!(data_url_bytes("data:image/png;base64,!!"), None);
+    }
+
+    /// r1-f8: an image is only accepted from a run that exited 0.
+    #[test]
+    fn a_completed_call_followed_by_a_failed_exit_is_an_error() {
+        let failed = run("failed", Some("The run ended with exit code 1"));
+        let out = classify(
+            &failed,
+            &parse_events(RECORDED_OK),
+            Some(PathBuf::from("/x.png")),
+        );
+        assert_eq!(out.status, "error");
+        assert_eq!(out.image_path, None);
+        assert!(out.error.unwrap().contains("exit code 1"));
+    }
+
+    /// r1-f6: the relay turn only gets the image tool.
+    #[test]
+    fn the_relay_run_only_has_the_image_tool() {
+        let (_, args) = image_argv(Some("my-copilot --yolo"), "W", "U", "m").unwrap();
+        assert_eq!(args.last().unwrap(), "--available-tools=image_generation");
+        assert_eq!(args[0], "--yolo", "the configured command is kept as it is");
+        let (_, args) = image_argv(Some("c --model x"), "W", "U", "m").unwrap();
+        assert_eq!(args.last().unwrap(), "--available-tools=image_generation");
+    }
+
+    /// r1-f5: nothing outside the session's images folder is ever read, a
+    /// symlink is never followed, and reads are capped.
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_and_files_outside_the_folder_are_never_read() {
+        let root = scratch();
+        let dir = root.join("images");
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = root.join("secret.png");
+        std::fs::write(&secret, png(4, 4)).unwrap();
+        let before = SystemTime::now() - std::time::Duration::from_secs(60);
+        let link = dir.join("evil.png");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        assert_eq!(find_image(&dir, link.to_str(), before), None);
+        assert_eq!(find_image(&dir, secret.to_str(), before), None);
+        assert!(read_contained(&dir, &link, MAX_INPUT_BYTES).is_err());
+        assert!(read_contained(&dir, &secret, MAX_INPUT_BYTES).is_err());
+        let real = dir.join("real.png");
+        std::fs::write(&real, png(4, 4)).unwrap();
+        assert_eq!(find_image(&dir, None, before), Some(real.clone()));
+        assert_eq!(
+            read_contained(&dir, &real, MAX_INPUT_BYTES).unwrap(),
+            png(4, 4)
+        );
+        assert!(read_contained(&dir, &real, 10)
+            .unwrap_err()
+            .contains("larger than"));
+        assert!(read_regular_file(&link, MAX_INPUT_BYTES)
+            .unwrap_err()
+            .contains("symbolic link"));
+        assert!(read_regular_file(&dir, MAX_INPUT_BYTES)
+            .unwrap_err()
+            .contains("not a file"));
+        assert_eq!(
+            read_regular_file(&secret, MAX_INPUT_BYTES).unwrap(),
+            png(4, 4)
+        );
+        // A symlinked images folder is resolved, then held to the same rules.
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        assert_eq!(
+            read_contained(&alias, &real, MAX_INPUT_BYTES).unwrap(),
+            png(4, 4)
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn noise(width: u32, height: u32) -> Vec<u8> {
+        let mut seed: u32 = 12345;
+        let img = image::RgbaImage::from_fn(width, height, |_, _| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let b = seed.to_le_bytes();
+            image::Rgba([b[0], b[1], b[2], b[3]])
+        });
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    /// r1-f7: inputs are bounded before decoding, and the stored PNG has an
+    /// encoded budget too.
+    #[test]
+    fn images_are_bounded_in_bytes_dimensions_and_stored_size() {
+        let over = vec![0u8; (MAX_INPUT_BYTES + 1) as usize];
+        assert!(stored_png(&over).unwrap_err().contains("larger than"));
+        let tall = stored_png(&png(10, MAX_DECODE_SIDE + 1)).unwrap_err();
+        assert!(tall.contains("too large"), "{tall}");
+        let heavy = noise(1000, 1000);
+        assert!(heavy.len() > MAX_STORED_BYTES);
+        let kept = stored_png(&heavy).unwrap();
+        assert!(kept.png.len() <= MAX_STORED_BYTES, "{}", kept.png.len());
+        assert!(kept.width < 1000 && kept.width == kept.height);
+        assert_eq!(
+            image::guess_format(&kept.png).unwrap(),
+            image::ImageFormat::Png
+        );
     }
 
     fn png(width: u32, height: u32) -> Vec<u8> {
@@ -1145,7 +1389,7 @@ mod tests {
             assert_eq!(seen[0].args[0], "--yolo");
             assert!(seen[0].args.contains(&"--session-id=U1".to_string()));
             assert_eq!(
-                &seen[0].args[seen[0].args.len() - 2..],
+                &seen[0].args[seen[0].args.len() - 3..seen[0].args.len() - 1],
                 ["--model", "gpt-6-luna"]
             );
             let p = seen[0].args.iter().position(|a| a == "-p").unwrap();
@@ -1332,7 +1576,10 @@ mod tests {
             for spec in launcher.launched.lock().unwrap().iter() {
                 assert_eq!(spec.program, "my-copilot");
                 assert!(spec.cwd.contains("workstreams-image-"));
-                assert_eq!(&spec.args[spec.args.len() - 2..], ["--model", "gpt-6-luna"]);
+                assert_eq!(
+                    &spec.args[spec.args.len() - 3..spec.args.len() - 1],
+                    ["--model", "gpt-6-luna"]
+                );
             }
 
             // Cancel the second: its process is killed and it is gone.

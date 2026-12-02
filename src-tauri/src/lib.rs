@@ -2436,6 +2436,8 @@ fn serve_agent_request(
         (Err(_), false) => None,
     };
 
+    // File reads and image decoding happen before the app-wide lock.
+    let prepared = agent_registry::prepare(&request);
     let Ok(conn) = db.lock() else {
         return agent_socket::AgentResponse::failed(agent_socket::AgentError::new(
             "APP_BUSY",
@@ -2452,6 +2454,7 @@ fn serve_agent_request(
             provisioner: Some(&AppProvisioner { app: app.clone() }),
             pipelines: Some(&pipeline_inbox::AdoResolver),
             planning: Some(&ado_planning::AdoPlanning),
+            prepared: Some(&prepared),
         },
     );
     agent_registry::log_command(

@@ -36,7 +36,11 @@ turn per image and places the result without blocking the canvas.**
   is (the user owns permissions), plus
   `-p <wrapped prompt> --session-id=<new uuid> --no-ask-user --output-format json`,
   plus `--model <diagram.imageModel>` (default `gpt-6-luna`, set in Settings →
-  Copilot CLI) unless the command already has `--model`. It runs as a plain
+  Copilot CLI) unless the command already has `--model`, plus
+  `--available-tools=image_generation` (last, as one token): the relay turn has
+  no other tool, so a prompt (the user's or an agent's) can't reach the shell,
+  files or MCP servers. Verified on Copilot CLI 1.0.119: such a run calls only
+  `image_generation` and still succeeds. It runs as a plain
   process in a throwaway temp folder (never the workstream), with a 3-minute
   timeout that kills its process group by PID.
 - **The wrapped prompt** holds the user's prompt verbatim between markers and
@@ -44,17 +48,30 @@ turn per image and places the result without blocking the canvas.**
   pass the shape's `size` (Square 1024×1024, Landscape 1536×1024, Portrait
   1024×1536), change no files, and reply DONE. The prompt the tool actually
   received is read back from the JSONL and kept.
-- **One outcome per run**: `ok` (a completed `image_generation` call and its
-  file: the one it names when it is in the session's `images/` folder, else
-  the newest image written there since the run began), `not_available` (no
+- **One outcome per run**: `ok` (exit 0, a completed `image_generation` call
+  and its file: the one it names when it is in the session's `images/` folder,
+  else the newest image written there since the run began; a completed call
+  followed by a non-zero exit is an `error`), `not_available` (no
   call at all: "Image generation isn't available for this Copilot account
   (plan or organisation policy)"), `blocked` (the tool refused; its message is
   shown), `timed_out`, or `error` (non-zero exit or the command could not
   start). The refusal and not-available JSONL shapes are assumptions (they
   could not be forced on a real account) and are covered by synthetic events.
 - **Stored small**: the board keeps a PNG of at most 1024 px on its longest
-  side (Rust `image`, downscaled, never upscaled; a small PNG is kept byte for
-  byte). The original stays in the session's images folder.
+  side and at most 2 MB (Rust `image`, downscaled, never upscaled; a PNG within
+  both is kept byte for byte, anything else is re-encoded and, if still over
+  2 MB, shrunk until it fits). The original stays in the session's images
+  folder.
+- **Files are read defensively.** Image files (the generated one, an agent's
+  `file=`) are read at most 20 MB, as regular files opened without following
+  a symbolic link; a generated image must also resolve inside the canonical
+  session `images/` folder, for the path the CLI reports and for the
+  fallback scan alike, and a symlink there never counts. An agent's
+  `file=` that is itself a symlink is refused (not followed). The header's
+  size is checked before decoding (at most 8192 px a side, 50 M pixels) and
+  the decoder runs under the same limits. The run's reference file is created
+  new in its own folder. An agent's file is read and decoded before the
+  app's database lock is taken (`agent_registry::prepare`).
 - **Through the queued-addition path.** `diagram_additions` gains `kind`
   (`mermaid`, `prompt_image`, `image`) and a JSON `payload`. A generation goes
   `pending` (an agent's, waiting for the tile) → `running` → `ready` (with its

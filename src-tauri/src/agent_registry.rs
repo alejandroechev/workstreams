@@ -267,6 +267,30 @@ pub struct CommandContext<'a> {
     /// Reads and publishes Planning data (ADR 039); asks ADO under the lock,
     /// like worktree creation.
     pub planning: Option<&'a dyn crate::ado_planning::PlanningGateway>,
+    /// What `prepare` read before the lock was taken (an image's file).
+    pub prepared: Option<&'a Prepared>,
+}
+
+/// Work a command needs done before the database is locked: reading and
+/// decoding an image file must never hold the app-wide lock (r1-f7).
+#[derive(Default)]
+pub struct Prepared {
+    /// `diagram.add_image`'s file, stored-size PNG and file name.
+    pub image: Option<Result<(crate::diagram_image::StoredImage, String), AgentError>>,
+}
+
+/// Runs a request's lock-free part; called by the socket server before it
+/// locks the database.
+pub fn prepare(request: &AgentRequest) -> Prepared {
+    let mut prepared = Prepared::default();
+    if request.cmd == "diagram.add_image" {
+        if let Some(path) = request.params.get("file").and_then(|f| f.as_str()) {
+            if !path.trim().is_empty() {
+                prepared.image = Some(load_image_file(path));
+            }
+        }
+    }
+    prepared
 }
 
 impl CommandContext<'_> {
@@ -3390,31 +3414,28 @@ fn diagram_get(
     })))
 }
 
-/// The bytes of a picture an agent asks to place: refused when missing,
-/// unreadable or over 50 MB.
-fn read_image_file(path: &str) -> Result<(Vec<u8>, String), AgentError> {
-    const MAX_BYTES: u64 = 50 * 1024 * 1024;
-    let bad = |message: String| {
-        AgentError::new(
-            "BAD_FILE",
-            message,
-            "Pass file=<absolute path to a PNG or JPEG>.",
-        )
-    };
+/// A picture an agent asks to place, as the board stores it. The file must
+/// be a regular file (a symbolic link is refused, not followed) of at most
+/// 20 MB, and a PNG or JPEG within the decode limits (ADR 048).
+fn load_image_file(path: &str) -> Result<(crate::diagram_image::StoredImage, String), AgentError> {
     let file = std::path::Path::new(path);
-    let meta = std::fs::metadata(file).map_err(|e| bad(format!("Could not read {path}: {e}")))?;
-    if !meta.is_file() {
-        return Err(bad(format!("{path} is not a file")));
-    }
-    if meta.len() > MAX_BYTES {
-        return Err(bad(format!("{path} is larger than 50 MB")));
-    }
-    let bytes = std::fs::read(file).map_err(|e| bad(format!("Could not read {path}: {e}")))?;
+    let bytes =
+        crate::diagram_image::read_regular_file(file, crate::diagram_image::MAX_INPUT_BYTES)
+            .map_err(|e| {
+                AgentError::new("BAD_FILE", e, "Pass file=<path to a PNG or JPEG file>.")
+            })?;
+    let image = crate::diagram_image::stored_png(&bytes).map_err(|e| {
+        AgentError::new(
+            "BAD_IMAGE",
+            format!("{path}: {e}"),
+            "Only PNG and JPEG images can be placed.",
+        )
+    })?;
     let name = file
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "image.png".into());
-    Ok((bytes, name))
+    Ok((image, name))
 }
 
 fn diagram_prompt_image(
@@ -3457,14 +3478,11 @@ fn diagram_add_image(
 ) -> Result<CommandOutcome, AgentError> {
     let b = own_board(context, params)?;
     let path = required_str(params, "file")?;
-    let (bytes, name) = read_image_file(&path)?;
-    let image = crate::diagram_image::stored_png(&bytes).map_err(|e| {
-        AgentError::new(
-            "BAD_IMAGE",
-            format!("{path}: {e}"),
-            "Only PNG and JPEG images can be placed.",
-        )
-    })?;
+    // Read before the lock by the server; inline only for a context without it.
+    let (image, name) = match context.prepared.and_then(|p| p.image.clone()) {
+        Some(loaded) => loaded?,
+        None => load_image_file(&path)?,
+    };
     let id = uuid::Uuid::new_v4().to_string();
     crate::diagrams::queue_image(context.db, &id, &b.id, &image, &name, &crate::now())
         .map_err(diagram_error)?;
@@ -4032,18 +4050,21 @@ mod tests {
         params: serde_json::Value,
         provisioner: &dyn Provisioner,
     ) -> Result<CommandOutcome, AgentError> {
+        let request = AgentRequest {
+            cmd: cmd.to_string(),
+            params,
+            token: None,
+        };
+        let prepared = prepare(&request);
         dispatch(
-            &AgentRequest {
-                cmd: cmd.to_string(),
-                params,
-                token: None,
-            },
+            &request,
             &CommandContext {
                 db,
                 caller: Some(caller),
                 provisioner: Some(provisioner),
                 pipelines: Some(&FakeResolver),
                 planning: Some(&FakePlanning),
+                prepared: Some(&prepared),
             },
         )
     }
@@ -5052,6 +5073,7 @@ mod tests {
                 provisioner: None,
                 pipelines: None,
                 planning: None,
+                prepared: None,
             },
         )
         .expect("dispatch")
@@ -5863,6 +5885,7 @@ mod tests {
             provisioner: None,
             pipelines: None,
             planning: None,
+            prepared: None,
         };
 
         assert_eq!(
@@ -7593,6 +7616,41 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "DIAGRAM");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// r1-f5/f7: an agent's file is read and decoded before the database is
+    /// locked; a symlink is refused rather than followed.
+    #[cfg(unix)]
+    #[test]
+    fn diagram_add_image_reads_its_file_before_the_lock_and_never_through_a_symlink() {
+        let dir = scratch_dir();
+        let real = png_file(&dir, "real.png", 40, 20);
+        let link = dir.join("link.png");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let request = |cmd: &str, file: &std::path::Path| AgentRequest {
+            cmd: cmd.into(),
+            params: serde_json::json!({"board": "b1", "file": file.to_str().unwrap()}),
+            token: None,
+        };
+        let prepared = prepare(&request("diagram.add_image", &real));
+        let (image, name) = prepared.image.unwrap().unwrap();
+        assert_eq!(
+            (image.width, image.height, name.as_str()),
+            (40, 20, "real.png")
+        );
+        assert!(prepare(&request("diagram.get", &real)).image.is_none());
+
+        let db = diagram_fixture();
+        let err = call(
+            &db,
+            &agent("tile-1", "w1"),
+            "diagram.add_image",
+            serde_json::json!({"board": "b1", "file": link.to_str().unwrap()}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "BAD_FILE");
+        assert!(err.message.contains("symbolic link"), "{}", err.message);
         std::fs::remove_dir_all(&dir).ok();
     }
 
