@@ -28,13 +28,25 @@ pub struct Board {
 pub struct Addition {
     pub id: String,
     pub board_id: String,
+    /// The Mermaid text (`mermaid` additions; empty for the others).
     pub mermaid: String,
-    /// `pending` until the frontend converts it, then removed; `failed` keeps
-    /// the parse error so the agent can see why nothing was drawn.
+    /// `mermaid`, `prompt_image` (a generation the tile runs, ADR 048) or
+    /// `image` (a picture an agent placed).
+    pub kind: String,
+    /// `pending` until the frontend applies it, then removed; `failed` keeps
+    /// the reason so the agent (or the tile) can see why nothing was drawn. A
+    /// `prompt_image` is also `running` while it generates and `ready` once
+    /// its image waits for the tile.
     pub status: String,
     pub error: Option<String>,
     pub created_at: String,
+    /// A non-Mermaid addition's details (prompt, shape, image…), as JSON.
+    pub payload: Option<serde_json::Value>,
 }
+
+pub const KIND_MERMAID: &str = "mermaid";
+pub const KIND_PROMPT_IMAGE: &str = "prompt_image";
+pub const KIND_IMAGE: &str = "image";
 
 fn board_from_row(row: &rusqlite::Row) -> rusqlite::Result<Board> {
     Ok(Board {
@@ -149,43 +161,331 @@ pub fn queue_addition(
     if mermaid.trim().is_empty() {
         return Err("The Mermaid text is empty".to_string());
     }
+    insert_addition(
+        conn,
+        id,
+        board_id,
+        KIND_MERMAID,
+        mermaid,
+        "pending",
+        None,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_addition(
+    conn: &Connection,
+    id: &str,
+    board_id: &str,
+    kind: &str,
+    mermaid: &str,
+    status: &str,
+    payload: Option<&serde_json::Value>,
+    now: &str,
+) -> Result<Addition, String> {
     conn.execute(
-        "INSERT INTO diagram_additions (id, board_id, mermaid, status, created_at)
-         VALUES (?1, ?2, ?3, 'pending', ?4)",
-        params![id, board_id, mermaid, now],
+        "INSERT INTO diagram_additions (id, board_id, mermaid, kind, status, payload, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            id,
+            board_id,
+            mermaid,
+            kind,
+            status,
+            payload.map(|p| p.to_string()),
+            now
+        ],
     )
     .map_err(|e| e.to_string())?;
+    get_addition(conn, id)?.ok_or_else(|| "addition vanished after insert".to_string())
+}
+
+const ADDITION_COLUMNS: &str =
+    "a.id, a.board_id, a.mermaid, a.kind, a.status, a.error, a.created_at, a.payload";
+
+fn addition_from_row(row: &rusqlite::Row) -> rusqlite::Result<Addition> {
+    let payload: Option<String> = row.get(7)?;
     Ok(Addition {
-        id: id.to_string(),
-        board_id: board_id.to_string(),
-        mermaid: mermaid.to_string(),
-        status: "pending".to_string(),
-        error: None,
-        created_at: now.to_string(),
+        id: row.get(0)?,
+        board_id: row.get(1)?,
+        mermaid: row.get(2)?,
+        kind: row.get(3)?,
+        status: row.get(4)?,
+        error: row.get(5)?,
+        created_at: row.get(6)?,
+        payload: payload.and_then(|p| serde_json::from_str(&p).ok()),
     })
 }
 
 pub fn additions(conn: &Connection, board_id: &str) -> Result<Vec<Addition>, String> {
     let mut stmt = conn
-        .prepare(
-            "SELECT id, board_id, mermaid, status, error, created_at FROM diagram_additions
-             WHERE board_id = ?1 ORDER BY created_at, rowid",
-        )
+        .prepare(&format!(
+            "SELECT {ADDITION_COLUMNS} FROM diagram_additions a
+             WHERE a.board_id = ?1 ORDER BY a.created_at, a.rowid"
+        ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([board_id], |row| {
-            Ok(Addition {
-                id: row.get(0)?,
-                board_id: row.get(1)?,
-                mermaid: row.get(2)?,
-                status: row.get(3)?,
-                error: row.get(4)?,
-                created_at: row.get(5)?,
-            })
-        })
+        .query_map([board_id], addition_from_row)
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())
+}
+
+pub fn get_addition(conn: &Connection, id: &str) -> Result<Option<Addition>, String> {
+    conn.query_row(
+        &format!("SELECT {ADDITION_COLUMNS} FROM diagram_additions a WHERE a.id = ?1"),
+        [id],
+        addition_from_row,
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+/// The tile a board belongs to.
+pub fn board_tile(conn: &Connection, board_id: &str) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT tile_id FROM diagram_boards WHERE id = ?1",
+        [board_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+/// The workspace's Copilot command for a tile: its workstream's repository
+/// override, else the app setting; None means the built-in default.
+pub fn copilot_command_for_tile(
+    conn: &Connection,
+    tile_id: &str,
+) -> Result<Option<String>, String> {
+    let project: Option<String> = conn
+        .query_row(
+            "SELECT p.copilot_command FROM tiles t
+             JOIN workstreams w ON w.id = t.workstream_id
+             JOIN projects p ON p.id = w.project_id
+             WHERE t.id = ?1",
+            [tile_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten();
+    let global: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'app.copilot_command'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(project
+        .filter(|c| !c.trim().is_empty())
+        .or(global.filter(|c| !c.trim().is_empty())))
+}
+
+/// The relay model for Prompt image runs (`diagram.imageModel`), or the default.
+pub fn image_model(conn: &Connection) -> Result<String, String> {
+    let set: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [crate::diagram_image::MODEL_SETTING],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(set
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| crate::diagram_image::DEFAULT_IMAGE_MODEL.to_string()))
+}
+
+/// Queues a Prompt image generation (ADR 048). From the UI it starts at once
+/// (`running`); an agent's waits (`pending`) for the open tile to start it.
+pub fn queue_prompt_image(
+    conn: &Connection,
+    id: &str,
+    board_id: &str,
+    prompt: &str,
+    shape: crate::diagram_image::Shape,
+    reference: Option<serde_json::Value>,
+    now: &str,
+) -> Result<Addition, String> {
+    if prompt.trim().is_empty() {
+        return Err("The prompt is empty".to_string());
+    }
+    let mut payload = serde_json::json!({ "prompt": prompt, "shape": shape.as_str() });
+    if let Some(reference) = reference {
+        payload["reference"] = reference;
+    }
+    insert_addition(
+        conn,
+        id,
+        board_id,
+        KIND_PROMPT_IMAGE,
+        "",
+        "pending",
+        Some(&payload),
+        now,
+    )
+}
+
+/// The data URL of a stored PNG.
+pub fn png_data_url(png: &[u8]) -> String {
+    use base64::Engine;
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png)
+    )
+}
+
+/// Queues a picture an agent already has; the open tile places it beside
+/// the drawing.
+pub fn queue_image(
+    conn: &Connection,
+    id: &str,
+    board_id: &str,
+    image: &crate::diagram_image::StoredImage,
+    name: &str,
+    now: &str,
+) -> Result<Addition, String> {
+    let payload = serde_json::json!({
+        "name": name,
+        "image": { "dataURL": png_data_url(&image.png), "width": image.width, "height": image.height },
+    });
+    insert_addition(
+        conn,
+        id,
+        board_id,
+        KIND_IMAGE,
+        "",
+        "pending",
+        Some(&payload),
+        now,
+    )
+}
+
+fn update_payload(
+    conn: &Connection,
+    id: &str,
+    status: &str,
+    error: Option<&str>,
+    payload: &serde_json::Value,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE diagram_additions SET status = ?2, error = ?3, payload = ?4 WHERE id = ?1",
+        params![id, status, error, payload.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Marks a generation as running on a new Copilot session.
+pub fn mark_image_running(
+    conn: &Connection,
+    id: &str,
+    session_id: &str,
+    started_at_ms: i64,
+) -> Result<Addition, String> {
+    let addition = get_addition(conn, id)?.ok_or_else(|| format!("No addition {id}"))?;
+    let mut payload = addition.payload.unwrap_or_else(|| serde_json::json!({}));
+    if let Some(map) = payload.as_object_mut() {
+        for key in ["errorKind", "image", "sentPrompt", "at"] {
+            map.remove(key);
+        }
+    }
+    payload["sessionId"] = session_id.into();
+    payload["startedAt"] = started_at_ms.into();
+    update_payload(conn, id, "running", None, &payload)?;
+    get_addition(conn, id)?.ok_or_else(|| format!("No addition {id}"))
+}
+
+/// Stores how a generation ended: `ready` with its image, or `failed` with
+/// the reason. A generation that is no longer running (cancelled, so
+/// deleted) is left alone, so a cancelled run never comes back.
+pub fn finish_image(
+    conn: &Connection,
+    id: &str,
+    outcome: &crate::diagram_image::ImageOutcome,
+    image: Option<&crate::diagram_image::StoredImage>,
+    at: &str,
+) -> Result<bool, String> {
+    let Some(addition) = get_addition(conn, id)? else {
+        return Ok(false);
+    };
+    if addition.status != "running" {
+        return Ok(false);
+    }
+    let mut payload = addition.payload.unwrap_or_else(|| serde_json::json!({}));
+    payload["at"] = at.into();
+    if let Some(sent) = &outcome.sent_prompt {
+        payload["sentPrompt"] = sent.clone().into();
+    }
+    match image {
+        Some(image) if outcome.status == "ok" => {
+            payload["image"] = serde_json::json!({
+                "dataURL": png_data_url(&image.png),
+                "width": image.width,
+                "height": image.height,
+            });
+            update_payload(conn, id, "ready", None, &payload)?;
+        }
+        _ => {
+            let kind = if outcome.status == "ok" {
+                "error"
+            } else {
+                outcome.status.as_str()
+            };
+            payload["errorKind"] = kind.into();
+            let error = outcome
+                .error
+                .clone()
+                .unwrap_or_else(|| "The image could not be made.".to_string());
+            update_payload(conn, id, "failed", Some(&error), &payload)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Generations running now in a tile's boards.
+pub fn running_images(conn: &Connection, tile_id: &str) -> Result<usize, String> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM diagram_additions a JOIN diagram_boards b ON b.id = a.board_id
+         WHERE b.tile_id = ?1 AND a.kind = ?2 AND a.status = 'running'",
+        params![tile_id, KIND_PROMPT_IMAGE],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|n| n as usize)
+    .map_err(|e| e.to_string())
+}
+
+/// Generations die with the app: one still marked running at start failed.
+pub fn interrupt_running_images(conn: &Connection) -> Result<usize, String> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM diagram_additions WHERE kind = ?1 AND status = 'running'")
+        .map_err(|e| e.to_string())?;
+    let ids = stmt
+        .query_map([KIND_PROMPT_IMAGE], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    for id in &ids {
+        let outcome = crate::diagram_image::ImageOutcome {
+            status: "error".into(),
+            error: Some("The app closed while this image was generating.".into()),
+            sent_prompt: None,
+            image_path: None,
+        };
+        finish_image(conn, id, &outcome, None, &crate::now())?;
+    }
+    Ok(ids.len())
+}
+
+/// Removes an addition outright (a cancelled or dismissed generation).
+pub fn delete_addition(conn: &Connection, id: &str) -> Result<(), String> {
+    conn.execute("DELETE FROM diagram_additions WHERE id = ?1", [id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Applied additions disappear (they are now shapes); failed ones keep their error.
@@ -478,6 +778,183 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].status, "failed");
         assert_eq!(left[0].error.as_deref(), Some("Parse error on line 1"));
+    }
+
+    fn outcome(status: &str, error: Option<&str>) -> crate::diagram_image::ImageOutcome {
+        crate::diagram_image::ImageOutcome {
+            status: status.into(),
+            error: error.map(String::from),
+            sent_prompt: Some("sent".into()),
+            image_path: None,
+        }
+    }
+
+    #[test]
+    fn a_prompt_image_runs_then_is_ready_with_its_image_or_failed_with_its_reason() {
+        use crate::diagram_image::{Shape, StoredImage};
+        let conn = db();
+        create_board(&conn, "b1", "t1", "Ideas", "1").unwrap();
+        assert!(
+            queue_prompt_image(&conn, "x", "b1", "  ", Shape::Square, None, "1")
+                .unwrap_err()
+                .contains("empty")
+        );
+        let reference =
+            serde_json::json!({"elementId": "e1", "dataURL": "data:image/png;base64,AA=="});
+        let queued = queue_prompt_image(
+            &conn,
+            "p1",
+            "b1",
+            "a red fox",
+            Shape::Landscape,
+            Some(reference.clone()),
+            "2",
+        )
+        .unwrap();
+        assert_eq!(
+            (queued.kind.as_str(), queued.status.as_str()),
+            ("prompt_image", "pending")
+        );
+        let payload = queued.payload.unwrap();
+        assert_eq!(payload["prompt"], "a red fox");
+        assert_eq!(payload["shape"], "landscape");
+        assert_eq!(payload["reference"], reference);
+        assert_eq!(running_images(&conn, "t1").unwrap(), 0);
+
+        let running = mark_image_running(&conn, "p1", "S1", 1000).unwrap();
+        assert_eq!(running.status, "running");
+        assert_eq!(running.payload.as_ref().unwrap()["sessionId"], "S1");
+        assert_eq!(running.payload.as_ref().unwrap()["startedAt"], 1000);
+        assert_eq!(running_images(&conn, "t1").unwrap(), 1);
+        assert_eq!(running_images(&conn, "t2").unwrap(), 0);
+
+        let image = StoredImage {
+            png: vec![1, 2, 3],
+            width: 1024,
+            height: 683,
+        };
+        assert!(finish_image(&conn, "p1", &outcome("ok", None), Some(&image), "T").unwrap());
+        let ready = get_addition(&conn, "p1").unwrap().unwrap();
+        assert_eq!(ready.status, "ready");
+        let payload = ready.payload.unwrap();
+        assert_eq!(payload["image"]["dataURL"], "data:image/png;base64,AQID");
+        assert_eq!(
+            (
+                payload["image"]["width"].as_u64(),
+                payload["image"]["height"].as_u64()
+            ),
+            (Some(1024), Some(683))
+        );
+        assert_eq!(
+            (payload["sentPrompt"].as_str(), payload["at"].as_str()),
+            (Some("sent"), Some("T"))
+        );
+        assert_eq!(payload["prompt"], "a red fox");
+        assert_eq!(running_images(&conn, "t1").unwrap(), 0);
+
+        // A retry clears the last result and runs on a new session.
+        queue_prompt_image(
+            &conn,
+            "p2",
+            "b1",
+            "a lighthouse",
+            Shape::Portrait,
+            None,
+            "3",
+        )
+        .unwrap();
+        mark_image_running(&conn, "p2", "S2", 2000).unwrap();
+        finish_image(
+            &conn,
+            "p2",
+            &outcome("blocked", Some("The image tool refused: no")),
+            None,
+            "T",
+        )
+        .unwrap();
+        let failed = get_addition(&conn, "p2").unwrap().unwrap();
+        assert_eq!(
+            (failed.status.as_str(), failed.error.as_deref()),
+            ("failed", Some("The image tool refused: no"))
+        );
+        assert_eq!(failed.payload.as_ref().unwrap()["errorKind"], "blocked");
+        let again = mark_image_running(&conn, "p2", "S3", 3000).unwrap();
+        assert_eq!((again.status.as_str(), again.error), ("running", None));
+        assert!(again.payload.as_ref().unwrap().get("errorKind").is_none());
+        assert_eq!(again.payload.as_ref().unwrap()["shape"], "portrait");
+
+        // Cancelled (deleted) or no longer running: a late result is dropped.
+        delete_addition(&conn, "p2").unwrap();
+        assert!(!finish_image(&conn, "p2", &outcome("ok", None), Some(&image), "T").unwrap());
+        assert!(get_addition(&conn, "p2").unwrap().is_none());
+        assert!(!finish_image(&conn, "p1", &outcome("ok", None), Some(&image), "T").unwrap());
+    }
+
+    #[test]
+    fn generations_still_running_at_start_were_interrupted() {
+        use crate::diagram_image::Shape;
+        let conn = db();
+        create_board(&conn, "b1", "t1", "Ideas", "1").unwrap();
+        queue_prompt_image(&conn, "p1", "b1", "fox", Shape::Square, None, "1").unwrap();
+        queue_prompt_image(&conn, "p2", "b1", "owl", Shape::Square, None, "2").unwrap();
+        mark_image_running(&conn, "p1", "S", 1).unwrap();
+        assert_eq!(interrupt_running_images(&conn).unwrap(), 1);
+        let p1 = get_addition(&conn, "p1").unwrap().unwrap();
+        assert_eq!(p1.status, "failed");
+        assert!(p1.error.unwrap().contains("app closed"));
+        assert_eq!(
+            get_addition(&conn, "p2").unwrap().unwrap().status,
+            "pending"
+        );
+    }
+
+    #[test]
+    fn an_agents_image_is_queued_as_a_png_data_url() {
+        let conn = db();
+        create_board(&conn, "b1", "t1", "Ideas", "1").unwrap();
+        let image = crate::diagram_image::StoredImage {
+            png: vec![0xff],
+            width: 10,
+            height: 5,
+        };
+        let added = queue_image(&conn, "i1", "b1", &image, "logo.png", "1").unwrap();
+        assert_eq!(
+            (added.kind.as_str(), added.status.as_str()),
+            ("image", "pending")
+        );
+        let payload = added.payload.unwrap();
+        assert_eq!(payload["image"]["dataURL"], "data:image/png;base64,/w==");
+        assert_eq!(payload["name"], "logo.png");
+        // Mermaid additions keep their shape: kind mermaid, no payload.
+        let m = queue_addition(&conn, "m1", "b1", "flowchart LR\nA-->B", "2").unwrap();
+        assert_eq!((m.kind.as_str(), m.payload), ("mermaid", None));
+    }
+
+    #[test]
+    fn a_tiles_copilot_command_and_image_model_come_from_settings() {
+        let conn = db();
+        assert_eq!(copilot_command_for_tile(&conn, "t1").unwrap(), None);
+        assert_eq!(image_model(&conn).unwrap(), "gpt-6-luna");
+        conn.execute_batch(
+            "INSERT INTO settings (key, value) VALUES ('app.copilot_command', 'copilot --yolo');
+             INSERT INTO settings (key, value) VALUES ('diagram.imageModel', ' gpt-x ');",
+        )
+        .unwrap();
+        assert_eq!(
+            copilot_command_for_tile(&conn, "t1").unwrap().as_deref(),
+            Some("copilot --yolo")
+        );
+        assert_eq!(image_model(&conn).unwrap(), "gpt-x");
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, directory, copilot_command, created_at, updated_at) VALUES ('p1','P','/p','my-copilot --model x','t','t');
+             UPDATE workstreams SET project_id = 'p1' WHERE id = 'w1';",
+        )
+        .unwrap();
+        assert_eq!(
+            copilot_command_for_tile(&conn, "t1").unwrap().as_deref(),
+            Some("my-copilot --model x")
+        );
+        assert_eq!(board_tile(&conn, "nope").unwrap(), None);
     }
 
     #[test]

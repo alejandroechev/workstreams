@@ -75,6 +75,16 @@ describe("SettingsModal", () => {
     expect(getAppSettings().terminalFontSize).toBe(16);
   });
 
+  it("sets the Diagram Prompt image model on the Copilot tab", () => {
+    render(<SettingsModal open onClose={() => {}} />);
+    fireEvent.click(screen.getByTestId("settings-tab-copilot"));
+    const input = screen.getByTestId("settings-diagram-image-model") as HTMLInputElement;
+    expect(input.value).toBe(getAppSettings().diagramImageModel);
+    fireEvent.change(input, { target: { value: "gpt-x" } });
+    act(() => vi.advanceTimersByTime(DEBOUNCE_MS));
+    expect(getAppSettings().diagramImageModel).toBe("gpt-x");
+  });
+
   it("reset button restores defaults immediately (no debounce)", () => {
     setAppSettings({ terminalScrollSpeed: 2.4, textFontSize: 18, markdownFontSize: 20, terminalFontSize: 16 });
     render(<SettingsModal open onClose={() => {}} />);

@@ -807,6 +807,60 @@ fn diagram_resolve_addition(
     diagrams::resolve_addition(&db, &id, error.as_deref())
 }
 
+/// Tells the open Diagram tile a generation ended (ADR 048).
+fn image_notifier(app: AppHandle) -> Box<dyn Fn(&str) + Send> {
+    Box::new(move |board_id: &str| {
+        let _ = app.emit(
+            "state-changed",
+            agent_registry::StateChange::new("diagram", board_id, "image_finished"),
+        );
+    })
+}
+
+/// Prompt image's Generate: queues a generation and starts it (ADR 048).
+#[tauri::command]
+fn diagram_prompt_image(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    board_id: String,
+    prompt: String,
+    shape: String,
+    reference: Option<serde_json::Value>,
+) -> Result<diagrams::Addition, String> {
+    diagram_image::queue_and_start(
+        &state.db,
+        &diagram_image::jobs(),
+        &diagram_image::Runtime::system(),
+        &board_id,
+        &prompt,
+        diagram_image::Shape::parse(&shape)?,
+        reference,
+        image_notifier(app),
+    )
+}
+
+/// Starts an agent's queued generation, or retries a failed one.
+#[tauri::command]
+fn diagram_image_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<diagrams::Addition, String> {
+    diagram_image::start(
+        &state.db,
+        &diagram_image::jobs(),
+        &diagram_image::Runtime::system(),
+        &id,
+        image_notifier(app),
+    )
+}
+
+/// Cancels a generation: its run is killed by PID and nothing is inserted.
+#[tauri::command]
+fn diagram_image_cancel(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    diagram_image::cancel(&state.db, &diagram_image::jobs(), &id).map(|_| ())
+}
+
 #[tauri::command]
 fn get_diff_order(
     state: State<'_, AppState>,
@@ -7123,6 +7177,10 @@ pub fn run() {
                 if let Err(error) = periodic_runs::interrupt_stale(&conn, now_ms()) {
                     eprintln!("[periodic] Startup reconciliation failed: {error}");
                 }
+                // Prompt image runs die with the app too (ADR 048).
+                if let Err(error) = diagrams::interrupt_running_images(&conn) {
+                    eprintln!("[diagram] Startup reconciliation failed: {error}");
+                }
             }
             // Open the agent channel. A failure here must not stop the app:
             // everything else still works, the agent surface is simply absent,
@@ -7292,6 +7350,9 @@ pub fn run() {
             diagram_save_scene,
             diagram_additions,
             diagram_resolve_addition,
+            diagram_prompt_image,
+            diagram_image_start,
+            diagram_image_cancel,
             file_io::write_binary_file,
             file_io::read_diagram_file,
             companion_record_session,
@@ -7406,6 +7467,7 @@ pub fn run() {
                 }
                 state.pty.close_all();
                 state.periodic_runs.kill_all();
+                diagram_image::jobs().kill_all();
                 pipeline_triage::kill_all();
             }
         });

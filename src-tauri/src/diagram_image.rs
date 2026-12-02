@@ -17,9 +17,12 @@
 //! side; the original stays in the session's folder.
 
 use crate::periodic_runner::{self, Clock, LaunchSpec, Launcher, RunOutcome};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 pub const IMAGE_TIMEOUT_MS: u64 = 3 * 60 * 1000;
@@ -498,6 +501,276 @@ pub fn generate(
     }
 }
 
+pub const LIMIT_MESSAGE: &str =
+    "3 images are already generating in this tile. Wait for one to finish.";
+
+/// The generations going now, so a tile runs at most three, a Cancel can kill
+/// its run by PID, and every run dies with the app.
+#[derive(Default)]
+pub struct ImageJobs {
+    jobs: Mutex<HashMap<String, Job>>,
+}
+
+struct Job {
+    tile_id: String,
+    pid: Option<u32>,
+    cancelled: bool,
+}
+
+impl ImageJobs {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Generations going in a tile.
+    pub fn running(&self, tile_id: &str) -> usize {
+        self.jobs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|job| job.tile_id == tile_id && !job.cancelled)
+            .count()
+    }
+
+    /// Claims a slot for `id`; refused when the tile already runs three.
+    pub fn reserve(&self, tile_id: &str, id: &str) -> Result<(), String> {
+        let mut jobs = self.jobs.lock().unwrap();
+        if jobs.contains_key(id) {
+            return Err("This image is already generating.".into());
+        }
+        let going = jobs
+            .values()
+            .filter(|job| job.tile_id == tile_id && !job.cancelled)
+            .count();
+        if going >= MAX_RUNNING_PER_TILE {
+            return Err(LIMIT_MESSAGE.into());
+        }
+        jobs.insert(
+            id.to_string(),
+            Job {
+                tile_id: tile_id.to_string(),
+                pid: None,
+                cancelled: false,
+            },
+        );
+        Ok(())
+    }
+
+    /// Records a run's process; one cancelled before it started is killed now.
+    pub fn set_pid(&self, id: &str, pid: u32) {
+        let mut jobs = self.jobs.lock().unwrap();
+        if let Some(job) = jobs.get_mut(id) {
+            job.pid = Some(pid);
+            if job.cancelled {
+                periodic_runner::kill_tree(pid);
+            }
+        }
+    }
+
+    /// Ends a job; true when it was cancelled.
+    pub fn release(&self, id: &str) -> bool {
+        self.jobs
+            .lock()
+            .unwrap()
+            .remove(id)
+            .is_some_and(|job| job.cancelled)
+    }
+
+    /// Stops a generation: its run's process group is killed by PID.
+    pub fn cancel(&self, id: &str) -> Option<u32> {
+        let mut jobs = self.jobs.lock().unwrap();
+        let job = jobs.get_mut(id)?;
+        job.cancelled = true;
+        if let Some(pid) = job.pid {
+            periodic_runner::kill_tree(pid);
+        }
+        job.pid
+    }
+
+    pub fn kill_all(&self) {
+        for job in self.jobs.lock().unwrap().values() {
+            if let Some(pid) = job.pid {
+                periodic_runner::kill_tree(pid);
+            }
+        }
+    }
+}
+
+/// The app's generations.
+pub fn jobs() -> Arc<ImageJobs> {
+    static JOBS: OnceLock<Arc<ImageJobs>> = OnceLock::new();
+    Arc::clone(JOBS.get_or_init(|| Arc::new(ImageJobs::new())))
+}
+
+/// What a generation runs with; tests swap the launcher, clock and folders.
+#[derive(Clone)]
+pub struct Runtime {
+    pub launcher: Arc<dyn Launcher>,
+    pub clock: Arc<dyn Clock>,
+    /// Where the CLI keeps sessions (`~/.copilot/session-state`).
+    pub state_root: PathBuf,
+    /// Where each run's throwaway folder is made.
+    pub work_root: PathBuf,
+    pub timeout_ms: u64,
+}
+
+impl Runtime {
+    pub fn system() -> Runtime {
+        Runtime {
+            launcher: Arc::new(periodic_runner::SystemLauncher),
+            clock: Arc::new(periodic_runner::SystemClock),
+            state_root: default_state_root().unwrap_or_else(|| PathBuf::from(".copilot-state")),
+            work_root: std::env::temp_dir(),
+            timeout_ms: IMAGE_TIMEOUT_MS,
+        }
+    }
+}
+
+fn data_url_bytes(url: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let (_, data) = url.split_once(";base64,")?;
+    base64::engine::general_purpose::STANDARD.decode(data).ok()
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Starts a queued (or failed, for Retry) generation on a new session and
+/// returns at once; the run goes on a thread. When it ends its addition is
+/// `ready` or `failed` and `notify` gets the board id. Refused when the tile
+/// already runs three.
+pub fn start(
+    db: &Arc<Mutex<Connection>>,
+    jobs: &Arc<ImageJobs>,
+    runtime: &Runtime,
+    addition_id: &str,
+    notify: Box<dyn Fn(&str) + Send>,
+) -> Result<crate::diagrams::Addition, String> {
+    let (addition, request) = {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        let addition = crate::diagrams::get_addition(&conn, addition_id)?
+            .ok_or_else(|| format!("No addition {addition_id}"))?;
+        if addition.kind != crate::diagrams::KIND_PROMPT_IMAGE {
+            return Err("Only a Prompt image addition can be generated.".into());
+        }
+        if addition.status != "pending" && addition.status != "failed" {
+            return Err(format!("This image is already {}.", addition.status));
+        }
+        let tile_id = crate::diagrams::board_tile(&conn, &addition.board_id)?
+            .ok_or_else(|| format!("No board {}", addition.board_id))?;
+        let payload = addition.payload.clone().unwrap_or_default();
+        let request = ImageRequest {
+            prompt: payload["prompt"].as_str().unwrap_or_default().to_string(),
+            shape: Shape::parse(payload["shape"].as_str().unwrap_or_default())?,
+            reference: payload["reference"]["dataURL"]
+                .as_str()
+                .and_then(data_url_bytes),
+            command: crate::diagrams::copilot_command_for_tile(&conn, &tile_id)?,
+            model: crate::diagrams::image_model(&conn)?,
+            session_id: uuid::Uuid::new_v4().to_string(),
+        };
+        jobs.reserve(&tile_id, addition_id)?;
+        match crate::diagrams::mark_image_running(&conn, addition_id, &request.session_id, now_ms())
+        {
+            Ok(running) => (running, request),
+            Err(error) => {
+                jobs.release(addition_id);
+                return Err(error);
+            }
+        }
+    };
+    let db = Arc::clone(db);
+    let jobs = Arc::clone(jobs);
+    let runtime = runtime.clone();
+    let id = addition_id.to_string();
+    let board_id = addition.board_id.clone();
+    std::thread::spawn(move || {
+        let work = runtime.work_root.join(format!("workstreams-image-{id}"));
+        let done = generate(
+            runtime.launcher.as_ref(),
+            runtime.clock.as_ref(),
+            &request,
+            &work,
+            &runtime.state_root,
+            runtime.timeout_ms,
+            &mut |pid| jobs.set_pid(&id, pid),
+        );
+        std::fs::remove_dir_all(&work).ok();
+        if jobs.release(&id) {
+            return;
+        }
+        let stored = db.lock().ok().and_then(|conn| {
+            crate::diagrams::finish_image(
+                &conn,
+                &id,
+                &done.outcome,
+                done.image.as_ref(),
+                &chrono::Utc::now().to_rfc3339(),
+            )
+            .ok()
+        });
+        if stored == Some(true) {
+            notify(&board_id);
+        }
+    });
+    Ok(addition)
+}
+
+/// The UI's Generate: queues a generation and starts it at once. Refused
+/// (and nothing kept) when the tile already runs three.
+#[allow(clippy::too_many_arguments)]
+pub fn queue_and_start(
+    db: &Arc<Mutex<Connection>>,
+    jobs: &Arc<ImageJobs>,
+    runtime: &Runtime,
+    board_id: &str,
+    prompt: &str,
+    shape: Shape,
+    reference: Option<Value>,
+    notify: Box<dyn Fn(&str) + Send>,
+) -> Result<crate::diagrams::Addition, String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        let tile_id = crate::diagrams::board_tile(&conn, board_id)?
+            .ok_or_else(|| format!("No board {board_id}"))?;
+        if jobs.running(&tile_id) >= MAX_RUNNING_PER_TILE {
+            return Err(LIMIT_MESSAGE.into());
+        }
+        crate::diagrams::queue_prompt_image(
+            &conn,
+            &id,
+            board_id,
+            prompt,
+            shape,
+            reference,
+            &chrono::Utc::now().to_rfc3339(),
+        )?;
+    }
+    start(db, jobs, runtime, &id, notify).inspect_err(|_| {
+        if let Ok(conn) = db.lock() {
+            let _ = crate::diagrams::delete_addition(&conn, &id);
+        }
+    })
+}
+
+/// Cancel: kills the run (by PID) and removes the generation; nothing is
+/// inserted.
+pub fn cancel(
+    db: &Arc<Mutex<Connection>>,
+    jobs: &Arc<ImageJobs>,
+    addition_id: &str,
+) -> Result<Option<u32>, String> {
+    let pid = jobs.cancel(addition_id);
+    let conn = db.lock().map_err(|e| e.to_string())?;
+    crate::diagrams::delete_addition(&conn, addition_id)?;
+    Ok(pid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,6 +1139,215 @@ mod tests {
                 written.display()
             )));
             std::fs::remove_dir_all(&root).ok();
+        }
+
+        /// A Copilot stand-in that waits for `go` in its folder, then reports
+        /// a completed call and drops a PNG into its session's images folder.
+        struct Waiting {
+            state: PathBuf,
+            launched: Mutex<Vec<LaunchSpec>>,
+        }
+
+        impl Launcher for Waiting {
+            fn launch(&self, spec: &LaunchSpec) -> std::io::Result<Child> {
+                self.launched.lock().unwrap().push(spec.clone());
+                let sid = spec
+                    .args
+                    .iter()
+                    .find_map(|a| a.strip_prefix("--session-id="))
+                    .unwrap()
+                    .to_string();
+                let file = images_dir(&self.state, &sid).join("image-1.png");
+                std::fs::create_dir_all(file.parent().unwrap())?;
+                std::fs::write(&file, png(1254, 1254))?;
+                let jsonl = RECORDED_OK.replace(
+                    "/home/u/.copilot/session-state/S/images/image-cda5.png",
+                    file.to_str().unwrap(),
+                );
+                let mut real = spec.clone();
+                real.program = "sh".into();
+                real.args = vec![
+                    "-c".into(),
+                    format!(
+                        "while [ ! -f ../go ]; do sleep 0.02; done; {}",
+                        echo(&jsonl)
+                    ),
+                ];
+                SystemLauncher.launch(&real)
+            }
+        }
+
+        fn store(root: &Path) -> Arc<Mutex<Connection>> {
+            let conn = crate::db::open_db(&root.join("ws.db")).unwrap();
+            conn.execute_batch(
+                "INSERT INTO workstreams (id, name, directory, created_at, updated_at) VALUES ('w1','W','/w','t','t');
+                 INSERT INTO tiles (id, workstream_id, tile_type, created_at, updated_at) VALUES ('t1','w1','diagram','t','t');
+                 INSERT INTO settings (key, value) VALUES ('app.copilot_command', 'my-copilot --yolo');",
+            )
+            .unwrap();
+            crate::diagrams::create_board(&conn, "b1", "t1", "Ideas", "1").unwrap();
+            Arc::new(Mutex::new(conn))
+        }
+
+        fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !ok() {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "timed out waiting for {what}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+
+        #[test]
+        fn three_run_per_tile_a_fourth_is_refused_and_cancel_kills_and_inserts_nothing() {
+            let root = scratch();
+            let db = store(&root);
+            let jobs = Arc::new(ImageJobs::new());
+            let launcher = Arc::new(Waiting {
+                state: root.join("state"),
+                launched: Mutex::new(vec![]),
+            });
+            let runtime = Runtime {
+                launcher: launcher.clone(),
+                clock: Arc::new(periodic_runner::SystemClock),
+                state_root: root.join("state"),
+                work_root: root.join("work"),
+                timeout_ms: IMAGE_TIMEOUT_MS,
+            };
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let notify = || {
+                let tx = Mutex::new(tx.clone());
+                Box::new(move |board: &str| {
+                    let _ = tx.lock().unwrap().send(board.to_string());
+                }) as Box<dyn Fn(&str) + Send>
+            };
+            let mut ids = vec![];
+            for prompt in ["one", "two", "three"] {
+                let added = queue_and_start(
+                    &db,
+                    &jobs,
+                    &runtime,
+                    "b1",
+                    prompt,
+                    Shape::Landscape,
+                    None,
+                    notify(),
+                )
+                .unwrap();
+                assert_eq!(added.status, "running");
+                ids.push(added.id);
+            }
+            let refused = queue_and_start(
+                &db,
+                &jobs,
+                &runtime,
+                "b1",
+                "four",
+                Shape::Square,
+                None,
+                notify(),
+            )
+            .unwrap_err();
+            assert_eq!(refused, LIMIT_MESSAGE);
+            assert!(queue_and_start(
+                &db,
+                &jobs,
+                &runtime,
+                "b1",
+                "  ",
+                Shape::Square,
+                None,
+                notify()
+            )
+            .is_err());
+            wait_for("three spawns", || {
+                launcher.launched.lock().unwrap().len() == 3
+            });
+            assert_eq!(
+                crate::diagrams::additions(&db.lock().unwrap(), "b1")
+                    .unwrap()
+                    .len(),
+                3,
+                "the refused fourth leaves nothing behind"
+            );
+            // Every run: the configured command, a new session, the model, a temp folder.
+            for spec in launcher.launched.lock().unwrap().iter() {
+                assert_eq!(spec.program, "my-copilot");
+                assert!(spec.cwd.contains("workstreams-image-"));
+                assert_eq!(&spec.args[spec.args.len() - 2..], ["--model", "gpt-6-luna"]);
+            }
+
+            // Cancel the second: its process is killed and it is gone.
+            wait_for("the second's pid", || {
+                jobs.jobs
+                    .lock()
+                    .unwrap()
+                    .get(&ids[1])
+                    .and_then(|j| j.pid)
+                    .is_some()
+            });
+            let pid = cancel(&db, &jobs, &ids[1]).unwrap().unwrap();
+            wait_for("the cancelled run to die", || unsafe {
+                libc::kill(pid as i32, 0) != 0
+            });
+            assert!(crate::diagrams::get_addition(&db.lock().unwrap(), &ids[1])
+                .unwrap()
+                .is_none());
+            wait_for("a free slot", || jobs.running("t1") == 2);
+
+            // The others finish: two images, ready for the tile.
+            std::fs::write(root.join("work").join("go"), "").unwrap();
+            let mut boards = vec![rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap()];
+            boards.push(rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap());
+            assert_eq!(boards, ["b1", "b1"]);
+            let left = crate::diagrams::additions(&db.lock().unwrap(), "b1").unwrap();
+            assert_eq!(
+                left.iter().map(|a| a.status.as_str()).collect::<Vec<_>>(),
+                ["ready", "ready"]
+            );
+            let payload = left[0].payload.clone().unwrap();
+            assert_eq!(payload["image"]["width"], 1024);
+            assert!(payload["sessionId"].as_str().is_some());
+            assert_eq!(
+                payload["sentPrompt"],
+                "a paper airplane app icon, flat, white on blue"
+            );
+            assert_eq!(jobs.running("t1"), 0);
+            // Each run's throwaway folder is removed.
+            wait_for("work folders removed", || {
+                std::fs::read_dir(root.join("work"))
+                    .unwrap()
+                    .flatten()
+                    .all(|e| {
+                        !e.file_name()
+                            .to_string_lossy()
+                            .starts_with("workstreams-image-")
+                    })
+            });
+            // A ready generation can't be started again; a failed one can (Retry).
+            assert!(start(&db, &jobs, &runtime, &left[0].id, notify()).is_err());
+            std::fs::remove_dir_all(&root).ok();
+        }
+
+        #[test]
+        fn a_job_cancelled_before_it_spawned_is_killed_when_it_does() {
+            let jobs = ImageJobs::new();
+            jobs.reserve("t", "a").unwrap();
+            assert_eq!(jobs.cancel("a"), None);
+            assert_eq!(jobs.running("t"), 0);
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            jobs.set_pid("a", child.id());
+            assert!(child.wait().is_ok());
+            assert!(jobs.release("a"), "it reports it was cancelled");
+            assert!(!jobs.release("a"));
+            assert!(jobs.reserve("t", "b").is_ok());
+            assert!(jobs.reserve("t", "b").is_err());
+            jobs.kill_all();
         }
 
         /// Each reading moves a minute on: 3 minutes pass in 3 polls.

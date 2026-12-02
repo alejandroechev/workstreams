@@ -370,3 +370,20 @@ describe("devlogDirectory", () => {
     expect(getAppSettings().devlogDirectory).toBe("/Users/me/Wiki/devlog/fy2027");
   });
 });
+
+describe("diagramImageModel", () => {
+  it("defaults to a light relay model and trims, falling back when blank", () => {
+    expect(DEFAULT_SETTINGS.diagramImageModel).toBe("gpt-6-luna");
+    expect(sanitize({ diagramImageModel: "  gpt-x " }).diagramImageModel).toBe("gpt-x");
+    expect(sanitize({ diagramImageModel: "  " }).diagramImageModel).toBe("gpt-6-luna");
+  });
+
+  it("is stored under diagram.imageModel and survives a restart", async () => {
+    setAppSettings({ diagramImageModel: "gpt-x" });
+    await new Promise((r) => setTimeout(r, 0));
+    _resetAppSettingsCacheForTests();
+    expect(getAppSettings().diagramImageModel).toBe("gpt-6-luna");
+    await hydrateAppSettings();
+    expect(getAppSettings().diagramImageModel).toBe("gpt-x");
+  });
+});

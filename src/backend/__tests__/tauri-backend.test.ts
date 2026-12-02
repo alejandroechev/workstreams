@@ -30,6 +30,16 @@ describe("TauriBackend", () => {
     expect(invoke).toHaveBeenNthCalledWith(5, "reset_pr_inbox_mutes");
   });
 
+  it("maps the Prompt image commands (ADR 048)", async () => {
+    invoke.mockResolvedValue({ id: "a1" });
+    await backend.diagramPromptImage("b1", "fox", "landscape", { elementId: "e", dataURL: "data:x" });
+    await backend.diagramImageStart("a1");
+    await backend.diagramImageCancel("a1");
+    expect(invoke).toHaveBeenNthCalledWith(1, "diagram_prompt_image", { boardId: "b1", prompt: "fox", shape: "landscape", reference: { elementId: "e", dataURL: "data:x" } });
+    expect(invoke).toHaveBeenNthCalledWith(2, "diagram_image_start", { id: "a1" });
+    expect(invoke).toHaveBeenNthCalledWith(3, "diagram_image_cancel", { id: "a1" });
+  });
+
   it("counts a tile's process changes on spawn and close (ADR 044)", async () => {
     invoke.mockResolvedValue(null);
     const start = tileGeneration("gen-tile");

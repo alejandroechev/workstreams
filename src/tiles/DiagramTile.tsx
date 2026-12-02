@@ -207,7 +207,7 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
       const list = latest.current.boards;
       if (!list || !mounted.current) return;
       for (const board of list) {
-        const pending = (await backend.diagramAdditions(board.id)).filter((x) => x.status === "pending");
+        const pending = (await backend.diagramAdditions(board.id)).filter((x) => x.status === "pending" && (x.kind ?? "mermaid") === "mermaid");
         for (const addition of pending) {
           if (!mounted.current) return;
           let added: DiagramScene;

@@ -9,12 +9,55 @@ export interface DiagramBoard {
   updated_at: string;
 }
 
-/** Mermaid an agent queued for a board; the open tile converts it into shapes. */
-export interface DiagramAddition {
+export type PromptImageShape = "square" | "landscape" | "portrait";
+
+/** A stored image: a PNG data URL of at most 1024 px on its longest side (ADR 048). */
+export interface StoredImageData {
+  dataURL: string;
+  width: number;
+  height: number;
+}
+
+/** Why a generation failed (ADR 048). */
+export type PromptImageErrorKind = "not_available" | "blocked" | "timed_out" | "error";
+
+/** A Prompt image generation's details (`prompt_image` additions). */
+export interface PromptImagePayload {
+  prompt: string;
+  shape: PromptImageShape;
+  /** The selected image to edit, when the request used one. */
+  reference?: { elementId: string; dataURL: string };
+  sessionId?: string;
+  /** When the current run started (ms epoch). */
+  startedAt?: number;
+  /** The prompt the image tool actually received. */
+  sentPrompt?: string;
+  /** When the run ended (ISO time). */
+  at?: string;
+  errorKind?: PromptImageErrorKind;
+  image?: StoredImageData;
+}
+
+/** A picture an agent placed (`image` additions). */
+export interface AgentImagePayload {
+  name: string;
+  image: StoredImageData;
+}
+
+/**
+ * What an agent (or Prompt image) queued for a board; the open tile applies it.
+ * `mermaid` is converted into shapes, `prompt_image` runs and then places its
+ * image, `image` places a picture an agent already had.
+ */
+export type DiagramAddition = {
   id: string;
   board_id: string;
   mermaid: string;
-  status: "pending" | "failed";
+  status: "pending" | "running" | "ready" | "failed";
   error: string | null;
   created_at: string;
-}
+} & (
+  | { kind?: "mermaid"; payload?: null }
+  | { kind: "prompt_image"; payload: PromptImagePayload }
+  | { kind: "image"; payload: AgentImagePayload }
+);

@@ -1,6 +1,8 @@
 import type { DiffOrderView } from "../domain/diff-reading-order";
 import { bumpTileGeneration } from "../domain/tile-activity";
-import type { DiagramAddition, DiagramBoard } from "../diagram/types";
+import type { DiagramAddition, DiagramBoard, PromptImagePayload, PromptImageShape, StoredImageData } from "../diagram/types";
+import { LIMIT_MESSAGE, MAX_RUNNING_PER_TILE, MAX_STORED_SIDE, NOT_AVAILABLE, TIMED_OUT, imageArgv, wrapPrompt } from "../diagram/prompt-image";
+import { downscaleImage } from "../diagram/image-data";
 import { linkedSessionId } from "../domain/linked-sessions";
 import type { WorkLane } from "../domain/work-lanes";
 import { MAX_MESSAGES_PER_SESSION } from "../companion/protocol";
@@ -45,7 +47,7 @@ import {
   type TriageOpened,
   type TriageSetting,
 } from "../domain/pipeline-triage";
-import { resolveCopilotCommand } from "../domain/app-settings";
+import { getAppSettings, resolveCopilotCommand } from "../domain/app-settings";
 
 import { baseKind, MUTE_KINDS, type SyncCheck, type SyncEvent, type SyncMonitorState, type SyncProblem, type SyncThresholds, type SyncVitals } from "../domain/sync-monitor";
 import {
@@ -2911,6 +2913,7 @@ export class MemoryBackend implements Backend {
   private diagramSeq = 0;
 
   private dropDiagramBoard(id: string): void {
+    for (const a of this.diagramAdditionList) if (a.board_id === id) this.imageJobs.delete(a.id);
     this.diagramBoards.delete(id);
     this.diagramAdditionList = this.diagramAdditionList.filter((a) => a.board_id !== id);
   }
@@ -2954,7 +2957,7 @@ export class MemoryBackend implements Backend {
   }
 
   async diagramAdditions(boardId: string): Promise<DiagramAddition[]> {
-    return this.diagramAdditionList.filter((a) => a.board_id === boardId).map((a) => ({ ...a }));
+    return this.diagramAdditionList.filter((a) => a.board_id === boardId).map((a) => structuredClone(a));
   }
 
   async diagramResolveAddition(id: string, error: string | null): Promise<void> {
@@ -2964,10 +2967,136 @@ export class MemoryBackend implements Backend {
 
   /** E2E seam for `diagram.add`: queue Mermaid for a board and announce it, as the agent socket does. */
   queueDiagramAddition(boardId: string, mermaid: string): DiagramAddition {
-    const addition: DiagramAddition = { id: `add-${++this.diagramSeq}`, board_id: boardId, mermaid, status: "pending", error: null, created_at: new Date().toISOString() };
+    const addition: DiagramAddition = { id: `add-${++this.diagramSeq}`, board_id: boardId, mermaid, kind: "mermaid", status: "pending", error: null, created_at: new Date().toISOString() };
     this.diagramAdditionList.push(addition);
-    (window as unknown as { __WS_EMIT__?: (e: string, p?: unknown) => void }).__WS_EMIT__?.("state-changed", { entity: "diagram", id: boardId, action: "addition_queued" });
+    this.emitDiagram(boardId, "addition_queued");
     return { ...addition };
+  }
+
+  // ── Prompt image (mirror of diagram_image.rs, ADR 048) ──
+  /** Generations going now: their tile and fake pid. */
+  private imageJobs = new Map<string, { tileId: string; pid: number }>();
+  private imagePid = 4000;
+
+  private emitDiagram(boardId: string, action: string): void {
+    if (typeof window === "undefined") return;
+    (window as unknown as { __WS_EMIT__?: (e: string, p?: unknown) => void }).__WS_EMIT__?.("state-changed", { entity: "diagram", id: boardId, action });
+  }
+
+  private logInvoke(cmd: string, args: Record<string, unknown>): void {
+    if (typeof window === "undefined") return;
+    const w = window as unknown as { __WS_INVOKE_LOG__?: Array<{ cmd: string; args: Record<string, unknown> }> };
+    (w.__WS_INVOKE_LOG__ ??= []).push({ cmd, args });
+  }
+
+  private boardTile(boardId: string): string {
+    const board = this.diagramBoards.get(boardId);
+    if (!board) throw new Error(`No board ${boardId}`);
+    return board.tile_id;
+  }
+
+  private runningImages(tileId: string): number {
+    return [...this.imageJobs.values()].filter((j) => j.tileId === tileId).length;
+  }
+
+  private newPromptImage(boardId: string, prompt: string, shape: PromptImageShape, reference: { elementId: string; dataURL: string } | null): DiagramAddition & { kind: "prompt_image" } {
+    if (!prompt.trim()) throw new Error("The prompt is empty");
+    this.boardTile(boardId);
+    const addition = {
+      id: `img-${++this.diagramSeq}`, board_id: boardId, mermaid: "", kind: "prompt_image" as const, status: "pending" as const, error: null,
+      created_at: new Date().toISOString(), payload: { prompt, shape, ...(reference ? { reference } : {}) },
+    };
+    this.diagramAdditionList.push(addition);
+    return addition;
+  }
+
+  async diagramPromptImage(boardId: string, prompt: string, shape: PromptImageShape, reference: { elementId: string; dataURL: string } | null): Promise<DiagramAddition> {
+    if (this.runningImages(this.boardTile(boardId)) >= MAX_RUNNING_PER_TILE) throw new Error(LIMIT_MESSAGE);
+    const addition = this.newPromptImage(boardId, prompt, shape, reference);
+    return this.diagramImageStart(addition.id);
+  }
+
+  async diagramImageStart(id: string): Promise<DiagramAddition> {
+    const addition = this.diagramAdditionList.find((a) => a.id === id);
+    if (!addition) throw new Error(`No addition ${id}`);
+    if (addition.kind !== "prompt_image") throw new Error("Only a Prompt image addition can be generated.");
+    if (addition.status !== "pending" && addition.status !== "failed") throw new Error(`This image is already ${addition.status}.`);
+    const tileId = this.boardTile(addition.board_id);
+    if (this.runningImages(tileId) >= MAX_RUNNING_PER_TILE) throw new Error(LIMIT_MESSAGE);
+    const tile = this.tiles.get(tileId);
+    const ws = tile ? this.workstreams.get(tile.workstream_id) : undefined;
+    const project = ws?.project_id ? this.projects.get(ws.project_id) : undefined;
+    const sessionId = crypto.randomUUID();
+    const cwd = `/tmp/workstreams-image-${id}`;
+    const referencePath = addition.payload.reference ? `${cwd}/reference.png` : null;
+    const { program, args } = imageArgv(resolveCopilotCommand(project ?? null), wrapPrompt(addition.payload.prompt, addition.payload.shape, referencePath), sessionId, getAppSettings().diagramImageModel);
+    const pid = ++this.imagePid;
+    this.imageJobs.set(id, { tileId, pid });
+    this.logInvoke("diagram_image_start", { additionId: id, program, args, cwd, pid, reference: addition.payload.reference?.dataURL ?? null });
+    const { prompt, shape, reference } = addition.payload;
+    const running: DiagramAddition = {
+      ...addition, status: "running", error: null,
+      payload: { prompt, shape, ...(reference ? { reference } : {}), sessionId, startedAt: Date.now() },
+    };
+    this.diagramAdditionList = this.diagramAdditionList.map((a) => (a.id === id ? running : a));
+    return structuredClone(running);
+  }
+
+  async diagramImageCancel(id: string): Promise<void> {
+    const job = this.imageJobs.get(id);
+    if (job) {
+      this.imageJobs.delete(id);
+      this.logInvoke("diagram_image_kill", { additionId: id, pid: job.pid });
+    }
+    this.diagramAdditionList = this.diagramAdditionList.filter((a) => a.id !== id);
+  }
+
+  /**
+   * E2E seam for a generation's end: an image (downscaled to 1024 px like the
+   * native side), a failure kind, or a timeout (its run is killed). A
+   * generation no longer running (cancelled) is left alone.
+   */
+  async finishDiagramImage(id: string, result: { image: StoredImageData; sentPrompt?: string } | { fail: "not_available" | "blocked" | "error"; message?: string } | { timeout: true }): Promise<void> {
+    const job = this.imageJobs.get(id);
+    const addition = this.diagramAdditionList.find((a) => a.id === id);
+    if (!job || !addition || addition.kind !== "prompt_image" || addition.status !== "running") return;
+    this.imageJobs.delete(id);
+    const payload: PromptImagePayload = { ...addition.payload, at: new Date().toISOString() };
+    let next: DiagramAddition;
+    if ("image" in result) {
+      payload.sentPrompt = result.sentPrompt ?? addition.payload.prompt;
+      payload.image = await downscaleImage(result.image, MAX_STORED_SIDE);
+      next = { ...addition, status: "ready", payload };
+    } else if ("timeout" in result) {
+      this.logInvoke("diagram_image_kill", { additionId: id, pid: job.pid });
+      next = { ...addition, status: "failed", error: TIMED_OUT, payload: { ...payload, errorKind: "timed_out" as const } };
+    } else {
+      const error = result.fail === "not_available" ? NOT_AVAILABLE
+        : result.fail === "blocked" ? `The image tool refused: ${result.message ?? "blocked"}`
+        : result.message ?? "The run ended with exit code 1";
+      next = { ...addition, status: "failed", error, payload: { ...payload, errorKind: result.fail } };
+    }
+    this.diagramAdditionList = this.diagramAdditionList.map((a) => (a.id === id ? next : a));
+    this.emitDiagram(addition.board_id, "image_finished");
+  }
+
+  /** E2E seam for `diagram.prompt_image`: an agent's generation, waiting for the open tile. */
+  queueDiagramPromptImage(boardId: string, prompt: string, shape: PromptImageShape = "square"): DiagramAddition {
+    const addition = this.newPromptImage(boardId, prompt, shape, null);
+    this.emitDiagram(boardId, "addition_queued");
+    return structuredClone(addition);
+  }
+
+  /** E2E seam for `diagram.add_image`: a picture an agent placed, downscaled to 1024 px. */
+  async queueDiagramImage(boardId: string, image: StoredImageData, name = "image.png"): Promise<DiagramAddition> {
+    this.boardTile(boardId);
+    const addition: DiagramAddition = {
+      id: `pic-${++this.diagramSeq}`, board_id: boardId, mermaid: "", kind: "image", status: "pending", error: null,
+      created_at: new Date().toISOString(), payload: { name, image: await downscaleImage(image, MAX_STORED_SIDE) },
+    };
+    this.diagramAdditionList.push(addition);
+    this.emitDiagram(boardId, "addition_queued");
+    return structuredClone(addition);
   }
 
   private diffOrderKey(workstreamId: string, mode: string, target: string | null | undefined): string {

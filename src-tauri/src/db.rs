@@ -740,6 +740,11 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         // of destroying them -- reorganising should never lose work.
         "ALTER TABLE workstreams ADD COLUMN lane_id TEXT REFERENCES work_lanes(id) ON DELETE SET NULL",
         "ALTER TABLE tasks ADD COLUMN notes TEXT NOT NULL DEFAULT ''",
+        // Diagram additions beyond Mermaid (ADR 048): `prompt_image` (a
+        // generation the tile runs) and `image` (a picture an agent placed),
+        // with their details as JSON.
+        "ALTER TABLE diagram_additions ADD COLUMN kind TEXT NOT NULL DEFAULT 'mermaid'",
+        "ALTER TABLE diagram_additions ADD COLUMN payload TEXT",
         // Whether a phone session's tile may still message the phone (ADR 033).
         // Cleared when the tile is re-linked to another Copilot session, which
         // must not inherit the phone's permission; its history stays.

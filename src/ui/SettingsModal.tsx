@@ -312,6 +312,36 @@ export default function SettingsModal({ open, onClose }: Props) {
                 flag is appended automatically when resuming. Takes effect on
                 the next session tile you spawn.
               </div>
+              <label htmlFor="diagram-image-model" style={{ display: "block", margin: "12px 0 4px" }}>
+                Prompt image model
+                {localValues.diagramImageModel !== settings.diagramImageModel ? (
+                  <span style={{ color: "#f9e2af", marginLeft: 6, fontSize: 11 }}>(pending…)</span>
+                ) : null}
+              </label>
+              <input
+                id="diagram-image-model"
+                data-testid="settings-diagram-image-model"
+                type="text"
+                value={localValues.diagramImageModel}
+                onChange={(e) => update({ diagramImageModel: e.target.value })}
+                spellCheck={false}
+                style={{
+                  width: "100%",
+                  background: "#11111b",
+                  color: "#cdd6f4",
+                  border: "1px solid #313244",
+                  borderRadius: 3,
+                  padding: "4px 6px",
+                  fontFamily: "monospace",
+                  fontSize: 12,
+                  boxSizing: "border-box",
+                }}
+              />
+              <div style={{ marginTop: 4, fontSize: 11, color: "#6c7086" }}>
+                Model of the short Copilot turn that relays a Diagram
+                <b> Prompt image</b> to the image tool. Added as
+                <code> --model</code> unless the Copilot command already sets one.
+              </div>
               </>
             )}
             {tab === "devlog" && (

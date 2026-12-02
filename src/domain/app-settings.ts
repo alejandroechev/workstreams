@@ -34,6 +34,7 @@ const SQL_KEYS = {
   copilotCommand: "app.copilot_command",
   disableWebglRenderer: "app.disable_webgl_renderer",
   devlogDirectory: "app.devlog_directory",
+  diagramImageModel: "diagram.imageModel",
 } as const;
 
 export interface AppSettings {
@@ -58,6 +59,9 @@ export interface AppSettings {
    * user never looks -- or next to unrelated notes.
    */
   devlogDirectory: string;
+  /** The model of the relay turn that runs a Diagram Prompt image (ADR 048),
+   * added as `--model` unless the Copilot command already sets one. */
+  diagramImageModel: string;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -71,6 +75,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   // speed for reliability. Users can opt back into GPU rendering in Settings.
   disableWebglRenderer: true,
   devlogDirectory: "",
+  diagramImageModel: "gpt-6-luna",
 };
 
 export const SCROLL_SPEED_MIN = 0.1;
@@ -140,6 +145,10 @@ export function sanitize(raw: Partial<AppSettings> | null | undefined): AppSetti
         : DEFAULT_SETTINGS.disableWebglRenderer,
     devlogDirectory:
       typeof raw.devlogDirectory === "string" ? raw.devlogDirectory.trim() : DEFAULT_SETTINGS.devlogDirectory,
+    diagramImageModel:
+      typeof raw.diagramImageModel === "string" && raw.diagramImageModel.trim().length > 0
+        ? raw.diagramImageModel.trim()
+        : DEFAULT_SETTINGS.diagramImageModel,
   };
 }
 
@@ -186,6 +195,13 @@ async function readSqlSettings(): Promise<Partial<AppSettings>> {
     try {
       const raw = await invoke<string | null>("get_setting", { key: SQL_KEYS.devlogDirectory });
       if (typeof raw === "string" && raw.trim().length > 0) entries.devlogDirectory = raw;
+    } catch { /* ignore */ }
+  })());
+  // String-typed: diagramImageModel.
+  tasks.push((async () => {
+    try {
+      const raw = await invoke<string | null>("get_setting", { key: SQL_KEYS.diagramImageModel });
+      if (typeof raw === "string" && raw.trim().length > 0) entries.diagramImageModel = raw;
     } catch { /* ignore */ }
   })());
   // Boolean-typed: disableWebglRenderer ("1"/"0").
@@ -303,6 +319,7 @@ export function setAppSettings(next: Partial<AppSettings>): AppSettings {
   if (merged.copilotCommand !== cached.copilotCommand) changed.push("copilotCommand");
   if (merged.disableWebglRenderer !== cached.disableWebglRenderer) changed.push("disableWebglRenderer");
   if (merged.devlogDirectory !== cached.devlogDirectory) changed.push("devlogDirectory");
+  if (merged.diagramImageModel !== cached.diagramImageModel) changed.push("diagramImageModel");
   cached = merged;
   for (const k of changed) {
     const v: number | string | boolean =
@@ -312,6 +329,7 @@ export function setAppSettings(next: Partial<AppSettings>): AppSettings {
       : k === "terminalFontSize" ? merged.terminalFontSize
       : k === "disableWebglRenderer" ? merged.disableWebglRenderer
       : k === "devlogDirectory" ? merged.devlogDirectory
+      : k === "diagramImageModel" ? merged.diagramImageModel
       : merged.copilotCommand;
     void writeSqlSetting(k, v);
   }
