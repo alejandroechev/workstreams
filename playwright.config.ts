@@ -19,7 +19,12 @@ export default defineConfig({
     actionTimeout: 8_000,
     navigationTimeout: 30_000,
   },
-  projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
+  projects: [
+    { name: "chromium", use: { ...devices["Desktop Chrome"] }, testIgnore: /\.webkit\.spec\.ts$/ },
+    // The desktop app runs in WebKit on macOS: specs for WebKit-only behaviour
+    // (e.g. canvas filters, ADR 048) run here.
+    { name: "webkit", use: { ...devices["Desktop Safari"] }, testMatch: /\.webkit\.spec\.ts$/ },
+  ],
   webServer: {
     command: "npm run dev:e2e",
     url: `http://localhost:${PORT}`,

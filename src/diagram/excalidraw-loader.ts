@@ -15,7 +15,13 @@ export function loadExcalidraw(): Promise<ExcalidrawModule> {
     // Fonts ship with the app (public/excalidraw-assets) instead of a CDN.
     const w = window as unknown as { EXCALIDRAW_ASSET_PATH?: string };
     w.EXCALIDRAW_ASSET_PATH ??= "/excalidraw-assets/";
-    excalidraw = Promise.all([import("@excalidraw/excalidraw"), import("@excalidraw/excalidraw/index.css")]).then(([m]) => m);
+    // WebKit (the macOS app) leaves the canvas `filter` disabled, so
+    // Excalidraw's dark mode can't un-invert images and they show inverted.
+    // The polyfill patches the context only where the native filter is
+    // missing (ADR 048).
+    excalidraw = import("context-filter-polyfill")
+      .then(() => Promise.all([import("@excalidraw/excalidraw"), import("@excalidraw/excalidraw/index.css")]))
+      .then(([m]) => m);
   }
   return excalidraw;
 }

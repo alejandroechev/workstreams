@@ -179,3 +179,26 @@ turn per image and places the result without blocking the canvas.**
   `diagram.get` says so.
 - The JSONL shapes of a refusal and of a missing tool are assumed; a CLI change
   there shows as `error` or `not_available` rather than a crash.
+
+## Amendment (2026-12-02): images on dark boards in WebKit
+
+On macOS the app runs in WebKit, which leaves the canvas `filter` property
+disabled. Excalidraw's dark mode inverts the whole canvas with a CSS filter and
+un-inverts each image with `context.filter`, so in WebKit every image on a
+board (generated, inserted or pasted) showed inverted (excalidraw#6516).
+Chromium, where the e2e suite ran, supports the filter, so the suite didn't see
+it.
+
+- **Fix:** `context-filter-polyfill` (MIT) is loaded with Excalidraw, lazily in
+  `excalidraw-loader.ts`. It patches the canvas context only when
+  `"filter" in CanvasRenderingContext2D.prototype` is false, so Chromium keeps
+  its native filter.
+- **Guard:** a `webkit` Playwright project runs `*.webkit.spec.ts` specs. The
+  first, `diagram-image-colors.webkit.spec.ts`, puts a half-white, half-black
+  image on a dark board and checks the rendered pixels stay light and dark. It
+  failed before the polyfill (white rendered at 18, black at 237). CI installs
+  WebKit for it.
+- **Limit:** the polyfill approximates `saturate` and `hue-rotate`, so in
+  WebKit images keep their hues but render somewhat duller than in Chromium.
+  For example, a #2f9e44 green shows as (35,95,46), against (41,160,63)
+  natively.
