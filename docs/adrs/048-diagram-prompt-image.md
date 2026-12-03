@@ -189,16 +189,23 @@ board (generated, inserted or pasted) showed inverted (excalidraw#6516).
 Chromium, where the e2e suite ran, supports the filter, so the suite didn't see
 it.
 
-- **Fix:** `context-filter-polyfill` (MIT) is loaded with Excalidraw, lazily in
-  `excalidraw-loader.ts`. It patches the canvas context only when
-  `"filter" in CanvasRenderingContext2D.prototype` is false, so Chromium keeps
-  its native filter.
-- **Guard:** a `webkit` Playwright project runs `*.webkit.spec.ts` specs. The
-  first, `diagram-image-colors.webkit.spec.ts`, puts a half-white, half-black
-  image on a dark board and checks the rendered pixels stay light and dark. It
-  failed before the polyfill (white rendered at 18, black at 237). CI installs
-  WebKit for it.
-- **Limit:** the polyfill approximates `saturate` and `hue-rotate`, so in
-  WebKit images keep their hues but render somewhat duller than in Chromium.
-  For example, a #2f9e44 green shows as (35,95,46), against (41,160,63)
-  natively.
+- **Fix:** `src/diagram/canvas-filter-shim.ts`, installed by
+  `excalidraw-loader.ts` before Excalidraw loads. Only when
+  `"filter" in CanvasRenderingContext2D.prototype` is false, it adds a `filter`
+  property (saved and restored with the context state), and while a filter is
+  set, `drawImage` draws a cached, pre-filtered copy of the image. It
+  implements `invert`, `hue-rotate`, `saturate`, `grayscale`, `brightness` and
+  `contrast` with the Filter Effects matrices. Everything else stays native.
+- **Guard:** a `webkit` Playwright project runs `*.webkit.spec.ts` specs.
+  `diagram-image-colors.webkit.spec.ts` puts a half-white, half-black image on
+  a dark board and checks the rendered pixels stay light and dark (inverted
+  before the fix: white rendered at 18, black at 237). A second case checks
+  that shapes draw where they are placed. CI installs WebKit for them.
+- **Limit:** only images are filtered. A dark-theme PNG export in WebKit,
+  where Excalidraw filters the whole export canvas, is not inverted.
+- **Rejected: `context-filter-polyfill`.** It was tried first and reverted. It
+  proxies every 2D context in the app, copies the whole canvas on each draw
+  call and replays a call history that is never cleared, with `restore()`
+  treated as a draw. On the board, shapes drew shifted and shrunk while their
+  selection boxes stayed put. The history grew the WebView past 3.7 GB, and
+  macOS killed it, leaving the app blank after a workstream switch.

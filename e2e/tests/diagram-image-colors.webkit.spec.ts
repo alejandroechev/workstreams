@@ -3,8 +3,8 @@
  *
  * The desktop app runs in WebKit on macOS. Excalidraw's dark mode inverts the
  * whole canvas with a CSS filter and un-inverts each image with the canvas
- * `context.filter`, which WebKit leaves disabled. Without the polyfill every
- * image shows inverted (excalidraw/excalidraw#6516). Chromium supports the
+ * `context.filter`, which WebKit leaves disabled. Without the canvas filter
+ * shim every image shows inverted (excalidraw/excalidraw#6516). Chromium supports the
  * filter natively, so this spec runs only in the WebKit project.
  */
 import { test, expect, type Page } from "@playwright/test";
@@ -89,4 +89,37 @@ test("an image on a dark board keeps its colours (white stays light, black stays
       return Math.min(light[0], light[1], light[2]) > 180 && Math.max(dark[0], dark[1], dark[2]) < 75 ? "correct" : `light=${light.slice(0, 3)} dark=${dark.slice(0, 3)}`;
     }, { timeout: 20_000 })
     .toBe("correct");
+});
+
+test("shapes draw where they are placed (the image fix must not move or shrink them)", async ({ page }) => {
+  test.setTimeout(180_000);
+  await start(page);
+  // A filled rectangle at a known scene position, drawn twice so any state a
+  // canvas shim leaks between frames would show up as drift.
+  const rect = (id: string, x: number, y: number) => ({
+    id, type: "rectangle", x, y, width: 160, height: 120, angle: 0, strokeColor: "#e03131", backgroundColor: "#e03131",
+    fillStyle: "solid", strokeWidth: 2, strokeStyle: "solid", roughness: 0, opacity: 100, groupIds: [], frameId: null,
+    roundness: null, seed: 1, version: 1, versionNonce: 1, isDeleted: false, boundElements: null, updated: 1, link: null, locked: false, index: null,
+  });
+  await canvasApi(page, "updateScene", { elements: [rect("a", 100, 100)] });
+  await page.waitForTimeout(300);
+  await canvasApi(page, "updateScene", { elements: [rect("a", 100, 100), rect("b", 400, 100)] });
+  await page.waitForTimeout(800);
+  const view = await canvasApi<{ scrollX: number; scrollY: number; zoom: { value: number }; offsetLeft: number; offsetTop: number }>(page, "getAppState");
+  const at = (sx: number, sy: number) => [view.offsetLeft + (sx + view.scrollX) * view.zoom.value, view.offsetTop + (sy + view.scrollY) * view.zoom.value];
+  const shot = (await page.screenshot()).toString("base64");
+  const px = await page.evaluate(async ({ b64, pts }) => {
+    const im = new Image();
+    im.src = "data:image/png;base64," + b64;
+    await im.decode();
+    const c = document.createElement("canvas");
+    c.width = im.width;
+    c.height = im.height;
+    const g = c.getContext("2d")!;
+    g.drawImage(im, 0, 0);
+    const scale = im.width / window.innerWidth;
+    return pts.map(([x, y]) => Array.from(g.getImageData(Math.round(x * scale), Math.round(y * scale), 1, 1).data).slice(0, 3));
+  }, { b64: shot, pts: [at(180, 160), at(480, 160), at(330, 160)] });
+  const filled = (p: number[]) => Math.max(...p) - Math.min(...p) > 60;
+  expect({ a: filled(px[0]), b: filled(px[1]), gap: filled(px[2]) }, `pixels ${JSON.stringify(px)}`).toEqual({ a: true, b: true, gap: false });
 });

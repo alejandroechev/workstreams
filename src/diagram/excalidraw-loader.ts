@@ -5,6 +5,7 @@
  */
 import type { DiagramScene, SceneElement } from "./scene";
 import { PALETTE, type PaletteItem, type Skeleton } from "./palette";
+import { installCanvasFilterShim } from "./canvas-filter-shim";
 
 type ExcalidrawModule = typeof import("@excalidraw/excalidraw");
 
@@ -16,12 +17,10 @@ export function loadExcalidraw(): Promise<ExcalidrawModule> {
     const w = window as unknown as { EXCALIDRAW_ASSET_PATH?: string };
     w.EXCALIDRAW_ASSET_PATH ??= "/excalidraw-assets/";
     // WebKit (the macOS app) leaves the canvas `filter` disabled, so
-    // Excalidraw's dark mode can't un-invert images and they show inverted.
-    // The polyfill patches the context only where the native filter is
-    // missing (ADR 048).
-    excalidraw = import("context-filter-polyfill")
-      .then(() => Promise.all([import("@excalidraw/excalidraw"), import("@excalidraw/excalidraw/index.css")]))
-      .then(([m]) => m);
+    // Excalidraw's dark mode can't un-invert images. The shim filters images
+    // only, and only where the native filter is missing (ADR 048).
+    installCanvasFilterShim(CanvasRenderingContext2D.prototype);
+    excalidraw = Promise.all([import("@excalidraw/excalidraw"), import("@excalidraw/excalidraw/index.css")]).then(([m]) => m);
   }
   return excalidraw;
 }
