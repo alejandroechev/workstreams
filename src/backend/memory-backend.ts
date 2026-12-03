@@ -1,6 +1,6 @@
 import type { DiffOrderView } from "../domain/diff-reading-order";
 import { bumpTileGeneration } from "../domain/tile-activity";
-import type { DiagramAddition, DiagramBoard, PromptImagePayload, PromptImageShape, StoredImageData } from "../diagram/types";
+import type { DiagramAddition, DiagramBoard, PromptImagePayload, PromptImageQuality, PromptImageShape, StoredImageData } from "../diagram/types";
 import { LIMIT_MESSAGE, MAX_RUNNING_PER_TILE, MAX_STORED_SIDE, NOT_AVAILABLE, TIMED_OUT, imageArgv, wrapPrompt } from "../diagram/prompt-image";
 import { downscaleImage } from "../diagram/image-data";
 import { linkedSessionId } from "../domain/linked-sessions";
@@ -3008,20 +3008,20 @@ export class MemoryBackend implements Backend {
     return [...this.imageJobs.values()].filter((j) => j.tileId === tileId).length;
   }
 
-  private newPromptImage(boardId: string, prompt: string, shape: PromptImageShape, reference: { elementId: string; dataURL: string } | null): DiagramAddition & { kind: "prompt_image" } {
+  private newPromptImage(boardId: string, prompt: string, shape: PromptImageShape, reference: { elementId: string; dataURL: string } | null, quality: PromptImageQuality = "auto"): DiagramAddition & { kind: "prompt_image" } {
     if (!prompt.trim()) throw new Error("The prompt is empty");
     this.boardTile(boardId);
     const addition = {
       id: `img-${++this.diagramSeq}`, board_id: boardId, mermaid: "", kind: "prompt_image" as const, status: "pending" as const, error: null,
-      created_at: new Date().toISOString(), payload: { prompt, shape, ...(reference ? { reference } : {}) },
+      created_at: new Date().toISOString(), payload: { prompt, shape, quality, ...(reference ? { reference } : {}) },
     };
     this.diagramAdditionList.push(addition);
     return addition;
   }
 
-  async diagramPromptImage(boardId: string, prompt: string, shape: PromptImageShape, reference: { elementId: string; dataURL: string } | null): Promise<DiagramAddition> {
+  async diagramPromptImage(boardId: string, prompt: string, shape: PromptImageShape, reference: { elementId: string; dataURL: string } | null, quality: PromptImageQuality = "auto"): Promise<DiagramAddition> {
     if (this.runningImages(this.boardTile(boardId)) >= MAX_RUNNING_PER_TILE) throw new Error(LIMIT_MESSAGE);
-    const addition = this.newPromptImage(boardId, prompt, shape, reference);
+    const addition = this.newPromptImage(boardId, prompt, shape, reference, quality);
     return this.diagramImageStart(addition.id);
   }
 
@@ -3038,14 +3038,14 @@ export class MemoryBackend implements Backend {
     const sessionId = crypto.randomUUID();
     const cwd = `/tmp/workstreams-image-${id}`;
     const referencePath = addition.payload.reference ? `${cwd}/reference.png` : null;
-    const { program, args } = imageArgv(resolveCopilotCommand(project ?? null), wrapPrompt(addition.payload.prompt, addition.payload.shape, referencePath), sessionId, getAppSettings().diagramImageModel);
+    const { program, args } = imageArgv(resolveCopilotCommand(project ?? null), wrapPrompt(addition.payload.prompt, addition.payload.shape, referencePath, addition.payload.quality), sessionId, getAppSettings().diagramImageModel);
     const pid = ++this.imagePid;
     this.imageJobs.set(id, { tileId, pid });
     this.logInvoke("diagram_image_start", { additionId: id, program, args, cwd, pid, reference: addition.payload.reference?.dataURL ?? null });
-    const { prompt, shape, reference } = addition.payload;
+    const { prompt, shape, quality, reference } = addition.payload;
     const running: DiagramAddition = {
       ...addition, status: "running", error: null,
-      payload: { prompt, shape, ...(reference ? { reference } : {}), sessionId, startedAt: Date.now() },
+      payload: { prompt, shape, ...(quality ? { quality } : {}), ...(reference ? { reference } : {}), sessionId, startedAt: Date.now() },
     };
     this.diagramAdditionList = this.diagramAdditionList.map((a) => (a.id === id ? running : a));
     return structuredClone(running);

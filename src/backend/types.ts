@@ -1,7 +1,7 @@
 // @test-skip: Type-only interface; behaviour covered by MemoryBackend + TauriBackend tests.
 import type { DiffOrderView } from "../domain/diff-reading-order";
 import type { PeriodicRun, PeriodicRunKind, PeriodicSchedule, ScheduleFrequency } from "../domain/periodic-schedules";
-import type { DiagramAddition, DiagramBoard, PromptImageShape } from "../diagram/types";
+import type { DiagramAddition, DiagramBoard, PromptImageQuality, PromptImageShape } from "../diagram/types";
 import type { WorkLane } from "../domain/work-lanes";
 import type { PrInboxMute, PrInboxSnapshot, PrWatchMode } from "../domain/pr-inbox";
 import type { BranchScope, PipelineMode, PipelineStatus } from "../domain/pipeline-inbox";
@@ -348,7 +348,7 @@ export interface Backend {
    * Prompt image's Generate (ADR 048): queues a generation and starts its
    * headless Copilot run at once. Refused when the tile already runs three.
    */
-  diagramPromptImage(boardId: string, prompt: string, shape: PromptImageShape, reference: { elementId: string; dataURL: string } | null): Promise<DiagramAddition>;
+  diagramPromptImage(boardId: string, prompt: string, shape: PromptImageShape, reference: { elementId: string; dataURL: string } | null, quality?: PromptImageQuality): Promise<DiagramAddition>;
   /** Starts an agent's queued generation, or retries a failed one, on a new session. */
   diagramImageStart(id: string): Promise<DiagramAddition>;
   /** Cancels a generation: its run is killed by PID and nothing is inserted. */

@@ -72,6 +72,14 @@ describe("MemoryBackend diagram boards", () => {
       await expect(backend.diagramPromptImage(board.id, "  ", "square", null)).rejects.toThrow(/empty/);
     });
 
+    it("stores a chosen quality and asks the tool for it", async () => {
+      const { backend, board } = await setup();
+      const added = await backend.diagramPromptImage(board.id, "fox", "square", null, "high");
+      expect(added.payload).toMatchObject({ quality: "high" });
+      const args = log().find((e) => e.cmd === "diagram_image_start")!.args.args as string[];
+      expect(args[args.indexOf("-p") + 1]).toContain('pass quality "high"');
+    });
+
     it("keeps a configured --model", async () => {
       const { backend, board } = await setup("my-copilot --model x");
       await backend.diagramPromptImage(board.id, "fox", "square", null);

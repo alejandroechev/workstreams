@@ -46,7 +46,8 @@ turn per image and places the result without blocking the canvas.**
 - **The wrapped prompt** holds the user's prompt verbatim between markers and
   asks the agent to call `image_generation` exactly once with it unchanged,
   pass the shape's `size` (Square 1024×1024, Landscape 1536×1024, Portrait
-  1024×1536), change no files, and reply DONE. The prompt the tool actually
+  1024×1536) and, unless it is Auto, the chosen `quality` (Low, Medium or
+  High; see the 2026-12-03 amendment), change no files, and reply DONE. The prompt the tool actually
   received is read back from the JSONL and kept.
 - **One outcome per run**: `ok` (exit 0, a completed `image_generation` call
   and its file: the one it names when it is in the session's `images/` folder,
@@ -145,11 +146,11 @@ turn per image and places the result without blocking the canvas.**
   the original on the same row. The original is never changed (append-only,
   as ADR 043).
 - **Images remember how they were made**:
-  `customData.promptImage = {prompt, sentPrompt, shape, at, sessionId}`.
+  `customData.promptImage = {prompt, sentPrompt, shape, quality, at, sessionId}`.
   Selecting one shows "Prompt image: <prompt>" with **Copy prompt** and
-  **Regenerate** (the dialog pre-filled with its prompt and shape).
+  **Regenerate** (the dialog pre-filled with its prompt, shape and quality).
 - **Agents** (`diagram` skill): `diagram.prompt_image board= prompt=@-
-  [shape=]` queues a generation the tile runs like the UI and returns its
+  [shape=] [quality=]` queues a generation the tile runs like the UI and returns its
   addition id; `diagram.add_image board= file=` places a PNG or JPEG the agent
   has (a relative path is the caller's), downscaled the same way, to the right
   of the drawing. `diagram.get` lists every addition by kind and state, never
@@ -209,3 +210,15 @@ it.
   treated as a draw. On the board, shapes drew shifted and shrunk while their
   selection boxes stayed put. The history grew the WebView past 3.7 GB, and
   macOS killed it, leaving the app blank after a workstream switch.
+
+## Amendment (2026-12-03): quality
+
+The image tool also takes `quality` (`auto`, `low`, `medium`, `high`). The
+dialog shows it as a second row of pills under Shape, Auto selected. Auto
+passes nothing, so the tool keeps its own default and the relay prompt is the
+same as before. Any other choice adds `Quality: pass quality "<q>".` to the
+relay prompt. The choice is stored in the generation's payload (`quality`;
+missing on older ones means Auto), kept in the placed image's
+`customData.promptImage`, reused by Retry and pre-selected by Regenerate. Agents
+pass `quality=` to `diagram.prompt_image`; an unknown value is refused with
+`BAD_QUALITY`.

@@ -10,6 +10,8 @@ export interface DiagramBoard {
 }
 
 export type PromptImageShape = "square" | "landscape" | "portrait";
+/** The image tool's `quality`; `auto` leaves the choice to the tool. */
+export type PromptImageQuality = "auto" | "low" | "medium" | "high";
 
 /** A stored image: a PNG data URL of at most 1024 px on its longest side (ADR 048). */
 export interface StoredImageData {
@@ -25,6 +27,8 @@ export type PromptImageErrorKind = "not_available" | "blocked" | "timed_out" | "
 export interface PromptImagePayload {
   prompt: string;
   shape: PromptImageShape;
+  /** Missing on generations made before quality could be chosen: `auto`. */
+  quality?: PromptImageQuality;
   /** The selected image to edit, when the request used one. */
   reference?: { elementId: string; dataURL: string };
   sessionId?: string;

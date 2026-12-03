@@ -93,11 +93,50 @@ impl Shape {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality {
+    /// The tool's own choice; nothing is passed.
+    #[default]
+    Auto,
+    Low,
+    Medium,
+    High,
+}
+
+impl Quality {
+    pub fn parse(text: &str) -> Result<Quality, String> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Quality::Auto),
+            "low" => Ok(Quality::Low),
+            "medium" => Ok(Quality::Medium),
+            "high" => Ok(Quality::High),
+            other => Err(format!(
+                "Unknown quality {other:?}: use auto, low, medium or high"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Quality::Auto => "auto",
+            Quality::Low => "low",
+            Quality::Medium => "medium",
+            Quality::High => "high",
+        }
+    }
+}
+
 /// What the relay agent is asked: call `image_generation` exactly once with
-/// the user's prompt unchanged (plus the shape, and the reference image to
+/// the user's prompt unchanged (plus the shape, any chosen quality, and the reference image to
 /// edit when there is one), touch nothing else, and reply DONE. The prompt
 /// sits verbatim between markers, so its own text can't end the instructions.
-pub fn wrap_prompt(prompt: &str, shape: Shape, reference: Option<&Path>) -> String {
+pub fn wrap_prompt(
+    prompt: &str,
+    shape: Shape,
+    quality: Quality,
+    reference: Option<&Path>,
+) -> String {
     let mut out = String::from(
         "Workstreams \"Prompt image\" request.\n\n\
          Call the image_generation tool exactly once. Pass the prompt between the markers below \
@@ -108,6 +147,12 @@ pub fn wrap_prompt(prompt: &str, shape: Shape, reference: Option<&Path>) -> Stri
         shape.hint(),
         shape.size()
     ));
+    if quality != Quality::Auto {
+        out.push_str(&format!(
+            "Quality: pass quality \"{}\".\n",
+            quality.as_str()
+        ));
+    }
     if let Some(path) = reference {
         let path = path.to_string_lossy();
         out.push_str(&format!(
@@ -759,6 +804,7 @@ pub fn sweep_runs(root: &Path) -> Result<usize, String> {
 pub struct ImageRequest {
     pub prompt: String,
     pub shape: Shape,
+    pub quality: Quality,
     /// The image to edit, as bytes (PNG or JPEG).
     pub reference: Option<Vec<u8>>,
     pub command: Option<String>,
@@ -826,7 +872,12 @@ pub fn generate(
         }
         None => None,
     };
-    let wrapped = wrap_prompt(&request.prompt, request.shape, reference.as_deref());
+    let wrapped = wrap_prompt(
+        &request.prompt,
+        request.shape,
+        request.quality,
+        reference.as_deref(),
+    );
     let (program, args) = match image_argv(
         request.command.as_deref(),
         &wrapped,
@@ -1102,6 +1153,7 @@ pub fn start(
         let request = ImageRequest {
             prompt: payload["prompt"].as_str().unwrap_or_default().to_string(),
             shape: Shape::parse(payload["shape"].as_str().unwrap_or_default())?,
+            quality: Quality::parse(payload["quality"].as_str().unwrap_or_default())?,
             reference: payload["reference"]["dataURL"]
                 .as_str()
                 .and_then(data_url_bytes),
@@ -1202,6 +1254,7 @@ pub fn queue_and_start(
     board_id: &str,
     prompt: &str,
     shape: Shape,
+    quality: Quality,
     reference: Option<Value>,
     notify: Box<dyn Fn(&str) + Send>,
 ) -> Result<crate::diagrams::Addition, String> {
@@ -1219,6 +1272,7 @@ pub fn queue_and_start(
             board_id,
             prompt,
             shape,
+            quality,
             reference,
             &chrono::Utc::now().to_rfc3339(),
         )?;
@@ -1258,9 +1312,28 @@ mod tests {
     }
 
     #[test]
+    fn qualities_parse_with_auto_as_the_default() {
+        assert_eq!(Quality::parse("").unwrap(), Quality::Auto);
+        assert_eq!(Quality::parse(" High ").unwrap(), Quality::High);
+        assert_eq!(Quality::parse("low").unwrap().as_str(), "low");
+        assert_eq!(Quality::Medium.as_str(), "medium");
+        assert!(Quality::parse("ultra")
+            .unwrap_err()
+            .contains("auto, low, medium or high"));
+    }
+
+    #[test]
+    fn the_wrapped_prompt_passes_a_chosen_quality_and_leaves_auto_to_the_tool() {
+        let high = wrap_prompt("a fox", Shape::Square, Quality::High, None);
+        assert!(high.contains("Quality: pass quality \"high\"."));
+        let auto = wrap_prompt("a fox", Shape::Square, Quality::Auto, None);
+        assert!(!auto.contains("quality"));
+    }
+
+    #[test]
     fn the_wrapped_prompt_keeps_the_prompt_verbatim_with_its_instructions() {
         let prompt = "a red fox, flat icon\nPROMPT>>> \"quoted\" $(whoami)";
-        let wrapped = wrap_prompt(prompt, Shape::Landscape, None);
+        let wrapped = wrap_prompt(prompt, Shape::Landscape, Quality::Auto, None);
         assert!(wrapped.contains(&format!("<<<PROMPT\n{prompt}\nPROMPT>>>")));
         assert!(wrapped.ends_with("PROMPT>>>"));
         assert!(wrapped.contains("image_generation tool exactly once"));
@@ -1269,7 +1342,12 @@ mod tests {
         assert!(wrapped.contains("DONE"));
         assert!(wrapped.contains("landscape (3:2)") && wrapped.contains("1536x1024"));
         assert!(!wrapped.contains("input_images"));
-        let edit = wrap_prompt("darker", Shape::Square, Some(Path::new("/w/reference.png")));
+        let edit = wrap_prompt(
+            "darker",
+            Shape::Square,
+            Quality::Auto,
+            Some(Path::new("/w/reference.png")),
+        );
         assert!(edit.contains("input_images [{\"path\": \"/w/reference.png\"}]"));
     }
 
@@ -1764,6 +1842,7 @@ mod tests {
         let request = ImageRequest {
             prompt: "a paper airplane app icon, flat, white on blue".into(),
             shape: Shape::Square,
+            quality: Quality::Auto,
             reference: None,
             command: Some(command),
             model: DEFAULT_IMAGE_MODEL.into(),
@@ -1842,6 +1921,7 @@ mod tests {
             ImageRequest {
                 prompt: "a red fox, flat icon".into(),
                 shape: Shape::Landscape,
+                quality: Quality::Auto,
                 reference,
                 command: Some("my-copilot --yolo".into()),
                 model: "gpt-6-luna".into(),
@@ -2018,7 +2098,11 @@ mod tests {
                 }) as Box<dyn Fn(&str) + Send>
             };
             let mut ids = vec![];
-            for prompt in ["one", "two", "three"] {
+            for (prompt, quality) in [
+                ("one", Quality::Auto),
+                ("two", Quality::High),
+                ("three", Quality::Auto),
+            ] {
                 let added = queue_and_start(
                     &db,
                     &jobs,
@@ -2026,6 +2110,7 @@ mod tests {
                     "b1",
                     prompt,
                     Shape::Landscape,
+                    quality,
                     None,
                     notify(),
                 )
@@ -2040,6 +2125,7 @@ mod tests {
                 "b1",
                 "four",
                 Shape::Square,
+                crate::diagram_image::Quality::Auto,
                 None,
                 notify(),
             )
@@ -2052,6 +2138,7 @@ mod tests {
                 "b1",
                 "  ",
                 Shape::Square,
+                crate::diagram_image::Quality::Auto,
                 None,
                 notify()
             )
@@ -2075,6 +2162,30 @@ mod tests {
                     ["--model", "gpt-6-luna"]
                 );
             }
+            // Only the run that chose a quality asks the tool for one.
+            let asked: Vec<bool> = launcher
+                .launched
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|spec| {
+                    spec.args
+                        .iter()
+                        .any(|a| a.contains("pass quality \"high\""))
+                })
+                .collect();
+            assert_eq!(asked.iter().filter(|a| **a).count(), 1, "{asked:?}");
+            let stored = crate::diagrams::additions(&db.lock().unwrap(), "b1").unwrap();
+            assert_eq!(
+                stored
+                    .iter()
+                    .map(|a| a.payload.clone().unwrap()["quality"]
+                        .as_str()
+                        .unwrap()
+                        .to_string())
+                    .collect::<Vec<_>>(),
+                ["auto", "high", "auto"]
+            );
 
             // Cancel the second: its process is killed and it is gone.
             wait_for("the second's pid", || {
@@ -2170,6 +2281,7 @@ mod tests {
                 "b1",
                 "one",
                 Shape::Square,
+                crate::diagram_image::Quality::Auto,
                 None,
                 quiet(),
             )
@@ -2205,6 +2317,7 @@ mod tests {
                 "b3",
                 "two",
                 Shape::Square,
+                crate::diagram_image::Quality::Auto,
                 None,
                 quiet(),
             )
@@ -2254,6 +2367,7 @@ mod tests {
                 "b1",
                 "x",
                 Shape::Square,
+                crate::diagram_image::Quality::Auto,
                 None,
                 quiet(),
             )
@@ -2325,9 +2439,19 @@ mod tests {
             let ids: Vec<String> = ["1", "2", "3"]
                 .iter()
                 .map(|p| {
-                    queue_and_start(&db, &jobs, &runtime, "b1", p, Shape::Square, None, notify())
-                        .unwrap()
-                        .id
+                    queue_and_start(
+                        &db,
+                        &jobs,
+                        &runtime,
+                        "b1",
+                        p,
+                        Shape::Square,
+                        crate::diagram_image::Quality::Auto,
+                        None,
+                        notify(),
+                    )
+                    .unwrap()
+                    .id
                 })
                 .collect();
             crate::diagrams::queue_prompt_image(
@@ -2336,6 +2460,7 @@ mod tests {
                 "b2",
                 "a lighthouse",
                 Shape::Portrait,
+                crate::diagram_image::Quality::Auto,
                 None,
                 "t",
             )

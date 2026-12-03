@@ -829,6 +829,7 @@ fn diagram_prompt_image(
     board_id: String,
     prompt: String,
     shape: String,
+    quality: Option<String>,
     reference: Option<serde_json::Value>,
 ) -> Result<diagrams::Addition, String> {
     diagram_image::queue_and_start(
@@ -838,6 +839,7 @@ fn diagram_prompt_image(
         &board_id,
         &prompt,
         diagram_image::Shape::parse(&shape)?,
+        diagram_image::Quality::parse(quality.as_deref().unwrap_or_default())?,
         reference,
         image_notifier(app),
     )

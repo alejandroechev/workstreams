@@ -635,7 +635,8 @@ A whiteboard for thinking next to your sessions and code, built on Excalidraw
   Invalid Mermaid shows its error and adds nothing.
 - **✨ Prompt image** (next to Import Mermaid, ADR 048) makes an image from a
   prompt with Copilot's built-in image tool (GPT Image). Pick a shape (Square,
-  Landscape or Portrait) and **Generate**: the dialog closes at once and a
+  Landscape or Portrait), optionally a quality (Auto, the default, lets the
+  tool choose; Low, Medium or High) and **Generate**: the dialog closes at once and a
   dashed "Generating… m:ss" placeholder appears at the centre of the view, with
   **Cancel**. Keep drawing or switch boards; after about a minute the image
   replaces the placeholder on the board you asked from (at most 512 px on
@@ -669,7 +670,7 @@ A whiteboard for thinking next to your sessions and code, built on Excalidraw
   as text: labelled shapes and connections) and
   `diagram.add board=<name> mermaid=@-`. An addition is drawn beside your
   shapes when the board's tile is open; agents never delete or move what you
-  drew. `diagram.prompt_image board=<name> prompt=@- [shape=]` asks the tile
+  drew. `diagram.prompt_image board=<name> prompt=@- [shape=] [quality=]` asks the tile
   to generate an image exactly as Prompt image does, and
   `diagram.add_image board=<name> file=<png|jpeg>` places a picture the agent
   already has to the right of the drawing.

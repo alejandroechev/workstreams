@@ -88,6 +88,8 @@ END_OF_PROMPT
   with this prompt unchanged, shows a "Generating…" placeholder, and swaps the
   image in (at most 512 px on screen, stored as a PNG of at most 1024 px).
 - `shape=` is `square` (the default), `landscape` or `portrait`.
+- `quality=` is `auto` (the default: the image tool chooses), `low`, `medium`
+  or `high`. Higher quality takes longer.
 - It is **queued** and returns `addition_id`: nothing is generated until the
   board's tile is open, and a tile runs at most three at a time (more wait
   their turn). It takes about a minute and costs AI credits.
@@ -115,6 +117,7 @@ workstreams agent call diagram.add_image board=Ideas file=out/chart.png
 | `MISSING_PARAM` | `board`, `mermaid`, `prompt` or `file` was not given (or the text is empty). |
 | `BAD_MERMAID` | The Mermaid text could not be queued. |
 | `BAD_SHAPE` | `shape=` is not `square`, `landscape` or `portrait`. |
+| `BAD_QUALITY` | `quality=` is not `auto`, `low`, `medium` or `high`. |
 | `BAD_FILE` | `file=` is missing, not a file, unreadable or over 50 MB. |
 | `BAD_IMAGE` | `file=` is not a PNG or JPEG image. |
 | `NO_WORKSTREAM` | This session is not a workstream's session tile. |

@@ -49,7 +49,7 @@ import {
   type DiagramScene,
   type SceneElement,
 } from "../diagram/scene";
-import type { DiagramAddition, DiagramBoard, PromptImageShape } from "../diagram/types";
+import type { DiagramAddition, DiagramBoard, PromptImageQuality, PromptImageShape } from "../diagram/types";
 import { writeTextToClipboard } from "../domain/clipboard";
 import { joinPath } from "../domain/platform";
 
@@ -173,7 +173,7 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
   // The canvas on screen and the board it belongs to.
   const [canvas, setCanvas] = useState<{ boardId: string; api: ExcalidrawImperativeAPI } | null>(null);
   /** The open Prompt image dialog: its pre-filled values and the image it may edit. */
-  const [promptDialog, setPromptDialog] = useState<{ initial: { prompt: string; shape: PromptImageShape } | null; reference: Reference | null } | null>(null);
+  const [promptDialog, setPromptDialog] = useState<{ initial: { prompt: string; shape: PromptImageShape; quality?: PromptImageQuality } | null; reference: Reference | null } | null>(null);
   const [generations, setGenerations] = useState<Map<string, Generation>>(new Map());
   const [overlay, setOverlay] = useState<Overlay | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -687,7 +687,7 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
 
   // ─── Prompt image (ADR 048) ───
   /** Opens the dialog, offering the selected image as a reference when exactly one image is selected. */
-  const openPromptDialog = (initial: { prompt: string; shape: PromptImageShape } | null) => {
+  const openPromptDialog = (initial: { prompt: string; shape: PromptImageShape; quality?: PromptImageQuality } | null) => {
     const c = latest.current.canvas;
     let reference: Reference | null = null;
     if (c && c.boardId === latest.current.activeId) {
@@ -699,7 +699,7 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
     setPromptDialog({ initial, reference });
   };
 
-  const generate = (prompt: string, shape: PromptImageShape, useReference: boolean) => {
+  const generate = (prompt: string, shape: PromptImageShape, useReference: boolean, quality: PromptImageQuality) => {
     const reference = useReference ? promptDialog?.reference ?? null : null;
     setPromptDialog(null);
     const boardId = latest.current.activeId;
@@ -707,7 +707,7 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
     void enqueue(async () => {
       let g: Generation;
       try {
-        g = (await backend.diagramPromptImage(boardId, prompt, shape, reference)) as Generation;
+        g = (await backend.diagramPromptImage(boardId, prompt, shape, reference, quality)) as Generation;
       } catch (e) {
         setNotice({ kind: "error", text: errorText(e) });
         return;
@@ -980,7 +980,7 @@ export default function DiagramTile({ tileId, workstreamDir, configJson, onConfi
             <button data-testid="prompt-image-copy" onClick={() => void writeTextToClipboard(overlay.image!.meta!.prompt).then(() => setNotice({ kind: "ok", text: "Prompt copied" }), (e) => setNotice({ kind: "error", text: errorText(e) }))} style={{ ...pill, flexShrink: 0 }}>
               Copy prompt
             </button>
-            <button data-testid="prompt-image-regenerate" onClick={() => openPromptDialog({ prompt: overlay.image!.meta!.prompt, shape: overlay.image!.meta!.shape })} style={{ ...pill, flexShrink: 0 }}>
+            <button data-testid="prompt-image-regenerate" onClick={() => openPromptDialog({ prompt: overlay.image!.meta!.prompt, shape: overlay.image!.meta!.shape, quality: overlay.image!.meta!.quality })} style={{ ...pill, flexShrink: 0 }}>
               Regenerate
             </button>
           </div>

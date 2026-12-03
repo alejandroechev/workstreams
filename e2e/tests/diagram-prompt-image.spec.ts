@@ -98,10 +98,11 @@ async function finish(page: Page, id: string, result: unknown) {
   }, { id, result });
 }
 
-async function prompt(page: Page, text: string, shape: "Square" | "Landscape" | "Portrait" = "Square") {
+async function prompt(page: Page, text: string, shape: "Square" | "Landscape" | "Portrait" = "Square", quality?: "Auto" | "Low" | "Medium" | "High") {
   await page.getByTestId("diagram-prompt-image-open").click();
   await page.getByTestId("prompt-image-input").fill(text);
   await page.getByTestId("prompt-image-shape").filter({ hasText: shape }).click();
+  if (quality) await page.getByTestId("prompt-image-quality").filter({ hasText: quality }).click();
   await page.getByTestId("prompt-image-generate").click();
 }
 
@@ -171,6 +172,8 @@ test.describe("Prompt image", () => {
     expect(wrapped).toContain("landscape (3:2)");
     expect(wrapped).toContain("image_generation tool exactly once");
     expect(wrapped).toContain("do not create, change or delete any files");
+    // Auto quality (the default) leaves the choice to the image tool.
+    expect(wrapped).not.toContain("quality");
 
     await page.evaluate(async () => {
       const b = (window as unknown as { __WS_BACKEND__: { listProjects(): Promise<Array<{ id: string }>>; updateProject(id: string, p: unknown): Promise<unknown> } }).__WS_BACKEND__;
@@ -359,16 +362,18 @@ test.describe("Prompt image", () => {
     expect(Math.abs(made.y - fox.y)).toBeLessThan(fox.height);
   });
 
-  test("AT-7: a generated image shows its prompt, copies it, and Regenerate pre-fills the dialog", async ({ page }) => {
+  test("AT-7: a generated image shows its prompt, copies it, and Regenerate pre-fills the dialog (shape and quality)", async ({ page }) => {
     await start(page);
     await canvasBox(page);
     const [board] = await stored(page);
-    await prompt(page, "a red fox, flat icon", "Landscape");
+    await prompt(page, "a red fox, flat icon", "Landscape", "High");
     const [g] = await additions(page, board.id);
+    const argv = (await spawns(page))[0].args.args as string[];
+    expect(argv[argv.indexOf("-p") + 1]).toContain('Quality: pass quality "high".');
     await finish(page, g.id, { image: { dataURL: await png(page, 1536, 1024), width: 1536, height: 1024 }, sentPrompt: "a red fox, flat icon (landscape)" });
     await expect.poll(async () => images((await onScreen(page)).elements).length, { timeout: 10_000 }).toBe(1);
     const [img] = images((await onScreen(page)).elements);
-    expect(img.customData?.promptImage).toEqual({ prompt: "a red fox, flat icon", sentPrompt: "a red fox, flat icon (landscape)", shape: "landscape", at: expect.any(String), sessionId: expect.any(String) });
+    expect(img.customData?.promptImage).toEqual({ prompt: "a red fox, flat icon", sentPrompt: "a red fox, flat icon (landscape)", shape: "landscape", quality: "high", at: expect.any(String), sessionId: expect.any(String) });
     expect(Date.parse((img.customData!.promptImage as { at: string }).at)).toBeGreaterThan(0);
 
     await expect(page.getByTestId("prompt-image-strip-text")).toHaveText("Prompt image: a red fox, flat icon");
@@ -377,6 +382,7 @@ test.describe("Prompt image", () => {
     await page.getByTestId("prompt-image-regenerate").click();
     await expect(page.getByTestId("prompt-image-input")).toHaveValue("a red fox, flat icon");
     await expect(page.getByTestId("prompt-image-shape").filter({ hasText: "Landscape" })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("prompt-image-quality").filter({ hasText: "High" })).toHaveAttribute("aria-pressed", "true");
   });
   test("AT-8: the tile runs an agent's prompt_image like the UI and places an agent's add_image beside the drawing, ≤ 1024 stored", async ({ page }) => {
     await start(page, { tiles: [{ type: "diagram", title: "Diagram", boards: [{ name: "B", scene: { elements: [{ id: "mine", type: "rectangle", x: 0, y: 0, width: 120, height: 60 }], files: {} } }] }] });

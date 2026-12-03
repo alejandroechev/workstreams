@@ -7,9 +7,10 @@
  */
 import { headlessArgv } from "../domain/periodic-schedules";
 import { liveElements, sceneBounds, type DiagramScene, type SceneElement } from "./scene";
-import type { DiagramAddition, PromptImagePayload, PromptImageShape, StoredImageData } from "./types";
+import type { DiagramAddition, PromptImagePayload, PromptImageQuality, PromptImageShape, StoredImageData } from "./types";
 
 export const SHAPES: readonly PromptImageShape[] = ["square", "landscape", "portrait"];
+export const QUALITIES: readonly PromptImageQuality[] = ["auto", "low", "medium", "high"];
 export const DEFAULT_IMAGE_MODEL = "gpt-6-luna";
 export const MAX_RUNNING_PER_TILE = 3;
 /** Stored images are at most this long on their longest side. */
@@ -34,17 +35,18 @@ export function shapeAspect(shape: PromptImageShape): number {
   return w / h;
 }
 
-export function shapeLabel(shape: PromptImageShape): string {
+export function shapeLabel(shape: PromptImageShape | PromptImageQuality): string {
   return shape[0].toUpperCase() + shape.slice(1);
 }
 
 /** The relay agent's instructions around the user's prompt; mirrors `wrap_prompt` in Rust. */
-export function wrapPrompt(prompt: string, shape: PromptImageShape, referencePath: string | null): string {
+export function wrapPrompt(prompt: string, shape: PromptImageShape, referencePath: string | null, quality: PromptImageQuality = "auto"): string {
   let out =
     'Workstreams "Prompt image" request.\n\n' +
     "Call the image_generation tool exactly once. Pass the prompt between the markers below " +
     "unchanged as its prompt: do not rephrase, shorten, expand or translate it.\n" +
     `Shape: ${HINTS[shape]}: pass size "${SIZES[shape]}".\n`;
+  if (quality !== "auto") out += `Quality: pass quality "${quality}".\n`;
   if (referencePath) {
     out += `Reference image: edit the image at ${referencePath}. Pass it as the tool's input image: input_images [{"path": "${referencePath}"}].\n`;
   }
@@ -128,6 +130,7 @@ export interface PromptImageMeta {
   prompt: string;
   sentPrompt: string | null;
   shape: PromptImageShape;
+  quality?: PromptImageQuality;
   at: string | null;
   sessionId: string | null;
 }
@@ -190,7 +193,7 @@ export function applyImageResult(scene: DiagramScene, addition: DiagramAddition 
   const p: PromptImagePayload = addition.payload;
   const image = p.image!;
   const rect = resultRect(scene.elements, addition, fitWithin(image.width, image.height));
-  const promptImage: PromptImageMeta = { prompt: p.prompt, sentPrompt: p.sentPrompt ?? null, shape: p.shape, at: p.at ?? null, sessionId: p.sessionId ?? null };
+  const promptImage: PromptImageMeta = { prompt: p.prompt, sentPrompt: p.sentPrompt ?? null, shape: p.shape, quality: p.quality ?? "auto", at: p.at ?? null, sessionId: p.sessionId ?? null };
   return imageInto(scene, addition.id, image, rect, { promptImage });
 }
 

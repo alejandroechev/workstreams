@@ -1,7 +1,7 @@
 import type { DiffOrderView } from "../domain/diff-reading-order";
 import { bumpTileGeneration } from "../domain/tile-activity";
 import type { PeriodicRun, PeriodicRunKind, PeriodicSchedule } from "../domain/periodic-schedules";
-import type { DiagramAddition, DiagramBoard, PromptImageShape } from "../diagram/types";
+import type { DiagramAddition, DiagramBoard, PromptImageQuality, PromptImageShape } from "../diagram/types";
 import { invoke } from "@tauri-apps/api/core";
 import type { WorkLane } from "../domain/work-lanes";
 import type { PrInboxSnapshot, PrWatchMode, PrInboxMute } from "../domain/pr-inbox";
@@ -672,8 +672,8 @@ export class TauriBackend implements Backend {
     await invoke("diagram_resolve_addition", { id, error });
   }
 
-  async diagramPromptImage(boardId: string, prompt: string, shape: PromptImageShape, reference: { elementId: string; dataURL: string } | null): Promise<DiagramAddition> {
-    return invoke<DiagramAddition>("diagram_prompt_image", { boardId, prompt, shape, reference });
+  async diagramPromptImage(boardId: string, prompt: string, shape: PromptImageShape, reference: { elementId: string; dataURL: string } | null, quality: PromptImageQuality = "auto"): Promise<DiagramAddition> {
+    return invoke<DiagramAddition>("diagram_prompt_image", { boardId, prompt, shape, quality, reference });
   }
 
   async diagramImageStart(id: string): Promise<DiagramAddition> {

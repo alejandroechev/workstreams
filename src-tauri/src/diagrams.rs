@@ -302,19 +302,21 @@ pub fn image_model(conn: &Connection) -> Result<String, String> {
 
 /// Queues a Prompt image generation (ADR 048). From the UI it starts at once
 /// (`running`); an agent's waits (`pending`) for the open tile to start it.
+#[allow(clippy::too_many_arguments)]
 pub fn queue_prompt_image(
     conn: &Connection,
     id: &str,
     board_id: &str,
     prompt: &str,
     shape: crate::diagram_image::Shape,
+    quality: crate::diagram_image::Quality,
     reference: Option<serde_json::Value>,
     now: &str,
 ) -> Result<Addition, String> {
     if prompt.trim().is_empty() {
         return Err("The prompt is empty".to_string());
     }
-    let mut payload = serde_json::json!({ "prompt": prompt, "shape": shape.as_str() });
+    let mut payload = serde_json::json!({ "prompt": prompt, "shape": shape.as_str(), "quality": quality.as_str() });
     if let Some(reference) = reference {
         payload["reference"] = reference;
     }
@@ -856,11 +858,18 @@ mod tests {
         use crate::diagram_image::{Shape, StoredImage};
         let conn = db();
         create_board(&conn, "b1", "t1", "Ideas", "1").unwrap();
-        assert!(
-            queue_prompt_image(&conn, "x", "b1", "  ", Shape::Square, None, "1")
-                .unwrap_err()
-                .contains("empty")
-        );
+        assert!(queue_prompt_image(
+            &conn,
+            "x",
+            "b1",
+            "  ",
+            Shape::Square,
+            crate::diagram_image::Quality::Auto,
+            None,
+            "1"
+        )
+        .unwrap_err()
+        .contains("empty"));
         let reference =
             serde_json::json!({"elementId": "e1", "dataURL": "data:image/png;base64,AA=="});
         let queued = queue_prompt_image(
@@ -869,6 +878,7 @@ mod tests {
             "b1",
             "a red fox",
             Shape::Landscape,
+            crate::diagram_image::Quality::Auto,
             Some(reference.clone()),
             "2",
         )
@@ -921,6 +931,7 @@ mod tests {
             "b1",
             "a lighthouse",
             Shape::Portrait,
+            crate::diagram_image::Quality::Auto,
             None,
             "3",
         )
@@ -957,8 +968,28 @@ mod tests {
         use crate::diagram_image::Shape;
         let conn = db();
         create_board(&conn, "b1", "t1", "Ideas", "1").unwrap();
-        queue_prompt_image(&conn, "p1", "b1", "fox", Shape::Square, None, "1").unwrap();
-        queue_prompt_image(&conn, "p2", "b1", "owl", Shape::Square, None, "2").unwrap();
+        queue_prompt_image(
+            &conn,
+            "p1",
+            "b1",
+            "fox",
+            Shape::Square,
+            crate::diagram_image::Quality::Auto,
+            None,
+            "1",
+        )
+        .unwrap();
+        queue_prompt_image(
+            &conn,
+            "p2",
+            "b1",
+            "owl",
+            Shape::Square,
+            crate::diagram_image::Quality::Auto,
+            None,
+            "2",
+        )
+        .unwrap();
         mark_image_running(&conn, "p1", "S", 1).unwrap();
         assert_eq!(interrupt_running_images(&conn).unwrap(), 1);
         let p1 = get_addition(&conn, "p1").unwrap().unwrap();

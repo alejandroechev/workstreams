@@ -33,6 +33,12 @@ describe("prompt image runs (mirror of diagram_image.rs)", () => {
     expect(wrapPrompt("darker", "square", "/w/reference.png")).toContain('input_images [{"path": "/w/reference.png"}]');
   });
 
+  it("passes a chosen quality and leaves auto to the tool", () => {
+    expect(wrapPrompt("fox", "square", null, "high")).toContain('Quality: pass quality "high".');
+    expect(wrapPrompt("fox", "square", null, "auto")).not.toContain("quality");
+    expect(wrapPrompt("fox", "square", null)).not.toContain("quality");
+  });
+
   it("adds --model only when the command has none", () => {
     expect(imageArgv("my-copilot --yolo", "W", "U", DEFAULT_IMAGE_MODEL)).toEqual({
       program: "my-copilot",

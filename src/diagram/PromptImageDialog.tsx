@@ -1,20 +1,20 @@
 /**
- * The Prompt image dialog (ADR 048): a prompt, a shape, and, with exactly one
+ * The Prompt image dialog (ADR 048): a prompt, a shape, a quality, and, with exactly one
  * image selected, the option to edit that image. Generate closes it at once;
  * the image is made in the background.
  */
 import { useState } from "react";
 import { SparklesIcon } from "@heroicons/react/24/outline";
-import { SHAPES, shapeLabel } from "./prompt-image";
-import type { PromptImageShape } from "./types";
+import { QUALITIES, SHAPES, shapeLabel } from "./prompt-image";
+import type { PromptImageQuality, PromptImageShape } from "./types";
 
 export interface PromptImageDialogProps {
   /** Pre-filled values (Regenerate), or null for a blank request. */
-  initial: { prompt: string; shape: PromptImageShape } | null;
+  initial: { prompt: string; shape: PromptImageShape; quality?: PromptImageQuality } | null;
   /** Exactly one image is selected, so it can be the reference. */
   referenceAvailable: boolean;
   onCancel: () => void;
-  onGenerate: (prompt: string, shape: PromptImageShape, useReference: boolean) => void;
+  onGenerate: (prompt: string, shape: PromptImageShape, useReference: boolean, quality: PromptImageQuality) => void;
 }
 
 const pill: React.CSSProperties = { display: "flex", alignItems: "center", gap: 4, padding: "2px 8px", borderRadius: 4, border: "1px solid #45475a", background: "#313244", color: "#cdd6f4", fontSize: 12, cursor: "pointer" };
@@ -22,10 +22,11 @@ const pill: React.CSSProperties = { display: "flex", alignItems: "center", gap: 
 export function PromptImageDialog({ initial, referenceAvailable, onCancel, onGenerate }: PromptImageDialogProps) {
   const [prompt, setPrompt] = useState(initial?.prompt ?? "");
   const [shape, setShape] = useState<PromptImageShape>(initial?.shape ?? "square");
+  const [quality, setQuality] = useState<PromptImageQuality>(initial?.quality ?? "auto");
   const [useReference, setUseReference] = useState(false);
   const ready = prompt.trim().length > 0;
   const generate = () => {
-    if (ready) onGenerate(prompt, shape, referenceAvailable && useReference);
+    if (ready) onGenerate(prompt, shape, referenceAvailable && useReference, quality);
   };
   return (
     <div data-testid="prompt-image-dialog" role="dialog" aria-label="Prompt image" style={{ position: "absolute", left: "10%", right: "10%", top: 24, zIndex: 30, background: "#181825", border: "1px solid #45475a", borderRadius: 8, padding: 12, boxShadow: "0 8px 24px #000a" }}>
@@ -49,6 +50,14 @@ export function PromptImageDialog({ initial, referenceAvailable, onCancel, onGen
         {SHAPES.map((s) => (
           <button key={s} data-testid="prompt-image-shape" data-shape={s} aria-pressed={shape === s} onClick={() => setShape(s)} style={{ ...pill, borderColor: shape === s ? "#cba6f7" : "#45475a", background: shape === s ? "#45475a" : "#313244" }}>
             {shapeLabel(s)}
+          </button>
+        ))}
+      </div>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8, fontSize: 12, color: "#a6adc8" }} title="Higher quality takes longer. Auto lets the image tool choose.">
+        Quality
+        {QUALITIES.map((q) => (
+          <button key={q} data-testid="prompt-image-quality" data-quality={q} aria-pressed={quality === q} onClick={() => setQuality(q)} style={{ ...pill, borderColor: quality === q ? "#cba6f7" : "#45475a", background: quality === q ? "#45475a" : "#313244" }}>
+            {shapeLabel(q)}
           </button>
         ))}
       </div>

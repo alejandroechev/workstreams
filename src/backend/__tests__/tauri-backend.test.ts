@@ -32,10 +32,10 @@ describe("TauriBackend", () => {
 
   it("maps the Prompt image commands (ADR 048)", async () => {
     invoke.mockResolvedValue({ id: "a1" });
-    await backend.diagramPromptImage("b1", "fox", "landscape", { elementId: "e", dataURL: "data:x" });
+    await backend.diagramPromptImage("b1", "fox", "landscape", { elementId: "e", dataURL: "data:x" }, "medium");
     await backend.diagramImageStart("a1");
     await backend.diagramImageCancel("a1");
-    expect(invoke).toHaveBeenNthCalledWith(1, "diagram_prompt_image", { boardId: "b1", prompt: "fox", shape: "landscape", reference: { elementId: "e", dataURL: "data:x" } });
+    expect(invoke).toHaveBeenNthCalledWith(1, "diagram_prompt_image", { boardId: "b1", prompt: "fox", shape: "landscape", quality: "medium", reference: { elementId: "e", dataURL: "data:x" } });
     expect(invoke).toHaveBeenNthCalledWith(2, "diagram_image_start", { id: "a1" });
     expect(invoke).toHaveBeenNthCalledWith(3, "diagram_image_cancel", { id: "a1" });
   });
