@@ -31,7 +31,9 @@ import {
 import type { FeatureRun, FeatureRunDetail } from "../domain/feature-run-engine";
 import { useBackend } from "../backend/context";
 import { parseViewState } from "../domain/tile-view-state";
-import { graphPollMs } from "../domain/todo-history";
+import { activityFor, commitsForTodo, findingsForTodo, graphPollMs, mentionsTodo, type GitCommit } from "../domain/todo-history";
+import { todoLinks } from "../domain/plan-graph";
+import { TodoDrawer } from "./feature-run/TodoDrawer";
 import { useTileViewStatePersist } from "../domain/useTileViewStatePersist";
 import {
   applyFilter,
@@ -44,6 +46,7 @@ import type {
   SessionFeaturesPayload,
   AcceptanceStatus,
   AcceptanceTest,
+  SessionReviewFinding,
   SessionTodo,
   SessionTodoDep,
 } from "../backend/types";
@@ -402,7 +405,15 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
   const [acceptanceMode, setAcceptanceMode] = useState<"review" | "list">("review");
   const [todos, setTodos] = useState<SessionTodo[]>([]);
   const [acceptanceTests, setAcceptanceTests] = useState<AcceptanceTest[]>([]);
-  const [commits, setCommits] = useState(0);
+  const [gitCommits, setGitCommits] = useState<GitCommit[]>([]);
+  /** The workstream's folder, for an interactive feature's commits. */
+  const [workspaceDir, setWorkspaceDir] = useState<string | null>(null);
+  /** The graph's selected todo, for the feature it was selected in. */
+  const [selectedTodo, setSelectedTodo] = useState<{ feature: string | null; id: string } | null>(null);
+  const [findings, setFindings] = useState<SessionReviewFinding[]>([]);
+  /** A commit's diff: in the Changes tab for a run, over the graph otherwise. */
+  const [changesCommit, setChangesCommit] = useState<string | null>(null);
+  const [graphCommit, setGraphCommit] = useState<string | null>(null);
   /** The plan whose tests are loaded, so a refresh does not need `selected`,
    *  which is derived further down the render. */
   const loadedPlanRef = useRef<string | null>(null);
@@ -616,16 +627,43 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
   const planTodos = selected ? todosForPlan(todos, selected.planId) : [];
   const todoKey = planTodos.map((t) => t.id).join(",");
 
-  // A run's commits: those whose message names one of its todos.
   useEffect(() => {
-    if (!viewedRun || !todoKey) { setCommits(0); return; }
+    if (runMode || !workstreamId) return;
     let cancelled = false;
-    const ids = todoKey.split(",");
-    backend.gitLog(viewedRun.directory, 200)
-      .then((log) => { if (!cancelled) setCommits(log.filter((c) => ids.some((id) => c.message.includes(id))).length); })
+    backend.featureRunWorkspace(workstreamId)
+      .then((w) => { if (!cancelled) setWorkspaceDir(w.directory); })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [backend, viewedRun, todoKey]);
+  }, [backend, runMode, workstreamId]);
+
+  // The commits of the run's folder (or the workstream's), re-read as the
+  // run moves; those naming one of the plan's todos are the feature's.
+  const commitDir = runMode ? viewedRun?.directory ?? null : workspaceDir;
+  const runUpdatedAt = viewedRun?.updatedAt;
+  useEffect(() => {
+    if (!commitDir || !todoKey) { setGitCommits([]); return; }
+    let cancelled = false;
+    backend.gitLog(commitDir, 200)
+      .then((log) => { if (!cancelled) setGitCommits(log); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [backend, commitDir, todoKey, runUpdatedAt]);
+  const commits = gitCommits.filter((c) => planTodos.some((t) => mentionsTodo(c.message, t.id))).length;
+
+  const selectedTodoId = selectedTodo && selectedTodo.feature === effectiveName ? selectedTodo.id : null;
+  const drawerTodo = selectedTodoId ? planTodos.find((t) => t.id === selectedTodoId) ?? null : null;
+  const selectTodo = useCallback((id: string | null) => {
+    setSelectedTodo(id ? { feature: effectiveName, id } : null);
+  }, [effectiveName]);
+  // A run's review findings, for the todo open in the drawer.
+  useEffect(() => {
+    if (!runMode || !sessionId || !selectedTodoId) return;
+    let cancelled = false;
+    backend.listSessionReviewFindings(sessionId)
+      .then((rows) => { if (!cancelled) setFindings(rows); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [backend, runMode, sessionId, selectedTodoId, runUpdatedAt]);
 
   const act = useCallback(async (action: () => Promise<unknown>) => {
     setRunError(null);
@@ -643,7 +681,7 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
     <RunsBar
       runs={runs}
       shown={shownRunId}
-      onShow={(id) => { setShownRunId(id); setActiveTab("overview"); }}
+      onShow={(id) => { setShownRunId(id); setChangesCommit(null); setActiveTab("overview"); }}
       onOpenWorkstream={requestOpenWorkstream}
       onNewRun={() => setDialogOpen(true)}
     />
@@ -929,16 +967,29 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
                 )}
                 {shownTab === "changes" && viewedRun && (
                   <div data-testid="run-changes" style={{ height: "100%", display: "flex", flexDirection: "column", minHeight: 0 }}>
-                    <div style={{ padding: "6px 12px", fontSize: 11, color: "#6c7086", borderBottom: "1px solid #2a2a2a" }}>
-                      Changes{viewedRun.branch ? ` on ${viewedRun.branch}` : ""} against {viewedRun.baseBranch ?? "the base branch"} — the Repo Explorer diff view
+                    <div style={{ padding: "6px 12px", fontSize: 11, color: "#6c7086", borderBottom: "1px solid #2a2a2a", display: "flex", gap: 8 }}>
+                      {changesCommit ? (
+                        <>
+                          <span data-testid="run-changes-commit">Commit {changesCommit.slice(0, 7)} — the Repo Explorer commit view</span>
+                          <button type="button" data-testid="run-changes-all" onClick={() => setChangesCommit(null)}
+                            style={{ marginLeft: "auto", background: "transparent", border: "none", color: "#89b4fa", cursor: "pointer", fontSize: 11 }}>
+                            All changes
+                          </button>
+                        </>
+                      ) : (
+                        <span>Changes{viewedRun.branch ? ` on ${viewedRun.branch}` : ""} against {viewedRun.baseBranch ?? "the base branch"} — the Repo Explorer diff view</span>
+                      )}
                     </div>
                     <div style={{ flex: 1, minHeight: 0 }}>
                       <RepoExplorerTile
+                        key={changesCommit ?? "branch"}
                         tileId={`feature-run-changes-${viewedRun.id}`}
                         isFocused={false}
                         rootDir={viewedRun.directory}
                         workstreamVisible={workstreamVisible}
-                        configJson={JSON.stringify({ viewState: { activeTab: "diff", diffMode: "custom_branch", customDiffBranch: viewedRun.baseBranch ?? "main" } })}
+                        configJson={JSON.stringify({ viewState: changesCommit
+                          ? { activeTab: "log", commitHash: changesCommit }
+                          : { activeTab: "diff", diffMode: "custom_branch", customDiffBranch: viewedRun.baseBranch ?? "main" } })}
                       />
                     </div>
                   </div>
@@ -989,18 +1040,62 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
                 })()}
                 {shownTab === "graph" && (
                   <div data-testid="plan-graph-tab" style={{ height: "100%", display: "flex", minHeight: 0 }}>
-                    {selected?.planId ? (
-                      <Suspense fallback={<div style={{ padding: 12, opacity: 0.6, fontSize: 12 }}>Loading the graph…</div>}>
-                        <FeatureGraph
-                          todos={planTodos}
-                          deps={deps}
-                          hint={viewedRun
-                            ? "Live from the run's session — refreshed on the run's events and every minute"
-                            : "From this session's todos — refreshed every minute"}
-                        />
-                      </Suspense>
-                    ) : (
+                    {!selected?.planId ? (
                       <div style={{ padding: 12, opacity: 0.6, fontSize: 12 }}>No plan yet.</div>
+                    ) : graphCommit && commitDir ? (
+                      <div data-testid="graph-commit-diff" style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
+                        <div style={{ padding: "6px 12px", fontSize: 11, color: "#6c7086", borderBottom: "1px solid #2a2a2a", display: "flex", gap: 8 }}>
+                          <span>Commit {graphCommit.slice(0, 7)}</span>
+                          <button type="button" data-testid="graph-commit-back" onClick={() => setGraphCommit(null)}
+                            style={{ marginLeft: "auto", background: "transparent", border: "none", color: "#89b4fa", cursor: "pointer", fontSize: 11 }}>
+                            Back to the graph
+                          </button>
+                        </div>
+                        <div style={{ flex: 1, minHeight: 0 }}>
+                          <RepoExplorerTile
+                            key={graphCommit}
+                            tileId={`plan-graph-commit-${tileId}`}
+                            isFocused={false}
+                            rootDir={commitDir}
+                            workstreamVisible={workstreamVisible}
+                            configJson={JSON.stringify({ viewState: { activeTab: "log", commitHash: graphCommit } })}
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <Suspense fallback={<div style={{ padding: 12, opacity: 0.6, fontSize: 12 }}>Loading the graph…</div>}>
+                          <FeatureGraph
+                            todos={planTodos}
+                            deps={deps}
+                            selected={selectedTodoId}
+                            onSelect={selectTodo}
+                            hint={viewedRun
+                              ? "Live from the run's session — refreshed on the run's events and every minute"
+                              : "From this session's todos — refreshed every minute"}
+                          />
+                        </Suspense>
+                        {drawerTodo && (() => {
+                          const history = runDetail && viewedRun ? runDetail.todoHistory.filter((h) => h.todoId === drawerTodo.id) : null;
+                          return (
+                            <TodoDrawer
+                              todo={drawerTodo}
+                              links={todoLinks(drawerTodo.id, planTodos, deps)}
+                              statusOf={(id) => planTodos.find((t) => t.id === id)?.status}
+                              history={history}
+                              activity={runDetail && history ? activityFor(runDetail.log, runDetail.todoHistory, drawerTodo.id, Infinity) : null}
+                              commits={commitsForTodo(gitCommits, drawerTodo.id)}
+                              findings={viewedRun ? findingsForTodo(findings, drawerTodo.id) : null}
+                              onSelect={selectTodo}
+                              onClose={() => selectTodo(null)}
+                              onOpenDiff={(hash) => {
+                                if (viewedRun) { setChangesCommit(hash); setActiveTab("changes"); }
+                                else setGraphCommit(hash);
+                              }}
+                            />
+                          );
+                        })()}
+                      </>
                     )}
                   </div>
                 )}

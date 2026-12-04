@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { fireEvent, render, screen, waitFor, cleanup } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, cleanup, within } from "@testing-library/react";
 import PlanTile from "../PlanTile";
 import { BackendProvider } from "../../backend/context";
 import { MemoryBackend } from "../../backend/memory-backend";
@@ -8,9 +8,11 @@ import type { AcceptanceTest, FeatureSummary, SessionFeaturesPayload } from "../
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => "# plan body") }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock("../feature-run/FeatureGraph", () => ({
-  default: ({ todos, hint }: { todos: { id: string; status: string }[]; hint?: string }) => (
+  default: ({ todos, hint, selected, onSelect }: { todos: { id: string; status: string }[]; hint?: string; selected?: string | null; onSelect?: (id: string) => void }) => (
     <div data-testid="plan-graph" data-hint={hint}>
-      {todos.map((t) => <span key={t.id} data-testid={`graph-node-${t.id}`} data-status={t.status} />)}
+      {todos.map((t) => (
+        <button key={t.id} data-testid={`graph-node-${t.id}`} data-status={t.status} data-selected={String(t.id === selected)} onClick={() => onSelect?.(t.id)} />
+      ))}
     </div>
   ),
 }));
@@ -423,5 +425,25 @@ describe("PlanTile graph", () => {
     expect(screen.getByTestId("plan-graph").getAttribute("data-hint")).toMatch(/every minute/);
     backend.seedSessionTodos("sess-1", [todo("a", "done")]);
     await waitFor(() => expect(screen.getByTestId("graph-node-a").getAttribute("data-status")).toBe("done"));
+  });
+
+  it("opens a todo's drawer beside the graph; a dependency link selects that todo", async () => {
+    const backend = setup({ features: [feat("alpha")], currentPlanId: null });
+    backend.seedSessionTodos("sess-1", [{ ...todo("a", "done"), description: "First" }, { ...todo("b", "pending"), description: "Second" }]);
+    backend.seedSessionTodoDeps("sess-1", [{ todo_id: "b", depends_on: "a" }]);
+    await waitFor(() => expect(screen.getByTestId("plan-tab-graph")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("plan-tab-graph"));
+    fireEvent.click(await screen.findByTestId("graph-node-b"));
+    const drawer = await screen.findByTestId("todo-drawer");
+    expect(drawer.getAttribute("data-todo-id")).toBe("b");
+    expect(screen.getByTestId("drawer-description").textContent).toBe("Second");
+    expect(screen.getByTestId("drawer-activity-note")).toBeTruthy();
+    expect(screen.queryByTestId("drawer-history")).toBeNull();
+    fireEvent.click(screen.getByTestId("drawer-link-a"));
+    await waitFor(() => expect(screen.getByTestId("todo-drawer").getAttribute("data-todo-id")).toBe("a"));
+    expect(screen.getByTestId("graph-node-a").getAttribute("data-selected")).toBe("true");
+    expect(within(screen.getByTestId("drawer-needed-by")).getByText("b")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByTestId("todo-drawer")).toBeNull();
   });
 });

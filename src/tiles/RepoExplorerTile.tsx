@@ -1556,7 +1556,8 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
         if (vs.customDiffBranch) setCustomDiffBranch(vs.customDiffBranch);
         activateDiffMode(dm, vs.customDiffBranch);
       } else if (tab === "log") {
-        void openGitLog();
+        const commit = vs.commitHash;
+        void openGitLog().then(() => { if (commit) void viewCommitDiff(commit); });
       } else if (tab === "hooks") {
         void openGitHooks();
       } else if (tab === "search") {
@@ -1578,7 +1579,7 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
       }
       void openFile(vs.filePath, "none").catch(() => {});
     }
-  }, [workstreamVisible, configJson, activateDiffMode, openGitLog, openGitHooks, openFile]);
+  }, [workstreamVisible, configJson, activateDiffMode, openGitLog, viewCommitDiff, openGitHooks, openFile]);
 
   // Restore selected hook once hooksList loads after hooks tab hydration.
   useEffect(() => {

@@ -19,7 +19,7 @@ import {
 import "@xyflow/react/dist/style.css";
 import { MinusIcon, PlusIcon, ViewfinderCircleIcon } from "@heroicons/react/24/outline";
 import type { SessionTodo, SessionTodoDep } from "../../backend/types";
-import { buildPlanGraph, type GraphStatus } from "../../domain/plan-graph";
+import { STATUS_COLOR, buildPlanGraph, type GraphStatus } from "../../domain/plan-graph";
 import { NODE_HEIGHT, NODE_WIDTH, layoutPlanGraph } from "../../domain/plan-graph-layout";
 
 interface Props {
@@ -38,13 +38,6 @@ const STATUS_LABEL: Record<GraphStatus, string> = {
   in_progress: "in progress",
   done: "done",
   blocked: "blocked",
-};
-
-export const STATUS_COLOR: Record<GraphStatus, string> = {
-  pending: "#6c7086",
-  in_progress: "#89b4fa",
-  done: "#a6e3a1",
-  blocked: "#f38ba8",
 };
 
 const DONE_EDGE = "#a6e3a1";

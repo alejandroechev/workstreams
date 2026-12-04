@@ -41,6 +41,11 @@ describe("parseViewState", () => {
     });
   });
 
+  it("repo_explorer round-trips the commit shown in the Log tab", () => {
+    const out = mergeViewState(null, "repo_explorer", { activeTab: "log", commitHash: "abc123" });
+    expect(parseViewState(out, "repo_explorer")).toEqual({ activeTab: "log", commitHash: "abc123" });
+  });
+
   it("returns the viewState sub-object for repo_explorer", () => {
     const config = JSON.stringify({
       cwd: "C:\\repo",

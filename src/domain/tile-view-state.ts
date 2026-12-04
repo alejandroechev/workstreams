@@ -21,6 +21,8 @@ export interface RepoExplorerViewState {
   customDiffBranch?: string;
   diffLayout?: "split" | "unified";
   hookName?: string;
+  /** Log tab: the commit whose diff is shown (the Plan graph's diff link, ADR 050). */
+  commitHash?: string;
   /** Last content-search query, restored when reopening on the Search tab. */
   searchQuery?: string;
   /** Comments tab: thread selected when the tile was last persisted. */
@@ -140,6 +142,7 @@ function sanitize<K extends AnyViewState["kind"]>(
       str("diffMode");
       str("customDiffBranch");
       str("hookName");
+      str("commitHash");
       str("searchQuery");
       str("selectedCommentId");
       str("commentStatus");

@@ -26,6 +26,13 @@ export interface PlanGraph {
   edges: PlanGraphEdge[];
 }
 
+export const STATUS_COLOR: Record<GraphStatus, string> = {
+  pending: "#6c7086",
+  in_progress: "#89b4fa",
+  done: "#a6e3a1",
+  blocked: "#f38ba8",
+};
+
 const STATUSES: GraphStatus[] = ["pending", "in_progress", "done", "blocked"];
 
 export function graphStatus(status: string): GraphStatus {
