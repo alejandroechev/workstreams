@@ -33,7 +33,10 @@ function drive(state: EngineState, config: FeatureRunConfig, script: (spawn: Spa
     if (!begun) return { state, log, effects };
     state = begun.state;
     log.push(begun.spawn);
-    const done = completeStep(state, config, script(begun.spawn, log.length));
+    const outcome = script(begun.spawn, log.length);
+    // As the runners do: a turn that printed anything marks the session started on arrival.
+    if (outcome.status === "ok" || outcome.status === "needs_input") state = { ...state, sessionStarted: true };
+    const done = completeStep(state, config, outcome);
     state = done.state;
     effects.push(...done.effects);
   }
@@ -551,5 +554,138 @@ describe("review round 1", () => {
     const failed = completeStep(begun.state, config, acceptanceGuard(begun.state, config, ok(), false)).state;
     expect(failed.gate?.kind).toBe("failure");
     expect(failed.gate?.failedStep).toMatchObject({ kind: "turn", stage: "plan", phase: "main" });
+  });
+});
+
+describe("review round 2", () => {
+  const event = (id: string, when: FeatureRunConfig["events"][number]["when"], text = "Do it.") => ({ id, when, text });
+  const needs = (q = "Which?"): StepOutcome => ({ status: "needs_input", answer: `NEEDS INPUT: ${q}`, question: q });
+  /** Drives until `stop` says the begun spawn is the one wanted; returns the state with it running. */
+  function until(config: FeatureRunConfig, stop: (s: Spawn) => boolean, state = newEngine()) {
+    for (let i = 0; i < 50; i++) {
+      state = advance(state, config).state;
+      const begun = beginStep(state, config)!;
+      state = begun.state;
+      if (stop(begun.spawn)) return { state, spawn: begun.spawn };
+      state = completeStep({ ...state, sessionStarted: true }, config, ok()).state;
+    }
+    throw new Error("not reached");
+  }
+
+  it("f1: nothing advances while a turn is unresolved", () => {
+    const config = allOff();
+    const { state } = until(config, (s) => s.stage === "ship" || s.stage === "validate");
+    const stuck = { ...state, queue: [{ kind: "finish" as const }] };
+    const advanced = advance(stuck, config);
+    expect(advanced.state.status).toBe("running");
+    expect(advanced.effects).toEqual([]);
+  });
+
+  it("f4: each handed-out turn has its own execution id, and a kill for another one is refused", async () => {
+    const { checkExecution } = await import("../feature-run-engine");
+    const config = allOff();
+    let state = advance(newEngine(), config).state;
+    state = beginStep(state, config)!.state;
+    const first = state.execution!;
+    expect(() => checkExecution(state, first)).not.toThrow();
+    state = completeStep({ ...state, sessionStarted: true }, config, ok()).state;
+    expect(() => checkExecution(state, first)).toThrow("already ended");
+    state = beginStep(advance(state, config).state, config)!.state;
+    expect(state.execution).toBe(first + 1);
+    expect(() => checkExecution(state, first)).toThrow("already ended");
+  });
+
+  it("f7: an answer is not evidence that the session exists; only the arrival signal is", () => {
+    const config = allOff();
+    let state = beginStep(advance(newEngine(), config).state, config)!.state;
+    state = completeStep(state, config, ok()).state;
+    expect(state.sessionStarted).toBe(false);
+    expect(beginStep(advance(state, config).state, config)!.spawn.first).toBe(true);
+  });
+
+  it("f8: an event's NEEDS INPUT with asking off is a failure under its trigger's policy, and starts nothing", () => {
+    const config = allOff({ agentMayAsk: false, events: [event("notes", "after:implement"), event("more", "event:notes")] });
+    const r = drive(newEngine(), config, (s) => (s.eventId === "notes" ? needs() : ok()));
+    expect(r.log.some((s) => s.eventId === "more")).toBe(false);
+    expect(r.state.gate).toMatchObject({ kind: "failure" });
+  });
+
+  it("f8: a when-waiting prompt never opens a question gate, even after the gate it fired for was approved", () => {
+    const config = allOff({ gates: { grill: true, acceptance: false, plan: false, ship: false }, events: [event("ping", "run:wait"), event("pong", "event:ping")] });
+    let r = drive(newEngine(), config, (s) => (s.eventId === "ping" ? ok() : ok()));
+    // ping ran while waiting; approve, then run another wait prompt that asks after approval
+    const gate = r.state.gate!;
+    let state = approveGate(r.state, config, gate.id).state;
+    r = drive(state, config, () => ok(), []);
+    expect(r.state.status).toBe("done");
+    // Same, with ping still queued at approval and asking: logged, no question gate, no chain.
+    state = until(config, (s) => s.stage === "grill").state;
+    state = completeStep({ ...state, sessionStarted: true }, config, ok()).state;
+    state = approveGate(state, config, state.gate!.id).state;
+    const next = drive(state, config, (s) => (s.eventId === "ping" ? needs() : ok()), []);
+    expect(next.log.some((s) => s.eventId === "pong")).toBe(false);
+    expect(next.state.status).toBe("done");
+    expect(next.effects.some((e) => e.kind === "log" && e.entry.kind === "error" && e.entry.text.includes("“ping” failed"))).toBe(true);
+  });
+
+  it("f8: killing a when-waiting prompt after its gate was approved only reports it", () => {
+    const config = allOff({ gates: { grill: true, acceptance: false, plan: false, ship: false }, events: [event("ping", "run:wait")] });
+    let state = until(config, (s) => s.stage === "grill").state;
+    state = completeStep({ ...state, sessionStarted: true }, config, ok()).state;
+    state = approveGate(state, config, state.gate!.id).state;
+    state = advance(state, config).state;
+    const begun = beginStep(state, config)!;
+    expect(begun.spawn.eventId).toBe("ping");
+    state = completeStep(begun.state, config, { status: "killed" }).state;
+    expect(state.gate).toBeNull();
+    expect(drive(state, config, () => ok(), []).state.status).toBe("done");
+  });
+
+  it("f9: a started plan turn is read with every gate it was prompted with", () => {
+    const config = allOff();
+    const { state } = until(config, (s) => s.stage === "plan");
+    const edited = { ...config, gates: { ...config.gates, plan: true, acceptance: true } };
+    const done = completeStep({ ...state, sessionStarted: true }, edited, ok()).state;
+    expect(done.gate).toBeNull();
+  });
+
+  it("f9: prompts on the same trigger that haven't started follow the current order", () => {
+    const config = allOff({ events: [event("a", "after:implement"), event("b", "after:implement"), event("c", "after:implement")] });
+    const { state } = until(config, (s) => s.eventId === "a");
+    const edited = allOff({ events: [event("c", "after:implement"), event("a", "after:implement"), event("b", "after:implement"), event("d", "after:implement")] });
+    const r = drive({ ...completeStep({ ...state, sessionStarted: true }, config, ok()).state }, edited, () => ok(), []);
+    expect(r.log.map((s) => s.eventId ?? s.stage)).toEqual(["c", "b", "d", "review", "validate"]);
+  });
+
+  it("f10: every path past planning checks acceptance.md: asking off, and the acceptance gate off", async () => {
+    const { acceptanceGuard } = await import("../feature-run-engine");
+    const askOff = allOff({ agentMayAsk: false, gates: { grill: false, acceptance: true, plan: false, ship: false } });
+    let { state } = until(askOff, (s) => s.stage === "plan");
+    let failed = completeStep(state, askOff, acceptanceGuard(state, askOff, needs(), false)).state;
+    expect(failed.gate).toMatchObject({ kind: "failure" });
+    const gateOff = allOff();
+    ({ state } = until(gateOff, (s) => s.stage === "plan"));
+    failed = completeStep(state, gateOff, acceptanceGuard(state, gateOff, ok(), false)).state;
+    expect(failed.gate).toMatchObject({ kind: "failure" });
+    expect(acceptanceGuard(state, gateOff, ok(), true)).toEqual(ok());
+    // Asking on: the question waits; nothing goes past planning yet.
+    const askOn = allOff({ gates: { grill: false, acceptance: true, plan: false, ship: false } });
+    ({ state } = until(askOn, (s) => s.stage === "plan"));
+    expect(acceptanceGuard(state, askOn, needs(), false)).toEqual(needs());
+  });
+
+  it("f10: with Grill skipped, planning writes spec, acceptance and plan from the idea without after-grill", () => {
+    const config = allOff({ skip: { grill: true }, gates: { grill: false, acceptance: true, plan: false, ship: false } });
+    const begun = beginStep(advance(newEngine(), config).state, config)!;
+    expect(begun.spawn.prompt).not.toContain("Use the after-grill skill");
+    expect(begun.spawn.prompt).toContain("don't use the after-grill skill");
+    expect(begun.spawn.prompt).toContain("there is no grill-me.md");
+    for (const file of ["spec.md", "acceptance.md", "plan.md"]) expect(begun.spawn.prompt).toContain(file);
+    expect(begun.spawn.prompt).toContain("SQL");
+    let state = completeStep({ ...begun.state, sessionStarted: true }, config, ok()).state;
+    state = approveGate(state, config, state.gate!.id).state;
+    const rest = beginStep(advance(state, config).state, config)!;
+    expect(rest.spawn.prompt).not.toContain("after-grill");
+    expect(rest.spawn.prompt).toContain("plan.md");
   });
 });

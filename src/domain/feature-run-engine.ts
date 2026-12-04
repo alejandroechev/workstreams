@@ -36,8 +36,8 @@ export type LogKind = "message" | "gate" | "event" | "error" | "config" | "assum
  * outcome is read the way it was asked (a mid-run edit can't change that).
  */
 export interface TurnSnapshot {
-  /** The gate the prompt named (grill turns: grill; plan main: acceptance). */
-  gate?: boolean;
+  /** Every gate as the prompt was built with them; the outcome opens these. */
+  gates?: FeatureRunConfig["gates"];
   /** Whether the prompt let the agent ask. */
   ask?: boolean;
 }
@@ -47,8 +47,12 @@ export type Step =
   | ({ kind: "event"; id: string; when: EventWhen; root: EventWhen; stage: StageKey; report: boolean; prompt?: string; attempt?: number } & TurnSnapshot)
   | { kind: "enter"; stage: StageKey }
   | { kind: "stage_done"; stage: StageKey }
-  /** Runs the event prompts on a trigger, as the config lists them when it's reached. */
-  | { kind: "fire"; when: EventWhen; root: EventWhen; stage: StageKey; report: boolean }
+  /**
+   * Runs the event prompts on a trigger one at a time, each picked from the
+   * config of that moment (so an edit to prompts not started yet applies);
+   * `done` are the ones it already ran.
+   */
+  | { kind: "fire"; when: EventWhen; root: EventWhen; stage: StageKey; report: boolean; done?: string[] }
   | { kind: "finish" };
 
 /** A step a Copilot process runs: a stage's turn or an event prompt. */
@@ -76,9 +80,12 @@ export interface EngineState {
   gate: Gate | null;
   /** The turn a Copilot process is running now. */
   running: (WorkStep & { attempt: number }) | null;
+  /** Positive evidence the session exists (the runner's arrival signal). */
   sessionStarted: boolean;
   /** How many gates opened so far, for gate ids. */
   gateSeq?: number;
+  /** The id of the latest handed-out turn: Kill stage names it. */
+  execution?: number;
 }
 
 export interface Spawn {
@@ -92,9 +99,10 @@ export interface Spawn {
 }
 
 /**
- * A turn's result. `sessionStarted` is positive evidence that the turn
- * created the session (it printed a session event or a message); never
- * inferred from an exit code.
+ * A turn's result. An answer is not evidence that the session exists: the
+ * runner marks `EngineState.sessionStarted` when the CLI's session-start
+ * signal arrives; `sessionStarted` here only carries what a failed or killed
+ * turn showed. Never inferred from an exit code.
  */
 export type StepOutcome =
   | { status: "ok"; answer: string | null }
@@ -128,6 +136,8 @@ export const ASK_OFF_INSTRUCTION =
 export const REVIEW_FAILED_MARKER = "REVIEW FAILED:";
 /** Why a gate action is refused when its gate is no longer the open one. */
 export const STALE_GATE = "That gate was already handled: the run has moved on. Look at it again before acting.";
+/** Why a Kill stage is refused when the turn it named already ended. */
+export const STALE_EXECUTION = "That stage already ended: the run has moved on. Look at it again before killing anything.";
 
 const ORDER: StageKey[] = STAGES.map((s) => s.key);
 const nextStage = (stage: StageKey): StageKey | null => ORDER[ORDER.indexOf(stage) + 1] ?? null;
@@ -156,10 +166,12 @@ export function stagePrompt(config: FeatureRunConfig, stage: StageKey, phase: Ph
       }`;
     case "plan": {
       if (phase === "rest") {
-        return `${intro}\n\nThe user approved the acceptance tests: mark ${dir}acceptance.md approved, then go on with the after-grill skill and write plan.md and its todos.`;
+        return grillSkipped
+          ? `${intro}\n\nThe user approved the acceptance tests: mark ${dir}acceptance.md approved, then write ${dir}plan.md and its todos (tracked in SQL), following the feature-plan skill's format.`
+          : `${intro}\n\nThe user approved the acceptance tests: mark ${dir}acceptance.md approved, then go on with the after-grill skill and write plan.md and its todos.`;
       }
       const source = grillSkipped
-        ? `There is no grill for this run (the Grill stage was skipped), so there is no grill-me.md: don't look for one or stop for it. Use the after-grill skill working from the idea alone:\n\n${config.idea}`
+        ? `There is no grill for this run (the Grill stage was skipped), so there is no grill-me.md: don't look for one, and don't use the after-grill skill (it needs a grill). Working from the idea alone, write the feature's files yourself in ${dir}, following the formats the after-grill and feature-plan skills use: spec.md (user stories and NFRs), acceptance.md (acceptance tests) and plan.md with its todos tracked in SQL. The idea:\n\n${config.idea}`
         : `Use the after-grill skill on ${dir}grill-me.md.`;
       return `${intro}\n\nStage: Spec · Acceptance · Plan. ${source}\n\n${
         config.gates.acceptance
@@ -208,7 +220,7 @@ const log = (effects: Effect[], stage: StageKey, kind: LogKind, text: string) =>
  * loops); a failing run:finish prompt opens a failure gate like any other.
  */
 const REPORT_TRIGGERS: EventWhen[] = ["run:wait", "run:fail"];
-const fire = (when: EventWhen, stage: StageKey): Step => ({ kind: "fire", when, root: when, stage, report: REPORT_TRIGGERS.includes(when) });
+const fire = (when: EventWhen, stage: StageKey): Step => ({ kind: "fire", when, root: when, stage, report: REPORT_TRIGGERS.includes(when), done: [] });
 
 function completeStage(state: EngineState, config: FeatureRunConfig, stage: StageKey): void {
   void config;
@@ -263,21 +275,22 @@ function openFailure(state: EngineState, effects: Effect[], step: WorkStep | nul
 /** Drops a running turn's snapshot, so a re-run is prompted from the config of then. */
 function strip<T extends Step>(step: T): T {
   const copy = { ...step } as T & TurnSnapshot;
-  delete copy.gate;
+  delete copy.gates;
   delete copy.ask;
   return copy;
 }
 
 function afterPhase(state: EngineState, config: FeatureRunConfig, effects: Effect[], step: Extract<Step, { kind: "turn" }>, answer: string): void {
   const { stage, phase } = step;
+  const gates = step.gates ?? config.gates;
   switch (stage) {
     case "grill":
-      if (step.gate ?? config.gates.grill) return openGate(state, effects, "grill", stage, phase);
+      if (gates.grill) return openGate(state, effects, "grill", stage, phase);
       log(effects, stage, "gate", "Grill gate off: the agent took every recommendation (reco (auto)).");
       return completeStage(state, config, stage);
     case "plan":
-      if (phase === "main" && (step.gate ?? config.gates.acceptance)) return openGate(state, effects, "acceptance", stage, phase);
-      if (config.gates.plan) return openGate(state, effects, "plan", stage, phase);
+      if (phase === "main" && gates.acceptance) return openGate(state, effects, "acceptance", stage, phase);
+      if (gates.plan) return openGate(state, effects, "plan", stage, phase);
       return completeStage(state, config, stage);
     case "review": {
       const trimmed = answer.replace(/^[\s*_]+/, "");
@@ -299,7 +312,8 @@ function afterPhase(state: EngineState, config: FeatureRunConfig, effects: Effec
 export function advance(input: EngineState, config: FeatureRunConfig): Result {
   const state = clone(input);
   const effects: Effect[] = [];
-  if (state.status === "stopped" || state.status === "done") return { state, effects };
+  // A turn not resolved yet (its end couldn't be stored): nothing moves past it.
+  if (state.status === "stopped" || state.status === "done" || state.running) return { state, effects };
   for (let guard = 0; guard < 1000; guard++) {
     const front = state.queue[0];
     if (!front) break;
@@ -315,9 +329,14 @@ export function advance(input: EngineState, config: FeatureRunConfig): Result {
     if (state.gate && !(front.kind === "fire" && front.report)) break;
     state.queue.shift();
     if (front.kind === "fire") {
-      const events = config.events.filter((e) => e.when === front.when)
-        .map((e): Step => ({ kind: "event", id: e.id, when: front.when, root: front.root, stage: front.stage, report: front.report }));
-      state.queue.unshift(...events);
+      const done = front.done ?? [];
+      const next = config.events.find((e) => e.when === front.when && !done.includes(e.id));
+      if (next) {
+        state.queue.unshift(
+          { kind: "event", id: next.id, when: front.when, root: front.root, stage: front.stage, report: front.report },
+          { ...front, done: [...done, next.id] },
+        );
+      }
     } else if (front.kind === "stage_done") {
       state.stages[front.stage] = "done";
       const next = nextStage(front.stage);
@@ -357,9 +376,9 @@ export function beginStep(input: EngineState, config: FeatureRunConfig): { state
   state.queue.shift();
   const ask = config.agentMayAsk;
   const first = !state.sessionStarted;
+  state.execution = (state.execution ?? 0) + 1;
   if (front.kind === "turn") {
-    const gate = front.stage === "grill" ? config.gates.grill : front.stage === "plan" && front.phase === "main" ? config.gates.acceptance : undefined;
-    state.running = { ...front, attempt: (front.attempt ?? 0) + 1, ask, ...(gate !== undefined ? { gate } : {}) };
+    state.running = { ...front, attempt: (front.attempt ?? 0) + 1, ask, gates: { ...config.gates } };
     const body = front.prompt ?? stagePrompt(config, front.stage, front.phase, stageModel(config, "implement"), state.stages.grill === "skipped");
     return { state, spawn: { kind: "turn", stage: front.stage, prompt: composePrompt(body, config, ask), model: stageModel(config, front.stage), first } };
   }
@@ -371,20 +390,30 @@ export function beginStep(input: EngineState, config: FeatureRunConfig): { state
   };
 }
 
-/** Whether the running turn is the plan turn that should leave acceptance.md for its gate. */
+/** Whether the running turn is a planning turn: its end may open the acceptance gate or go past planning. */
 export function needsAcceptanceCheck(state: EngineState, config: FeatureRunConfig): boolean {
+  void config;
   const step = state.running;
-  return !!step && step.kind === "turn" && step.stage === "plan" && step.phase === "main" && (step.gate ?? config.gates.acceptance);
+  return !!step && step.kind === "turn" && step.stage === "plan";
 }
 
-export const NO_ACCEPTANCE = "after-grill didn't write acceptance.md, so there is nothing to review at the acceptance gate";
+export const NO_ACCEPTANCE = "The planning turn didn't write acceptance.md, so the run can't go on to the acceptance gate or past planning";
 
-/** A plan turn about to open the acceptance gate without acceptance.md is a recoverable failure instead. */
+/**
+ * A planning turn whose end would open the acceptance gate or go past
+ * planning (an answer, or a question while asking is off) without
+ * acceptance.md is a recoverable failure instead.
+ */
 export function acceptanceGuard(state: EngineState, config: FeatureRunConfig, outcome: StepOutcome, acceptanceExists: boolean): StepOutcome {
-  if (outcome.status === "ok" && needsAcceptanceCheck(state, config) && !acceptanceExists) {
-    return { status: "failed", error: NO_ACCEPTANCE, noRetry: true, sessionStarted: true };
-  }
-  return outcome;
+  if (acceptanceExists || !needsAcceptanceCheck(state, config)) return outcome;
+  const asks = state.running?.ask ?? config.agentMayAsk;
+  const proceeds = outcome.status === "ok" || (outcome.status === "needs_input" && !asks);
+  return proceeds ? { status: "failed", error: NO_ACCEPTANCE, noRetry: true, sessionStarted: true } : outcome;
+}
+
+/** Refuses a Kill stage for a turn that is no longer the one running. */
+export function checkExecution(state: EngineState, execution: number): void {
+  if (!state.running || state.execution !== execution) throw new Error(STALE_EXECUTION);
 }
 
 /** The log line when an event prompt starts. */
@@ -403,14 +432,11 @@ function completeEvent(state: EngineState, config: FeatureRunConfig, effects: Ef
   };
   if (outcome.status === "failed") return fail(outcome.error);
   if (outcome.status === "needs_input") {
-    if (!(step.ask ?? config.agentMayAsk)) {
-      log(effects, step.stage, "assumption", `Event prompt “${step.id}” asked “${outcome.question}”; asking is off, so it decides and states its assumption.`);
-    } else if (state.gate) {
-      return fail(`it asked “${outcome.question}”, and the run is already waiting for you`);
-    } else {
-      openGate(state, effects, "question", step.stage, "main", outcome.question, strip({ ...step, attempt: 0 }));
-      return;
-    }
+    // A question never counts as success: no chain starts from it.
+    if (step.report) return fail(`it asked “${outcome.question}”, and prompts on this trigger only report`);
+    if (!(step.ask ?? config.agentMayAsk)) return fail(`it asked “${outcome.question}” while asking is off`);
+    openGate(state, effects, "question", step.stage, "main", outcome.question, strip({ ...step, attempt: 0 }));
+    return;
   } else if (!outcome.answer || !outcome.answer.trim()) {
     return fail("it ended without an answer that could be read");
   }
@@ -425,10 +451,10 @@ export function completeStep(input: EngineState, config: FeatureRunConfig, outco
   const step = state.running;
   state.running = null;
   if (!step || state.status === "stopped" || state.status === "done") return { state, effects };
-  if (outcome.status === "ok" || outcome.status === "needs_input" || outcome.sessionStarted === true) state.sessionStarted = true;
+  if ((outcome.status === "failed" || outcome.status === "killed") && outcome.sessionStarted === true) state.sessionStarted = true;
   if (outcome.status === "killed") {
-    if (step.kind === "event" && step.report && state.gate) {
-      // A report prompt killed while the run waits: the gate it waits at stays.
+    if (step.kind === "event" && step.report) {
+      // A report prompt only reports, killed too: any gate the run waits at stays.
       log(effects, step.stage, "error", `You killed the event prompt “${step.id}”. Nothing chained to it runs.`);
       return { state, effects };
     }
