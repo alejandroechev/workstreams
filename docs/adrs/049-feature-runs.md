@@ -1,0 +1,161 @@
+---
+id: "049"
+status: Accepted
+date: 2026-12-04
+---
+
+# ADR 049: Feature runs
+
+## Status
+
+Accepted (2026-12-04). Builds on the headless runner of
+[ADR 046](046-headless-periodic-sessions.md), the grill Answer mode of
+[ADR 034](034-grill-answer-mode.md), Acceptance Review of
+[ADR 037](037-acceptance-review-mode.md), the agent CLI of
+[ADR 026](026-agent-driven-workstreams.md), agent messages in the Inbox of
+[ADR 041](041-agent-messages-and-inbox-retention.md) and the phone companion of
+[ADR 033](033-phone-companion.md). Milestone 1 (US-1…US-11 of
+`files/features/feature-runs/spec.md`); the live plan graph and its drill-down
+(M2) come later.
+
+## Context
+
+A feature is built by hand in one interactive session: `grill-me`, then
+`after-grill` (spec, acceptance tests, plan), the implementation,
+`adversarial-review`, `validate-acceptance`, and pushing or opening a PR. The
+user wants to hand an idea to that same chain and have it run headless,
+stopping only where they choose, with their own prompts at the moments they
+name, and to see where any feature is in the flow from the Plan tile.
+
+The loop engine (ADR 021/022) is a goal loop, not a stage list, and is unused
+in practice. The headless runner of ADR 046 already runs one non-interactive
+Copilot turn on a session (`--session-id` first, `--resume` after), streams its
+JSONL, and recognises `NEEDS INPUT:`.
+
+## Decision
+
+### A run is a fixed list of stages in one session
+
+Idea → Grill (`grill-me`) → Spec · Acceptance · Plan (`after-grill`) →
+Implement → Review (`adversarial-review`, at most 3 rounds) → Validate
+(`validate-acceptance`) → Ship (the run's event prompts). Every stage is a turn
+of **one** headless Copilot session: the first turn creates it with
+`--session-id=<S>`, every later one resumes `<S>`, so each stage has the
+earlier ones' context and the feature files land in that session's
+`files/features/<name>/`. Each stage may be **skipped**; a skipped stage fires
+no "after" event prompts. Stages use the run's model unless the config
+overrides it per stage (`--model` is added unless the configured command sets
+one); the review prompt keeps adversarial-review's rule that the reviewer is
+from the other model family. The Implement prompt asks for the todo id in each
+commit message. **No stage prompt adds a rule about pushing, PRs or deploys**:
+the repository's AGENTS.md governs. There is **no time limit** on a stage
+(the runner's timeout is not applied) and **no cap** on concurrent runs.
+
+### The engine is pure, in TypeScript and in Rust
+
+`src/domain/feature-run-engine.ts` and `src-tauri/src/feature_run_engine.rs`
+implement the same rules and prompt texts as pure functions over a run's state:
+a queue of steps (enter a stage, a stage's turn, an event prompt, finish a
+stage, finish the run). `advance` applies the internal steps, `beginStep` hands
+out the next Copilot turn, `completeStep` applies its outcome, and each person's
+action (approve, request changes, answer, retry, resume, stop) is a function too.
+The memory backend drives the TS engine with a fake Copilot (E2E); the native
+store drives the Rust one. Both keep the same JSON shape, so the UI reads either.
+
+### Gates, questions and failures
+
+- **Gates** per run: Grill (default on), Acceptance (on), Plan (off) and Before
+  ship (on). A run waiting at a gate shows the stage in yellow, a "Waiting for
+  you: <gate>" banner, a "needs you" sidebar badge, one Inbox needs-you item
+  and a phone message (per the setting). The **grill gate** continues when you
+  finish the round in Answer mode; the **acceptance gate** when you approve in
+  Acceptance Review (an *Approve — the run continues* button). **Request
+  changes** re-runs the stage in the same session with your text and returns to
+  the gate. **Stop run** ends the run and keeps its worktree and branch. A gate
+  waits indefinitely.
+- With the **grill gate off** the grill prompt tells the agent to answer every
+  question with its Recommendation, Blocking ones included, recorded as
+  `reco (auto)`. With the acceptance gate off the plan prompt approves the
+  tests and goes on to the plan in the same turn.
+- **"Let the agent stop and ask me"** on: a reply starting `NEEDS INPUT:` waits
+  like a gate with a reply box; the reply resumes the session. Off: every prompt
+  says "decide and state your assumption", and a `NEEDS INPUT:` reply is logged
+  as an assumption while the run goes on.
+- A stage that **crashes** is retried once automatically; a second failure, an
+  answer that can't be read, or a review answering `REVIEW FAILED:` after round
+  3 opens a **failure gate** (Retry stage / Resume with instructions / Stop run)
+  that fires the "when the run fails" event prompts. **Kill stage** (shown only
+  while a stage runs) kills the turn's process group by PID, marks the stage
+  failed and opens the failure gate *without* those prompts.
+
+### Event prompts
+
+Each has an id, a When (after Spec · Acceptance · Plan / Implement / Review /
+Validate, when waiting for me, when the run fails, when the run finishes, after
+event prompt `<id>`) and a prompt. They run as extra turns in the run's own
+session, in the order listed, before the next stage; a chained prompt runs
+after its parent **succeeds**. A failed prompt is a failure gate and nothing
+chained to it runs; "when the run fails" and "when waiting" prompts only report
+(they never open a gate), and a failing "when the run finishes" prompt opens a
+failure gate without firing the fail prompts, so nothing loops. Saving refuses
+empty and duplicate ids and chain cycles (the message names the cycle,
+`a → b → a`); renaming an id updates the prompts chained to it. The dialog has
+quick-add buttons (draft-pr, push, ready, deploy, phone-summary) and **no
+presets**.
+
+### Where the code changes, and where you watch it
+
+The dialog offers this workstream's folder (warning first when it has
+uncommitted changes), this workstream's worktree (only when it is one), or — the
+default — **a new worktree and branch `feature/<name>`**. A new-worktree run
+gets a **child workstream** "feature: <name>" (no schema change: the link lives
+in the run, `child_workstream_id`), nested under the starting workstream in the
+sidebar, that opens with a Plan tile on the run (`{"featureRunId": …}`) and a
+Repo Explorer on the worktree; the starting Plan tile lists it with a badge and
+a link. A run in the folder or the workstream's worktree stays in the starting
+Plan tile, behind a "This session's features" / "Run: <name>" switcher.
+
+### The Plan tile shows runs and interactive features alike
+
+A **stage strip** of the seven stages (not started, running, waiting for you,
+done, failed, skipped) tops the Plan tile; clicking a stage opens its tab
+(Idea → Overview, Grill → Grill, Spec · Acceptance · Plan → Acceptance,
+Implement → Graph, Review → Log, Validate → Acceptance, Ship → Changes). For a
+run the states come from the run, gated stages are marked "● you", and Kill
+stage shows while a stage runs; for an interactive feature they are inferred
+from the grill's Status, acceptance approval, the plan's todos, plan.md's
+`review_status` and the validation results. A run adds the **Log** (grouped by
+stage in stage order; tool calls folded; gate actions, event prompts, errors,
+config changes and assumptions typed), **Changes** (the Repo Explorer diff view
+against the base branch) and **Config** (mid-run edits that apply only to
+stages and prompts that haven't started, each logged) tabs. The Mermaid Graph
+tab is unchanged in M1.
+
+### Storage, restart safety, notifications
+
+`feature_runs` keeps each run's config snapshot, workspace, session and engine
+state (JSON); `feature_run_log` its typed log. A run left mid-turn when the app
+starts stops at a failure gate ("The app closed while this stage ran"). Inbox
+needs-you items are posted for every gate, question and failure whatever the
+phone setting; phone messages follow the run's setting (none / only finish or
+fail / every gate, question, failure and finish, the default) on a thread
+`feature-run:<id>` named "Feature run: <name>". The thread is published to the
+phone as a session it may message: a reply answers the agent's question, and
+"approve" or "stop" acts on the waiting gate.
+
+### Interfaces
+
+Tauri commands `feature_run_*` and agent CLI commands with parity:
+`feature_run.start`, `list`, `get`, `approve`, `request_changes`, `answer`,
+`stop`, `kill_stage`, `retry_stage`, `resume`, `update_config`. The CLI scenario
+in `src-tauri/tests/agent_cli_scenario.rs` drives them through the real binary.
+
+## Consequences
+
+- The run engine exists twice (TS for the memory backend, Rust for the app);
+  their tests mirror each other and the prompt texts are kept identical.
+- A run is only as good as the skills it invokes headless; AT-6 (a real run
+  with the Copilot CLI) is the check that grill-me and after-grill behave when
+  nobody answers them.
+- Several Copilot processes and worktrees can run at once, by decision.
+- Context grows across stages in one session; the CLI's compaction is relied on.

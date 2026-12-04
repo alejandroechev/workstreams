@@ -156,6 +156,21 @@ instead of buried behind tabs.
   storyboard of mockups per UI test, Looks right / Needs change marks, and the
   real screenshots beside the mockups once validation has run
   ([ADR 037](docs/adrs/037-acceptance-review-mode.md)).
+- **Feature runs** — hand an idea to the flow you use by hand: **New feature
+  run** in the Plan tile starts a headless Copilot session that runs Grill,
+  Spec · Acceptance · Plan, Implement, Review (cross-model, at most 3 rounds),
+  Validate and Ship as turns of that one session, stopping only at the gates
+  you choose (grill, acceptance, plan, before ship), when the agent asks, or at
+  a failure. Answer the grill in Answer mode or approve in Acceptance Review to
+  continue; Request changes re-runs a stage with your text. Your own event
+  prompts ("after the plan, create a draft PR", "when it finishes, push") run
+  at the moments you name, and can chain. A run gets a new worktree and branch
+  `feature/<name>` with its own "feature: <name>" workstream nested under the
+  starting one, or works in this workstream's folder. The Plan tile shows a
+  stage strip for every feature (inferred for interactive ones), plus a run's
+  Log, Changes and Config; gates reach the Inbox always and your phone as you
+  choose, and a phone reply answers or approves. Agents drive runs with
+  `feature_run.*` ([ADR 049](docs/adrs/049-feature-runs.md)).
 - **Everything persists** — workstreams, tile layouts, terminal scrollback,
   open files and per-tile view state all survive a restart.
 - **Keyboard-driven** — `Alt+<letter>` opens any tile type, `Alt+Arrows` moves

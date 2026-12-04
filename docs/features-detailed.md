@@ -614,6 +614,64 @@ The Acceptance tab opens in **Review** mode, for approving the feature's
 
 CLI parity: `node scripts/acceptance-cli.mjs parse|mark|missing|request <acceptance.md>`.
 
+### Feature runs
+
+**New feature run** in the Plan tile hands an idea to the flow above, run by a
+headless Copilot session ([ADR 049](adrs/049-feature-runs.md)):
+
+- **Stages**, in order, each a turn of one session (`--session-id` first,
+  `--resume` after): Idea, Grill (`grill-me`), Spec · Acceptance · Plan
+  (`after-grill`), Implement (todo id in each commit message), Review
+  (`adversarial-review`, at most 3 rounds, reviewer from the other model
+  family), Validate (`validate-acceptance`) and Ship (your event prompts). Any
+  stage but Idea can be skipped. No time limits; any number of runs at once.
+- **The dialog** (no presets; it starts from your last run in this workstream,
+  idea and name empty): the idea, a name (derived from the idea, editable), the
+  model (the project default) with per-stage overrides, where the code changes
+  (this workstream's folder — with a warning first when it has uncommitted
+  changes —, this workstream's worktree when it is one, or a new worktree and
+  branch `feature/<name>`, the default), the gates (Grill on, Acceptance on,
+  Plan off, Before ship on), *Let the agent stop and ask me* (on), phone
+  notifications (none / only when it finishes or fails / every gate, question,
+  failure and finish), Skip per stage, and event prompts.
+- **Event prompts** have an id, a When (after Spec · Acceptance · Plan,
+  Implement, Review or Validate; when waiting for me; when the run fails; when
+  it finishes; after event prompt `<id>`) and a prompt, and run as extra turns
+  in the run's session. Cycles, empty and duplicate ids are refused (the
+  message names the cycle); renaming an id updates the prompts chained to it.
+  Quick add: draft-pr, push, ready, deploy, phone-summary.
+- **Gates** wait with a yellow stage, a *Waiting for you* banner, a *needs you*
+  badge, an Inbox item and (per the setting) a phone message. Finish the round
+  in Answer mode, or press *Approve — the run continues* in Acceptance Review;
+  the plan and before-ship gates have *Approve*. *Request changes* re-runs the
+  stage with your text; *Stop run* keeps the worktree and branch. With the
+  grill gate off, the agent answers with every recommendation, recorded as
+  `reco (auto)`.
+- **Questions and failures:** a `NEEDS INPUT:` answer waits with a reply box
+  (or, with asking off, is logged as an assumption). A crash is retried once;
+  then a failure banner offers Retry stage, Resume with instructions and Stop
+  run, and the "when the run fails" prompts run. **Kill stage** stops the
+  running stage's process group without those prompts.
+- **Where to watch:** a new-worktree run gets a "feature: <name>" workstream
+  nested under the starting one (Plan tile on the run, Repo Explorer on the
+  worktree), listed with its badge in the starting Plan tile. A run in place
+  shows behind a *This session's features* / *Run: <name>* switcher.
+- **The stage strip** tops the Plan tile for every feature: not started,
+  running, waiting for you, done, failed, skipped; click a stage to open its
+  tab. For a run, gated stages show *● you* and Kill stage shows while one
+  runs; for an interactive feature the strip is inferred from the grill's
+  Status, acceptance approval, the todos, plan.md's `review_status` and the
+  validation results. A run also has **Log** (by stage; tool calls folded;
+  gate actions, event prompts, errors, config changes and assumptions marked),
+  **Changes** (the Repo Explorer diff against the base branch) and **Config**
+  (edits apply to what hasn't started, each logged).
+- **Phone:** each live run's thread ("Feature run: <name>") can be replied to:
+  an answer resumes a question, `approve` or `stop` acts on a gate.
+
+CLI parity: `workstreams agent call feature_run.start idea=@- [name=…] [where=…]
+[config=<json>]`, then `feature_run.list|get|approve|request_changes|answer|stop|
+kill_stage|retry_stage|resume|update_config` (see the `feature-run` skill).
+
 ## Diagram tile
 
 A whiteboard for thinking next to your sessions and code, built on Excalidraw

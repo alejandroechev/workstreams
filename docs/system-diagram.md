@@ -14,7 +14,7 @@ graph TB
             RepoExplorer["RepoExplorerTile<br/>Files / Diff / Log / Hooks / Search"]
             SessionMeta["SessionMetaTile<br/>Session + file detail"]
             Workbench["WorkbenchTile<br/>Workbench file detail"]
-            PlanTile["PlanTile (ADR 034)<br/>session features: overview / acceptance / graph<br/>Grill tab: Answer mode (default) + Edit/Preview/Slides"]
+            PlanTile["PlanTile (ADR 034, 049)<br/>session features: overview / acceptance / graph<br/>Grill tab: Answer mode (default) + Edit/Preview/Slides<br/>feature runs: New feature run dialog, stage strip, banners,<br/>Log / Changes / Config; src/domain/feature-run-engine (pure)"]
             AcceptanceReview["AcceptanceReviewView (ADR 037)<br/>domain/acceptance: parse + one-line mark writers<br/>storyboards from acceptance-assets/ (sandboxed)<br/>validation screenshots read-only; no writes once approved"]
             GrillAnswer["GrillAnswerView (ADR 034)<br/>domain/grill: parse + one-slot writers<br/>CAS write + 2s poll; sandboxed srcdoc prototypes<br/>assets only from grill-assets/"]
             CodeReview["CodeReviewTile — hidden by default (ADR 035)<br/>diff-first PR-style review (ADR 014)<br/>inline comments + in-place edit<br/>reviewer↔agent via session.db, no MCP<br/>manual Sync (no poll)"]
@@ -50,6 +50,7 @@ graph TB
             CompanionMsgRS["companion_messages.rs (ADR 033, 044)<br/>phone sessions + prompts + agent messages<br/>any session opens a thread on first send, 20/hour per tile<br/>200 per session, pruned after 3 days"]
             SchedulesRS["periodic_schedules.rs (ADR 044/046)<br/>periodic_schedules: one per Periodic session tile + its session id<br/>validates presets (at least 5 min); archive pauses; one-time migration"]
             ImageRS["diagram_image.rs (ADR 048)<br/>Prompt image: headless copilot -p via periodic_runner<br/>temp folder, 3-min timeout, ≤3 per tile, cancel by PID<br/>ok / not_available / blocked / timed_out / error<br/>PNG ≤ 1024 (image crate)"]
+            FeatureRunsRS["feature_runs.rs + feature_run_engine.rs (ADR 049)<br/>one headless session per run, a turn per stage (no time limit)<br/>gates, NEEDS INPUT, retry once → failure gate, Kill stage by PID<br/>event prompts + chains; worktree + child workstream<br/>Inbox needs-you always, phone per run; restart → failure gate"]
             RunnerRS["periodic_runner.rs + periodic_runs.rs (ADR 046)<br/>headless copilot -p child process, JSONL parser<br/>ok / failed / timed_out (60 min, kill process group) / needs_input<br/>run log: newest 50 per tile + events files"]
             DiffOrderRS["diff_order.rs (ADR 032)<br/>exact-file-set check<br/>file-set + content fingerprints<br/>freshness: current / content / files"]
             WorkLanesRS["work_lanes + lane_id<br/>named folders for related workstreams<br/>unique names, ON DELETE SET NULL"]
@@ -62,7 +63,7 @@ graph TB
     end
 
     subgraph Storage["Persistence"]
-        AppDB["workstreams.db<br/>(SQLite — workstreams, tiles, layouts, scrollback<br/>+ command_log audit/telemetry<br/>+ workstream_pull_requests N:M links<br/>+ work_lanes<br/>+ diff_orders<br/>+ diagram_boards / diagram_additions<br/>+ periodic_schedules (ADR 044) / periodic_runs (ADR 046))"]
+        AppDB["workstreams.db<br/>(SQLite — workstreams, tiles, layouts, scrollback<br/>+ command_log audit/telemetry<br/>+ workstream_pull_requests N:M links<br/>+ work_lanes<br/>+ diff_orders<br/>+ diagram_boards / diagram_additions<br/>+ periodic_schedules (ADR 044) / periodic_runs (ADR 046)<br/>+ feature_runs / feature_run_log (ADR 049))"]
         PrInboxDB["workstreams.db inbox state<br/>pr_inbox_config / baselines / seen / events<br/>pipeline_watches / pipeline_events<br/>pipeline_digests / pipeline_digest_runs (ADR 045)<br/>pipeline_triages / pipeline_triage_starts (ADR 047)<br/>agent_messages / inbox_tombstones (ADR 041)<br/>read entries expire after 5 days, startup + hourly<br/>role-scoped baselines + per-PR sub-state<br/>account-scoped dedup + durable read state"]
         LoopDB["workstreams.db loop ledger<br/>specs / runs / tasks / verifications<br/>evaluations / human approvals / events"]
         LoopYAML["bound session-state/files/loops/*.loop.yaml<br/>loop definition authority"]
@@ -136,6 +137,9 @@ graph TB
     Schedules -- "Tauri: periodic_run_start / list / get / skip<br/>events: periodic-run" --> RunnerRS
     RunnerRS -- "copilot -p ... --session-id|--resume<br/>--no-ask-user --output-format json" --> CopilotCLI["Copilot CLI (non-interactive)"]
     RunnerRS -- "periodic_runs" --> AppDB
+    PlanTile -- "Tauri: feature_run_* (start, approve, answer, kill_stage, …)<br/>events: feature-run" --> FeatureRunsRS
+    FeatureRunsRS -- "execute + kill_tree" --> RunnerRS
+    FeatureRunsRS -- "feature_runs / feature_run_log, agent_messages, companion threads" --> AppDB
     Schedules -- "Tauri: schedule_list / create / update / delete<br/>inbox_post_app_message on auto-pause" --> SchedulesRS
     AgentRegistryRS -- "schedule.create / list / run / pause / resume / delete<br/>state-changed: schedule" --> SchedulesRS
     SchedulesRS -- "periodic_schedules" --> AppDB
