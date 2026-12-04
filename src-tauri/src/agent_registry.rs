@@ -220,6 +220,18 @@ pub trait Provisioner: Send + Sync {
         base_branch: Option<&str>,
     ) -> Result<String, String>;
 
+    /// Creates a worktree on a new `branch` at `base_commit`, refusing a
+    /// branch that exists by then (create-only, no reuse). Fakes may make it
+    /// as `create_worktree` does.
+    fn create_fresh_worktree(
+        &self,
+        project_directory: &str,
+        branch: &str,
+        base_commit: &str,
+    ) -> Result<String, String> {
+        self.create_worktree(project_directory, branch, Some(base_commit))
+    }
+
     /// Fetches `branch` from origin into `project_directory`'s repo, so a
     /// worktree can start from `origin/<branch>`. Fakes need not fetch.
     fn fetch_branch(&self, _project_directory: &str, _branch: &str) -> Result<(), String> {
@@ -995,7 +1007,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "feature_run.approve",
         log_params: &["id"],
-        summary: "Approve the gate a feature run waits at (grill, acceptance, plan or before ship) so it goes on (params: id; gate = the gate id from feature_run.get, optional: refused when another gate is open now)",
+        summary: "Approve the gate a feature run waits at (grill, acceptance, plan or before ship) so it goes on (params: id, gate = engine.gate.id from feature_run.get; refused when another gate is open now)",
         requires_identity: true,
         destructive: false,
         handler: feature_run_approve,
@@ -1003,7 +1015,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "feature_run.request_changes",
         log_params: &["id"],
-        summary: "At a gate: re-run the stage in the run's session with your text, then come back to the gate (params: id, text, gate optional as in approve; text=@- reads stdin)",
+        summary: "At a gate: re-run the stage in the run's session with your text, then come back to the gate (params: id, text, gate as in approve; text=@- reads stdin)",
         requires_identity: true,
         destructive: false,
         handler: feature_run_request_changes,
@@ -1011,7 +1023,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "feature_run.answer",
         log_params: &["id"],
-        summary: "Answer the agent's NEEDS INPUT question; the session resumes with it (params: id, text, gate optional as in approve; text=@- reads stdin)",
+        summary: "Answer the agent's NEEDS INPUT question; the session resumes with it (params: id, text, gate as in approve; text=@- reads stdin)",
         requires_identity: true,
         destructive: false,
         handler: feature_run_answer,
@@ -1019,7 +1031,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "feature_run.stop",
         log_params: &["id"],
-        summary: "Stop a feature run; its worktree and branch are kept (params: id, gate optional as in approve)",
+        summary: "Stop a feature run, whatever it is doing; its worktree and branch are kept (params: id)",
         requires_identity: true,
         destructive: true,
         handler: feature_run_stop,
@@ -1027,7 +1039,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "feature_run.kill_stage",
         log_params: &["id"],
-        summary: "Kill the running stage's process group; the stage fails and the run waits at a failure gate (no \"when the run fails\" prompts) (params: id)",
+        summary: "Kill the running stage's process group; the stage fails and the run waits at a failure gate (no \"when the run fails\" prompts) (params: id, execution = engine.execution from feature_run.get: refused when that turn already ended)",
         requires_identity: true,
         destructive: true,
         handler: feature_run_kill_stage,
@@ -1035,7 +1047,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "feature_run.retry_stage",
         log_params: &["id"],
-        summary: "At a failure gate: run the failed stage or event prompt again (params: id, gate optional as in approve)",
+        summary: "At a failure gate: run the failed stage or event prompt again (params: id, gate as in approve)",
         requires_identity: true,
         destructive: false,
         handler: feature_run_retry_stage,
@@ -1043,7 +1055,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "feature_run.resume",
         log_params: &["id"],
-        summary: "At a failure gate: resume the session with your instructions (params: id, text, gate optional as in approve; text=@- reads stdin)",
+        summary: "At a failure gate: resume the session with your instructions (params: id, text, gate as in approve; text=@- reads stdin)",
         requires_identity: true,
         destructive: false,
         handler: feature_run_resume,
@@ -4029,7 +4041,17 @@ fn feature_run_act(
 ) -> Result<CommandOutcome, AgentError> {
     let run = feature_run_target(context, params)?;
     let mut notices = vec![];
-    let gate = optional_str(params, "gate");
+    // Gate actions name the gate they are for (f6); Stop and config edits
+    // are run-level.
+    let run_level = matches!(
+        action,
+        crate::feature_runs::Action::Stop | crate::feature_runs::Action::UpdateConfig(_)
+    );
+    let gate = if run_level {
+        None
+    } else {
+        Some(required_str(params, "gate")?)
+    };
     let run = crate::feature_runs::act(context.db, &run.id, action, gate.as_deref(), &mut notices)
         .map_err(feature_run_error)?;
     Ok(feature_run_changed(&run, notices, label))
@@ -4137,8 +4159,21 @@ fn feature_run_kill_stage(
     params: &serde_json::Value,
 ) -> Result<CommandOutcome, AgentError> {
     let run = feature_run_target(context, params)?;
+    let execution = params
+        .get("execution")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })
+        .ok_or_else(|| {
+            AgentError::new(
+                "MISSING_PARAM",
+                "Missing required parameter: execution",
+                "Add execution=<engine.execution from feature_run.get>: the turn you mean to kill.",
+            )
+        })?;
     let mut notices = vec![];
-    let run = crate::feature_runs::kill_stage(context.db, &run.id, &mut notices)
+    let run = crate::feature_runs::kill_stage(context.db, &run.id, execution, &mut notices)
         .map_err(feature_run_error)?;
     Ok(feature_run_changed(&run, notices, "killed"))
 }
@@ -4163,6 +4198,10 @@ mod tests {
     }
 
     impl Provisioner for FakeProvisioner {
+        fn resolve_commit(&self, _directory: &str, rev: &str) -> Option<String> {
+            Some(format!("{rev}-sha"))
+        }
+
         fn derive_worktree_path(
             &self,
             project_directory: &str,
@@ -8399,20 +8438,30 @@ mod tests {
         let got = call(&db, &me, "feature_run.get", serde_json::json!({"id": id})).unwrap();
         assert_eq!(got.data["run"]["engine"]["gate"]["kind"], "grill");
         assert_eq!(got.data["log"][0]["kind"], "config");
+        let gate = got.data["run"]["engine"]["gate"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // Gate actions must name their gate (f6, round 2).
+        let unnamed = call(
+            &db,
+            &me,
+            "feature_run.approve",
+            serde_json::json!({"id": id}),
+        )
+        .unwrap_err();
+        assert_eq!(unnamed.code, "MISSING_PARAM");
+        assert!(unnamed.message.contains("gate"));
         let refused = call(
             &db,
             &me,
             "feature_run.answer",
-            serde_json::json!({"id": id, "text": "x"}),
+            serde_json::json!({"id": id, "text": "x", "gate": gate}),
         )
         .unwrap_err();
         assert_eq!(refused.code, "FEATURE_RUN");
         assert!(refused.message.contains("isn't waiting for an answer"));
         // An action for a gate that is no longer open is refused (f8).
-        let gate = got.data["run"]["engine"]["gate"]["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
         let stale = call(
             &db,
             &me,
@@ -8447,6 +8496,14 @@ mod tests {
             &me,
             "feature_run.kill_stage",
             serde_json::json!({"id": id}),
+        )
+        .unwrap_err();
+        assert!(kill.message.contains("execution"), "{}", kill.message);
+        let kill = call(
+            &db,
+            &me,
+            "feature_run.kill_stage",
+            serde_json::json!({"id": id, "execution": "1"}),
         )
         .unwrap_err();
         assert!(kill.message.contains("No stage is running"));

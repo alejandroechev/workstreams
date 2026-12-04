@@ -613,6 +613,7 @@ fn periodic_run_start(
             Some(&events),
             &mut |progress| match progress {
                 periodic_runner::Progress::Spawned(pid) => manager.set_pid(&live.tile_id, pid),
+                periodic_runner::Progress::SessionStarted => {}
                 periodic_runner::Progress::Changed {
                     tools,
                     messages,
@@ -880,9 +881,9 @@ fn feature_run_stop(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
-    gate_id: Option<String>,
 ) -> Result<feature_runs::FeatureRun, String> {
-    feature_run_action(&app, &state, &id, feature_runs::Action::Stop, gate_id)
+    // Run-level: stops whatever the run is doing, at any gate or none.
+    feature_run_action(&app, &state, &id, feature_runs::Action::Stop, None)
 }
 
 #[tauri::command]
@@ -933,11 +934,12 @@ fn feature_run_kill_stage(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    execution: u64,
 ) -> Result<feature_runs::FeatureRun, String> {
     let mut notices = vec![];
     let run = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
-        feature_runs::kill_stage(&db, &id, &mut notices)?
+        feature_runs::kill_stage(&db, &id, execution, &mut notices)?
     };
     announce_feature(&app, notices);
     Ok(run)
@@ -2602,6 +2604,15 @@ impl agent_registry::Provisioner for AppProvisioner {
         )
     }
 
+    fn create_fresh_worktree(
+        &self,
+        project_directory: &str,
+        branch: &str,
+        base_commit: &str,
+    ) -> Result<String, String> {
+        create_fresh_worktree_git(project_directory, branch, base_commit)
+    }
+
     fn branch_exists(&self, project_directory: &str, branch: &str) -> bool {
         local_branch_exists(project_directory, branch)
             || remote_branch_ref(project_directory, branch).is_some()
@@ -4046,6 +4057,62 @@ fn remote_branch_ref(git_root: &str, branch: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// A feature run's worktree (ADR 049): always a new branch, created at the
+/// given commit by one `git worktree add -b`, which refuses a branch that
+/// already exists, so a branch made meanwhile fails the start instead of
+/// being reused.
+fn create_fresh_worktree_git(
+    project_directory: &str,
+    branch_name: &str,
+    base_commit: &str,
+) -> Result<String, String> {
+    let project_dir = std::path::Path::new(project_directory);
+    let parent = project_dir
+        .parent()
+        .ok_or("Cannot determine parent directory")?;
+    let git_root_output = git_cmd()
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(project_directory)
+        .output()
+        .map_err(|e| format!("git rev-parse failed: {e}"))?;
+    let git_root = if git_root_output.status.success() {
+        String::from_utf8_lossy(&git_root_output.stdout)
+            .trim()
+            .to_string()
+    } else {
+        project_directory.to_string()
+    };
+    let base_repo_name = canonical_repo_name(&git_root, project_dir);
+    let folder_name = derive_worktree_folder_name(base_repo_name.as_deref(), branch_name);
+    let worktree_path = parent.join(&folder_name);
+    if worktree_path.exists() {
+        return Err(format!(
+            "There is already a folder at {}; choose another name.",
+            worktree_path.display()
+        ));
+    }
+    if base_commit.starts_with('-') || branch_name.starts_with('-') {
+        return Err("Invalid branch or base commit.".into());
+    }
+    let output = git_cmd()
+        .args(["worktree", "add", "-b", branch_name])
+        .arg(&worktree_path)
+        .arg(base_commit)
+        .current_dir(&git_root)
+        .output()
+        .map_err(|e| format!("git worktree add failed: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("already exists") {
+            return Err(format!(
+                "A branch {branch_name} already exists; choose another name for the run."
+            ));
+        }
+        return Err(format!("git worktree add failed: {stderr}"));
+    }
+    Ok(worktree_path.to_string_lossy().to_string())
 }
 
 fn create_worktree_inner(
@@ -8212,6 +8279,50 @@ mod tests {
     fn rewrite_tile_cwd_errors_on_malformed_json() {
         let err = rewrite_tile_cwd("{ not json", "terminal", "C:/new").unwrap_err();
         assert!(err.contains("Invalid tile config JSON"));
+    }
+
+    #[test]
+    fn a_fresh_worktree_is_created_only_on_a_new_branch_at_the_given_commit() {
+        // f3 (round 2): create-only; a branch made meanwhile is a failed
+        // start, never reused.
+        let root_dir = std::env::temp_dir().join(format!("ws-fresh-wt-{}", std::process::id()));
+        std::fs::remove_dir_all(&root_dir).ok();
+        let repo = root_dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let root = repo.to_string_lossy().to_string();
+        let git = |args: &[&str]| {
+            git_cmd()
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("git")
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        let base = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        git(&["commit", "-q", "--allow-empty", "-m", "later"]);
+
+        let path = create_fresh_worktree_git(&root, "feature/fresh", &base).unwrap();
+        let head = git_cmd()
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&path)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(head.stdout).unwrap().trim(), base);
+
+        // The branch exists now (as if made between the check and the create).
+        git(&["branch", "feature/raced", &base]);
+        let err = create_fresh_worktree_git(&root, "feature/raced", &base).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert!(!std::path::Path::new(&path)
+            .with_file_name(derive_worktree_folder_name(Some("repo"), "feature/raced"))
+            .exists());
+        std::fs::remove_dir_all(&root_dir).ok();
     }
 
     #[test]

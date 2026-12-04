@@ -348,6 +348,9 @@ pub fn kill_tree(pid: u32) {
 #[derive(Debug, Clone)]
 pub enum Progress {
     Spawned(u32),
+    /// The CLI said the session exists (`session.start`, or a result naming
+    /// it), signalled once as it arrives: evidence apart from the turn's end.
+    SessionStarted,
     /// The tool calls, the agent's messages or the answer changed.
     Changed {
         tools: Vec<ToolCall>,
@@ -423,7 +426,12 @@ pub fn execute(
         if let Some(file) = file.as_mut() {
             let _ = writeln!(file, "{line}");
         }
-        if parser.ingest(&line) {
+        let had_session = parser.session_started;
+        let changed = parser.ingest(&line);
+        if !had_session && parser.session_started {
+            on_progress(Progress::SessionStarted);
+        }
+        if changed {
             on_progress(Progress::Changed {
                 tools: parser.tools.clone(),
                 messages: parser.messages.clone(),
@@ -873,6 +881,14 @@ mod tests {
                 REAL.lines().count()
             );
             assert!(matches!(progress[0], Progress::Spawned(_)));
+            // The session's start is signalled once, as it arrives, before any message.
+            let started: Vec<_> = progress
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| matches!(p, Progress::SessionStarted))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(started, [1]);
             let Progress::Changed { tools, answer, .. } = progress.last().unwrap() else {
                 panic!()
             };

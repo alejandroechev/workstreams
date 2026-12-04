@@ -13,6 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::Child;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -673,8 +674,16 @@ pub fn provision(plan: &mut StartPlan, provisioner: &dyn Provisioner) -> Result<
             derived.path
         ));
     }
-    let path = provisioner.create_worktree(&project, &branch, Some(&base))?;
-    plan.base_commit = provisioner.resolve_commit(&path, "HEAD");
+    // The base's tip on origin when it can be fetched, else the local one,
+    // resolved to a commit before anything is created.
+    let _ = provisioner.fetch_branch(&project, &base);
+    let base_commit = provisioner
+        .resolve_commit(&project, &format!("origin/{base}"))
+        .or_else(|| provisioner.resolve_commit(&project, &base))
+        .ok_or_else(|| format!("Couldn't find the commit of {base} to start the run from."))?;
+    // Create-only: a branch made since the check fails the start (f3).
+    let path = provisioner.create_fresh_worktree(&project, &branch, &base_commit)?;
+    plan.base_commit = Some(base_commit);
     plan.directory = Some(path);
     Ok(())
 }
@@ -799,10 +808,15 @@ pub enum Action {
     UpdateConfig(Box<Config>),
 }
 
+/// Why a gate action without a gate id is refused.
+pub const GATE_REQUIRED: &str =
+    "Say which gate you are acting on: pass its id (engine.gate.id in feature_run.get).";
+
 /// Applies a person's action to a run, stores it, and says what changed.
-/// With `expected_gate`, a gate action is refused unless that gate is still
-/// the one open (a delayed reply or a stale screen). The caller kicks the
-/// runner (`kick`) so the run goes on.
+/// Gate actions (approve, request changes, answer, retry, resume) must name
+/// the gate they were made for, and are refused unless it is still the one
+/// open (a delayed reply or a stale screen); Stop and config edits are
+/// run-level. The caller kicks the runner (`kick`) so the run goes on.
 pub fn act(
     conn: &Connection,
     id: &str,
@@ -812,6 +826,11 @@ pub fn act(
 ) -> Result<FeatureRun, String> {
     let mut run = require(conn, id)?;
     let expected = expected_gate.filter(|g| !g.is_empty());
+    let gate_bound = !matches!(action, Action::Stop | Action::UpdateConfig(_));
+    if gate_bound && expected.is_none() {
+        return Err(GATE_REQUIRED.into());
+    }
+    let stopping = action == Action::Stop;
     let effects = match action {
         Action::Approve => engine::approve_gate(&mut run.engine, &run.config, expected)?,
         Action::RequestChanges(text) => {
@@ -824,13 +843,7 @@ pub fn act(
         Action::Resume(text) => {
             engine::resume_with_instructions(&mut run.engine, &run.config, &text, expected)?
         }
-        Action::Stop => {
-            let effects = engine::stop_run(&mut run.engine, expected)?;
-            if let Some(runtime) = runtime() {
-                runtime.kill_process(id);
-            }
-            effects
-        }
+        Action::Stop => engine::stop_run(&mut run.engine, None)?,
         Action::UpdateConfig(config) => {
             let mut next = *config;
             // What a run is, and where, is fixed once it started.
@@ -861,13 +874,20 @@ pub fn act(
         }
     };
     commit(conn, &mut run, &effects, notices)?;
+    // Only once the stop is stored: a failed write leaves the turn running.
+    if stopping {
+        if let Some(runtime) = runtime() {
+            runtime.kill_process(id, None);
+        }
+    }
     notices.push(Notice::Run(id.to_string()));
     Ok(run)
 }
 
 /// A phone reply to a run's notification: "approve" or "stop" at a gate,
 /// otherwise the answer to the agent's question. `gate` is the gate the
-/// phone saw: a reply for an earlier gate is refused.
+/// phone saw; a reply without one, or for an earlier gate, is refused (a
+/// "stop" too: it answers that notification).
 pub fn phone_reply(
     conn: &Connection,
     id: &str,
@@ -876,9 +896,19 @@ pub fn phone_reply(
     notices: &mut Vec<Notice>,
 ) -> Result<FeatureRun, String> {
     let run = require(conn, id)?;
+    let Some(gate) = gate.filter(|g| !g.is_empty()) else {
+        return Err(
+            "This reply doesn't say which gate it answers: reply to the run's latest message."
+                .into(),
+        );
+    };
+    let gate = Some(gate);
     let word = text.trim().trim_end_matches(['.', '!']).to_lowercase();
     if word == "stop" {
-        return act(conn, id, Action::Stop, gate, notices);
+        if run.engine.gate.as_ref().map(|g| g.id.as_str()) != gate {
+            return Err(engine::STALE_GATE.into());
+        }
+        return act(conn, id, Action::Stop, None, notices);
     }
     let kind = run.engine.gate.as_ref().map(|g| g.kind.clone());
     match kind.as_deref() {
@@ -899,19 +929,23 @@ pub fn phone_reply(
     }
 }
 
-/// Kill stage: stops the running turn's process group (by PID). The runner
-/// then records the stage failed at a failure gate. With no runner driving
-/// the run (the app restarted meanwhile), the kill is recorded at once.
+/// Kill stage: stops the running turn's process group (by PID). The kill
+/// names the turn it was meant for (`engine.execution`): a kill for a turn
+/// that already ended is refused. The runner then records the stage failed
+/// at a failure gate. With no runner driving the run (the app restarted
+/// meanwhile), the kill is recorded at once.
 pub fn kill_stage(
     conn: &Connection,
     id: &str,
+    execution: u64,
     notices: &mut Vec<Notice>,
 ) -> Result<FeatureRun, String> {
     let mut run = require(conn, id)?;
     if run.engine.running.is_none() {
         return Err("No stage is running.".into());
     }
-    if runtime().is_some_and(|r| r.kill_process(id)) {
+    engine::check_execution(&run.engine, execution)?;
+    if runtime().is_some_and(|r| r.kill_process(id, Some(execution))) {
         return Ok(run);
     }
     let effects = engine::complete_step(
@@ -983,9 +1017,7 @@ pub fn run_env(
 
 #[derive(Default)]
 struct Active {
-    /// The last turn handed out; each turn has its own id.
-    turns: u64,
-    /// The turn executing now, if any.
+    /// The turn executing now (its `engine.execution`), if any.
     executing: Option<u64>,
     pid: Option<u32>,
     /// The turn a Kill stage was asked for; only that turn is killed.
@@ -1132,11 +1164,12 @@ impl Runtime {
         std::thread::spawn(move || me.drive(&id));
     }
 
-    /// Kills the run's executing turn by PID (a turn not spawned yet is
-    /// killed as it spawns); false when no turn of the run executes here.
-    /// Callers hold the database lock, as the runner does when it hands a
-    /// turn out and records its end, so a late kill can't reach the next turn.
-    pub fn kill_process(&self, id: &str) -> bool {
+    /// Kills the run's executing turn by PID (a turn not spawned yet never
+    /// launches); false when no turn of the run executes here, or it isn't
+    /// `execution` (None: whichever executes, for Stop). Callers hold the
+    /// database lock, as the runner does when it hands a turn out and
+    /// records its end, so a late kill can't reach the next turn.
+    pub fn kill_process(&self, id: &str, execution: Option<u64>) -> bool {
         let mut active = self.active.lock().unwrap();
         let Some(entry) = active.get_mut(id) else {
             return false;
@@ -1144,6 +1177,9 @@ impl Runtime {
         let Some(turn) = entry.executing else {
             return false;
         };
+        if execution.is_some_and(|e| e != turn) {
+            return false;
+        }
         entry.killed = Some(turn);
         if let Some(pid) = entry.pid {
             periodic_runner::kill_tree(pid);
@@ -1159,11 +1195,15 @@ impl Runtime {
     /// and its end is not recorded (the next start reconciles it). Waits up
     /// to `wait` for the runners to stop.
     pub fn kill_all(&self, wait: std::time::Duration) {
-        self.shutting_down
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        for entry in self.active.lock().unwrap().values() {
-            if let Some(pid) = entry.pid {
-                periodic_runner::kill_tree(pid);
+        {
+            // Under the lock every launch takes: no turn launches after this.
+            let active = self.active.lock().unwrap();
+            self.shutting_down
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            for entry in active.values() {
+                if let Some(pid) = entry.pid {
+                    periodic_runner::kill_tree(pid);
+                }
             }
         }
         let deadline = std::time::Instant::now() + wait;
@@ -1191,6 +1231,12 @@ impl Runtime {
         }
         let db = self.db.lock().ok()?;
         let mut run = get(&db, id).ok()??;
+        if run.engine.running.is_some() {
+            // The end of its last turn wasn't stored: nothing goes on until
+            // that turn is resolved (a Kill stage, or the next app start).
+            eprintln!("[feature-run] run {id} has an unresolved turn; not going on");
+            return None;
+        }
         let mut notices = vec![];
         let mut effects = engine::advance(&mut run.engine, &run.config);
         let spawn = engine::begin_step(&mut run.engine, &run.config);
@@ -1230,11 +1276,10 @@ impl Runtime {
             );
             let mut active = self.active.lock().unwrap();
             let entry = active.entry(id.to_string()).or_default();
-            entry.turns += 1;
-            entry.executing = Some(entry.turns);
+            entry.executing = Some(run.engine.execution);
             entry.pid = None;
             entry.killed = None;
-            (entry.turns, spawn, launch)
+            (run.engine.execution, spawn, launch)
         });
         notices.push(Notice::Run(id.to_string()));
         drop(db);
@@ -1248,7 +1293,7 @@ impl Runtime {
                 launch,
             }),
             Some((turn_id, _, Err(error))) => {
-                self.finish_turn(
+                if !self.finish_turn(
                     id,
                     turn_id,
                     Outcome::Failed {
@@ -1256,7 +1301,9 @@ impl Runtime {
                         no_retry: true,
                         session_started: false,
                     },
-                );
+                ) {
+                    return None;
+                }
                 self.next_turn(id)
             }
             None => None,
@@ -1266,9 +1313,11 @@ impl Runtime {
     /// Records a turn's end, under the database lock: a Kill stage for this
     /// turn makes it killed; a kill that came after the end is a no-op. While
     /// the app quits nothing is recorded (the next start reconciles it).
-    fn finish_turn(&self, id: &str, turn: u64, outcome: Outcome) {
+    /// False when the end couldn't be stored: the runner stops there.
+    fn finish_turn(&self, id: &str, turn: u64, outcome: Outcome) -> bool {
         let mut notices = vec![];
         let mut session = None;
+        let mut stored = true;
         if let Ok(db) = self.db.lock() {
             let killed = match self.active.lock().unwrap().get_mut(id) {
                 Some(entry) => {
@@ -1282,19 +1331,18 @@ impl Runtime {
             };
             (self.hooks.release)(id);
             if self.quitting() {
-                return;
+                return false;
             }
             if let Ok(Some(mut run)) = get(&db, id) {
                 let outcome = if killed {
+                    // Only explicit evidence; the arrival signal was stored already.
                     Outcome::Killed {
                         session_started: matches!(
                             outcome,
-                            Outcome::Ok { .. }
-                                | Outcome::NeedsInput { .. }
-                                | Outcome::Failed {
-                                    session_started: true,
-                                    ..
-                                }
+                            Outcome::Failed {
+                                session_started: true,
+                                ..
+                            }
                         ),
                     }
                 } else {
@@ -1303,16 +1351,43 @@ impl Runtime {
                 };
                 let effects = engine::complete_step(&mut run.engine, &run.config, outcome);
                 if let Err(error) = commit(&db, &mut run, &effects, &mut notices) {
-                    eprintln!("[feature-run] couldn't store the end of a turn of {id}: {error}");
+                    eprintln!("[feature-run] couldn't store the end of a turn of {id}; the run stops here: {error}");
+                    notices.clear();
+                    stored = false;
                 }
                 session = Some(run.session_id);
             }
+        } else {
+            stored = false;
         }
         if let Some(session) = session {
             self.observe_todos(id, &session);
         }
         notices.push(Notice::Run(id.to_string()));
         self.emit(notices);
+        stored
+    }
+
+    /// Launches a turn only if it may still run: not while the app quits and
+    /// not once killed, decided under the lock `kill_all` and `kill_process`
+    /// take, and the PID registered under it too (f5).
+    fn launch_turn(&self, id: &str, turn: u64, spec: &LaunchSpec) -> std::io::Result<Child> {
+        let mut active = self.active.lock().unwrap();
+        let may_run = !self.quitting()
+            && active
+                .get(id)
+                .is_some_and(|e| e.executing == Some(turn) && e.killed != Some(turn));
+        if !may_run {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "the turn was stopped before it started",
+            ));
+        }
+        let child = self.launcher.launch(spec)?;
+        if let Some(entry) = active.get_mut(id) {
+            entry.pid = Some(child.id());
+        }
+        Ok(child)
     }
 
     /// Stores that the session exists, as soon as the turn shows it does, so
@@ -1356,8 +1431,13 @@ impl Runtime {
             let mut pending_tools: Vec<String> = vec![];
             let mut evidence = run.engine.session_started;
             let stage = spawn.stage;
+            let guarded = TurnLauncher {
+                runtime: self.as_ref(),
+                id,
+                turn,
+            };
             let result = periodic_runner::execute(
-                self.launcher.as_ref(),
+                &guarded,
                 self.clock.as_ref(),
                 &launch,
                 u64::MAX,
@@ -1371,13 +1451,16 @@ impl Runtime {
                             }
                         }
                     }
-                    Progress::Changed {
-                        tools, messages, ..
-                    } => {
-                        if !evidence && (!tools.is_empty() || !messages.is_empty()) {
+                    // Persisted as it arrives, apart from how the turn ends (f7).
+                    Progress::SessionStarted => {
+                        if !evidence {
                             evidence = true;
                             self.mark_session_started(id);
                         }
+                    }
+                    Progress::Changed {
+                        tools, messages, ..
+                    } => {
                         for tool in tools.iter().skip(logged_tools) {
                             pending_tools.push(tool.name.clone());
                         }
@@ -1430,8 +1513,24 @@ impl Runtime {
                     session_started: result.session_started || evidence,
                 },
             };
-            self.finish_turn(id, turn, outcome);
+            if !self.finish_turn(id, turn, outcome) {
+                self.active.lock().unwrap().remove(id);
+                return;
+            }
         }
+    }
+}
+
+/// The runner's launcher for one turn: `Runtime::launch_turn`.
+struct TurnLauncher<'a> {
+    runtime: &'a Runtime,
+    id: &'a str,
+    turn: u64,
+}
+
+impl Launcher for TurnLauncher<'_> {
+    fn launch(&self, spec: &LaunchSpec) -> std::io::Result<Child> {
+        self.runtime.launch_turn(self.id, self.turn, spec)
     }
 }
 
@@ -1474,6 +1573,20 @@ mod tests {
         }
         fn resolve_commit(&self, directory: &str, rev: &str) -> Option<String> {
             Some(format!("sha:{directory}:{rev}"))
+        }
+        fn create_fresh_worktree(
+            &self,
+            project: &str,
+            branch: &str,
+            base_commit: &str,
+        ) -> Result<String, String> {
+            // A branch made between the check and the create.
+            if branch.ends_with("raced") {
+                return Err(format!(
+                    "A branch {branch} already exists; choose another name for the run."
+                ));
+            }
+            self.create_worktree(project, branch, Some(base_commit))
         }
         fn create_worktree(
             &self,
@@ -1667,6 +1780,11 @@ mod tests {
         }
     }
 
+    /// The id of the gate the run waits at.
+    fn gate_of(conn: &Connection, id: &str) -> String {
+        get(conn, id).unwrap().unwrap().engine.gate.unwrap().id
+    }
+
     fn phone_count(conn: &Connection, id: &str) -> i64 {
         conn.query_row(
             "SELECT COUNT(*) FROM companion_messages WHERE tile_id = ?1",
@@ -1717,7 +1835,8 @@ mod tests {
                     .kind,
                 "grill"
             );
-            act(&conn, &run.id, Action::Approve, None, &mut vec![]).unwrap();
+            let g = gate_of(&conn, &run.id);
+            act(&conn, &run.id, Action::Approve, Some(&g), &mut vec![]).unwrap();
             // A failure, then a retry to the end.
             let mut stored = get(&conn, &run.id).unwrap().unwrap();
             engine::advance(&mut stored.engine, &stored.config);
@@ -1733,7 +1852,8 @@ mod tests {
             );
             apply_effects(&conn, &stored, &effects, &mut vec![]).unwrap();
             save(&conn, &mut stored).unwrap();
-            act(&conn, &run.id, Action::Retry, None, &mut vec![]).unwrap();
+            let g = gate_of(&conn, &run.id);
+            act(&conn, &run.id, Action::Retry, Some(&g), &mut vec![]).unwrap();
             settle(&conn, &run.id);
             assert_eq!(get(&conn, &run.id).unwrap().unwrap().status, "done");
             assert_eq!(phone_count(&conn, &run.id), expected, "phone {phone}");
@@ -1776,10 +1896,18 @@ mod tests {
         )
         .unwrap();
         settle(&conn, &run.id);
-        assert!(phone_reply(&conn, &run.id, "sure", None, &mut vec![])
+        let g = gate_of(&conn, &run.id);
+        // A reply that doesn't say which gate it answers is refused (f6).
+        assert!(phone_reply(&conn, &run.id, "Approve", None, &mut vec![])
+            .unwrap_err()
+            .contains("which gate"));
+        assert!(act(&conn, &run.id, Action::Approve, None, &mut vec![])
+            .unwrap_err()
+            .contains("which gate"));
+        assert!(phone_reply(&conn, &run.id, "sure", Some(&g), &mut vec![])
             .unwrap_err()
             .contains("approve"));
-        let moved = phone_reply(&conn, &run.id, "Approve", None, &mut vec![]).unwrap();
+        let moved = phone_reply(&conn, &run.id, "Approve", Some(&g), &mut vec![]).unwrap();
         assert!(moved.engine.gate.is_none());
         settle(&conn, &run.id);
         // Acceptance gate next: request changes, then a config edit, then stop.
@@ -1789,7 +1917,7 @@ mod tests {
             &conn,
             &run.id,
             Action::RequestChanges("More tests".into()),
-            None,
+            Some(&gated.engine.gate.as_ref().unwrap().id),
             &mut vec![],
         )
         .unwrap();
@@ -1833,9 +1961,10 @@ mod tests {
         )
         .unwrap_err()
         .contains("a → b → a"));
-        let stopped = phone_reply(&conn, &run.id, "stop", None, &mut vec![]).unwrap();
+        // Stop is run-level: no gate needed, whatever the run is doing.
+        let stopped = act(&conn, &run.id, Action::Stop, None, &mut vec![]).unwrap();
         assert_eq!(stopped.status, "stopped");
-        assert!(act(&conn, &run.id, Action::Approve, None, &mut vec![]).is_err());
+        assert!(act(&conn, &run.id, Action::Approve, Some("g1"), &mut vec![]).is_err());
         let log = read_log(&conn, &run.id).unwrap();
         let kinds: Vec<&str> = log.iter().map(|e| e.kind.as_str()).collect();
         assert!(kinds.contains(&"config") && kinds.contains(&"gate") && kinds.contains(&"error"));
@@ -1866,16 +1995,22 @@ mod tests {
         engine::advance(&mut stored.engine, &stored.config);
         engine::begin_step(&mut stored.engine, &stored.config).unwrap();
         save(&conn, &mut stored).unwrap();
-        let killed = kill_stage(&conn, &run.id, &mut vec![]).unwrap();
+        // A kill names its turn; one for another turn is refused (f4).
+        assert_eq!(
+            kill_stage(&conn, &run.id, stored.engine.execution + 1, &mut vec![]).unwrap_err(),
+            engine::STALE_EXECUTION
+        );
+        let killed = kill_stage(&conn, &run.id, stored.engine.execution, &mut vec![]).unwrap();
         assert_eq!(
             killed.engine.gate.as_ref().unwrap().title,
             "You killed the Grill stage"
         );
         assert_eq!(killed.engine.stages[&Stage::Grill], StageState::Failed);
-        assert!(kill_stage(&conn, &run.id, &mut vec![])
+        assert!(kill_stage(&conn, &run.id, 1, &mut vec![])
             .unwrap_err()
             .contains("No stage"));
-        act(&conn, &run.id, Action::Retry, None, &mut vec![]).unwrap();
+        let g = gate_of(&conn, &run.id);
+        act(&conn, &run.id, Action::Retry, Some(&g), &mut vec![]).unwrap();
         let mut stored = get(&conn, &run.id).unwrap().unwrap();
         engine::advance(&mut stored.engine, &stored.config);
         engine::begin_step(&mut stored.engine, &stored.config).unwrap();
@@ -1889,7 +2024,8 @@ mod tests {
         );
         apply_effects(&conn, &stored, &effects, &mut vec![]).unwrap();
         save(&conn, &mut stored).unwrap();
-        let answered = phone_reply(&conn, &run.id, "Reuse it", None, &mut vec![]).unwrap();
+        let g = gate_of(&conn, &run.id);
+        let answered = phone_reply(&conn, &run.id, "Reuse it", Some(&g), &mut vec![]).unwrap();
         assert!(answered.engine.gate.is_none());
         let mut stored = answered.clone();
         engine::advance(&mut stored.engine, &stored.config);
@@ -1996,14 +2132,12 @@ mod tests {
             &mut vec![],
         )
         .unwrap();
+        // Created at the base's commit, resolved before anything is made.
         assert_eq!(
             provisioner.bases.lock().unwrap().as_slice(),
-            [Some("master".to_string())]
+            [Some("sha:/repo:origin/master".to_string())]
         );
-        assert_eq!(
-            run.base_commit.as_deref(),
-            Some("sha:/wt/feature-fresh:HEAD")
-        );
+        assert_eq!(run.base_commit.as_deref(), Some("sha:/repo:origin/master"));
         assert_eq!(
             get(&conn, &run.id).unwrap().unwrap().base_commit,
             run.base_commit
@@ -2022,6 +2156,18 @@ mod tests {
             "A branch feature/existing already exists; choose another name for the run."
         );
         assert_eq!(provisioner.made.lock().unwrap().len(), 1);
+        // Made meanwhile: a failed start, nothing recorded (f3, round 2).
+        let raced = start(
+            &conn,
+            &provisioner,
+            "w1",
+            None,
+            config("raced", "new_worktree"),
+            &mut vec![],
+        )
+        .unwrap_err();
+        assert!(raced.contains("already exists"));
+        assert!(list(&conn, None).unwrap().iter().all(|r| r.name != "raced"));
         // In place: the folder's commit at the start, not its moving branch.
         let here = start(
             &conn,
@@ -2225,7 +2371,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert(id.clone(), Active::default());
-        assert!(!runtime.kill_process(&id));
+        assert!(!runtime.kill_process(&id, None));
         assert_eq!(runtime.active.lock().unwrap()[&id].killed, None);
         // A kill for turn 1 doesn't make turn 2 killed.
         {
@@ -2233,7 +2379,7 @@ mod tests {
             let entry = active.get_mut(&id).unwrap();
             entry.executing = Some(1);
         }
-        assert!(runtime.kill_process(&id));
+        assert!(runtime.kill_process(&id, Some(1)));
         runtime
             .active
             .lock()
@@ -2314,6 +2460,119 @@ mod tests {
         );
     }
 
+    /// Counts launches; never starts anything.
+    struct Counting(std::sync::atomic::AtomicUsize);
+
+    impl Launcher for Counting {
+        fn launch(&self, _: &LaunchSpec) -> std::io::Result<Child> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(std::io::Error::other("counted"))
+        }
+    }
+
+    fn counting_runtime(conn: Connection) -> (Arc<Counting>, Arc<Runtime>) {
+        let launcher = Arc::new(Counting(Default::default()));
+        let runtime = Runtime::new(
+            Arc::new(Mutex::new(conn)),
+            launcher.clone(),
+            Arc::new(periodic_runner::SystemClock),
+            RuntimeHooks {
+                events_root: PathBuf::from("."),
+                session_root: PathBuf::from("."),
+                notify: Arc::new(|_| {}),
+                env: Arc::new(|_, _| vec![]),
+                release: Arc::new(|_| {}),
+                todos: Arc::new(|_| vec![]),
+            },
+        );
+        (launcher, runtime)
+    }
+
+    #[test]
+    fn r2_f1_an_end_that_cant_be_stored_stops_the_runner_short_of_done() {
+        let conn = db();
+        let id = running_run(&conn);
+        // The run's last step would finish it if anything advanced.
+        let mut stored = get(&conn, &id).unwrap().unwrap();
+        stored.engine.queue = vec![engine::Step::Finish];
+        save(&conn, &mut stored).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER no_saves BEFORE UPDATE ON feature_runs BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+        let (db, runtime) = bare_runtime(conn);
+        runtime.active.lock().unwrap().insert(
+            id.clone(),
+            Active {
+                executing: Some(stored.engine.execution),
+                ..Active::default()
+            },
+        );
+        assert!(!runtime.finish_turn(
+            &id,
+            stored.engine.execution,
+            Outcome::Ok {
+                answer: Some("Done.".into())
+            }
+        ));
+        db.lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER no_saves;")
+            .unwrap();
+        // The unresolved turn holds the run: nothing advances to done.
+        assert!(runtime.next_turn(&id).is_none());
+        let run = get(&db.lock().unwrap(), &id).unwrap().unwrap();
+        assert_eq!(run.status, "running");
+        assert!(run.engine.running.is_some());
+    }
+
+    #[test]
+    fn r2_f4_a_kill_for_another_execution_reaches_nothing() {
+        let conn = db();
+        let id = running_run(&conn);
+        let (_, runtime) = bare_runtime(conn);
+        runtime.active.lock().unwrap().insert(
+            id.clone(),
+            Active {
+                executing: Some(2),
+                ..Active::default()
+            },
+        );
+        assert!(!runtime.kill_process(&id, Some(1)));
+        assert_eq!(runtime.active.lock().unwrap()[&id].killed, None);
+        assert!(runtime.kill_process(&id, Some(2)));
+        assert_eq!(runtime.active.lock().unwrap()[&id].killed, Some(2));
+    }
+
+    #[test]
+    fn r2_f5_no_turn_launches_once_the_app_quits_or_it_was_killed() {
+        let conn = db();
+        let id = running_run(&conn);
+        let (launcher, runtime) = counting_runtime(conn);
+        let spec = LaunchSpec {
+            program: "true".into(),
+            args: vec![],
+            cwd: ".".into(),
+            env: vec![],
+        };
+        runtime.active.lock().unwrap().insert(
+            id.clone(),
+            Active {
+                executing: Some(1),
+                ..Active::default()
+            },
+        );
+        // Killed before it launched.
+        assert!(runtime.kill_process(&id, Some(1)));
+        assert!(runtime.launch_turn(&id, 1, &spec).is_err());
+        // Quitting, between the hand-out and the launch.
+        runtime.active.lock().unwrap().get_mut(&id).unwrap().killed = None;
+        runtime.kill_all(std::time::Duration::from_millis(0));
+        let err = runtime.launch_turn(&id, 1, &spec).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(launcher.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     #[cfg(unix)]
     mod process {
         use super::*;
@@ -2333,9 +2592,10 @@ mod tests {
                     spec.args[spec.args.iter().position(|a| a == "-p").unwrap() + 1].clone();
                 let script = if prompt.contains("Stage: Implement") && !prompt.contains("Continue")
                 {
-                    "sleep 600".to_string()
+                    r#"echo '{"type":"session.start","data":{"sessionId":"S"}}'; sleep 600"#
+                        .to_string()
                 } else {
-                    r#"echo '{"type":"tool.execution_start","data":{"toolCallId":"c1","toolName":"bash"}}'; echo '{"type":"assistant.message","data":{"content":"Done.","phase":"final_answer"}}'"#.to_string()
+                    r#"echo '{"type":"session.start","data":{"sessionId":"S"}}'; echo '{"type":"tool.execution_start","data":{"toolCallId":"c1","toolName":"bash"}}'; echo '{"type":"assistant.message","data":{"content":"Done.","phase":"final_answer"}}'"#.to_string()
                 };
                 let mut real = spec.clone();
                 real.program = "sh".into();
@@ -2357,7 +2617,11 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            panic!("the run never got there")
+            let last = get(&db.lock().unwrap(), id).unwrap().unwrap();
+            panic!(
+                "the run never got there: {} {:?} {:?} {:?}",
+                last.status, last.engine.running, last.engine.gate, last.engine.stages
+            )
         }
 
         /// Marks todo `a` done as the Implement turn starts, then reports a
@@ -2411,6 +2675,13 @@ mod tests {
                 params![run.id, dir.to_string_lossy()],
             )
             .unwrap();
+            // What the planning turn leaves for the acceptance check.
+            let feature = dir
+                .join(&run.session_id)
+                .join("files/features")
+                .join(&run.name);
+            std::fs::create_dir_all(&feature).unwrap();
+            std::fs::write(feature.join("acceptance.md"), "# Acceptance\n").unwrap();
             let db = Arc::new(Mutex::new(conn));
             let todos = Arc::new(Mutex::new(vec![("a".to_string(), "pending".to_string())]));
             let read = Arc::clone(&todos);
@@ -2448,7 +2719,73 @@ mod tests {
             // Still in the Implement turn: the change was seen mid-turn.
             let current = get(&db.lock().unwrap(), &run.id).unwrap().unwrap();
             assert!(current.engine.running.is_some());
-            while !runtime.kill_process(&run.id) {
+            while !runtime.kill_process(&run.id, None) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            wait_for(&db, &run.id, |r| r.status == "failed");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn r2_f7_the_session_start_is_stored_as_it_arrives() {
+            let conn = db();
+            let mut c = config("arrives", "folder");
+            c.gates = Gates {
+                grill: false,
+                acceptance: false,
+                plan: false,
+                ship: false,
+            };
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target/tmp")
+                .join(format!("ws-feature-run-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let run = start(
+                &conn,
+                &FakeProvisioner::default(),
+                "w1",
+                None,
+                c,
+                &mut vec![],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE feature_runs SET directory = ?2 WHERE id = ?1",
+                params![run.id, dir.to_string_lossy()],
+            )
+            .unwrap();
+            struct Starts;
+            impl Launcher for Starts {
+                fn launch(&self, spec: &LaunchSpec) -> std::io::Result<Child> {
+                    let mut real = spec.clone();
+                    real.program = "sh".into();
+                    real.args = vec![
+                        "-c".into(),
+                        r#"echo '{"type":"session.start","data":{"sessionId":"S"}}'; sleep 600"#
+                            .into(),
+                    ];
+                    periodic_runner::SystemLauncher.launch(&real)
+                }
+            }
+            let db = Arc::new(Mutex::new(conn));
+            let runtime = Runtime::new(
+                Arc::clone(&db),
+                Arc::new(Starts),
+                Arc::new(periodic_runner::SystemClock),
+                RuntimeHooks {
+                    events_root: dir.clone(),
+                    session_root: dir.clone(),
+                    notify: Arc::new(|_| {}),
+                    env: Arc::new(|_, _| vec![]),
+                    release: Arc::new(|_| {}),
+                    todos: Arc::new(|_| vec![]),
+                },
+            );
+            runtime.kick(&run.id);
+            // Mid-turn, before any answer: the evidence is already stored.
+            let seen = wait_for(&db, &run.id, |r| r.engine.session_started);
+            assert!(seen.engine.running.is_some());
+            while !runtime.kill_process(&run.id, None) {
                 std::thread::sleep(Duration::from_millis(10));
             }
             wait_for(&db, &run.id, |r| r.status == "failed");
@@ -2484,6 +2821,13 @@ mod tests {
                 params![run.id, dir.to_string_lossy()],
             )
             .unwrap();
+            // What the planning turn leaves for the acceptance check.
+            let feature = dir
+                .join(&run.session_id)
+                .join("files/features")
+                .join(&run.name);
+            std::fs::create_dir_all(&feature).unwrap();
+            std::fs::write(feature.join("acceptance.md"), "# Acceptance\n").unwrap();
             let db = Arc::new(Mutex::new(conn));
             let fake = Arc::new(Fake {
                 seen: Mutex::new(vec![]),
@@ -2512,7 +2856,7 @@ mod tests {
             });
             // Give the process a moment to be spawned before killing it.
             for _ in 0..200 {
-                if runtime.kill_process(&run.id) {
+                if runtime.kill_process(&run.id, None) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -2526,11 +2870,12 @@ mod tests {
             assert!(running.engine.running.is_some());
             {
                 let db = db.lock().unwrap();
+                let g = failed.engine.gate.as_ref().unwrap().id.clone();
                 act(
                     &db,
                     &run.id,
                     Action::Resume("Continue with less".into()),
-                    None,
+                    Some(&g),
                     &mut vec![],
                 )
                 .unwrap();

@@ -1846,13 +1846,20 @@ fn feature_runs_are_started_read_changed_and_stopped_through_the_cli() {
     assert_eq!(got["data"]["run"]["engine"]["stages"]["idea"], "done");
     assert_eq!(got["data"]["log"][0]["kind"], "config");
 
-    let (ok, refused) = run(&["agent", "call", "feature_run.approve", &target], None);
+    // Gate actions must name their gate; one that isn't open is refused.
+    let (ok, unnamed) = run(&["agent", "call", "feature_run.approve", &target], None);
+    assert!(!ok);
+    assert_eq!(unnamed["code"], "MISSING_PARAM");
+    let (ok, refused) = run(
+        &["agent", "call", "feature_run.approve", &target, "gate=g1"],
+        None,
+    );
     assert!(!ok);
     assert_eq!(refused["code"], "FEATURE_RUN");
     assert!(refused["message"]
         .as_str()
         .unwrap()
-        .contains("isn't waiting at a gate"));
+        .contains("already handled"));
 
     let (ok, cycle) = run(
         &[
