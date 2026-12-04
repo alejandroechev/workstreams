@@ -659,9 +659,10 @@ fn log(effects: &mut Vec<Effect>, stage: Stage, entry: &'static str, text: impl 
     });
 }
 
-/// run:wait, run:fail and run:finish prompts only report their own failure.
+/// run:wait and run:fail prompts only report their own failure (so nothing
+/// loops); a failing run:finish prompt opens a failure gate like any other.
 fn is_report(when: &str) -> bool {
-    matches!(when, "run:wait" | "run:fail" | "run:finish")
+    matches!(when, "run:wait" | "run:fail")
 }
 
 fn fire(when: &str, stage: Stage) -> Step {
@@ -2065,7 +2066,8 @@ mod tests {
             ]
         );
         assert!(spawns[8].prompt.starts_with("Build the APK."));
-        // A finish prompt's failure only reports: no gate, no chain, no fail prompts (f6).
+        // A finish prompt's failure is a failure gate (AT-13): the fail
+        // prompts fire, the chain waits, and a retry runs the prompt then it.
         let mut state = new_engine();
         let (spawns, _) = drive(&mut state, &config, &|s, _| {
             if s.event_id.as_deref() == Some("push") {
@@ -2075,8 +2077,12 @@ mod tests {
             }
         });
         assert!(!names(&spawns).contains(&"apk".to_string()));
-        assert!(!names(&spawns).contains(&"notify-fail".to_string()));
-        assert!(state.gate.is_none());
+        assert_eq!(names(&spawns).last().unwrap(), "notify-fail");
+        assert_eq!(state.gate.as_ref().unwrap().kind, "failure");
+        assert_eq!(state.status, "failed");
+        retry_stage(&mut state, &config, None).unwrap();
+        let (spawns, _) = drive(&mut state, &config, &|_, _| ok());
+        assert_eq!(names(&spawns), ["push", "apk"]);
         assert_eq!(state.status, "done");
         // An after-stage prompt's failure fires them; retry goes on in order.
         let mut state = new_engine();

@@ -671,8 +671,8 @@ headless Copilot session ([ADR 049](adrs/049-feature-runs.md)):
   then a failure banner offers Retry stage, Resume with instructions and Stop
   run, and the "when the run fails" prompts run. **Kill stage** stops the
   running stage's process group without those prompts. Prompts fired when
-  waiting, when the run fails or when it finishes only report their own
-  failure (logged, no gate). An event prompt's child runs only after it
+  waiting or when the run fails only report their own failure (logged, no
+  gate); a failing finish prompt stops at a failure gate. An event prompt's child runs only after it
   succeeds; its `NEEDS INPUT:` waits for your reply. A plan turn that wrote no
   `acceptance.md` stops at a failure gate instead of the acceptance gate.
 - **Stale actions are refused:** every gate has an id; a click, CLI call

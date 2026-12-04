@@ -203,8 +203,11 @@ export function newEngine(): EngineState {
 const clone = (state: EngineState): EngineState => structuredClone(state);
 const log = (effects: Effect[], stage: StageKey, kind: LogKind, text: string) => effects.push({ kind: "log", entry: { stage, kind, text } });
 
-/** Run:wait, run:fail and run:finish prompts only report their own failure. */
-const REPORT_TRIGGERS: EventWhen[] = ["run:wait", "run:fail", "run:finish"];
+/**
+ * Run:wait and run:fail prompts only report their own failure (so nothing
+ * loops); a failing run:finish prompt opens a failure gate like any other.
+ */
+const REPORT_TRIGGERS: EventWhen[] = ["run:wait", "run:fail"];
 const fire = (when: EventWhen, stage: StageKey): Step => ({ kind: "fire", when, root: when, stage, report: REPORT_TRIGGERS.includes(when) });
 
 function completeStage(state: EngineState, config: FeatureRunConfig, stage: StageKey): void {

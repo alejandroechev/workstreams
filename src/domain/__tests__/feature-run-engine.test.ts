@@ -253,14 +253,24 @@ describe("event prompts", () => {
     expect(state.status).toBe("done");
   });
 
-  it("a failed finish prompt only reports: its chain doesn't run, no gate, no fail prompts (f6)", () => {
+  it("a failed finish prompt stops at a failure gate that fires the fail prompts; its chain waits for a retry (AT-13)", () => {
     const config = allOff({ events: [...events, { id: "notify-fail", when: "run:fail" as const, text: "Tell me." }] });
-    const { log, state, effects } = drive(newEngine(), config, (s) => (s.eventId === "push" ? crash : ok()));
+    const { log, state } = drive(newEngine(), config, (s) => (s.eventId === "push" ? crash : ok()));
     expect(log.some((s) => s.eventId === "apk")).toBe(false);
-    expect(state.gate).toBeNull();
-    expect(state.status).toBe("done");
-    expect(log.some((s) => s.eventId === "notify-fail")).toBe(false);
-    expect(effects.some((e) => e.kind === "log" && e.entry.kind === "error" && e.entry.text.includes("“push” failed"))).toBe(true);
+    expect(state.gate).toMatchObject({ kind: "failure" });
+    expect(state.status).toBe("failed");
+    expect(log.filter((s) => s.eventId === "notify-fail")).toHaveLength(1);
+    const retried = drive(retryStage(state, config).state, config, () => ok(), []);
+    expect(retried.log.map((s) => s.eventId ?? s.stage)).toEqual(["push", "apk"]);
+    expect(retried.state.status).toBe("done");
+  });
+
+  it("a failed fail prompt only reports: no new gate, no loop", () => {
+    const config = allOff({ events: [{ id: "notes", when: "after:implement", text: "Notes." }, { id: "notify-fail", when: "run:fail", text: "Tell me." }] });
+    const { log, state, effects } = drive(newEngine(), config, (s) => (s.eventId === "notes" || s.eventId === "notify-fail" ? crash : ok()));
+    expect(log.filter((s) => s.eventId === "notify-fail").length).toBeLessThanOrEqual(2);
+    expect(state.gate?.title).toContain("notes");
+    expect(effects.some((e) => e.kind === "log" && e.entry.kind === "error" && e.entry.text.includes("“notify-fail” failed"))).toBe(true);
   });
 
   it("a failed after-stage prompt stops at a failure gate and its chain doesn't run", () => {

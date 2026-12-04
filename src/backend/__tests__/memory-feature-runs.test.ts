@@ -86,12 +86,11 @@ describe("memory feature runs", () => {
     expect(spawns[0].args).toContain(`--session-id=${run.sessionId}`);
     expect(spawns[1].args).toContain(`--resume=${run.sessionId}`);
     await backend.featureRunResume(run.id, "Use the smaller fixture");
-    // A "when the run finishes" prompt only reports its own failure: no gate, no chain.
-    await until(async () => (await backend.getFeatureRun(run.id)).run.status === "done");
+    // A failing "when the run finishes" prompt stops at a failure gate; its chain doesn't run.
+    await until(async () => (await backend.getFeatureRun(run.id)).run.status === "failed");
     spawns = backend.featureRunSpawnsForTests(run.id);
-    expect(spawns.some((s) => s.eventId === "push")).toBe(true);
     expect(spawns.some((s) => s.eventId === "apk")).toBe(false);
-    expect((await backend.getFeatureRun(run.id)).run.engine.gate).toBeNull();
+    expect((await backend.getFeatureRun(run.id)).run.engine.gate?.title).toContain("push");
 
     backend.featureRunFakeScriptForTests([{ stage: "implement", outcome: "hang" }]);
     const hung = await backend.startFeatureRun(ws.id, null, config({ name: "hung", where: "folder" }));

@@ -117,12 +117,12 @@ session, in the order listed, before the next stage; a chained prompt runs
 after its parent **succeeds** (a readable answer that isn't a question). A
 failed prompt is a failure gate and nothing chained to it runs; a prompt that
 answers `NEEDS INPUT:` opens a question gate (when asking is on) and the reply
-resumes that prompt; an unreadable answer is a failure. Prompts fired "when
-waiting for me", "when the run fails" and "when the run finishes" only
-**report** their own failure (logged; no gate, no chain, no loop) — so a
-failing finish prompt leaves the run done. (This supersedes AT-13's "the run
-stops at a failure gate" for finish prompts, by the user's decision after
-review round 1.) Saving refuses
+resumes that prompt; an unreadable answer is a failure. A failing "when the
+run finishes" prompt opens a recoverable failure gate like any other (which
+fires the "when the run fails" prompts) and its chain waits; Retry stage runs
+it and then its chain. Only prompts fired "when waiting for me" and "when the
+run fails" **report** their own failure (logged; no gate, no chain), so
+nothing loops. Saving refuses
 empty and duplicate ids and chain cycles (the message names the cycle,
 `a → b → a`); renaming an id updates the prompts chained to it. The dialog has
 quick-add buttons (draft-pr, push, ready, deploy, phone-summary) and **no

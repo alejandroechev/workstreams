@@ -454,15 +454,11 @@ test.describe("feature runs", () => {
     expect(all.slice(1).every((s) => sessionArg(s) === `--resume=${started.sessionId}`)).toBe(true);
     for (const e of events) expect(all.find((s) => s.eventId === e.id)!.prompt.startsWith(e.text)).toBe(true);
 
-    // A "when the run finishes" prompt only reports its own failure (review
-    // round 1, f6): logged, no failure gate, and its chain is skipped.
     await script(page, [{ eventId: "push", outcome: "crash" }]);
     const failing = await startRun(page, { name: "failing", gates: allOff, events });
-    await until(page, failing.id, (r) => r.status === "done");
+    await until(page, failing.id, (r) => r.status === "failed");
     expect((await spawns(page, failing.id)).some((s) => s.eventId === "apk")).toBe(false);
-    const detail = await run(page, failing.id);
-    expect(detail.run.engine.gate).toBeNull();
-    expect(detail.log.some((e) => e.kind === "error" && e.text.includes("push"))).toBe(true);
+    expect((await run(page, failing.id)).run.engine.gate?.kind).toBe("failure");
   });
 
   test("AT-14: the config refuses chain cycles and bad ids, and renaming keeps chains", async ({ page }) => {
