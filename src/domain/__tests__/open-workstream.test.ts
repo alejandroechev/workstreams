@@ -27,9 +27,9 @@ describe("focus-run requests (f14)", () => {
     expect(handler.mock.calls).toEqual([["r1"]]);
     off();
     // Taken by the tile whose runs include it, once.
-    expect(takeFocusRun((id) => id === "other")).toBeNull();
-    expect(takeFocusRun((id) => id === "r1")).toBe("r1");
-    expect(takeFocusRun(() => true)).toBeNull();
+    expect(takeFocusRun("t", (id) => id === "other")).toBeNull();
+    expect(takeFocusRun("t", (id) => id === "r1")).toBe("r1");
+    expect(takeFocusRun("t", () => true)).toBeNull();
   });
 });
 
@@ -58,5 +58,32 @@ describe("a run's Inbox item (f11, round 2)", () => {
     expect(made).toMatchObject({ workstreamId: "w", tileId: "new" });
     expect(made.created?.id).toBe("new");
     expect(d.created).toEqual(["w"]);
+  });
+});
+
+describe("a run's Inbox item never opens another run's Plan tile (f6, round 3)", () => {
+  const tile = (id: string, ws: string, config: Record<string, unknown> = {}) => ({ id, workstream_id: ws, tile_type: "plan", title: id, config_json: JSON.stringify(config), created_at: "", updated_at: "" });
+  it("skips tiles bound to other runs, reuses one bound to this run or unbound, else makes one", async () => {
+    const { runInboxTarget } = await import("../open-workstream");
+    const created: string[] = [];
+    const deps = (tiles: ReturnType<typeof tile>[]) => ({
+      getRun: async () => ({ originWorkstreamId: "w", childWorkstreamId: null, planTileId: null }),
+      listTiles: async () => tiles,
+      createPlanTile: async (ws: string) => { created.push(ws); return tile("new", ws); },
+    });
+    expect((await runInboxTarget(deps([tile("other", "w", { featureRunId: "r2" })]), "r1")).tileId).toBe("new");
+    expect((await runInboxTarget(deps([tile("other", "w", { featureRunId: "r2" }), tile("mine", "w", { featureRunId: "r1" })]), "r1")).tileId).toBe("mine");
+    expect((await runInboxTarget(deps([tile("other", "w", { featureRunId: "r2" }), tile("free", "w")]), "r1")).tileId).toBe("free");
+    expect(created).toEqual(["w"]);
+  });
+});
+
+describe("a focus request names its Plan tile (f6, round 3)", () => {
+  it("is taken only by that tile, even when another lists the run", async () => {
+    const { requestFocusRun, takeFocusRun } = await import("../open-workstream");
+    requestFocusRun("r1", "child-plan");
+    expect(takeFocusRun("origin-plan", () => true)).toBeNull();
+    expect(takeFocusRun("child-plan", () => false)).toBe("r1");
+    expect(takeFocusRun("child-plan", () => true)).toBeNull();
   });
 });

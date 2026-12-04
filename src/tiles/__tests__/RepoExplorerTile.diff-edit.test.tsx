@@ -432,4 +432,29 @@ describe("Repo Explorer diff editing", () => {
 
     expect(screen.getByTestId("diff-current-file").textContent).toBe("new.ts");
   });
+
+  it("opens an exact base-commit diff (a feature run's Changes) and keeps it as the view state", async () => {
+    const backend = new MemoryBackend();
+    backend.gitListBranches = vi.fn(async () => ["main"]);
+    backend.gitCurrentBranch = vi.fn(async () => "main");
+    backend.gitDiffFilesWithStatus = vi.fn(async () => [{ path: "src/a.ts", status: "M" as const }]);
+    backend.gitDiffFileSides = vi.fn(async () => ({ before: "base\n", after: "head\n" }));
+    const onConfigChange = vi.fn();
+    render(
+      <BackendProvider backend={backend}>
+        <RepoExplorerTile
+          tileId="t1"
+          isFocused
+          rootDir="/repo"
+          workstreamId="ws-1"
+          configJson={JSON.stringify({ viewState: { activeTab: "diff", diffMode: "exact_base", customDiffBranch: "abc1234def" } })}
+          onConfigChange={onConfigChange}
+        />
+      </BackendProvider>,
+    );
+    await waitFor(() => expect(backend.gitDiffFilesWithStatus).toHaveBeenCalledWith("/repo", "exact_base", "abc1234def"));
+    await waitFor(() => expect(backend.gitDiffFileSides).toHaveBeenCalledWith("/repo", "src/a.ts", "exact_base", "abc1234def"));
+    expect((await screen.findByTestId("diff-btn-exact_base")).textContent).toContain("abc1234");
+    expect(screen.queryByLabelText("Save diff edit")).toBeNull();
+  });
 });

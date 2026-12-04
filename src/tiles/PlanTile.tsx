@@ -684,12 +684,12 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
   useEffect(() => {
     const owns = (id: string) => id === runTileId || runs.some((run) => run.id === id);
     const focus = () => {
-      const id = takeFocusRun(owns);
+      const id = takeFocusRun(tileId, owns);
       if (id && id !== runTileId) { setShownRunId(id); setChangesCommit(null); setActiveTab("overview"); }
     };
     focus();
     return onFocusRun(focus);
-  }, [runs, runTileId]);
+  }, [runs, runTileId, tileId]);
 
   const runsBar = !runTileId && workstreamId ? (
     <RunsBar
@@ -1005,8 +1005,11 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
                         workstreamVisible={workstreamVisible}
                         configJson={JSON.stringify({ viewState: changesCommit
                           ? { activeTab: "log", commitHash: changesCommit }
-                          // The commit the run started from: an in-place run's branch moves with it.
-                          : { activeTab: "diff", diffMode: "custom_branch", customDiffBranch: viewedRun.baseCommit ?? viewedRun.baseBranch ?? "main" } })}
+                          // Exactly the commit the run started from vs HEAD (no merge base:
+                          // a reset or rebase can't hide it); older runs without one, their branch.
+                          : viewedRun.baseCommit
+                            ? { activeTab: "diff", diffMode: "exact_base", customDiffBranch: viewedRun.baseCommit }
+                            : { activeTab: "diff", diffMode: "custom_branch", customDiffBranch: viewedRun.baseBranch ?? "main" } })}
                       />
                     </div>
                   </div>

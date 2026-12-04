@@ -4599,9 +4599,15 @@ fn git_diff_files(
             // Fallback to main
             vec!["diff", "main...HEAD", "--name-only"]
         }
-        "custom_branch" => {
+        // A feature run's Changes (ADR 049): exactly the run's base commit
+        // vs HEAD, no merge base, so a reset or rebase can't hide the base.
+        "custom_branch" | "exact_base" => {
             let base = resolve_custom_diff_ref(&directory, base_ref.as_deref())?;
-            let range = format!("{base}...HEAD");
+            let range = if mode == "exact_base" {
+                format!("{base}..HEAD")
+            } else {
+                format!("{base}...HEAD")
+            };
             let output = git_cmd()
                 .args(["diff", &range, "--name-only"])
                 .current_dir(&directory)
@@ -4696,9 +4702,13 @@ fn git_diff_file(
                 .map_err(|e| format!("Failed to run git: {e}"))?;
             return Ok(String::from_utf8_lossy(&output2.stdout).to_string());
         }
-        "custom_branch" => {
+        "custom_branch" | "exact_base" => {
             let base = resolve_custom_diff_ref(&directory, base_ref.as_deref())?;
-            let range = format!("{base}...HEAD");
+            let range = if mode == "exact_base" {
+                format!("{base}..HEAD")
+            } else {
+                format!("{base}...HEAD")
+            };
             let output = git_cmd()
                 .args(["diff", &range, "--", &file_path])
                 .current_dir(&directory)
@@ -4783,6 +4793,12 @@ fn git_diff_file_sides(
             let base = resolve_custom_diff_ref(&directory, base_ref.as_deref())?;
             let merge_base = resolve_diff_merge_base(&directory, &base)?;
             let before = read_git_show(&directory, &merge_base, &file_path)?;
+            let after = read_git_show(&directory, "HEAD", &file_path)?;
+            Ok((before, after))
+        }
+        "exact_base" => {
+            let base = resolve_custom_diff_ref(&directory, base_ref.as_deref())?;
+            let before = read_git_show(&directory, &base, &file_path)?;
             let after = read_git_show(&directory, "HEAD", &file_path)?;
             Ok((before, after))
         }
@@ -4875,6 +4891,14 @@ fn git_diff_files_with_status(
             vec![
                 "diff".into(),
                 format!("{base}...HEAD"),
+                "--name-status".into(),
+            ]
+        }
+        "exact_base" => {
+            let base = resolve_custom_diff_ref(&directory, base_ref.as_deref())?;
+            vec![
+                "diff".into(),
+                format!("{base}..HEAD"),
                 "--name-status".into(),
             ]
         }
@@ -10160,6 +10184,69 @@ Body here.
         assert_eq!(before2, "");
         assert!(after2.contains("brand new"));
 
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn exact_base_diff_compares_the_two_endpoints_without_a_merge_base() {
+        // f7 (round 3): after a reset or rebase the run's base commit isn't an
+        // ancestor of HEAD; Changes must still be base vs HEAD exactly.
+        let tmp = std::env::temp_dir().join(format!(
+            "ws-exact-diff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dir = tmp.to_string_lossy().to_string();
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&tmp)
+                .output()
+                .expect("git invoke")
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@t"]);
+        run(&["config", "user.name", "t"]);
+        std::fs::write(tmp.join("a.txt"), "root\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "root"]);
+        std::fs::write(tmp.join("a.txt"), "started\n").unwrap();
+        run(&["commit", "-qam", "where the run started"]);
+        let base = String::from_utf8(run(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        // The branch is reset behind the start and moves on elsewhere.
+        run(&["reset", "-q", "--hard", "HEAD~1"]);
+        std::fs::write(tmp.join("b.txt"), "new\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "after the reset"]);
+
+        let mode = || "exact_base".to_string();
+        let files = git_diff_files_with_status(dir.clone(), mode(), Some(base.clone())).unwrap();
+        assert_eq!(
+            files,
+            vec![
+                ("a.txt".to_string(), "M".to_string()),
+                ("b.txt".to_string(), "A".to_string())
+            ]
+        );
+        assert_eq!(
+            git_diff_files(dir.clone(), mode(), Some(base.clone())).unwrap(),
+            vec!["a.txt", "b.txt"]
+        );
+        let patch = git_diff_file(dir.clone(), "a.txt".into(), mode(), Some(base.clone())).unwrap();
+        assert!(
+            patch.contains("-started") && patch.contains("+root"),
+            "{patch}"
+        );
+        let (before, after) =
+            git_diff_file_sides(dir.clone(), "a.txt".into(), mode(), Some(base.clone())).unwrap();
+        assert_eq!((before.as_str(), after.as_str()), ("started\n", "root\n"));
         std::fs::remove_dir_all(&tmp).ok();
     }
 

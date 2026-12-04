@@ -100,7 +100,14 @@ interface DirEntry {
 }
 
 type Mode = "browse" | "view" | "audio" | "image" | "pdf" | "log" | "hooks" | "sqlite" | "search" | "comments" | "diagram";
-type DiffMode = "unstaged" | "last_commit" | "branch_vs_master" | "custom_branch";
+/**
+ * `exact_base`: a feature run's Changes (ADR 049), its base commit vs HEAD
+ * exactly, with no merge base; set from a view state, not picked in the toolbar.
+ */
+type DiffMode = "unstaged" | "last_commit" | "branch_vs_master" | "custom_branch" | "exact_base";
+
+/** The modes that compare against a chosen ref (`customDiffBranch`). */
+const takesBaseRef = (mode: DiffMode | null | undefined) => mode === "custom_branch" || mode === "exact_base";
 
 const MARKDOWN_EXTS = new Set(["md", "mdx", "markdown"]);
 const SQLITE_EXTS = new Set(["db", "sqlite", "sqlite3", "db3"]);
@@ -1123,7 +1130,7 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
     }
     let cancelled = false;
     setCodeCommentCounts(null);
-    const baseRef = activeDiffMode === "custom_branch" ? customDiffBranch : null;
+    const baseRef = takesBaseRef(activeDiffMode) ? customDiffBranch : null;
     const queue = diffFiles.filter((file) => file.status !== "D").map((file) => file.path);
     const counts = new Map<string, number>();
     const worker = async () => {
@@ -1202,7 +1209,7 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
         await loadDiffSides(
           diffFilePath,
           activeDiffMode,
-          activeDiffMode === "custom_branch" ? customDiffBranch : null,
+          takesBaseRef(activeDiffMode) ? customDiffBranch : null,
           requestEpoch,
         );
       }
@@ -1252,10 +1259,10 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
     requestedBaseRef?: string | null,
   ) => {
     const baseRef =
-      diffMode === "custom_branch"
+      takesBaseRef(diffMode)
         ? requestedBaseRef?.trim() || customDiffBranch
         : null;
-    if (diffMode === "custom_branch" && !baseRef) {
+    if (takesBaseRef(diffMode) && !baseRef) {
       setDiffError("Choose a target branch for the custom diff.");
       return;
     }
@@ -1316,7 +1323,7 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
       await loadDiffSides(
         file,
         activeDiffMode,
-        activeDiffMode === "custom_branch" ? customDiffBranch : null,
+        takesBaseRef(activeDiffMode) ? customDiffBranch : null,
         requestEpoch,
       );
     } finally {
@@ -1334,7 +1341,7 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
   // An agent saving an order while the diff is open takes effect at once.
   useEffect(() => {
     if (!activeDiffMode || !workstreamId) return;
-    const baseRef = activeDiffMode === "custom_branch" ? customDiffBranch : null;
+    const baseRef = takesBaseRef(activeDiffMode) ? customDiffBranch : null;
     let cancelled = false;
     // The agent usually edits files and then saves, so the file list is
     // re-read with the order. The open file's sides are left alone: reloading
@@ -1603,7 +1610,7 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
       filePath: shownPath ?? undefined,
       diffMode: activeTab === "diff" && activeDiffMode ? activeDiffMode : undefined,
       customDiffBranch:
-        activeTab === "diff" && activeDiffMode === "custom_branch" && customDiffBranch
+        activeTab === "diff" && takesBaseRef(activeDiffMode) && customDiffBranch
           ? customDiffBranch
           : undefined,
       diffLayout: activeTab === "diff" ? diffLayout : undefined,
@@ -1789,6 +1796,15 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
           {dm === "unstaged" ? "Unstaged" : dm === "last_commit" ? "Last Commit" : "vs Master"}
         </button>
       ))}
+      {activeDiffMode === "exact_base" && customDiffBranch && (
+        <span
+          data-testid="diff-btn-exact_base"
+          title={`Changes since ${customDiffBranch}, exactly (no merge base)`}
+          style={{ ...toolbarButtonStyle, fontSize: 10, padding: "2px 6px", borderRadius: 3, background: "#45475a", color: "#cdd6f4" }}
+        >
+          Since {customDiffBranch.slice(0, 7)}
+        </span>
+      )}
       <select
         aria-label="Custom diff target branch"
         title="Compare the selected branch's merge base with HEAD"

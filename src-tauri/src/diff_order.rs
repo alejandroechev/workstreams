@@ -12,15 +12,20 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-pub const MODES: [&str; 4] = [
+pub const MODES: [&str; 5] = [
     "unstaged",
     "last_commit",
     "branch_vs_master",
     "custom_branch",
+    "exact_base",
 ];
 
-/// Which diff an order belongs to. `target` is the Custom branch target and
-/// empty for every other mode.
+/// The modes that compare against a target: a Custom branch, or a feature
+/// run's base commit (`exact_base`, ADR 049).
+const TARGETED: [&str; 2] = ["custom_branch", "exact_base"];
+
+/// Which diff an order belongs to. `target` is the Custom branch target (or a
+/// run's base commit) and empty for every other mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffKey {
     pub workstream_id: String,
@@ -37,14 +42,14 @@ impl DiffKey {
             ));
         }
         let target = target.map(str::trim).unwrap_or("");
-        match (mode, target.is_empty()) {
-            ("custom_branch", true) => {
-                return Err("custom_branch needs target=<branch>".to_string());
-            }
-            (other, false) if other != "custom_branch" => {
-                return Err(format!("{other} takes no target; only custom_branch does"));
-            }
-            _ => {}
+        let targeted = TARGETED.contains(&mode);
+        if targeted && target.is_empty() {
+            return Err(format!("{mode} needs target=<branch or commit>"));
+        }
+        if !targeted && !target.is_empty() {
+            return Err(format!(
+                "{mode} takes no target; only custom_branch and exact_base do"
+            ));
         }
         Ok(Self {
             workstream_id: workstream_id.to_string(),
@@ -335,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_accept_the_four_modes_and_need_a_target_only_for_custom_branch() {
+    fn keys_accept_the_modes_and_need_a_target_only_for_custom_branch_and_exact_base() {
         for mode in ["unstaged", "last_commit", "branch_vs_master"] {
             assert_eq!(DiffKey::new("w", mode, None).unwrap().target, "");
             assert!(
@@ -351,6 +356,14 @@ mod tests {
         );
         assert!(DiffKey::new("w", "custom_branch", None).is_err());
         assert!(DiffKey::new("w", "custom_branch", Some("  ")).is_err());
+        // A feature run's exact base-commit diff keys on its commit.
+        assert_eq!(
+            DiffKey::new("w", "exact_base", Some("abc123"))
+                .unwrap()
+                .target,
+            "abc123"
+        );
+        assert!(DiffKey::new("w", "exact_base", None).is_err());
         let err = DiffKey::new("w", "staged", None).unwrap_err();
         assert!(
             err.contains("unstaged") && err.contains("custom_branch"),

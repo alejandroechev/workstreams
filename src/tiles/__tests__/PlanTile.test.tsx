@@ -512,7 +512,8 @@ describe("PlanTile feature runs (review round 2)", () => {
     fireEvent.click(await screen.findByTestId("plan-tab-changes"));
     await waitFor(() => expect(repoExplorerProps).toHaveBeenCalled());
     const viewState = JSON.parse(repoExplorerProps.mock.calls[repoExplorerProps.mock.calls.length - 1][0].configJson).viewState;
-    expect(viewState).toMatchObject({ diffMode: "custom_branch", customDiffBranch: run.baseCommit });
+    // Exactly the starting commit vs HEAD, no merge base (round 3, f7).
+    expect(viewState).toMatchObject({ diffMode: "exact_base", customDiffBranch: run.baseCommit });
     fireEvent.click(await screen.findByRole("button", { name: /Kill stage/ }));
     await waitFor(() => expect(kill).toHaveBeenCalledWith(run.id, execution));
   });

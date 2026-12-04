@@ -2306,7 +2306,7 @@ export default function App() {
         },
       }, runId)
         .then((target) => {
-          requestFocusRun(runId);
+          requestFocusRun(runId, target.tileId);
           open(target.workstreamId, target.tileId);
         })
         .catch((error) => {
