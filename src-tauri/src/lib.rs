@@ -739,6 +739,231 @@ fn inbox_post_app_message(
     inbox_messages::post_from_app(&db, &workstream_id, &tile_id, &level, &title, &body).map(|_| ())
 }
 
+// ── Feature runs (ADR 049) ──────────────────────────────────────────
+
+/// Turns what a feature run changed into the events the UI listens for.
+fn emit_feature_notice(app: &AppHandle, notice: feature_runs::Notice) {
+    use feature_runs::Notice;
+    let _ = match notice {
+        Notice::Run(id) => app.emit("feature-run", serde_json::json!({ "id": id })),
+        Notice::Inbox => app.emit(
+            "state-changed",
+            serde_json::json!({"entity": "agent_message", "id": "", "action": "added"}),
+        ),
+        Notice::Phone => app.emit(
+            "state-changed",
+            serde_json::json!({"entity": "companion_message", "id": "", "action": "added"}),
+        ),
+        Notice::Workstreams => app.emit(
+            "state-changed",
+            serde_json::json!({"entity": "workstream", "id": "", "action": "created"}),
+        ),
+    };
+}
+
+fn announce_feature(app: &AppHandle, notices: Vec<feature_runs::Notice>) {
+    let mut seen = vec![];
+    for notice in notices {
+        if !seen.contains(&notice) {
+            emit_feature_notice(app, notice.clone());
+            seen.push(notice);
+        }
+    }
+}
+
+/// Starts a feature run. A new worktree is made without the database lock
+/// (ADR 011); the run then goes on its own thread.
+#[tauri::command]
+fn feature_run_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    origin_workstream_id: String,
+    plan_tile_id: Option<String>,
+    config: feature_run_engine::Config,
+) -> Result<feature_runs::FeatureRun, String> {
+    let mut plan = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        feature_runs::plan_start(&db, &origin_workstream_id, plan_tile_id.as_deref(), config)?
+    };
+    feature_runs::provision(&mut plan, &AppProvisioner { app: app.clone() })?;
+    let mut notices = vec![];
+    let run = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        feature_runs::record_start(&db, plan, &mut notices)?
+    };
+    announce_feature(&app, notices);
+    feature_runs::kick(&run.id);
+    Ok(run)
+}
+
+#[tauri::command]
+fn feature_run_list(
+    state: State<'_, AppState>,
+    origin_workstream_id: Option<String>,
+) -> Result<Vec<feature_runs::FeatureRun>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    feature_runs::list(&db, origin_workstream_id.as_deref())
+}
+
+#[tauri::command]
+fn feature_run_get(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<feature_runs::RunDetail, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    feature_runs::detail(&db, &id)
+}
+
+fn feature_run_action(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    id: &str,
+    action: feature_runs::Action,
+) -> Result<feature_runs::FeatureRun, String> {
+    let mut notices = vec![];
+    let run = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        feature_runs::act(&db, id, action, &mut notices)?
+    };
+    announce_feature(app, notices);
+    feature_runs::kick(id);
+    Ok(run)
+}
+
+#[tauri::command]
+fn feature_run_approve(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<feature_runs::FeatureRun, String> {
+    feature_run_action(&app, &state, &id, feature_runs::Action::Approve)
+}
+
+#[tauri::command]
+fn feature_run_request_changes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    text: String,
+) -> Result<feature_runs::FeatureRun, String> {
+    feature_run_action(
+        &app,
+        &state,
+        &id,
+        feature_runs::Action::RequestChanges(text),
+    )
+}
+
+#[tauri::command]
+fn feature_run_answer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    text: String,
+) -> Result<feature_runs::FeatureRun, String> {
+    feature_run_action(&app, &state, &id, feature_runs::Action::Answer(text))
+}
+
+#[tauri::command]
+fn feature_run_stop(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<feature_runs::FeatureRun, String> {
+    feature_run_action(&app, &state, &id, feature_runs::Action::Stop)
+}
+
+#[tauri::command]
+fn feature_run_retry_stage(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<feature_runs::FeatureRun, String> {
+    feature_run_action(&app, &state, &id, feature_runs::Action::Retry)
+}
+
+#[tauri::command]
+fn feature_run_resume(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    text: String,
+) -> Result<feature_runs::FeatureRun, String> {
+    feature_run_action(&app, &state, &id, feature_runs::Action::Resume(text))
+}
+
+#[tauri::command]
+fn feature_run_update_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    config: feature_run_engine::Config,
+) -> Result<feature_runs::FeatureRun, String> {
+    feature_run_action(
+        &app,
+        &state,
+        &id,
+        feature_runs::Action::UpdateConfig(Box::new(config)),
+    )
+}
+
+#[tauri::command]
+fn feature_run_kill_stage(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<feature_runs::FeatureRun, String> {
+    let mut notices = vec![];
+    let run = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        feature_runs::kill_stage(&db, &id, &mut notices)?
+    };
+    announce_feature(&app, notices);
+    Ok(run)
+}
+
+/// A phone reply to a run's notification (ADR 049, US-8).
+#[tauri::command]
+fn feature_run_phone_reply(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    text: String,
+) -> Result<feature_runs::FeatureRun, String> {
+    let mut notices = vec![];
+    let run = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        feature_runs::phone_reply(&db, &id, &text, &mut notices)?
+    };
+    announce_feature(&app, notices);
+    feature_runs::kick(&id);
+    Ok(run)
+}
+
+/// Where a run could change code, for the start dialog, with whether the
+/// workstream's folder has uncommitted changes.
+#[tauri::command]
+fn feature_run_workspace(
+    state: State<'_, AppState>,
+    workstream_id: String,
+) -> Result<serde_json::Value, String> {
+    let info = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        feature_runs::workspace_info(&db, &workstream_id)?
+    };
+    let dirty = info.directory.as_deref().is_some_and(|dir| {
+        git_cmd()
+            .args(["status", "--porcelain"])
+            .current_dir(dir)
+            .output()
+            .map(|out| out.status.success() && !out.stdout.is_empty())
+            .unwrap_or(false)
+    });
+    let mut value = serde_json::to_value(info).map_err(|e| e.to_string())?;
+    value["dirty"] = serde_json::json!(dirty);
+    Ok(value)
+}
+
 #[tauri::command]
 fn diagram_list_boards(
     state: State<'_, AppState>,
@@ -7192,6 +7417,10 @@ pub fn run() {
                 if let Err(error) = periodic_runs::interrupt_stale(&conn, now_ms()) {
                     eprintln!("[periodic] Startup reconciliation failed: {error}");
                 }
+                // A feature run left mid-turn stops at a failure gate (ADR 049).
+                if let Err(error) = feature_runs::interrupt_stale(&conn) {
+                    eprintln!("[feature-run] Startup reconciliation failed: {error}");
+                }
                 // Prompt image runs die with the app too (ADR 048).
                 if let Err(error) = diagrams::interrupt_running_images(&conn) {
                     eprintln!("[diagram] Startup reconciliation failed: {error}");
@@ -7201,6 +7430,31 @@ pub fn run() {
                 if let Err(error) = diagram_image::claim_app_runs_root() {
                     eprintln!("[diagram] Run folder claim failed: {error}");
                 }
+            }
+            // The feature-run stage runner (ADR 049).
+            {
+                let state = app.state::<AppState>();
+                let handle = app.handle().clone();
+                let identities = Arc::clone(&state.agent_identities);
+                let events_root = db::resolve_db_path()
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| std::path::PathBuf::from("."))
+                    .join("feature-runs");
+                feature_runs::install(feature_runs::Runtime::new(
+                    Arc::clone(&state.db),
+                    Arc::new(periodic_runner::SystemLauncher),
+                    Arc::new(periodic_runner::SystemClock),
+                    events_root,
+                    Arc::new(move |notice| emit_feature_notice(&handle, notice)),
+                    Arc::new(move |db, run| {
+                        run.plan_tile_id
+                            .as_deref()
+                            .and_then(|tile| workstream_env_from_db(db, tile, &identities))
+                            .map(|env| env.into_iter().collect())
+                            .unwrap_or_default()
+                    }),
+                ));
             }
             // Open the agent channel. A failure here must not stop the app:
             // everything else still works, the agent surface is simply absent,
@@ -7390,6 +7644,19 @@ pub fn run() {
             schedule_update,
             schedule_delete,
             periodic_run_start,
+            feature_run_start,
+            feature_run_list,
+            feature_run_get,
+            feature_run_approve,
+            feature_run_request_changes,
+            feature_run_answer,
+            feature_run_stop,
+            feature_run_retry_stage,
+            feature_run_resume,
+            feature_run_update_config,
+            feature_run_kill_stage,
+            feature_run_phone_reply,
+            feature_run_workspace,
             periodic_run_list,
             periodic_run_get,
             periodic_run_skip,
@@ -7487,6 +7754,9 @@ pub fn run() {
                 }
                 state.pty.close_all();
                 state.periodic_runs.kill_all();
+                if let Some(runtime) = feature_runs::runtime() {
+                    runtime.kill_all();
+                }
                 // Nothing new starts, every generation is cancelled, and their
                 // workers get up to 2 s to remove their run folders (ADR 048).
                 diagram_image::jobs().shutdown(std::time::Duration::from_secs(2));

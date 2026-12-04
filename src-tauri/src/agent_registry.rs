@@ -961,6 +961,95 @@ pub const COMMANDS: &[Command] = &[
         destructive: false,
         handler: ws_update,
     },
+    Command {
+        id: "feature_run.start",
+        // Never the idea or the config: they are the user's business.
+        log_params: &["name", "where"],
+        summary: "Start a feature run from your workstream (ADR 049): one headless Copilot session runs Grill, Spec · Acceptance · Plan, Implement, Review, Validate and Ship, stopping at the gates (params: idea (idea=@- reads stdin), name = branch-safe, default derived from the idea, where = new_worktree|folder|worktree, default new_worktree (branch feature/<name> and a child workstream), config = JSON of the dialog's settings: gates {grill, acceptance, plan, ship}, agentMayAsk, phone none|finish|every, model, stageModels, skip, events [{id, when, text}]; config=@- reads stdin). Returns the run",
+        requires_identity: true,
+        destructive: false,
+        handler: feature_run_start,
+    },
+    Command {
+        id: "feature_run.list",
+        log_params: &[],
+        summary: "Feature runs started from workstreams you may act on, newest first: id, name, status (running, waiting, failed, stopped, done), stages, the waiting gate, branch, child workstream",
+        requires_identity: true,
+        destructive: false,
+        handler: feature_run_list,
+    },
+    Command {
+        id: "feature_run.get",
+        log_params: &["id"],
+        summary: "One feature run with its stages, gate and typed log (params: id)",
+        requires_identity: true,
+        destructive: false,
+        handler: feature_run_get,
+    },
+    Command {
+        id: "feature_run.approve",
+        log_params: &["id"],
+        summary: "Approve the gate a feature run waits at (grill, acceptance, plan or before ship) so it goes on (params: id)",
+        requires_identity: true,
+        destructive: false,
+        handler: feature_run_approve,
+    },
+    Command {
+        id: "feature_run.request_changes",
+        log_params: &["id"],
+        summary: "At a gate: re-run the stage in the run's session with your text, then come back to the gate (params: id, text; text=@- reads stdin)",
+        requires_identity: true,
+        destructive: false,
+        handler: feature_run_request_changes,
+    },
+    Command {
+        id: "feature_run.answer",
+        log_params: &["id"],
+        summary: "Answer the agent's NEEDS INPUT question; the session resumes with it (params: id, text; text=@- reads stdin)",
+        requires_identity: true,
+        destructive: false,
+        handler: feature_run_answer,
+    },
+    Command {
+        id: "feature_run.stop",
+        log_params: &["id"],
+        summary: "Stop a feature run; its worktree and branch are kept (params: id)",
+        requires_identity: true,
+        destructive: true,
+        handler: feature_run_stop,
+    },
+    Command {
+        id: "feature_run.kill_stage",
+        log_params: &["id"],
+        summary: "Kill the running stage's process group; the stage fails and the run waits at a failure gate (no \"when the run fails\" prompts) (params: id)",
+        requires_identity: true,
+        destructive: true,
+        handler: feature_run_kill_stage,
+    },
+    Command {
+        id: "feature_run.retry_stage",
+        log_params: &["id"],
+        summary: "At a failure gate: run the failed stage or event prompt again (params: id)",
+        requires_identity: true,
+        destructive: false,
+        handler: feature_run_retry_stage,
+    },
+    Command {
+        id: "feature_run.resume",
+        log_params: &["id"],
+        summary: "At a failure gate: resume the session with your instructions (params: id, text; text=@- reads stdin)",
+        requires_identity: true,
+        destructive: false,
+        handler: feature_run_resume,
+    },
+    Command {
+        id: "feature_run.update_config",
+        log_params: &["id"],
+        summary: "Change a running run's gates, asking, phone notifications, Skip, models and event prompts; applies to stages and prompts not started yet, each change logged (params: id, config = JSON as in feature_run.start; config=@- reads stdin)",
+        requires_identity: true,
+        destructive: false,
+        handler: feature_run_update_config,
+    },
 ];
 
 /// Reads a required string parameter, explaining the shape when it is absent.
@@ -3759,6 +3848,292 @@ pub fn respond(result: Result<CommandOutcome, AgentError>) -> AgentResponse {
         Ok(outcome) => AgentResponse::ok(outcome.data),
         Err(error) => AgentResponse::failed(error),
     }
+}
+
+// ── Feature runs (ADR 049) ──────────────────────────────────────────
+
+/// A build that can't make worktrees: a run in the workstream's own folder
+/// still starts.
+struct NoWorktrees;
+
+impl Provisioner for NoWorktrees {
+    fn derive_worktree_path(&self, _: &str, _: &str) -> Result<DerivedWorktree, String> {
+        Err("This build cannot create worktrees.".into())
+    }
+    fn create_worktree(&self, _: &str, _: &str, _: Option<&str>) -> Result<String, String> {
+        Err("This build cannot create worktrees.".into())
+    }
+}
+
+fn feature_run_error(error: String) -> AgentError {
+    AgentError::new(
+        "FEATURE_RUN",
+        error,
+        "Read the run with feature_run.get to see what it waits for.",
+    )
+}
+
+/// Tells the app's runner and UI about a run's change.
+fn feature_run_changed(
+    run: &crate::feature_runs::FeatureRun,
+    notices: Vec<crate::feature_runs::Notice>,
+    action: &str,
+) -> CommandOutcome {
+    crate::feature_runs::announce(notices);
+    crate::feature_runs::kick(&run.id);
+    CommandOutcome::changed(
+        serde_json::to_value(run).unwrap_or_default(),
+        StateChange::new("feature_run", &run.id, action),
+    )
+}
+
+/// A branch-safe name from the idea's first words (`deriveName` in TS).
+fn derive_run_name(idea: &str) -> String {
+    let cleaned: String = idea
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .take(5)
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// The dialog's settings from `config` (JSON text or object), over the defaults.
+fn feature_run_config(
+    params: &serde_json::Value,
+    base: serde_json::Value,
+) -> Result<crate::feature_run_engine::Config, AgentError> {
+    let mut merged = base;
+    if let Some(raw) = params.get("config") {
+        let given: serde_json::Value = match raw {
+            serde_json::Value::String(text) => serde_json::from_str(text).map_err(|e| {
+                AgentError::new(
+                    "BAD_PARAM",
+                    format!("config is not JSON: {e}"),
+                    "Pass config as a JSON object of the run's settings.",
+                )
+            })?,
+            other => other.clone(),
+        };
+        if let (Some(target), Some(source)) = (merged.as_object_mut(), given.as_object()) {
+            for (key, value) in source {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    serde_json::from_value(merged).map_err(|e| {
+        AgentError::new(
+            "BAD_PARAM",
+            format!("config doesn't fit a feature run: {e}"),
+            "See feature_run.start's summary for its fields.",
+        )
+    })
+}
+
+fn feature_run_target(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<crate::feature_runs::FeatureRun, AgentError> {
+    let caller = context.caller()?;
+    let id = required_str(params, "id")?;
+    let run = crate::feature_runs::get(context.db, &id)
+        .map_err(feature_run_error)?
+        .ok_or_else(|| {
+            AgentError::new(
+                "NO_SUCH_RUN",
+                format!("No feature run {id}"),
+                "Use feature_run.list to see the runs.",
+            )
+        })?;
+    may_act_on(context.db, caller, &run.origin_workstream_id)?;
+    Ok(run)
+}
+
+fn feature_run_start(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let caller = context.caller()?;
+    let Some(workstream) = caller.workstream_id().map(str::to_string) else {
+        return Err(AgentError::new(
+            "NOT_A_SESSION",
+            "Only a Copilot session in Workstreams can start a feature run here",
+            "Use New feature run in the Plan tile.",
+        ));
+    };
+    may_act_on(context.db, caller, &workstream)?;
+    let idea = required_str(params, "idea")?;
+    let name = optional_str(params, "name").unwrap_or_else(|| derive_run_name(&idea));
+    let mut base =
+        serde_json::to_value(crate::feature_run_engine::Config::default()).unwrap_or_default();
+    base["idea"] = serde_json::json!(idea);
+    base["name"] = serde_json::json!(name);
+    if let Some(place) = optional_str(params, "where") {
+        base["where"] = serde_json::json!(place);
+    }
+    let mut config = feature_run_config(params, base)?;
+    config.idea = idea;
+    config.name = name;
+    let mut notices = vec![];
+    let provisioner: &dyn Provisioner = context.provisioner.unwrap_or(&NoWorktrees);
+    let run = crate::feature_runs::start(
+        context.db,
+        provisioner,
+        &workstream,
+        None,
+        config,
+        &mut notices,
+    )
+    .map_err(feature_run_error)?;
+    Ok(feature_run_changed(&run, notices, "created"))
+}
+
+fn feature_run_list(
+    context: &CommandContext,
+    _: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let caller = context.caller()?;
+    let runs: Vec<_> = crate::feature_runs::list(context.db, None)
+        .map_err(feature_run_error)?
+        .into_iter()
+        .filter(|run| may_act_on(context.db, caller, &run.origin_workstream_id).is_ok())
+        .collect();
+    Ok(CommandOutcome::read(serde_json::json!({ "runs": runs })))
+}
+
+fn feature_run_get(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let run = feature_run_target(context, params)?;
+    let detail = crate::feature_runs::detail(context.db, &run.id).map_err(feature_run_error)?;
+    Ok(CommandOutcome::read(
+        serde_json::to_value(detail).unwrap_or_default(),
+    ))
+}
+
+fn feature_run_act(
+    context: &CommandContext,
+    params: &serde_json::Value,
+    action: crate::feature_runs::Action,
+    label: &str,
+) -> Result<CommandOutcome, AgentError> {
+    let run = feature_run_target(context, params)?;
+    let mut notices = vec![];
+    let run = crate::feature_runs::act(context.db, &run.id, action, &mut notices)
+        .map_err(feature_run_error)?;
+    Ok(feature_run_changed(&run, notices, label))
+}
+
+fn feature_run_approve(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    feature_run_act(
+        context,
+        params,
+        crate::feature_runs::Action::Approve,
+        "approved",
+    )
+}
+
+fn feature_run_request_changes(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let text = required_str(params, "text")?;
+    feature_run_act(
+        context,
+        params,
+        crate::feature_runs::Action::RequestChanges(text),
+        "changes_requested",
+    )
+}
+
+fn feature_run_answer(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let text = required_str(params, "text")?;
+    feature_run_act(
+        context,
+        params,
+        crate::feature_runs::Action::Answer(text),
+        "answered",
+    )
+}
+
+fn feature_run_stop(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    feature_run_act(
+        context,
+        params,
+        crate::feature_runs::Action::Stop,
+        "stopped",
+    )
+}
+
+fn feature_run_retry_stage(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    feature_run_act(
+        context,
+        params,
+        crate::feature_runs::Action::Retry,
+        "retried",
+    )
+}
+
+fn feature_run_resume(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let text = required_str(params, "text")?;
+    feature_run_act(
+        context,
+        params,
+        crate::feature_runs::Action::Resume(text),
+        "resumed",
+    )
+}
+
+fn feature_run_update_config(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let run = feature_run_target(context, params)?;
+    if params.get("config").is_none() {
+        return Err(AgentError::new(
+            "MISSING_PARAM",
+            "config is required",
+            "Pass config as a JSON object of the run's settings.",
+        ));
+    }
+    let base = serde_json::to_value(&run.config).unwrap_or_default();
+    let config = feature_run_config(params, base)?;
+    feature_run_act(
+        context,
+        params,
+        crate::feature_runs::Action::UpdateConfig(Box::new(config)),
+        "config_changed",
+    )
+}
+
+fn feature_run_kill_stage(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let run = feature_run_target(context, params)?;
+    let mut notices = vec![];
+    let run = crate::feature_runs::kill_stage(context.db, &run.id, &mut notices)
+        .map_err(feature_run_error)?;
+    Ok(feature_run_changed(&run, notices, "killed"))
 }
 
 #[cfg(test)]
@@ -7960,5 +8335,123 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "BAD_PARAM", "both forms at once are ambiguous");
+    }
+
+    fn feature_db() -> Connection {
+        let db = memory_db();
+        db.execute_batch(
+            "INSERT INTO projects (id, name, directory, created_at, updated_at) VALUES ('p1', 'repo', '/repo', 'x', 'x');
+             INSERT INTO workstreams (id, name, directory, project_id, workstream_type, git_branch, created_at, updated_at)
+               VALUES ('w1', 'workstreams', '/repo', 'p1', 'base_repo', 'master', 'x', 'x'),
+                      ('w2', 'other', '/other', NULL, 'standalone', NULL, 'x', 'x');
+             INSERT INTO tiles (id, workstream_id, tile_type, title, config_json, created_at, updated_at)
+               VALUES ('me', 'w1', 'copilot_session', 'Me', '{}', 'x', 'x');",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn feature_run_commands_have_parity_with_the_ui() {
+        let db = feature_db();
+        let me = agent("me", "w1");
+        let provisioner = FakeProvisioner::default();
+        let started = call_with(
+            &db,
+            &me,
+            "feature_run.start",
+            serde_json::json!({
+                "idea": "Add a CONTRIBUTING.md",
+                "config": "{\"gates\":{\"grill\":true,\"acceptance\":false,\"plan\":false,\"ship\":false},\"phone\":\"none\"}"
+            }),
+            &provisioner,
+        )
+        .unwrap();
+        let id = started.data["id"].as_str().unwrap().to_string();
+        assert_eq!(started.data["name"], "add-a-contributing-md");
+        assert_eq!(started.data["branch"], "feature/add-a-contributing-md");
+        assert_eq!(started.data["config"]["phone"], "none");
+        assert_eq!(started.change.as_ref().unwrap().entity, "feature_run");
+        assert_eq!(provisioner.created.lock().unwrap().len(), 1);
+        let listed = call(&db, &me, "feature_run.list", serde_json::json!({})).unwrap();
+        assert_eq!(listed.data["runs"][0]["id"], id);
+        // Play the grill turn, as the app's runner would.
+        {
+            let mut run = crate::feature_runs::get(&db, &id).unwrap().unwrap();
+            crate::feature_run_engine::advance(&mut run.engine, &run.config);
+            crate::feature_run_engine::begin_step(&mut run.engine, &run.config).unwrap();
+            crate::feature_run_engine::complete_step(
+                &mut run.engine,
+                &run.config,
+                crate::feature_run_engine::Outcome::Ok {
+                    answer: Some("Written.".into()),
+                },
+            );
+            crate::feature_runs::save(&db, &mut run).unwrap();
+        }
+        let got = call(&db, &me, "feature_run.get", serde_json::json!({"id": id})).unwrap();
+        assert_eq!(got.data["run"]["engine"]["gate"]["kind"], "grill");
+        assert_eq!(got.data["log"][0]["kind"], "config");
+        let refused = call(
+            &db,
+            &me,
+            "feature_run.answer",
+            serde_json::json!({"id": id, "text": "x"}),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, "FEATURE_RUN");
+        assert!(refused.message.contains("isn't waiting for an answer"));
+        call(
+            &db,
+            &me,
+            "feature_run.request_changes",
+            serde_json::json!({"id": id, "text": "More questions"}),
+        )
+        .unwrap();
+        let mut config: serde_json::Value = got.data["run"]["config"].clone();
+        config["gates"]["ship"] = serde_json::json!(true);
+        let updated = call(
+            &db,
+            &me,
+            "feature_run.update_config",
+            serde_json::json!({"id": id, "config": config.to_string()}),
+        )
+        .unwrap();
+        assert_eq!(updated.data["config"]["gates"]["ship"], true);
+        let kill = call(
+            &db,
+            &me,
+            "feature_run.kill_stage",
+            serde_json::json!({"id": id}),
+        )
+        .unwrap_err();
+        assert!(kill.message.contains("No stage is running"));
+        let stopped = call(&db, &me, "feature_run.stop", serde_json::json!({"id": id})).unwrap();
+        assert_eq!(stopped.data["status"], "stopped");
+        for cmd in ["feature_run.approve", "feature_run.retry_stage"] {
+            assert!(
+                call(&db, &me, cmd, serde_json::json!({"id": id})).is_err(),
+                "{cmd}"
+            );
+        }
+        assert!(call(
+            &db,
+            &me,
+            "feature_run.resume",
+            serde_json::json!({"id": id, "text": "go"})
+        )
+        .is_err());
+        // Another workstream's runs are out of scope.
+        let far = agent("far", "w2");
+        let out = call(&db, &far, "feature_run.get", serde_json::json!({"id": id})).unwrap_err();
+        assert_eq!(out.code, "OUT_OF_SCOPE");
+        assert!(call(&db, &far, "feature_run.list", serde_json::json!({}))
+            .unwrap()
+            .data["runs"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let bad = call(&db, &me, "feature_run.start", serde_json::json!({"idea": "x", "config": "{\"events\":[{\"id\":\"a\",\"when\":\"event:a\",\"text\":\"t\"}]}"})).unwrap_err();
+        assert!(bad.message.contains("a → a"));
     }
 }

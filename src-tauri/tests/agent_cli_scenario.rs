@@ -1771,3 +1771,130 @@ fn failure_reports_triage_and_mute_all_through_the_cli() {
     drop(server);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Feature runs through the real binary (ADR 049, CLI parity): start one in
+/// the workstream's folder with the idea on stdin and a config, read it back,
+/// see an action that doesn't fit refused with a usable message, change the
+/// config (a chain cycle is refused, named), and stop it.
+#[test]
+fn feature_runs_are_started_read_changed_and_stopped_through_the_cli() {
+    use std::io::Write;
+    let dir = scratch_dir("frun");
+    let path = socket_path_in(&dir, 49);
+    let db_path = dir.join("ws.db");
+    let db = workstreams_lib::db::open_db(&db_path).unwrap();
+    db.execute_batch(
+        "INSERT INTO workstreams (id, name, directory, created_at, updated_at) VALUES ('ws', 'Courses', '/courses', 't', 't');
+         INSERT INTO workstream_layouts (workstream_id, layout_mode, tile_order_json, updated_at)
+           VALUES ('ws', 'grid', '[\"tile\"]', 't');
+         INSERT INTO tiles (id, workstream_id, tile_type, title, config_json, created_at, updated_at) VALUES
+           ('tile', 'ws', 'copilot_session', 'Agent', '{}', 't', 't');",
+    )
+    .unwrap();
+    let identities = std::sync::Arc::new(IdentityRegistry::new());
+    let token = identities.issue("tile", "ws");
+    let server =
+        AgentSocketServer::start(path.clone(), serve_with_db(identities, db_path.clone())).unwrap();
+    let run = |args: &[&str], stdin: Option<&str>| {
+        let mut child = cli()
+            .args(args)
+            .env(SOCKET_ENV_VAR, &path)
+            .env(TOKEN_ENV_VAR, &token)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.unwrap_or("").as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.success(), body)
+    };
+    let (ok, started) = run(
+        &[
+            "agent",
+            "call",
+            "feature_run.start",
+            "where=folder",
+            "name=contrib",
+            r#"config={"gates":{"grill":false,"acceptance":true,"plan":false,"ship":true},"phone":"none","events":[{"id":"push","when":"run:finish","text":"Push the branch."}]}"#,
+            "idea=@-",
+        ],
+        Some("Add a CONTRIBUTING.md with a short how-to-test section"),
+    );
+    assert!(ok, "{started}");
+    let id = started["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(started["data"]["name"], "contrib");
+    assert_eq!(started["data"]["where"], "folder");
+    assert_eq!(started["data"]["directory"], "/courses");
+    assert_eq!(
+        started["data"]["config"]["idea"],
+        "Add a CONTRIBUTING.md with a short how-to-test section"
+    );
+    assert_eq!(started["data"]["config"]["gates"]["grill"], false);
+    assert_eq!(started["data"]["status"], "running");
+
+    let (_, listed) = run(&["agent", "call", "feature_run.list"], None);
+    assert_eq!(listed["data"]["runs"][0]["id"], id);
+    let target = format!("id={id}");
+    let (_, got) = run(&["agent", "call", "feature_run.get", &target], None);
+    assert_eq!(got["data"]["run"]["engine"]["stages"]["idea"], "done");
+    assert_eq!(got["data"]["log"][0]["kind"], "config");
+
+    let (ok, refused) = run(&["agent", "call", "feature_run.approve", &target], None);
+    assert!(!ok);
+    assert_eq!(refused["code"], "FEATURE_RUN");
+    assert!(refused["message"]
+        .as_str()
+        .unwrap()
+        .contains("isn't waiting at a gate"));
+
+    let (ok, cycle) = run(
+        &[
+            "agent",
+            "call",
+            "feature_run.update_config",
+            &target,
+            "config=@-",
+        ],
+        Some(
+            r#"{"events":[{"id":"a","when":"event:b","text":"x"},{"id":"b","when":"event:a","text":"y"}]}"#,
+        ),
+    );
+    assert!(!ok);
+    assert!(cycle["message"].as_str().unwrap().contains("a → b → a"));
+    let (ok, changed) = run(
+        &[
+            "agent",
+            "call",
+            "feature_run.update_config",
+            &target,
+            r#"config={"gates":{"grill":false,"acceptance":true,"plan":false,"ship":false}}"#,
+        ],
+        None,
+    );
+    assert!(ok, "{changed}");
+    assert_eq!(changed["data"]["config"]["gates"]["ship"], false);
+    assert_eq!(changed["data"]["config"]["events"][0]["id"], "push");
+
+    let (ok, stopped) = run(&["agent", "call", "feature_run.stop", &target], None);
+    assert!(ok, "{stopped}");
+    assert_eq!(stopped["data"]["status"], "stopped");
+    let (_, log) = run(&["agent", "call", "feature_run.get", &target], None);
+    let texts: Vec<String> = log["data"]["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["text"].as_str().unwrap().to_string())
+        .collect();
+    assert!(texts.contains(&"Gate “Before ship” turned off.".to_string()));
+    assert!(texts.iter().any(|t| t.contains("You stopped the run")));
+    drop(db);
+    drop(server);
+    std::fs::remove_dir_all(&dir).ok();
+}

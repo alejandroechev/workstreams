@@ -775,6 +775,13 @@ pub fn install(runtime: Arc<Runtime>) {
     let _ = RUNTIME.set(runtime);
 }
 
+/// Tells the app what changed (no-op without the app's runner).
+pub fn announce(notices: Vec<Notice>) {
+    if let Some(runtime) = runtime() {
+        runtime.emit(notices);
+    }
+}
+
 /// Lets the app's runner go on with a run (after a start or an action).
 pub fn kick(id: &str) {
     if let Some(runtime) = runtime() {
