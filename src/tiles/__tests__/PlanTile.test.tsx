@@ -518,3 +518,27 @@ describe("PlanTile feature runs (review round 2)", () => {
     await waitFor(() => expect(kill).toHaveBeenCalledWith(run.id, execution));
   });
 });
+
+describe("PlanTile new feature run dialog (AT-4 fix)", () => {
+  it("keeps what I typed when the linked session loads after the dialog opened, and names the workstream", async () => {
+    const backend = new MemoryBackend();
+    const project = await backend.createProject("repo", "/repo", "#fff");
+    const ws = await backend.createWorkstream("workstreams", "/repo", { projectId: project.id, workstreamType: "base_repo" });
+    backend.seedSessionFeatures("sess-1", { features: [], currentPlanId: null });
+    const view = (linked: string[]) => (
+      <BackendProvider backend={backend}>
+        <PlanTile tileId="t1" isFocused linkedSessionIds={linked} workstreamId={ws.id} />
+      </BackendProvider>
+    );
+    const { rerender } = render(view([]));
+    fireEvent.click(await screen.findByTestId("new-feature-run"));
+    const dialog = await screen.findByRole("dialog", { name: "New feature run" });
+    expect(dialog.textContent).toContain("“workstreams”");
+    fireEvent.change(screen.getByLabelText("What do you want built?"), { target: { value: "Add a CONTRIBUTING.md" } });
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "contributing" } });
+    rerender(view(["sess-1"]));
+    await waitFor(() => expect(screen.getByTestId("plan-tile").textContent).not.toContain("No Copilot session linked"));
+    expect((screen.getByLabelText("What do you want built?") as HTMLTextAreaElement).value).toBe("Add a CONTRIBUTING.md");
+    expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("contributing");
+  });
+});

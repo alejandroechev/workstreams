@@ -385,6 +385,16 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
   const [runDetail, setRunDetail] = useState<FeatureRunDetail | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
+  // The workstream's name for the dialog, read when the host doesn't pass it.
+  const [resolvedWorkstreamName, setResolvedWorkstreamName] = useState<string | null>(null);
+  useEffect(() => {
+    if (workstreamName || !workstreamId) return;
+    let cancelled = false;
+    backend.listWorkstreams()
+      .then((all) => { if (!cancelled) setResolvedWorkstreamName(all.find((w) => w.id === workstreamId)?.name ?? null); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [backend, workstreamId, workstreamName]);
   const viewRunId = runTileId ?? shownRunId;
   const viewedRun = viewRunId && runDetail?.run.id === viewRunId ? runDetail.run : null;
   const runMode = viewRunId !== null;
@@ -700,11 +710,15 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
       onNewRun={() => setDialogOpen(true)}
     />
   ) : null;
+  // One stable place for the dialog: the first child of the tile's root in
+  // both layouts, keyed, so a session that loads while it is open doesn't
+  // remount it and wipe what was typed.
   const dialog = dialogOpen && workstreamId ? (
     <NewFeatureRunDialog
+      key="new-feature-run-dialog"
       backend={backend}
       workstreamId={workstreamId}
-      workstreamName={workstreamName}
+      workstreamName={workstreamName ?? resolvedWorkstreamName ?? undefined}
       planTileId={tileId}
       lastConfig={runs[0]?.config ?? null}
       onClose={() => setDialogOpen(false)}
@@ -720,13 +734,13 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
   if (!sessionId) {
     return (
       <div data-testid="plan-tile" style={{ display: "flex", flexDirection: "column", height: "100%", color: "#aaa" }}>
+        {dialog}
         {runsBar}
         <div style={{ padding: 16 }}>
           {runMode
             ? "Loading the run…"
             : "No Copilot session linked to this workstream. Link a session to see its plans."}
         </div>
-        {dialog}
       </div>
     );
   }
@@ -778,6 +792,7 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
 
   return (
     <div data-testid="plan-tile" data-run-id={viewedRun?.id} style={{ display: "flex", flexDirection: "column", height: "100%", color: "#eee" }}>
+      {dialog}
       {runsBar}
       {strip}
       {viewedRun && gate && (
@@ -1173,7 +1188,6 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
           )}
         </div>
       </div>
-      {dialog}
     </div>
   );
 }
