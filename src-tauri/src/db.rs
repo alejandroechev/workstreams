@@ -876,6 +876,7 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     crate::pr_inbox::backfill_mute_keys(conn)?;
 
     crate::loops::init_loop_schema(conn)?;
+    crate::feature_runs::init_schema(conn)?;
 
     Ok(())
 }

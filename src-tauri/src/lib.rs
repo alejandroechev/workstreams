@@ -18,6 +18,8 @@ mod devlog;
 pub mod diagram_image;
 pub mod diagrams;
 pub mod diff_order;
+pub mod feature_run_engine;
+pub mod feature_runs;
 mod file_io;
 mod fs_watcher;
 mod inbox_messages;

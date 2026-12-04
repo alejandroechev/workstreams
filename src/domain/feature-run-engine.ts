@@ -230,7 +230,7 @@ function afterPhase(state: EngineState, config: FeatureRunConfig, effects: Effec
     case "review": {
       const trimmed = answer.replace(/^[\s*_]+/, "");
       if (trimmed.startsWith(REVIEW_FAILED_MARKER)) {
-        const findings = trimmed.slice(REVIEW_FAILED_MARKER.length).trim() || "Findings are still open after 3 rounds.";
+        const findings = trimmed.slice(REVIEW_FAILED_MARKER.length).replace(/^[\s*_]+/, "").trim() || "Findings are still open after 3 rounds.";
         return openFailure(state, config, effects, step, "Review still failing after round 3", findings, true);
       }
       return completeStage(state, config, stage);
