@@ -642,7 +642,8 @@ headless Copilot session ([ADR 049](adrs/049-feature-runs.md)):
   (`after-grill`), Implement (todo id in each commit message), Review
   (`adversarial-review`, at most 3 rounds, reviewer from the other model
   family), Validate (`validate-acceptance`) and Ship (your event prompts). Any
-  stage but Idea can be skipped. No time limits; any number of runs at once.
+  stage but Idea and Ship can be skipped (Ship's prompts only run past the
+  before-ship gate). No time limits; any number of runs at once.
 - **The dialog** (no presets; it starts from your last run in this workstream,
   idea and name empty): the idea, a name (derived from the idea, editable), the
   model (the project default) with per-stage overrides, where the code changes
@@ -669,11 +670,21 @@ headless Copilot session ([ADR 049](adrs/049-feature-runs.md)):
   (or, with asking off, is logged as an assumption). A crash is retried once;
   then a failure banner offers Retry stage, Resume with instructions and Stop
   run, and the "when the run fails" prompts run. **Kill stage** stops the
-  running stage's process group without those prompts.
+  running stage's process group without those prompts. Prompts fired when
+  waiting, when the run fails or when it finishes only report their own
+  failure (logged, no gate). An event prompt's child runs only after it
+  succeeds; its `NEEDS INPUT:` waits for your reply. A plan turn that wrote no
+  `acceptance.md` stops at a failure gate instead of the acceptance gate.
+- **Stale actions are refused:** every gate has an id; a click, CLI call
+  (`gate=<id>`) or phone reply for a gate the run has already left says so
+  instead of acting on the next one.
 - **Where to watch:** a new-worktree run gets a "feature: <name>" workstream
   nested under the starting one (Plan tile on the run, Repo Explorer on the
-  worktree), listed with its badge in the starting Plan tile. A run in place
-  shows behind a *This session's features* / *Run: <name>* switcher.
+  worktree), listed with its badge in the starting Plan tile. Its branch is
+  always new: a `feature/<name>` that already exists is refused. A run in
+  place shows behind a *This session's features* / *Run: <name>* switcher.
+  Inbox items about a run go to its own workstream even while the Inbox is
+  muted, and opening one focuses the run.
 - **The stage strip** tops the Plan tile for every feature: not started,
   running, waiting for you, done, failed, skipped; click a stage to open its
   tab. For a run, gated stages show *● you* and Kill stage shows while one

@@ -39,7 +39,8 @@ echo "Add a CONTRIBUTING.md with a short how-to-test section" | \
   "skip":{"validate":true},"events":[{"id":"push","when":"run:finish","text":"Push the branch."}]}`.
   When values: `after:plan|after:implement|after:review|after:validate`,
   `run:wait`, `run:fail`, `run:finish`, `event:<id>` (after that prompt
-  succeeds). A chain cycle, an empty or a duplicate id is refused.
+  succeeds). A chain cycle, an empty or a duplicate id, or skipping Ship is
+  refused.
 
 Ask the user before choosing gates for them: they decide where the run waits.
 
@@ -66,6 +67,10 @@ workstreams agent call feature_run.kill_stage id=<id>              # stops the r
 workstreams agent call feature_run.stop id=<id>                    # keeps worktree and branch
 workstreams agent call feature_run.update_config id=<id> config='{"gates":{"grill":false,"acceptance":true,"plan":false,"ship":false}}'
 ```
+
+Pass the gate's id from `feature_run.get` (`engine.gate.id`) as `gate=<id>` to
+approve, request_changes, answer, retry_stage, resume or stop: the call is
+refused if the run has moved on to another gate since you read it.
 
 `update_config` only affects stages and event prompts that haven't started;
 each change is noted in the run's log. Stopping and killing are destructive:

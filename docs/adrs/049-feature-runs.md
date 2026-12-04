@@ -42,8 +42,12 @@ Implement → Review (`adversarial-review`, at most 3 rounds) → Validate
 of **one** headless Copilot session: the first turn creates it with
 `--session-id=<S>`, every later one resumes `<S>`, so each stage has the
 earlier ones' context and the feature files land in that session's
-`files/features/<name>/`. Each stage may be **skipped**; a skipped stage fires
-no "after" event prompts. Stages use the run's model unless the config
+`files/features/<name>/`. Each stage but Ship may be **skipped**; a skipped
+stage fires no "after" event prompts. **Ship can't be skipped** (the dialog,
+both config validations and the CLI refuse it): its event prompts may push or
+deploy, so they only run past the before-ship gate when that gate is on. With
+Grill skipped, the Spec · Acceptance · Plan prompt says there is no
+grill-me.md and to work from the idea alone. Stages use the run's model unless the config
 overrides it per stage (`--model` is added unless the configured command sets
 one); the review prompt keeps adversarial-review's rule that the reviewer is
 from the other model family. The Implement prompt asks for the todo id in each
@@ -61,6 +65,17 @@ out the next Copilot turn, `completeStep` applies its outcome, and each person's
 action (approve, request changes, answer, retry, resume, stop) is a function too.
 The memory backend drives the TS engine with a fake Copilot (E2E); the native
 store drives the Rust one. Both keep the same JSON shape, so the UI reads either.
+
+A running turn keeps a **snapshot** of what its prompt was built from (its gate
+and whether the agent may ask), so a mid-run config edit never changes how the
+outcome of a started turn is read. Event prompts are queued as `fire` steps and
+expanded only when their trigger is reached, from the config of that moment.
+Every gate has an **id** (`g1`, `g2`, …): notifications carry it, and each
+action (desktop, CLI `gate=`, phone reply) may name the gate it was made for;
+an action for a gate that is no longer open is refused ("That gate was already
+handled…"). The engine only resumes a session (`--resume`) on positive
+evidence that the first turn created it (a message or tool call arrived, or a
+NEEDS INPUT reply), never inferred from an exit code.
 
 ### Gates, questions and failures
 
@@ -86,7 +101,12 @@ store drives the Rust one. Both keep the same JSON shape, so the UI reads either
   3 opens a **failure gate** (Retry stage / Resume with instructions / Stop run)
   that fires the "when the run fails" event prompts. **Kill stage** (shown only
   while a stage runs) kills the turn's process group by PID, marks the stage
-  failed and opens the failure gate *without* those prompts.
+  failed and opens the failure gate *without* those prompts. Killing a report
+  prompt (one fired while a gate is open) keeps that gate and what follows it.
+- After Spec · Acceptance · Plan, the run checks that `acceptance.md` exists
+  before opening the acceptance gate; without it the run stops at a
+  recoverable failure gate (Retry stage). Acceptance Review opens the
+  discovered `acceptance.md` directly, not a path derived from grill-me.md.
 
 ### Event prompts
 
@@ -94,10 +114,15 @@ Each has an id, a When (after Spec · Acceptance · Plan / Implement / Review /
 Validate, when waiting for me, when the run fails, when the run finishes, after
 event prompt `<id>`) and a prompt. They run as extra turns in the run's own
 session, in the order listed, before the next stage; a chained prompt runs
-after its parent **succeeds**. A failed prompt is a failure gate and nothing
-chained to it runs; "when the run fails" and "when waiting" prompts only report
-(they never open a gate), and a failing "when the run finishes" prompt opens a
-failure gate without firing the fail prompts, so nothing loops. Saving refuses
+after its parent **succeeds** (a readable answer that isn't a question). A
+failed prompt is a failure gate and nothing chained to it runs; a prompt that
+answers `NEEDS INPUT:` opens a question gate (when asking is on) and the reply
+resumes that prompt; an unreadable answer is a failure. Prompts fired "when
+waiting for me", "when the run fails" and "when the run finishes" only
+**report** their own failure (logged; no gate, no chain, no loop) — so a
+failing finish prompt leaves the run done. (This supersedes AT-13's "the run
+stops at a failure gate" for finish prompts, by the user's decision after
+review round 1.) Saving refuses
 empty and duplicate ids and chain cycles (the message names the cycle,
 `a → b → a`); renaming an id updates the prompts chained to it. The dialog has
 quick-add buttons (draft-pr, push, ready, deploy, phone-summary) and **no
@@ -112,8 +137,15 @@ gets a **child workstream** "feature: <name>" (no schema change: the link lives
 in the run, `child_workstream_id`), nested under the starting workstream in the
 sidebar, that opens with a Plan tile on the run (`{"featureRunId": …}`) and a
 Repo Explorer on the worktree; the starting Plan tile lists it with a badge and
-a link. A run in the folder or the workstream's worktree stays in the starting
-Plan tile, behind a "This session's features" / "Run: <name>" switcher.
+a link. A new-worktree run always creates a **fresh** branch from an
+explicitly resolved base (the origin's branch, else the default branch) and
+refuses a `feature/<name>` that already exists locally or on the remote. A run
+in the folder or the workstream's worktree stays in the starting Plan tile,
+behind a "This session's features" / "Run: <name>" switcher. Every run records
+the commit it started from (`base_commit`) as its immutable diff base; the
+graph's commits for a run are the whole messages of `base..HEAD`
+(`git_todo_commits`), and for an interactive feature the commits `git log
+--grep` finds for its todo ids, matched as whole ids.
 
 ### The Plan tile shows runs and interactive features alike
 
@@ -136,19 +168,30 @@ became a live React Flow graph with a drill-down in M2
 
 `feature_runs` keeps each run's config snapshot, workspace, session and engine
 state (JSON); `feature_run_log` its typed log. A run left mid-turn when the app
-starts stops at a failure gate ("The app closed while this stage ran"). Inbox
-needs-you items are posted for every gate, question and failure whatever the
-phone setting; phone messages follow the run's setting (none / only finish or
+starts stops at a recoverable failure gate ("The app closed while this stage
+ran") that keeps what came after it; while the app shuts down, running turns
+are killed (bounded wait) and nothing is retried or started. A state that
+can't be stored spawns nothing. Inbox needs-you items are posted for every
+gate, question and failure whatever the phone setting, **even while the Inbox
+is muted** (muting silences alerts, not these), in the run's own workstream
+(the child for a new-worktree run) and Plan tile; the body ends with
+`(feature-run:<id>)`, and opening the item focuses that run. Notification
+texts are clipped to 4 000 characters; phone messages follow the run's setting (none / only finish or
 fail / every gate, question, failure and finish, the default) on a thread
-`feature-run:<id>` named "Feature run: <name>". The thread is published to the
-phone as a session it may message: a reply answers the agent's question, and
-"approve" or "stop" acts on the waiting gate.
+`feature-run:<id>` named "Feature run: <name>", each tagged with its gate id
+(`[g3]`). The thread is published to the phone as a session it may message,
+linked to the open gate: a reply answers the agent's question, and "approve"
+or "stop" acts on the waiting gate — and is refused when the run has moved on
+to another gate since. Each turn gets its own agent identity, scoped to the
+run's workstream (`feature-run:<id>` tile), so a run's agent can't act on other
+workstreams.
 
 ### Interfaces
 
 Tauri commands `feature_run_*` and agent CLI commands with parity:
 `feature_run.start`, `list`, `get`, `approve`, `request_changes`, `answer`,
-`stop`, `kill_stage`, `retry_stage`, `resume`, `update_config`. The CLI scenario
+`stop`, `kill_stage`, `retry_stage`, `resume`, `update_config`. The gate
+actions take an optional `gate=<id>`. The CLI scenario
 in `src-tauri/tests/agent_cli_scenario.rs` drives them through the real binary.
 
 ## Consequences
