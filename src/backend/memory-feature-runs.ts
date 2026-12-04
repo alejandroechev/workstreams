@@ -104,6 +104,7 @@ export class MemoryFeatureRuns {
   private pending = new Map<string, Pending>();
   private driving = new Map<string, { dirty: boolean }>();
   private seq = 0;
+  private lastAt = 0;
   private nextPid = 40_000;
   delayMs = 20;
 
@@ -130,8 +131,10 @@ export class MemoryFeatureRuns {
   async fakeTodo(runId: string, todoId: string, status: string): Promise<void> {
     const run = this.require(runId);
     this.host.setSessionTodoStatus(run.sessionId, todoId, status);
-    this.log(runId, run.engine.running?.stage ?? "implement", "message", `Set ${todoId} to ${status.replace("_", " ")}.`, ["sql"]);
+    // As in the native runner: the finished tool call is observed first, and
+    // the agent's message listing it is logged after.
     this.observeTodos(runId);
+    this.log(runId, run.engine.running?.stage ?? "implement", "message", `Set ${todoId} to ${status.replace("_", " ")}.`, ["sql"]);
     this.announce(runId);
   }
   /** An agent message (with its tool calls) in the running stage. */
@@ -308,8 +311,14 @@ export class MemoryFeatureRuns {
   // ── Effects and notifications ───────────────────────────────────────
   private log(runId: string, stage: StageKey, kind: LogKind, text: string, tools: string[] = []): void {
     const list = this.logs.get(runId) ?? [];
-    list.push({ seq: ++this.seq, stage, kind, text, tools, at: Date.now() });
+    list.push({ seq: ++this.seq, stage, kind, text, tools, at: this.now() });
     this.logs.set(runId, list);
+  }
+
+  /** A strictly increasing clock, so the log and the todo history order like real events. */
+  private now(): number {
+    this.lastAt = Math.max(Date.now(), this.lastAt + 1);
+    return this.lastAt;
   }
 
   /** Records the todos whose status changed since last seen; true when any did. */
@@ -317,7 +326,7 @@ export class MemoryFeatureRuns {
     const run = this.runs.get(runId);
     if (!run) return false;
     const history = this.history.get(runId) ?? [];
-    const changes = recordTodoStatuses(history, this.host.sessionTodos(run.sessionId), Date.now());
+    const changes = recordTodoStatuses(history, this.host.sessionTodos(run.sessionId), this.now());
     if (changes.length === 0) return false;
     this.history.set(runId, [...history, ...changes]);
     return true;

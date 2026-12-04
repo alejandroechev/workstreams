@@ -144,7 +144,7 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 
 const dim: CSSProperties = { color: "#6c7086" };
 const drawerStyle: CSSProperties = {
-  position: "relative", width: 360, flexShrink: 0, borderLeft: "1px solid #2a2a2a", background: "#181825",
+  position: "relative", flex: "0 1 360px", maxWidth: "60%", minWidth: 0, boxSizing: "border-box", borderLeft: "1px solid #2a2a2a", background: "#181825",
   overflow: "auto", padding: 12, fontSize: 12, color: "#cdd6f4",
 };
 const closeStyle: CSSProperties = {

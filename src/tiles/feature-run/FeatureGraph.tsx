@@ -174,10 +174,10 @@ function ToolButton({ testId, title, onClick, children }: { testId: string; titl
 
 export default function FeatureGraph(props: Props) {
   return (
-    <div data-testid="plan-graph" className="plan-graph" style={{ position: "relative", flex: 1, height: "100%", minWidth: 0, display: "flex", flexDirection: "column" }}>
+    <div data-testid="plan-graph" className="plan-graph" style={{ position: "relative", flex: 1, height: "100%", minWidth: 140, display: "flex", flexDirection: "column" }}>
       <style>{CSS}</style>
       {props.hint && (
-        <div style={{ padding: "6px 12px", fontSize: 11, color: "#6c7086", borderBottom: "1px solid #2a2a2a", paddingRight: 200 }}>{props.hint}</div>
+        <div style={{ padding: "6px 12px", fontSize: 11, color: "#6c7086", borderBottom: "1px solid #2a2a2a" }}>{props.hint}</div>
       )}
       {props.todos.length === 0 ? (
         <div style={{ padding: 12, opacity: 0.6, fontSize: 12 }}>No todos yet.</div>
