@@ -162,3 +162,36 @@ describe("interactive stage inference", () => {
     expect(none.grill.state).toBe("not_started");
   });
 });
+
+describe("UI helpers", () => {
+  it("renames one row and keeps chains, even with a duplicate id", async () => {
+    const { renameEventPromptAt } = await import("../feature-runs");
+    const events: EventPrompt[] = [
+      { id: "a", when: "run:finish", text: "x" },
+      { id: "b", when: "event:a", text: "y" },
+      { id: "b", when: "run:fail", text: "z" },
+    ];
+    expect(renameEventPromptAt(events, 0, "first").map((e) => [e.id, e.when])).toEqual([["first", "run:finish"], ["b", "event:first"], ["b", "run:fail"]]);
+    // Renaming one of two "b"s leaves chains to the other alone.
+    const chained: EventPrompt[] = [...events, { id: "c", when: "event:b", text: "w" }];
+    expect(renameEventPromptAt(chained, 2, "b2")[3].when).toBe("event:b");
+  });
+
+  it("marks the stages that wait for you", async () => {
+    const { gateMarks } = await import("../feature-runs");
+    const gates = { grill: true, acceptance: false, plan: true, ship: true };
+    expect([...gateMarks(gates, { grill: "done", plan: "waiting", ship: "not_started" })]).toEqual(["ship"]);
+    expect([...gateMarks({ grill: true, acceptance: false, plan: false, ship: false }, { grill: "not_started" })]).toEqual(["grill"]);
+  });
+
+  it("reads the grill's Status and plan.md's review status", async () => {
+    const { grillStatus, planReviewStatus, acceptanceApproval } = await import("../feature-runs");
+    expect(grillStatus("# G\n\n> **Status:** Converged (Round 2).\n")).toBe("Converged (Round 2).");
+    expect(grillStatus("# G\nno status")).toBe("");
+    expect(planReviewStatus("---\nid: x\nreview_status: pass\n---\n# Plan")).toBe("pass");
+    expect(planReviewStatus("# Plan")).toBeNull();
+    expect(acceptanceApproval("---\nstatus: approved\n---\n")).toBe("approved");
+    expect(acceptanceApproval("---\nstatus: draft\n---\n")).toBe("draft");
+    expect(acceptanceApproval(null)).toBe("none");
+  });
+});

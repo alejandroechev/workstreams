@@ -563,3 +563,24 @@ export function runBadge(run: Pick<FeatureRun, "status">): "running" | "needs yo
       return "running";
   }
 }
+
+const BADGE_RANK = { failed: 4, "needs you": 3, running: 2, done: 1, stopped: 0 } as const;
+
+/**
+ * The sidebar's view of runs: each workstream's most urgent run badge (a
+ * child workstream carries its run's; an in-place run badges its origin),
+ * and which workstream each child is nested under.
+ */
+export function sidebarRuns(runs: FeatureRun[]): { badges: Map<string, ReturnType<typeof runBadge>>; childOf: Map<string, string> } {
+  const badges = new Map<string, ReturnType<typeof runBadge>>();
+  const childOf = new Map<string, string>();
+  for (const run of runs) {
+    if (run.childWorkstreamId) childOf.set(run.childWorkstreamId, run.originWorkstreamId);
+    const badge = runBadge(run);
+    if (badge === "stopped") continue;
+    const ws = run.childWorkstreamId ?? run.originWorkstreamId;
+    const current = badges.get(ws);
+    if (!current || BADGE_RANK[badge] > BADGE_RANK[current]) badges.set(ws, badge);
+  }
+  return { badges, childOf };
+}

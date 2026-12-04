@@ -288,6 +288,7 @@ function TileWrapperImpl({
           <PlanTile
             tileId={tile.id}
             isFocused={isFocused}
+            workstreamId={workstreamId}
             linkedSessionIds={linkedSessionIds}
             configJson={tile.config_json}
             onConfigChange={(c) => onUpdateTileConfig?.(tile.id, c)}

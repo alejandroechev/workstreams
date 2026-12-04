@@ -9,6 +9,27 @@ import type { BufferSnapshot } from "../files/FileBufferRegistry";
 import { MarkdownModeSelector } from "../ui/components/MarkdownModeSelector";
 import { GrillAnswerView } from "./grill/GrillAnswerView";
 import { AcceptanceReviewView } from "./acceptance/AcceptanceReviewView";
+import RepoExplorerTile from "./RepoExplorerTile";
+import { NewFeatureRunDialog } from "./feature-run/NewFeatureRunDialog";
+import { RunBanner } from "./feature-run/RunBanner";
+import { RunConfigTab } from "./feature-run/RunConfigTab";
+import { RunLog } from "./feature-run/RunLog";
+import { RunOverview } from "./feature-run/RunOverview";
+import { RunsBar } from "./feature-run/RunsBar";
+import { StageStrip } from "./feature-run/StageStrip";
+import { requestOpenWorkstream } from "../domain/open-workstream";
+import {
+  STAGES,
+  STAGE_TAB,
+  acceptanceApproval,
+  gateMarks,
+  grillStatus,
+  inferStages,
+  planReviewStatus,
+  type StageKey,
+  type StripStage,
+} from "../domain/feature-runs";
+import type { FeatureRun, FeatureRunDetail } from "../domain/feature-run-engine";
 import { useBackend } from "../backend/context";
 import { buildTodoDepsMermaid } from "../domain/todo-deps-mermaid";
 import { parseViewState } from "../domain/tile-view-state";
@@ -34,6 +55,9 @@ import {
   ChartBarSquareIcon,
   ChatBubbleLeftRightIcon,
   ArrowPathIcon,
+  QueueListIcon,
+  CodeBracketSquareIcon,
+  AdjustmentsHorizontalIcon,
 } from "@heroicons/react/24/outline";
 
 interface Props {
@@ -43,15 +67,26 @@ interface Props {
   configJson?: string;
   onConfigChange?: (configJson: string) => void;
   workstreamVisible?: boolean;
+  /** The workstream the tile is in: runs start from it (ADR 049). */
+  workstreamId?: string;
+  workstreamName?: string;
 }
 
-type TabId = "overview" | "grill" | "acceptance" | "graph";
+type TabId = "overview" | "grill" | "acceptance" | "graph" | "log" | "changes" | "config";
 
 const TABS: { id: TabId; label: string; icon: React.ComponentType<React.SVGProps<SVGSVGElement>> }[] = [
   { id: "overview", label: "Overview", icon: ChartBarSquareIcon },
   { id: "grill", label: "Grill", icon: ChatBubbleLeftRightIcon },
   { id: "acceptance", label: "Acceptance", icon: ClipboardDocumentListIcon },
   { id: "graph", label: "Graph", icon: ShareIcon },
+];
+
+/** A feature run's tabs: the feature's, then its Log, Changes and Config (ADR 049). */
+const ALL_TABS: typeof TABS = [
+  ...TABS,
+  { id: "log", label: "Log", icon: QueueListIcon },
+  { id: "changes", label: "Changes", icon: CodeBracketSquareIcon },
+  { id: "config", label: "Config", icon: AdjustmentsHorizontalIcon },
 ];
 
 const STATUS_COLORS: Record<string, { bg: string; fg: string; label: string }> = {
@@ -329,15 +364,34 @@ function TodoList({ todos }: { todos: SessionTodo[] }) {
   );
 }
 
-export default function PlanTile({ linkedSessionIds, configJson, onConfigChange, workstreamVisible = true }: Props) {
+export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfigChange, workstreamVisible = true, workstreamId, workstreamName }: Props) {
   const backend = useBackend();
-  const sessionId = linkedSessionIds?.[0];
+  /** A child workstream's Plan tile shows one run for life (ADR 049). */
+  const runTileId = useMemo(() => {
+    try {
+      const parsed = JSON.parse(configJson || "{}") as { featureRunId?: unknown };
+      return typeof parsed.featureRunId === "string" ? parsed.featureRunId : null;
+    } catch {
+      return null;
+    }
+  }, [configJson]);
+  const [runs, setRuns] = useState<FeatureRun[]>([]);
+  const [shownRunId, setShownRunId] = useState<string | null>(null);
+  const [runDetail, setRunDetail] = useState<FeatureRunDetail | null>(null);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [runError, setRunError] = useState<string | null>(null);
+  const viewRunId = runTileId ?? shownRunId;
+  const viewedRun = viewRunId && runDetail?.run.id === viewRunId ? runDetail.run : null;
+  const runMode = viewRunId !== null;
+  const sessionId = runMode ? viewedRun?.sessionId : linkedSessionIds?.[0];
 
   const [payload, setPayload] = useState<SessionFeaturesPayload>({ features: [], currentPlanId: null });
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [filter, setFilter] = useState<FeatureFilter>("active");
   const [activeTab, setActiveTab] = useState<TabId>("overview");
   const [planMd, setPlanMd] = useState<string | null>(null);
+  const [grillMd, setGrillMd] = useState<string | null>(null);
+  const [acceptanceMd, setAcceptanceMd] = useState<string | null>(null);
   const [editorSnapshot, setEditorSnapshot] = useState<BufferSnapshot | null>(null);
   const [editorViewState, setEditorViewState] = useState<MarkdownViewState | null>(null);
   // The Grill tab opens in Answer mode (ADR 034); Edit/Preview/Slides are the file itself.
@@ -346,10 +400,49 @@ export default function PlanTile({ linkedSessionIds, configJson, onConfigChange,
   const [acceptanceMode, setAcceptanceMode] = useState<"review" | "list">("review");
   const [todos, setTodos] = useState<SessionTodo[]>([]);
   const [acceptanceTests, setAcceptanceTests] = useState<AcceptanceTest[]>([]);
+  const [commits, setCommits] = useState(0);
   /** The plan whose tests are loaded, so a refresh does not need `selected`,
    *  which is derived further down the render. */
   const loadedPlanRef = useRef<string | null>(null);
   const [deps, setDeps] = useState<SessionTodoDep[]>([]);
+  const effectiveName = runMode ? viewedRun?.name ?? null : selectedName;
+
+  const loadRuns = useCallback(async () => {
+    if (runTileId || !workstreamId) return;
+    try {
+      setRuns(await backend.listFeatureRuns(workstreamId));
+    } catch (err) {
+      console.error("PlanTile listFeatureRuns failed", err);
+    }
+  }, [backend, runTileId, workstreamId]);
+
+  const loadRun = useCallback(async () => {
+    if (!viewRunId) {
+      setRunDetail(null);
+      return;
+    }
+    try {
+      setRunDetail(await backend.getFeatureRun(viewRunId));
+    } catch (err) {
+      console.error("PlanTile getFeatureRun failed", err);
+    }
+  }, [backend, viewRunId]);
+
+  // Runs move on their own: follow the `feature-run` events.
+  useEffect(() => {
+    void loadRuns();
+    void loadRun();
+    let unlisten: UnlistenFn | undefined;
+    let debounce: ReturnType<typeof setTimeout> | undefined;
+    listen<{ id: string }>("feature-run", () => {
+      if (debounce) clearTimeout(debounce);
+      debounce = setTimeout(() => { void loadRuns(); void loadRun(); }, 50);
+    }).then((fn) => { unlisten = fn; }).catch(() => {});
+    return () => {
+      if (debounce) clearTimeout(debounce);
+      if (unlisten) unlisten();
+    };
+  }, [loadRuns, loadRun]);
 
   /** Re-reads just the tests, so setting a status does not reload the feature. */
   const loadAcceptance = useCallback(async () => {
@@ -371,45 +464,55 @@ export default function PlanTile({ linkedSessionIds, configJson, onConfigChange,
     }
   }, [backend, sessionId]);
 
-  // Initial load + subscribe to backend events. No polling.
+  // Initial load + subscribe to backend events. A run's own events also
+  // re-read its session's features (its files appear as stages finish).
   useEffect(() => {
     if (!sessionId) return;
     let unlisten: UnlistenFn | undefined;
+    let unlistenRun: UnlistenFn | undefined;
     let debounce: ReturnType<typeof setTimeout> | undefined;
+    const later = () => {
+      if (debounce) clearTimeout(debounce);
+      debounce = setTimeout(() => void load(), 200);
+    };
     void load();
     void backend.watchSessionFeatures(sessionId).catch(() => {});
     listen<{ sessionId: string }>("session-features-changed", (event) => {
       if (event.payload?.sessionId !== sessionId) return;
-      if (debounce) clearTimeout(debounce);
-      debounce = setTimeout(() => void load(), 200);
+      later();
     }).then((fn) => { unlisten = fn; }).catch(() => {});
+    if (runMode) {
+      listen<{ id: string }>("feature-run", (event) => {
+        if (event.payload?.id === viewRunId) later();
+      }).then((fn) => { unlistenRun = fn; }).catch(() => {});
+    }
     return () => {
       if (debounce) clearTimeout(debounce);
       if (unlisten) unlisten();
+      if (unlistenRun) unlistenRun();
       backend.unwatchSessionFeatures(sessionId).catch(() => {});
     };
-  }, [backend, sessionId, load]);
+  }, [backend, sessionId, load, runMode, viewRunId]);
 
   // Per-feature heavier loads when the selection changes.
   useEffect(() => {
     if (!sessionId) return;
     let cancelled = false;
-    const feat = payload.features.find((f) => f.name === selectedName);
+    const feat = payload.features.find((f) => f.name === effectiveName);
     if (!feat) {
       setPlanMd(null);
+      setGrillMd(null);
+      setAcceptanceMd(null);
       setTodos([]);
       setDeps([]);
       setAcceptanceTests([]);
       loadedPlanRef.current = null;
       return;
     }
+    const readSession = (name: string) =>
+      invoke<string>("read_session_file", { sessionId, relativePath: `files/features/${feat.name}/${name}` }).catch(() => null);
     Promise.all([
-      feat.hasPlan
-        ? invoke<string>("read_session_file", {
-            sessionId,
-            relativePath: `files/features/${feat.name}/plan.md`,
-          }).catch(() => null)
-        : Promise.resolve(null),
+      feat.hasPlan ? readSession("plan.md") : Promise.resolve(null),
       backend.listSessionTodos(sessionId).catch(() => [] as SessionTodo[]),
       backend.listSessionTodoDeps(sessionId).catch(() => [] as SessionTodoDep[]),
       feat.planId
@@ -417,16 +520,20 @@ export default function PlanTile({ linkedSessionIds, configJson, onConfigChange,
             .listSessionAcceptanceTests(sessionId, feat.planId)
             .catch(() => [] as AcceptanceTest[])
         : Promise.resolve([] as AcceptanceTest[]),
-    ]).then(([plan, allTodos, allDeps, tests]) => {
+      feat.hasGrillMe ? readSession("grill-me.md") : Promise.resolve(null),
+      readSession("acceptance.md"),
+    ]).then(([plan, allTodos, allDeps, tests, grill, acceptance]) => {
       if (cancelled) return;
       setPlanMd(plan);
       setTodos(allTodos);
       setDeps(allDeps);
       setAcceptanceTests(tests);
+      setGrillMd(typeof grill === "string" ? grill : null);
+      setAcceptanceMd(typeof acceptance === "string" ? acceptance : null);
       loadedPlanRef.current = feat.planId ?? null;
     });
     return () => { cancelled = true; };
-  }, [backend, sessionId, selectedName, payload.features]);
+  }, [backend, sessionId, effectiveName, payload.features]);
 
   // View-state hydration (per Q2.9: drop stale keys silently).
   const hydratedRef = useRef(false);
@@ -434,7 +541,7 @@ export default function PlanTile({ linkedSessionIds, configJson, onConfigChange,
     if (!workstreamVisible || hydratedRef.current) return;
     hydratedRef.current = true;
     const vs = parseViewState(configJson, "plan");
-    if (vs.activeTab && TABS.some((t) => t.id === vs.activeTab)) {
+    if (vs.activeTab && ALL_TABS.some((t) => t.id === vs.activeTab)) {
       setActiveTab(vs.activeTab as TabId);
     }
   }, [workstreamVisible, configJson]);
@@ -463,30 +570,139 @@ export default function PlanTile({ linkedSessionIds, configJson, onConfigChange,
     setSelectedName(sortedFiltered[0].name);
   }, [sortedFiltered, selectedName]);
 
+  const selected = runMode
+    ? payload.features.find((f) => f.name === viewedRun?.name) ?? null
+    : sortedFiltered.find((f) => f.name === selectedName) ?? null;
+  const planTodos = selected ? todosForPlan(todos, selected.planId) : [];
+  const todoKey = planTodos.map((t) => t.id).join(",");
+
+  // A run's commits: those whose message names one of its todos.
+  useEffect(() => {
+    if (!viewedRun || !todoKey) { setCommits(0); return; }
+    let cancelled = false;
+    const ids = todoKey.split(",");
+    backend.gitLog(viewedRun.directory, 200)
+      .then((log) => { if (!cancelled) setCommits(log.filter((c) => ids.some((id) => c.message.includes(id))).length); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [backend, viewedRun, todoKey]);
+
+  const act = useCallback(async (action: () => Promise<unknown>) => {
+    setRunError(null);
+    try {
+      await action();
+      await loadRun();
+      await loadRuns();
+    } catch (err) {
+      setRunError(err instanceof Error ? err.message : String(err));
+      throw err;
+    }
+  }, [loadRun, loadRuns]);
+
+  const runsBar = !runTileId && workstreamId ? (
+    <RunsBar
+      runs={runs}
+      shown={shownRunId}
+      onShow={(id) => { setShownRunId(id); setActiveTab("overview"); }}
+      onOpenWorkstream={requestOpenWorkstream}
+      onNewRun={() => setDialogOpen(true)}
+    />
+  ) : null;
+  const dialog = dialogOpen && workstreamId ? (
+    <NewFeatureRunDialog
+      backend={backend}
+      workstreamId={workstreamId}
+      workstreamName={workstreamName}
+      planTileId={tileId}
+      lastConfig={runs[0]?.config ?? null}
+      onClose={() => setDialogOpen(false)}
+      onStarted={(run) => {
+        setDialogOpen(false);
+        void loadRuns();
+        if (run.childWorkstreamId) requestOpenWorkstream(run.childWorkstreamId);
+        else { setShownRunId(run.id); setActiveTab("overview"); }
+      }}
+    />
+  ) : null;
+
   if (!sessionId) {
     return (
-      <div data-testid="plan-tile" style={{ padding: 16, color: "#aaa" }}>
-        No Copilot session linked to this workstream. Link a session to see its plans.
+      <div data-testid="plan-tile" style={{ display: "flex", flexDirection: "column", height: "100%", color: "#aaa" }}>
+        {runsBar}
+        <div style={{ padding: 16 }}>
+          {runMode
+            ? "Loading the run…"
+            : "No Copilot session linked to this workstream. Link a session to see its plans."}
+        </div>
+        {dialog}
       </div>
     );
   }
 
-  const selected = sortedFiltered.find((f) => f.name === selectedName) ?? null;
   // A feature planned before acceptance tests existed has none, and an empty
-  // tab is a worse answer than no tab.
-  const visibleTabs = TABS.filter(
-    (tab) => tab.id !== "acceptance" || acceptanceTests.length > 0,
-  );
+  // tab is a worse answer than no tab. A run always has its stages' tabs.
+  const visibleTabs = runMode
+    ? ALL_TABS
+    : TABS.filter((tab) => tab.id !== "acceptance" || acceptanceTests.length > 0);
   // Switching to a feature without tests while Acceptance is open would
   // otherwise leave every tab unselected and the pane blank.
   const shownTab: TabId = visibleTabs.some((tab) => tab.id === activeTab)
     ? activeTab
     : "overview";
+  const gate = viewedRun?.engine.gate ?? null;
+  const openStage = (stage: StageKey) => {
+    const tab = STAGE_TAB[stage] as TabId;
+    setActiveTab(visibleTabs.some((t) => t.id === tab) ? tab : "overview");
+    if (tab === "acceptance") setAcceptanceMode("review");
+    if (tab === "grill") setGrillAnswering(true);
+  };
+  const strip = viewedRun ? (
+    <StageStrip
+      stages={Object.fromEntries(STAGES.map((s) => [s.key, { state: viewedRun.engine.stages[s.key] }])) as Record<StageKey, StripStage>}
+      marks={gateMarks(viewedRun.config.gates, viewedRun.engine.stages)}
+      onKill={viewedRun.engine.running ? () => void act(() => backend.featureRunKillStage(viewedRun.id)).catch(() => {}) : undefined}
+      onSelect={openStage}
+    />
+  ) : selected && !runMode ? (
+    <StageStrip
+      interactive
+      stages={inferStages({
+        grillStatus: grillMd === null ? null : grillStatus(grillMd),
+        acceptance: acceptanceApproval(acceptanceMd),
+        todos: { total: selected.todosTotal, done: selected.todosDone, inProgress: selected.todosInProgress },
+        reviewStatus: planMd === null ? null : planReviewStatus(planMd),
+        validation: {
+          total: acceptanceTests.length,
+          run: acceptanceTests.filter((t) => t.status !== "not_run").length,
+          failed: acceptanceTests.filter((t) => t.status === "fail").length,
+        },
+        planCompleted: selected.planStatus === "completed",
+      })}
+      onSelect={openStage}
+    />
+  ) : null;
 
   return (
-    <div data-testid="plan-tile" style={{ display: "flex", flexDirection: "column", height: "100%", color: "#eee" }}>
+    <div data-testid="plan-tile" data-run-id={viewedRun?.id} style={{ display: "flex", flexDirection: "column", height: "100%", color: "#eee" }}>
+      {runsBar}
+      {strip}
+      {viewedRun && gate && (
+        <RunBanner
+          key={`${gate.kind}-${gate.stage}-${gate.title}`}
+          gate={gate}
+          onOpenTab={(tab) => openStage(tab === "grill" ? "grill" : "plan")}
+          onApprove={() => act(() => backend.featureRunApprove(viewedRun.id))}
+          onRequestChanges={(text) => act(() => backend.featureRunRequestChanges(viewedRun.id, text))}
+          onAnswer={(text) => act(() => backend.featureRunAnswer(viewedRun.id, text))}
+          onRetry={() => act(() => backend.featureRunRetryStage(viewedRun.id))}
+          onResume={(text) => act(() => backend.featureRunResume(viewedRun.id, text))}
+          onStop={() => act(() => backend.featureRunStop(viewedRun.id))}
+        />
+      )}
+      {runError && !gate && <div role="alert" style={{ color: "#f38ba8", fontSize: 12, padding: "4px 10px" }}>{runError}</div>}
       <div style={{ flex: 1, display: "flex", minHeight: 0 }}>
         {/* Sidebar */}
+        {!runMode && (
         <div
           data-testid="plan-sidebar"
           style={{
@@ -593,12 +809,13 @@ export default function PlanTile({ linkedSessionIds, configJson, onConfigChange,
             })}
           </div>
         </div>
+        )}
 
         {/* Detail pane */}
         <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
-          {selected === null ? (
+          {selected === null && !viewedRun ? (
             <div style={{ padding: 16, color: "#888", fontSize: 12 }}>
-              Select a feature on the left.
+              {runMode ? "Loading the run…" : "Select a feature on the left."}
             </div>
           ) : (
             <>
@@ -614,6 +831,7 @@ export default function PlanTile({ linkedSessionIds, configJson, onConfigChange,
                   <button
                     key={id}
                     data-testid={`plan-tab-${id}`}
+                    aria-selected={shownTab === id}
                     onClick={() => setActiveTab(id)}
                     style={{
                       background: shownTab === id ? "#2a2a2a" : "transparent",
@@ -630,14 +848,28 @@ export default function PlanTile({ linkedSessionIds, configJson, onConfigChange,
                   >
                     <Icon style={{ width: 14, height: 14 }} />
                     {label}
+                    {id === "log" && runDetail && <span style={{ color: "#6c7086", fontSize: 10 }}>{runDetail.log.length}</span>}
                   </button>
                 ))}
               </div>
               <div style={{ flex: 1, overflow: "auto", minHeight: 0 }}>
-                {shownTab === "overview" && (
+                {shownTab === "overview" && viewedRun && (
+                  <RunOverview
+                    run={viewedRun}
+                    progress={{
+                      todosDone: planTodos.filter((t) => t.status === "done").length,
+                      todosTotal: planTodos.length,
+                      acceptancePass: acceptanceTests.filter((t) => t.status === "pass" || t.status === "pass_unverified").length,
+                      acceptanceFail: acceptanceTests.filter((t) => t.status === "fail").length,
+                      acceptanceTotal: acceptanceTests.length,
+                      commits,
+                    }}
+                  />
+                )}
+                {shownTab === "overview" && !viewedRun && selected && (
                   <OverviewTab
                     feature={selected}
-                    todos={todosForPlan(todos, selected.planId)}
+                    todos={planTodos}
                     onComplete={
                       selected.planId && selected.derivedStatus === "active"
                         ? async () => {
@@ -649,10 +881,33 @@ export default function PlanTile({ linkedSessionIds, configJson, onConfigChange,
                     }
                   />
                 )}
+                {shownTab === "log" && viewedRun && runDetail && (
+                  <RunLog entries={runDetail.log} working={!!viewedRun.engine.running} />
+                )}
+                {shownTab === "config" && viewedRun && (
+                  <RunConfigTab run={viewedRun} onSave={(config) => act(() => backend.featureRunUpdateConfig(viewedRun.id, config))} />
+                )}
+                {shownTab === "changes" && viewedRun && (
+                  <div data-testid="run-changes" style={{ height: "100%", display: "flex", flexDirection: "column", minHeight: 0 }}>
+                    <div style={{ padding: "6px 12px", fontSize: 11, color: "#6c7086", borderBottom: "1px solid #2a2a2a" }}>
+                      Changes{viewedRun.branch ? ` on ${viewedRun.branch}` : ""} against {viewedRun.baseBranch ?? "the base branch"} — the Repo Explorer diff view
+                    </div>
+                    <div style={{ flex: 1, minHeight: 0 }}>
+                      <RepoExplorerTile
+                        tileId={`feature-run-changes-${viewedRun.id}`}
+                        isFocused={false}
+                        rootDir={viewedRun.directory}
+                        workstreamVisible={workstreamVisible}
+                        configJson={JSON.stringify({ viewState: { activeTab: "diff", diffMode: "custom_branch", customDiffBranch: viewedRun.baseBranch ?? "main" } })}
+                      />
+                    </div>
+                  </div>
+                )}
                 {shownTab === "acceptance" && (() => {
-                  const folder = (selected.grillMePath ?? selected.planPath)?.split("/").slice(0, -1).join("/");
+                  const folder = selected ? (selected.grillMePath ?? selected.planPath)?.split("/").slice(0, -1).join("/") : null;
                   const acceptancePath = folder ? `${folder}/acceptance.md` : null;
                   const reviewing = acceptancePath !== null && acceptanceMode === "review";
+                  const atGate = viewedRun && gate?.kind === "acceptance";
                   return (
                     <div style={{ height: "100%", display: "flex", flexDirection: "column", minHeight: 0 }}>
                       {acceptancePath && (
@@ -671,7 +926,11 @@ export default function PlanTile({ linkedSessionIds, configJson, onConfigChange,
                       )}
                       <div style={{ flex: 1, minHeight: 0, overflow: reviewing ? "hidden" : "auto" }}>
                         {reviewing ? (
-                          <AcceptanceReviewView key={acceptancePath} path={acceptancePath} />
+                          <AcceptanceReviewView
+                            key={acceptancePath}
+                            path={acceptancePath}
+                            onApprove={atGate ? () => act(() => backend.featureRunApprove(viewedRun.id)) : undefined}
+                          />
                         ) : (
                           <AcceptanceTab
                             tests={acceptanceTests}
@@ -690,17 +949,16 @@ export default function PlanTile({ linkedSessionIds, configJson, onConfigChange,
                 })()}
                 {shownTab === "graph" && (
                   <div style={{ height: "100%" }}>
-                    <MermaidDiagram
-                      source={buildTodoDepsMermaid(
-                        todosForPlan(todos, selected.planId),
-                        deps,
-                      )}
-                    />
+                    {selected?.planId ? (
+                      <MermaidDiagram source={buildTodoDepsMermaid(planTodos, deps)} />
+                    ) : (
+                      <div style={{ padding: 12, opacity: 0.6, fontSize: 12 }}>No plan yet.</div>
+                    )}
                   </div>
                 )}
                 {shownTab === "grill" && (
                   <div style={{ height: "100%", display: "flex", flexDirection: "column", minHeight: 0 }}>
-                    {selected.grillMePath ? (
+                    {selected?.grillMePath ? (
                       <>
                         <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 12px", borderBottom: "1px solid #2a2a2a" }}>
                           {editorSnapshot?.dirty && (
@@ -719,7 +977,12 @@ export default function PlanTile({ linkedSessionIds, configJson, onConfigChange,
                         </div>
                         {grillAnswering && (
                           <div style={{ flex: 1, minHeight: 0 }}>
-                            <GrillAnswerView key={selected.grillMePath} path={selected.grillMePath} />
+                            <GrillAnswerView
+                              key={selected.grillMePath}
+                              path={selected.grillMePath}
+                              onFinished={viewedRun && gate?.kind === "grill" ? () => act(() => backend.featureRunApprove(viewedRun.id)) : undefined}
+                              finishHint={viewedRun && gate?.kind === "grill" ? "The run continues." : undefined}
+                            />
                           </div>
                         )}
                         <div style={{ flex: 1, minHeight: 0, display: grillAnswering ? "none" : undefined }}>
@@ -746,6 +1009,7 @@ export default function PlanTile({ linkedSessionIds, configJson, onConfigChange,
           )}
         </div>
       </div>
+      {dialog}
     </div>
   );
 }

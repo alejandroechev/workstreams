@@ -289,3 +289,52 @@ export function inferStages(facts: InteractiveFeatureFacts): Record<StageKey, St
     ship: { state: facts.planCompleted ? "done" : "not_started" },
   };
 }
+
+/** Renames the prompt at `index`; prompts chained to it follow unless another prompt still has the old id. */
+export function renameEventPromptAt(events: EventPrompt[], index: number, to: string): EventPrompt[] {
+  const from = events[index]?.id;
+  if (from === undefined) return events;
+  const shared = events.some((e, i) => i !== index && e.id === from);
+  return events.map((e, i) => ({
+    ...e,
+    id: i === index ? to : e.id,
+    when: !shared && e.when === `event:${from}` ? (`event:${to}` as EventWhen) : e.when,
+  }));
+}
+
+/** Stages marked "● you": a gate of theirs is on and they haven't reached or passed it. */
+export function gateMarks(gates: Record<GateKey, boolean>, states: Partial<Record<StageKey, StageState>>): Set<StageKey> {
+  const marks = new Set<StageKey>();
+  for (const stage of STAGES) {
+    const state = states[stage.key] ?? "not_started";
+    if (stage.gates.some((g) => gates[g]) && !["waiting", "done", "skipped"].includes(state)) marks.add(stage.key);
+  }
+  return marks;
+}
+
+/** The grill's `**Status:**` line, or "" when it has none. */
+export function grillStatus(text: string): string {
+  return /\*\*Status:\*\*\s*(.+)/.exec(text)?.[1]?.trim() ?? "";
+}
+
+function frontMatterValue(text: string, key: string): string | null {
+  if (!text.startsWith("---")) return null;
+  const end = text.indexOf("\n---", 3);
+  const block = end < 0 ? text : text.slice(0, end);
+  const match = new RegExp(`^${key}\\s*:\\s*(.+)$`, "m").exec(block);
+  return match ? match[1].trim() : null;
+}
+
+/** plan.md's `review_status`, or null without one. */
+export function planReviewStatus(text: string): string | null {
+  return frontMatterValue(text, "review_status");
+}
+
+/** Whether acceptance.md is approved, a draft, or absent. */
+export function acceptanceApproval(text: string | null): InteractiveFeatureFacts["acceptance"] {
+  if (text === null) return "none";
+  return frontMatterValue(text, "status")?.toLowerCase() === "approved" ? "approved" : "draft";
+}
+
+/** Suggestions for the model fields; any model name can be typed. */
+export const MODEL_SUGGESTIONS = ["claude-opus-5.5", "claude-sonnet-5.5", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"];

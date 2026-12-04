@@ -261,6 +261,18 @@ describe("the grill Answer view", () => {
     expect(io.text).toContain("**Answer:** already answered");
   });
 
+  it("continues a feature run waiting at its grill gate once the round is finished (ADR 049)", async () => {
+    const io = memoryGrillIo(GRILL.replace("sandbox everything\n\n**Answer:**", "sandbox everything\n\n**Answer:** yes"));
+    const onFinished = vi.fn();
+    render(<GrillAnswerView path="/f/grill-me.md" io={io} onFinished={onFinished} finishHint="The run continues." />);
+    await waitFor(() => expect(screen.getByTestId("grill-answer-view")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("grill-finish"));
+    await waitFor(() => expect(screen.getByTestId("grill-finish-confirm").textContent).toContain("The run continues."));
+    expect(onFinished).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("grill-finish-ok"));
+    await waitFor(() => expect(onFinished).toHaveBeenCalledTimes(1));
+  });
+
   it("lets you cancel finishing", async () => {
     const io = await open(GRILL.replace("sandbox everything\n\n**Answer:**", "sandbox everything\n\n**Answer:** yes"));
     fireEvent.click(screen.getByTestId("grill-finish"));

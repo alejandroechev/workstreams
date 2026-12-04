@@ -21,7 +21,12 @@ const FILTERS: { value: MarkFilter; label: string }[] = [
  * validation screenshots beside them. Approval stays a word typed in the
  * session; once the file says approved, nothing here writes it.
  */
-export function AcceptanceReviewView({ path, io = tauriAcceptanceIo }: { path: string; io?: AcceptanceIo }) {
+export function AcceptanceReviewView({ path, io = tauriAcceptanceIo, onApprove }: {
+  path: string;
+  io?: AcceptanceIo;
+  /** A feature run waiting at its acceptance gate (ADR 049): approving here continues it. */
+  onApprove?: () => void | Promise<unknown>;
+}) {
   const [text, setText] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [rounds, setRounds] = useState<ValidationRound[]>([]);
@@ -114,6 +119,11 @@ export function AcceptanceReviewView({ path, io = tauriAcceptanceIo }: { path: s
           onChange={(e) => { setFilter(e.target.value as MarkFilter); setCurrentId(null); }} style={controlStyle}>
           {FILTERS.map((f) => <option key={f.value} value={f.value}>{f.label}</option>)}
         </select>
+        {onApprove && (
+          <button type="button" data-testid="acceptance-approve-run" onClick={() => void onApprove()} style={buttonStyle}>
+            Approve — the run continues
+          </button>
+        )}
         {status && (
           <span data-testid="acceptance-save-status" role={status.kind === "error" ? "alert" : undefined}
             style={{ fontSize: 11, color: status.kind === "error" ? "#f38ba8" : "#6c7086" }}>

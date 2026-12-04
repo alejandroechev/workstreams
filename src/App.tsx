@@ -79,6 +79,9 @@ import { isCompanionEnabled, useCompanionService } from "./companion/useCompanio
 import { startPhoneSession } from "./companion/start-session";
 import { resumePhoneSession, type ResumeSessionDeps } from "./companion/resume-session";
 import { replyToPeriodicSession } from "./companion/periodic-reply";
+import { featureRunThreadTiles, replyToFeatureRun, runIdOfThread } from "./companion/feature-run-reply";
+import { sidebarRuns, type FeatureRun } from "./domain/feature-run-engine";
+import { onOpenWorkstream } from "./domain/open-workstream";
 import { useSchedules, type ScheduleDraft } from "./schedules/useSchedules";
 import { ScheduleEditor } from "./schedules/ScheduleEditor";
 import { SchedulesModal } from "./schedules/SchedulesModal";
@@ -1065,6 +1068,17 @@ export default function App() {
     },
     [activeWsId, workstreams, confirmDiscardDirtyFileBuffers, unarchiveAndOpen],
   );
+
+  // A tile asks to open a workstream (a feature run's child, ADR 049).
+  const selectWorkstreamRef = useRef(selectWorkstream);
+  useLayoutEffect(() => { selectWorkstreamRef.current = selectWorkstream; });
+  useEffect(() => onOpenWorkstream((id) => {
+    void backend.listWorkstreams().then((list) => {
+      workstreamsRef.current = list;
+      setWorkstreams(list);
+      selectWorkstreamRef.current(id);
+    }).catch(() => selectWorkstreamRef.current(id));
+  }), [backend]);
 
   // A worktree workstream created here opens once it's provisioned, like a
   // base-repo one does at once (ADR 011, amended).
@@ -2183,6 +2197,29 @@ export default function App() {
     return counts as ReadonlyMap<string, number>;
   }, [companionSessionTiles]);
 
+  // ── Feature runs (ADR 049) ──────────────────────────────────────────
+  const [featureRuns, setFeatureRuns] = useState<FeatureRun[]>([]);
+  useEffect(() => {
+    let debounce: ReturnType<typeof setTimeout> | undefined;
+    const refresh = () => { void backend.listFeatureRuns().then(setFeatureRuns).catch(() => {}); };
+    refresh();
+    const unlisten = listen("feature-run", () => {
+      if (debounce) clearTimeout(debounce);
+      debounce = setTimeout(refresh, 100);
+    });
+    return () => {
+      if (debounce) clearTimeout(debounce);
+      void unlisten.then((dispose) => dispose());
+    };
+  }, [backend]);
+  const featureRunSidebar = useMemo(() => sidebarRuns(featureRuns), [featureRuns]);
+  /** What the phone may message: session tiles, and each live run's thread. */
+  const companionPublishTiles = useMemo(() => {
+    const tiles = new Map(companionSessionTiles);
+    for (const [ws, threads] of featureRunThreadTiles(featureRuns)) tiles.set(ws, [...(tiles.get(ws) ?? []), ...threads]);
+    return tiles as ReadonlyMap<string, Tile[]>;
+  }, [companionSessionTiles, featureRuns]);
+
   const createWorkstreamForCompanion = useCallback(
     async (name: string, directory: string): Promise<string> => {
       const ws = await backend.createWorkstream(name, directory, { workstreamType: "standalone" });
@@ -2326,9 +2363,14 @@ export default function App() {
       target: { workstreamId: string; tileId: string; linkRevision: string; prompt: string; command: string },
       guard: () => void,
       requestId: string,
-    ): Promise<void> =>
-      periodicPhoneReply.current(target, guard) ?? resumePhoneSession(resumeDeps(), { ...target, guard, requestId, now: Date.now() }),
-    [resumeDeps],
+    ): Promise<void> => {
+      // A reply to a feature run's notification answers or approves it (ADR 049).
+      if (runIdOfThread(target.tileId)) {
+        return replyToFeatureRun({ reply: (id, text) => backend.featureRunPhoneReply(id, text) }, target, guard);
+      }
+      return periodicPhoneReply.current(target, guard) ?? resumePhoneSession(resumeDeps(), { ...target, guard, requestId, now: Date.now() });
+    },
+    [resumeDeps, backend],
   );
 
   // ── Periodic Copilot sessions (ADR 044) ────────────────────────────────
@@ -2455,7 +2497,7 @@ export default function App() {
     lanes: workLanes,
     loadedIds: loadedWsIds,
     sessionCounts: companionSessionCounts,
-    sessionTiles: companionSessionTiles,
+    sessionTiles: companionPublishTiles,
     commandFor: commandForWs,
     globalCommand: resolveCopilotCommand(null),
     loadInBackground: mountWorkstream,
@@ -2664,6 +2706,8 @@ export default function App() {
         onOpenPlanning={() => setShowPlanning(true)}
         onOpenSchedules={() => { setShowSchedules(true); void schedules.refresh().catch(() => {}); }}
         scheduledWorkstreamIds={scheduledWorkstreamIds}
+        featureRunBadges={featureRunSidebar.badges}
+        childOf={featureRunSidebar.childOf}
         onOpenSync={() => setShowSync(true)}
         syncLevel={statusLevel(!!syncMonitor.state?.configured, syncMonitor.state?.problems ?? [])}
         pipelinesError={(inbox.snapshot.pipelines ?? []).some((pipeline) => !!pipeline.error)}

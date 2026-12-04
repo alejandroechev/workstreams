@@ -386,3 +386,13 @@ describe("run badges", () => {
     expect(["running", "waiting", "failed", "done", "stopped"].map((status) => runBadge({ status: status as never }))).toEqual(["running", "needs you", "failed", "done", "stopped"]);
   });
 });
+
+describe("the sidebar's runs", () => {
+  it("badges the child or the origin with its most urgent run and nests children", async () => {
+    const { sidebarRuns } = await import("../feature-run-engine");
+    const run = (id: string, child: string | null, status: string) => ({ id, originWorkstreamId: "w1", childWorkstreamId: child, status }) as never;
+    const { badges, childOf } = sidebarRuns([run("a", "c1", "waiting"), run("b", null, "running"), run("c", null, "failed"), run("d", "c2", "stopped")]);
+    expect(Object.fromEntries(badges)).toEqual({ c1: "needs you", w1: "failed" });
+    expect(Object.fromEntries(childOf)).toEqual({ c1: "w1", c2: "w1" });
+  });
+});

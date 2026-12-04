@@ -60,6 +60,14 @@ const SYNC_TITLES: Record<StatusLevel, string> = {
   critical: "Sync server: a problem affecting every app that syncs — open for details",
 };
 
+const RUN_BADGE_STYLE: React.CSSProperties = { fontSize: 9, padding: "0 5px", borderRadius: 8, fontWeight: 600, whiteSpace: "nowrap", flexShrink: 0 };
+const RUN_BADGE_COLORS: Record<string, React.CSSProperties> = {
+  running: { background: "#89b4fa33", color: "#89b4fa" },
+  "needs you": { background: "#f9e2af33", color: "#f9e2af" },
+  failed: { background: "#f38ba833", color: "#f38ba8" },
+  done: { background: "#a6e3a133", color: "#a6e3a1" },
+};
+
 interface Props {
   projects: Project[];
   workstreams: Workstream[];
@@ -94,6 +102,10 @@ interface Props {
   onOpenSchedules?: () => void;
   /** Workstreams with at least one schedule: their rows show a clock. */
   scheduledWorkstreamIds?: ReadonlySet<string>;
+  /** A feature run's state on the workstream it works in (ADR 049). */
+  featureRunBadges?: ReadonlyMap<string, string>;
+  /** A run's child workstream → the workstream it was started from: nested under it. */
+  childOf?: ReadonlyMap<string, string>;
   /** The sync server's monitored state, for the status dot. */
   syncLevel?: StatusLevel;
   /** A watched pipeline's last check failed. */
@@ -234,6 +246,8 @@ export default function WorkstreamSidebar({
   onOpenSync,
   onOpenSchedules,
   scheduledWorkstreamIds,
+  featureRunBadges,
+  childOf,
   syncLevel = "off",
   pipelinesError = false,
   inboxUnread = 0,
@@ -499,7 +513,16 @@ export default function WorkstreamSidebar({
   // One row implementation shared by the Live and Idle sections. Hoisted out
   // of the old single `.map()` so splitting the list by status cannot make the
   // two sections drift apart.
-  const renderWorkstreamRow = (ws: Workstream) => {
+  // A run's child workstream sits under the one it was started from (ADR 049).
+  const byId = new Map(workstreams.map((w) => [w.id, w]));
+  const childrenOf = new Map<string, Workstream[]>();
+  for (const ws of workstreams) {
+    const parent = childOf?.get(ws.id);
+    if (parent && byId.has(parent)) childrenOf.set(parent, [...(childrenOf.get(parent) ?? []), ws]);
+  }
+  const nestedIds = new Set([...childrenOf.values()].flat().map((w) => w.id));
+
+  const renderWorkstreamRow = (ws: Workstream, nested = false) => {
           const isActive = ws.id === activeWsId;
           const project = getProject(ws.project_id);
           const isBeingDragged = draggedWsId === ws.id;
@@ -515,6 +538,7 @@ export default function WorkstreamSidebar({
               key={ws.id}
               data-testid="workstream-item"
               data-workstream-id={ws.id}
+              data-parent-id={nested ? childOf?.get(ws.id) : undefined}
               data-active={isActive ? "true" : "false"}
               data-archived={isArchived ? "true" : "false"}
               draggable={renamingWsId !== ws.id}
@@ -541,6 +565,7 @@ export default function WorkstreamSidebar({
                 boxShadow: isActive ? "0 1px 0 rgba(137, 180, 250, 0.18) inset" : "none",
                 transition: "background 0.1s, border-color 0.1s",
                 position: "relative",
+                marginLeft: nested ? 14 : 0,
               }}
             >
               <div style={{
@@ -597,6 +622,16 @@ export default function WorkstreamSidebar({
                   ) : (
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {ws.name}
+                    </span>
+                  )}
+                  {featureRunBadges?.get(ws.id) && (
+                    <span
+                      data-testid={`ws-run-badge-${ws.id}`}
+                      data-badge={featureRunBadges.get(ws.id)}
+                      title="Feature run"
+                      style={{ ...RUN_BADGE_STYLE, ...RUN_BADGE_COLORS[featureRunBadges.get(ws.id)!] }}
+                    >
+                      {featureRunBadges.get(ws.id)}
                     </span>
                   )}
                   {scheduledWorkstreamIds?.has(ws.id) && (
@@ -1207,7 +1242,10 @@ export default function WorkstreamSidebar({
                   </button>
                 )}
               </div>
-              {!collapsed && group.workstreams.map(renderWorkstreamRow)}
+              {!collapsed && group.workstreams.filter((ws) => !nestedIds.has(ws.id)).map((ws) => [
+                renderWorkstreamRow(ws),
+                ...(childrenOf.get(ws.id) ?? []).map((child) => renderWorkstreamRow(child, true)),
+              ])}
             </div>
           );
         })}

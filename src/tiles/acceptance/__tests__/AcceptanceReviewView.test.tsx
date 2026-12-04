@@ -133,6 +133,17 @@ describe("acceptance Review mode", () => {
     await waitFor(() => expect(screen.getByTestId("acceptance-save-status").textContent).toContain("disk full"));
   });
 
+  it("offers Approve to a feature run waiting at its acceptance gate (ADR 049)", async () => {
+    const io = memoryAcceptanceIo(newFormat, { assets: ASSETS, dirs: DIRS });
+    const onApprove = vi.fn();
+    render(<AcceptanceReviewView path={PATH} io={io} onApprove={onApprove} />);
+    fireEvent.click(await screen.findByTestId("acceptance-approve-run"));
+    expect(onApprove).toHaveBeenCalledTimes(1);
+    cleanup();
+    await open();
+    expect(screen.queryByTestId("acceptance-approve-run")).toBeNull();
+  });
+
   it("is read-only once approved, and never writes", async () => {
     const approved = newFormat.replace("status: draft", "status: approved");
     const io = await open(approved);
