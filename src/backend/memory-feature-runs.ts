@@ -55,6 +55,12 @@ export interface FakeCopilotRule {
   outcome: "ok" | "crash" | "needs_input" | "hang" | "hold" | "review_failed" | "no_answer" | "no_acceptance";
   /** The turn prints nothing, its session start included (with hang: killed before the CLI started). */
   silent?: boolean;
+  /**
+   * The agent ends the turn with Copilot's `task_complete` tool, as real runs
+   * do: the reply (`text`) is its summary, the tool call is `task_complete`
+   * (RunParser reads the summary as the answer).
+   */
+  taskComplete?: boolean;
   /** The final message; defaults per outcome. */
   text?: string;
   tools?: string[];
@@ -500,7 +506,7 @@ export class MemoryFeatureRuns {
     this.announce(run.id);
     const rule = this.matchRule(run, spawn);
     const outcome = rule?.outcome ?? "ok";
-    const tools = rule?.tools ?? ["bash"];
+    const tools = rule?.tools ?? (rule?.taskComplete ? ["task_complete"] : ["bash"]);
     // As the native runner: the CLI's session start arrives before anything
     // else and is stored as it arrives; a crash (or a silent turn) never got that far.
     if (outcome !== "crash" && !rule?.silent) {

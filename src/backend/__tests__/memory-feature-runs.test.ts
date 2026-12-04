@@ -348,4 +348,13 @@ describe("memory feature runs", () => {
       expect((await backend.getFeatureRun(run.id)).run.engine.sessionStarted).toBe(false);
     });
   });
+
+  it("a turn the fake ends with task_complete answers with its summary (AT-6 fix)", async () => {
+    const { backend, ws } = await setup();
+    backend.featureRunFakeScriptForTests([{ eventId: "summary", outcome: "ok", taskComplete: true, text: "Commits: fbda0ea [write-guide]" }]);
+    const run = await backend.startFeatureRun(ws.id, null, config({ where: "folder", events: [{ id: "summary", when: "run:finish", text: "Summarize." }] }));
+    await until(async () => (await backend.getFeatureRun(run.id)).run.status === "done");
+    const log = (await backend.getFeatureRun(run.id)).log;
+    expect(log.find((e) => e.kind === "message" && e.text === "Commits: fbda0ea [write-guide]")?.tools).toEqual(["task_complete"]);
+  });
 });

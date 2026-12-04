@@ -115,13 +115,22 @@ impl RunParser {
                 if id.is_empty() {
                     return false;
                 }
+                let name = text("toolName");
+                // Ending the turn with `task_complete`: its summary is the reply
+                // (also kept if the session event below never comes).
+                if name == "task_complete" {
+                    if let Some(summary) = data["arguments"]["summary"].as_str() {
+                        self.complete_task(summary);
+                    }
+                }
                 self.tools.push(ToolCall {
                     id,
-                    name: text("toolName"),
+                    name,
                     status: "running".into(),
                 });
                 true
             }
+            "session.task_complete" => self.complete_task(&text("summary")),
             "tool.execution_complete" => {
                 let id = text("toolCallId");
                 if id.is_empty() {
@@ -158,8 +167,29 @@ impl RunParser {
         }
     }
 
+    /// A turn ended with Copilot's `task_complete` tool: the message is empty
+    /// and the reply is its summary, kept as a message and, unless a
+    /// final-answer message came first, as the answer. True when it changed
+    /// what the run shows.
+    fn complete_task(&mut self, summary: &str) -> bool {
+        let summary = summary.trim();
+        if summary.is_empty() {
+            return false;
+        }
+        if self.messages.last().map(String::as_str) == Some(summary) {
+            return false;
+        }
+        self.messages.push(summary.to_string());
+        if !self.final_seen {
+            self.final_seen = true;
+            self.answer = Some(summary.to_string());
+        }
+        true
+    }
+
     /// The final answer: the last assistant message (its final-answer phase
-    /// wins), or the plain text when the output wasn't JSON at all.
+    /// wins, as does a `task_complete` summary), or the plain text when the
+    /// output wasn't JSON at all.
     pub fn answer(&self) -> Option<String> {
         self.answer.clone().or_else(|| {
             (!self.saw_json && !self.plain.trim().is_empty()).then(|| self.plain.trim().to_string())
@@ -655,6 +685,52 @@ mod tests {
         );
         let outcome = classify(&Exit::Code(0), &parser, "");
         assert_eq!(outcome.messages, parser.messages);
+    }
+
+    /// A turn the agent ends with Copilot's `task_complete` tool (real CLI
+    /// shape, trimmed): the message is empty and the reply is the summary.
+    const TASK_COMPLETE: &str = r#"{"type":"session.start","data":{"sessionId":"S"}}
+{"type":"assistant.message","data":{"content":"Checking the branch."}}
+{"type":"assistant.message","data":{"messageId":"9e7f","model":"gpt-6.1-sol","content":"","toolRequests":[{"toolCallId":"call_5065","name":"task_complete","arguments":{"summary":"Commits on `feature/contributing2` beyond `main`:\n\n- `fbda0ea` — docs: add contribution guide [write-contributing-guide]"},"type":"function","toolTitle":"Task complete"}],"turnId":"1"}}
+{"type":"tool.execution_start","data":{"toolCallId":"call_5065","toolName":"task_complete","arguments":{"summary":"Commits on `feature/contributing2` beyond `main`:\n\n- `fbda0ea` — docs: add contribution guide [write-contributing-guide]"},"turnId":"1","toolTitle":"Task complete"}}
+{"type":"session.task_complete","data":{"summary":"Commits on `feature/contributing2` beyond `main`:\n\n- `fbda0ea` — docs: add contribution guide [write-contributing-guide]","success":true}}
+{"type":"session.usage_checkpoint","data":{"totalPremiumRequests":6}}"#;
+
+    #[test]
+    fn a_turn_ended_with_task_complete_answers_with_its_summary() {
+        let summary = "Commits on `feature/contributing2` beyond `main`:\n\n- `fbda0ea` — docs: add contribution guide [write-contributing-guide]";
+        let mut parser = RunParser::default();
+        for line in TASK_COMPLETE.lines() {
+            parser.ingest(line);
+        }
+        assert_eq!(parser.answer().as_deref(), Some(summary));
+        assert_eq!(parser.messages, vec!["Checking the branch.", summary]);
+        let outcome = classify(&Exit::Code(0), &parser, "");
+        assert_eq!(
+            (outcome.status.as_str(), outcome.answer.as_deref()),
+            ("ok", Some(summary))
+        );
+        // Only the tool call's arguments (no session event): still the answer.
+        let mut parser = RunParser::default();
+        for line in TASK_COMPLETE
+            .lines()
+            .filter(|l| !l.contains("session.task_complete"))
+        {
+            parser.ingest(line);
+        }
+        assert_eq!(parser.answer().as_deref(), Some(summary));
+        // A question in the summary is a question.
+        let mut parser = RunParser::default();
+        parser.ingest(r#"{"type":"session.task_complete","data":{"summary":"NEEDS INPUT: Which base?","success":true}}"#);
+        let outcome = classify(&Exit::Code(0), &parser, "");
+        assert_eq!(outcome.question.as_deref(), Some("Which base?"));
+        // A final-answer message said first stays the answer.
+        let mut parser = RunParser::default();
+        parser.ingest(
+            r#"{"type":"assistant.message","data":{"content":"Done.","phase":"final_answer"}}"#,
+        );
+        parser.ingest(r#"{"type":"session.task_complete","data":{"summary":"Done, in short.","success":true}}"#);
+        assert_eq!(parser.answer().as_deref(), Some("Done."));
     }
 
     #[test]
