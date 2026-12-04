@@ -189,7 +189,7 @@ export function stagePrompt(config: FeatureRunConfig, stage: StageKey, phase: Ph
       }`;
     }
     case "implement":
-      return `${intro}\n\nStage: Implement. Implement the plan in ${dir}plan.md, todo by todo, following this repository's AGENTS.md. Include the todo id in each commit message.`;
+      return `${intro}\n\nStage: Implement. Implement the plan in ${dir}plan.md, todo by todo, following this repository's AGENTS.md. Commit your work to this run's branch as you complete each todo (git commit), and include the todo id in each commit message.`;
     case "review":
       return `${intro}\n\nStage: Review. Use the adversarial-review skill on this feature's changes, at most 3 rounds. The reviewer must be a model from the other model family than the one that wrote the code (${implementer ?? "this session's model"}). If findings are still open after round 3, begin your final reply with ${REVIEW_FAILED_MARKER} followed by the open findings.`;
     case "validate":

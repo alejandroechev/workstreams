@@ -52,8 +52,9 @@ writes spec.md, acceptance.md and plan.md (todos in SQL) from the idea itself,
 following the after-grill and feature-plan formats. Stages use the run's model unless the config
 overrides it per stage (`--model` is added unless the configured command sets
 one); the review prompt keeps adversarial-review's rule that the reviewer is
-from the other model family. The Implement prompt asks for the todo id in each
-commit message. **No stage prompt adds a rule about pushing, PRs or deploys**:
+from the other model family. The Implement prompt asks the agent to commit its work
+to the run's branch as it completes each todo, with the todo id in each commit
+message (a commit only: pushing and PRs stay with AGENTS.md). **No stage prompt adds a rule about pushing, PRs or deploys**:
 the repository's AGENTS.md governs. There is **no time limit** on a stage
 (the runner's timeout is not applied) and **no cap** on concurrent runs.
 

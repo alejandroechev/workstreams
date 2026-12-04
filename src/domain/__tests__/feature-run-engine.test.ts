@@ -77,6 +77,8 @@ describe("the stage runner", () => {
     expect(log[0].prompt).toContain("grill-me");
     expect(log[1].prompt).toContain("after-grill");
     expect(log[2].prompt).toContain("todo id in each commit message");
+    // The run's work lands on its branch as commits, one or more per todo (AT-6).
+    expect(log[2].prompt).toContain("Commit your work to this run's branch as you complete each todo");
     expect(log[3].prompt).toContain("adversarial-review");
     expect(state.status).toBe("done");
     expect(stagesOf(state)).toEqual({ idea: "done", grill: "done", plan: "done", implement: "done", review: "done", validate: "skipped", ship: "done" });

@@ -470,7 +470,7 @@ pub fn stage_prompt(config: &Config, stage: Stage, phase: Phase, grill_skipped: 
             )
         }
         Stage::Implement => format!(
-            "{intro}\n\nStage: Implement. Implement the plan in {dir}plan.md, todo by todo, following this repository's AGENTS.md. Include the todo id in each commit message."
+            "{intro}\n\nStage: Implement. Implement the plan in {dir}plan.md, todo by todo, following this repository's AGENTS.md. Commit your work to this run's branch as you complete each todo (git commit), and include the todo id in each commit message."
         ),
         Stage::Review => format!(
             "{intro}\n\nStage: Review. Use the adversarial-review skill on this feature's changes, at most 3 rounds. The reviewer must be a model from the other model family than the one that wrote the code ({}). If findings are still open after round 3, begin your final reply with {REVIEW_FAILED_MARKER} followed by the open findings.",
@@ -2038,6 +2038,10 @@ mod tests {
         assert!(spawns[0].prompt.contains("grill-me"));
         assert!(spawns[1].prompt.contains("after-grill"));
         assert!(spawns[2].prompt.contains("todo id in each commit message"));
+        // The run's work lands on its branch as commits, one or more per todo (AT-6).
+        assert!(spawns[2]
+            .prompt
+            .contains("Commit your work to this run's branch as you complete each todo"));
         assert!(spawns[3].prompt.contains("adversarial-review"));
         assert_eq!(state.status, "done");
         assert_eq!(state.stages[&Stage::Validate], StageState::Skipped);
