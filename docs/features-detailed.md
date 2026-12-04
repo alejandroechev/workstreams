@@ -563,6 +563,24 @@ session's features (`session-state/<id>/files/features/<name>/`): a feature
 list, then per feature an Overview, its Acceptance tests and todo Graph, and
 its **Grill**.
 
+The **Graph** tab ([ADR 050](adrs/050-live-plan-graph.md)) draws the plan's
+todos with React Flow, laid out left to right by their dependencies (loaded
+only when the tab opens):
+
+- **Nodes** show id, title and status: pending, in progress (pulsing), done or
+  blocked. An edge turns green once its dependency is done.
+- **Pan** by dragging, **zoom** by scrolling or with − / +, and **Fit** to view.
+- **Live:** for a feature run, the graph follows the run — the runner re-reads
+  the session's todos after each tool call and at each stage — and every
+  minute it re-reads them anyway, which is how an interactive session's
+  changes show up.
+- **Click a todo** for a drawer beside the graph: the description, *Depends
+  on* and *Needed by* (each a link to that todo), its commits (message naming
+  the todo id) with a **diff** link, and, for a run, its status history with
+  timestamps, the agent's messages and tool calls while it was in progress,
+  and the review findings about it. An interactive session's drawer says the
+  activity log needs a run.
+
 The Grill tab opens in **Answer mode**, a focused way to answer a `grill-me.md`
 ([ADR 034](adrs/034-grill-answer-mode.md)):
 
@@ -664,7 +682,8 @@ headless Copilot session ([ADR 049](adrs/049-feature-runs.md)):
   validation results. A run also has **Log** (by stage; tool calls folded;
   gate actions, event prompts, errors, config changes and assumptions marked),
   **Changes** (the Repo Explorer diff against the base branch) and **Config**
-  (edits apply to what hasn't started, each logged).
+  (edits apply to what hasn't started, each logged). The **Graph** is live
+  during a run and records each todo's status history (see Plan tile above).
 - **Phone:** each live run's thread ("Feature run: <name>") can be replied to:
   an answer resumes a question, `approve` or `stop` acts on a gate.
 

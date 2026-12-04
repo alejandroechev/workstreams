@@ -171,6 +171,12 @@ instead of buried behind tabs.
   Log, Changes and Config; gates reach the Inbox always and your phone as you
   choose, and a phone reply answers or approves. Agents drive runs with
   `feature_run.*` ([ADR 049](docs/adrs/049-feature-runs.md)).
+- **Live plan graph** — the Plan tile's Graph tab draws a plan's todos as an
+  interactive graph (pan, zoom, fit) that updates as a run's agent works
+  through them, with a one-minute refresh for interactive sessions. Click a
+  todo for its description, dependencies, status history, what the agent did
+  while it was in progress, its commits (with a diff) and the review findings
+  about it ([ADR 050](docs/adrs/050-live-plan-graph.md)).
 - **Everything persists** — workstreams, tile layouts, terminal scrollback,
   open files and per-tile view state all survive a restart.
 - **Keyboard-driven** — `Alt+<letter>` opens any tile type, `Alt+Arrows` moves
@@ -265,6 +271,7 @@ never drift from the app. Mouse gestures and present mode are covered in the
 | Terminal | xterm.js + portable-pty (ConPTY) |
 | Editor | Monaco Editor |
 | Doc viewer | react-markdown + remark-gfm + Mermaid (vendored) |
+| Plan graph | React Flow (`@xyflow/react`) + dagre, loaded lazily |
 | Persistence | SQLite (rusqlite) with WAL |
 | Agent runtime | GitHub Copilot SDK for Rust (bundled compatible CLI) |
 | Theme | Catppuccin Mocha |

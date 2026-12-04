@@ -16,7 +16,7 @@ Accepted (2026-12-04). Builds on the headless runner of
 [ADR 041](041-agent-messages-and-inbox-retention.md) and the phone companion of
 [ADR 033](033-phone-companion.md). Milestone 1 (US-1…US-11 of
 `files/features/feature-runs/spec.md`); the live plan graph and its drill-down
-(M2) come later.
+(M2) are [ADR 050](050-live-plan-graph.md).
 
 ## Context
 
@@ -128,8 +128,9 @@ from the grill's Status, acceptance approval, the plan's todos, plan.md's
 stage in stage order; tool calls folded; gate actions, event prompts, errors,
 config changes and assumptions typed), **Changes** (the Repo Explorer diff view
 against the base branch) and **Config** (mid-run edits that apply only to
-stages and prompts that haven't started, each logged) tabs. The Mermaid Graph
-tab is unchanged in M1.
+stages and prompts that haven't started, each logged) tabs. The Graph tab
+became a live React Flow graph with a drill-down in M2
+([ADR 050](050-live-plan-graph.md)).
 
 ### Storage, restart safety, notifications
 
