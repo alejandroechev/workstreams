@@ -224,6 +224,21 @@ describe("memory feature runs", () => {
       await until(async () => (await backend.getFeatureRun(run.id)).run.status === "done");
     });
 
+    it("f1: neither starting nor editing a run may skip Ship; unknown runs and workstreams are refused", async () => {
+      const { backend, ws } = await setup();
+      await expect(backend.startFeatureRun(ws.id, null, config({ where: "folder", skip: { ship: true } }))).rejects.toThrow("Ship can't be skipped");
+      backend.featureRunFakeScriptForTests([{ stage: "implement", outcome: "hold" }]);
+      const run = await backend.startFeatureRun(ws.id, null, config({ where: "folder" }));
+      await until(async () => (await backend.getFeatureRun(run.id)).run.engine.running?.stage === "implement");
+      const current = (await backend.getFeatureRun(run.id)).run.config;
+      await expect(backend.featureRunUpdateConfig(run.id, { ...current, skip: { ship: true } })).rejects.toThrow("Ship can't be skipped");
+      backend.featureRunReleaseForTests(run.id);
+      await until(async () => (await backend.getFeatureRun(run.id)).run.status === "done");
+      await expect(backend.getFeatureRun("nope")).rejects.toThrow("No feature run");
+      await expect(backend.startFeatureRun("nope", null, config())).rejects.toThrow("No workstream");
+      await expect(backend.featureRunWorkspace("nope")).rejects.toThrow("No workstream");
+    });
+
     it("f12: a plan turn that wrote no acceptance.md opens a recoverable failure gate instead of the acceptance gate", async () => {
       const { backend, ws } = await setup();
       backend.featureRunFakeScriptForTests([{ stage: "plan", outcome: "no_acceptance", times: 1 }]);
