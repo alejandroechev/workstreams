@@ -458,9 +458,12 @@ pub fn execute(
             Ok(None) => {}
             Err(error) => break Exit::SpawnError(error.to_string()),
         }
-        // Output closed but the process lingers: don't spin.
-        if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
-            std::thread::sleep(clock.poll());
+        // Output closed but the process lingers: don't spin. A line that
+        // arrived meanwhile is read like any other, never dropped.
+        match rx.try_recv() {
+            Ok(line) => take(line, &mut parser),
+            Err(mpsc::TryRecvError::Disconnected) => std::thread::sleep(clock.poll()),
+            Err(mpsc::TryRecvError::Empty) => {}
         }
     };
     // What the process printed before it ended; a grandchild holding the pipe
@@ -896,6 +899,43 @@ mod tests {
                 (tools.len(), answer.as_deref()),
                 (2, Some("a.txt contains hello."))
             );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        /// Never waits: the loop spins between "no line yet" and the
+        /// process check, where a line can arrive.
+        struct SpinClock;
+        impl Clock for SpinClock {
+            fn now_ms(&self) -> u64 {
+                0
+            }
+            fn poll(&self) -> Duration {
+                Duration::ZERO
+            }
+        }
+
+        #[test]
+        fn every_line_is_read_however_the_lines_and_checks_interleave() {
+            // f3 (round 3): a line read while checking for closed output was dropped.
+            let dir = dir();
+            let script = r#"echo '{"type":"session.start","data":{"sessionId":"S"}}'; i=0; while [ $i -lt 400 ]; do echo "{\"type\":\"assistant.message\",\"data\":{\"content\":\"m$i\"}}"; i=$((i+1)); [ $((i % 7)) -eq 0 ] && sleep 0.001; done"#;
+            let fake = Fake::new(script);
+            let mut started = 0;
+            let outcome = execute(
+                &fake,
+                &SpinClock,
+                &spec(&dir),
+                RUN_TIMEOUT_MS,
+                None,
+                &mut |p| {
+                    if matches!(p, Progress::SessionStarted) {
+                        started += 1;
+                    }
+                },
+            );
+            assert_eq!(outcome.messages.len(), 400);
+            assert!(outcome.session_started);
+            assert_eq!(started, 1);
             std::fs::remove_dir_all(&dir).ok();
         }
 

@@ -14,6 +14,8 @@ import {
   beginStep,
   checkExecution,
   completeStep,
+  pendingAcceptanceCheck,
+  resolveAcceptanceCheck,
   configChanges,
   eventStartText,
   phoneWants,
@@ -51,6 +53,8 @@ export interface FakeCopilotRule {
    * (an ok plan turn that wrote no acceptance.md).
    */
   outcome: "ok" | "crash" | "needs_input" | "hang" | "hold" | "review_failed" | "no_answer" | "no_acceptance";
+  /** The turn prints nothing, its session start included (with hang: killed before the CLI started). */
+  silent?: boolean;
   /** The final message; defaults per outcome. */
   text?: string;
   tools?: string[];
@@ -138,6 +142,11 @@ export class MemoryFeatureRuns {
   }
   worktreeLog(): Array<{ branch: string; path: string }> {
     return structuredClone(this.worktrees);
+  }
+  /** Whether the run's session has acceptance.md (an after-Plan prompt may remove it). */
+  setAcceptance(runId: string, present: boolean): void {
+    if (present) this.acceptance.add(runId);
+    else this.acceptance.delete(runId);
   }
   /** A branch that already exists in the repo (local or remote). */
   seedBranch(name: string): void {
@@ -337,8 +346,8 @@ export class MemoryFeatureRuns {
     this.pending.delete(id);
     pending.killed = true;
     this.kills.push({ runId: id, pid: pending.pid });
-    // The turn ran long enough to be killed: its session exists.
-    pending.resolve({ status: "killed", sessionStarted: true });
+    // No evidence from the kill itself: a session start was stored as it arrived.
+    pending.resolve({ status: "killed" });
     return true;
   }
 
@@ -414,6 +423,13 @@ export class MemoryFeatureRuns {
       if (!run) break;
       const advanced = advance(run.engine, run.config);
       run.engine = advanced.state;
+      // The Plan→Implement check: acceptance.md must still be there (f8).
+      while (pendingAcceptanceCheck(run.engine)) {
+        const checked = resolveAcceptanceCheck(run.engine, run.config, this.acceptance.has(id));
+        const next = advance(checked.state, run.config);
+        run.engine = next.state;
+        advanced.effects.push(...checked.effects, ...next.effects);
+      }
       const begun = beginStep(run.engine, run.config);
       if (begun) run.engine = begun.state;
       run.status = run.engine.status;
@@ -486,44 +502,55 @@ export class MemoryFeatureRuns {
     const outcome = rule?.outcome ?? "ok";
     const tools = rule?.tools ?? ["bash"];
     // As the native runner: the CLI's session start arrives before anything
-    // else and is stored as it arrives; a crash never got that far.
-    if (outcome !== "crash") {
+    // else and is stored as it arrives; a crash (or a silent turn) never got that far.
+    if (outcome !== "crash" && !rule?.silent) {
       const live = this.runs.get(run.id);
       if (live) live.engine = { ...live.engine, sessionStarted: true };
     }
-    // Every turn is registered while it runs, so Kill stage reaches it; a
-    // killed turn has no side effects.
+    // Every turn stays registered until it ends, so Kill stage reaches it at
+    // any point; once killed it has no more side effects (todos, messages,
+    // feature files).
+    let killedOutcome: StepOutcome | null = null;
     const ended = new Promise<StepOutcome | null>((resolve) => {
-      this.pending.set(run.id, { pid, resolve, killed: false });
+      this.pending.set(run.id, {
+        pid,
+        resolve: (value) => {
+          if (value?.status === "killed") killedOutcome = value;
+          resolve(value);
+        },
+        killed: false,
+      });
     });
-    if (outcome !== "hang" && outcome !== "hold") {
-      setTimeout(() => {
-        const pending = this.pending.get(run.id);
-        if (pending?.pid !== pid) return;
-        this.pending.delete(run.id);
-        pending.resolve(null);
-      }, this.delayMs);
+    const killed = () => killedOutcome !== null || this.pending.get(run.id)?.pid !== pid;
+    const finish = <T,>(value: T): T => {
+      if (this.pending.get(run.id)?.pid === pid) this.pending.delete(run.id);
+      return value;
+    };
+    const wait = (ms: number) => Promise.race([new Promise<null>((r) => setTimeout(() => r(null), ms)), ended]);
+    if (outcome === "hang" || outcome === "hold") {
+      const early = await ended;
+      if (!early || early.status !== "ok") return finish(early ?? { status: "killed" });
+      this.log(run.id, spawn.stage, "message", "Done.", tools);
+      if (spawn.kind === "turn" && (spawn.stage === "grill" || spawn.stage === "plan")) this.seedFeature(run, spawn.stage, true);
+      return finish(early);
     }
-    const early = await ended;
-    if (early) {
-      if (early.status === "ok") {
-        this.log(run.id, spawn.stage, "message", "Done.", tools);
-        if (spawn.kind === "turn" && (spawn.stage === "grill" || spawn.stage === "plan")) this.seedFeature(run, spawn.stage, true);
-      }
-      return early;
-    }
+    await wait(this.delayMs);
+    if (killed()) return finish(killedOutcome ?? { status: "killed" });
     if (outcome === "crash") {
       // A network error before the CLI printed anything: no evidence the session exists.
-      return { status: "failed", error: "The run ended with exit code 1: Error: network unreachable", sessionStarted: false };
+      return finish({ status: "failed", error: "The run ended with exit code 1: Error: network unreachable", sessionStarted: false });
     }
     const text = rule?.text ?? (outcome === "needs_input" ? "NEEDS INPUT: Should Retry reuse the quality?" : outcome === "review_failed" ? "REVIEW FAILED: 1 finding still open." : spawn.kind === "event" ? `Done: ${spawn.eventId}.` : `${stageLabel(spawn.stage)} done.`);
-    if (outcome === "no_answer") return { status: "ok", answer: null };
+    if (outcome === "no_answer") return finish({ status: "ok", answer: null });
     for (const change of rule?.todos ?? []) {
-      await new Promise((r) => setTimeout(r, Math.max(1, this.delayMs)));
+      await wait(Math.max(1, this.delayMs));
+      if (killed()) return finish(killedOutcome ?? { status: "killed" });
       await this.fakeTodo(run.id, change.id, change.status);
     }
+    if (killed()) return finish(killedOutcome ?? { status: "killed" });
     this.log(run.id, spawn.stage, "message", text, tools);
     if (spawn.kind === "turn" && (spawn.stage === "grill" || spawn.stage === "plan")) this.seedFeature(run, spawn.stage, outcome !== "no_acceptance");
+    finish(null);
     const question = needsInputQuestion(text);
     if (question !== null) return { status: "needs_input", answer: text, question };
     return { status: "ok", answer: text };

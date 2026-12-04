@@ -303,4 +303,49 @@ describe("memory feature runs", () => {
       void gateOf;
     });
   });
+
+  describe("review round 3", () => {
+    it("f8: acceptance.md removed by an after-Plan prompt stops the run before Implement; restored, a retry goes on", async () => {
+      const { backend, ws } = await setup();
+      backend.featureRunFakeScriptForTests([{ eventId: "tidy", outcome: "hold", times: 1 }]);
+      const run = await backend.startFeatureRun(ws.id, null, config({ where: "folder", events: [{ id: "tidy", when: "after:plan", text: "Tidy." }] }));
+      await until(async () => ((r) => r?.kind === "event" && r.id === "tidy")((await backend.getFeatureRun(run.id)).run.engine.running));
+      backend.featureRunAcceptanceForTests(run.id, false);
+      backend.featureRunReleaseForTests(run.id);
+      await until(async () => (await backend.getFeatureRun(run.id)).run.status === "failed");
+      const failed = (await backend.getFeatureRun(run.id)).run;
+      expect(failed.engine.gate).toMatchObject({ stage: "plan", title: "acceptance.md is missing" });
+      expect(backend.featureRunSpawnsForTests(run.id).some((s) => s.stage === "implement")).toBe(false);
+      backend.featureRunAcceptanceForTests(run.id, true);
+      await backend.featureRunRetryStage(run.id, failed.engine.gate!.id);
+      await until(async () => (await backend.getFeatureRun(run.id)).run.status === "done");
+    });
+
+    it("f4: a turn killed while it makes todo changes makes no more, writes nothing, and isn't evidence of a session", async () => {
+      const { backend, ws } = await setup();
+      backend.featureRunFakeDelayForTests(15);
+      backend.featureRunFakeScriptForTests([{ stage: "plan", outcome: "ok", todos: [{ id: "a", status: "in_progress" }, { id: "a", status: "done" }] }]);
+      const run = await backend.startFeatureRun(ws.id, null, config({ where: "folder" }));
+      backend.seedSessionTodos(run.sessionId, [{ id: "a", title: "A", description: null, status: "pending", plan_id: "p" }]);
+      await until(async () => (await backend.getFeatureRun(run.id)).run.engine.running?.stage === "plan", 400);
+      await until(async () => (await backend.listSessionTodos(run.sessionId)).some((t) => t.status === "in_progress"), 400);
+      await backend.featureRunKillStage(run.id, (await backend.getFeatureRun(run.id)).run.engine.execution!);
+      await until(async () => (await backend.getFeatureRun(run.id)).run.status === "failed");
+      await new Promise((r) => setTimeout(r, 80));
+      expect((await backend.listSessionTodos(run.sessionId)).find((t) => t.id === "a")?.status).toBe("in_progress");
+      const detail = await backend.getFeatureRun(run.id);
+      expect(detail.log.some((e) => e.kind === "message" && e.text === "Spec · Acceptance · Plan done.")).toBe(false);
+      expect((await backend.listSessionFeatures(run.sessionId)).features[0]?.hasPlan ?? false).toBe(false);
+    });
+
+    it("f4: killing a turn that crashed before its session started doesn't mark the session started", async () => {
+      const { backend, ws } = await setup();
+      backend.featureRunFakeScriptForTests([{ stage: "grill", outcome: "hang", silent: true, times: 1 }]);
+      const run = await backend.startFeatureRun(ws.id, null, config({ where: "folder" }));
+      await until(async () => (await backend.getFeatureRun(run.id)).run.engine.running?.stage === "grill");
+      await backend.featureRunKillStage(run.id, (await backend.getFeatureRun(run.id)).run.engine.execution!);
+      await until(async () => (await backend.getFeatureRun(run.id)).run.status === "failed");
+      expect((await backend.getFeatureRun(run.id)).run.engine.sessionStarted).toBe(false);
+    });
+  });
 });

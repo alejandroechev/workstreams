@@ -1239,6 +1239,16 @@ impl Runtime {
         }
         let mut notices = vec![];
         let mut effects = engine::advance(&mut run.engine, &run.config);
+        // The Plan→Implement check: acceptance.md must still be there (f8).
+        while engine::pending_acceptance_check(&run.engine) {
+            let exists = acceptance_written(&self.hooks.session_root, &run);
+            effects.extend(engine::resolve_acceptance_check(
+                &mut run.engine,
+                &run.config,
+                exists,
+            ));
+            effects.extend(engine::advance(&mut run.engine, &run.config));
+        }
         let spawn = engine::begin_step(&mut run.engine, &run.config);
         if let Some(spawn) = &spawn {
             effects.push(Effect::Log {
@@ -1301,6 +1311,7 @@ impl Runtime {
                         no_retry: true,
                         session_started: false,
                     },
+                    false,
                 ) {
                     return None;
                 }
@@ -1314,7 +1325,9 @@ impl Runtime {
     /// turn makes it killed; a kill that came after the end is a no-op. While
     /// the app quits nothing is recorded (the next start reconciles it).
     /// False when the end couldn't be stored: the runner stops there.
-    fn finish_turn(&self, id: &str, turn: u64, outcome: Outcome) -> bool {
+    /// `evidence`: the session-start signal arrived during the turn; merged
+    /// here too, whatever the end, in case storing it on arrival failed.
+    fn finish_turn(&self, id: &str, turn: u64, outcome: Outcome, evidence: bool) -> bool {
         let mut notices = vec![];
         let mut session = None;
         let mut stored = true;
@@ -1334,6 +1347,9 @@ impl Runtime {
                 return false;
             }
             if let Ok(Some(mut run)) = get(&db, id) {
+                if evidence {
+                    run.engine.session_started = true;
+                }
                 let outcome = if killed {
                     // Only explicit evidence; the arrival signal was stored already.
                     Outcome::Killed {
@@ -1513,7 +1529,7 @@ impl Runtime {
                     session_started: result.session_started || evidence,
                 },
             };
-            if !self.finish_turn(id, turn, outcome) {
+            if !self.finish_turn(id, turn, outcome, result.session_started || evidence) {
                 self.active.lock().unwrap().remove(id);
                 return;
             }
@@ -1761,6 +1777,15 @@ mod tests {
         for _ in 0..50 {
             let mut run = get(conn, id).unwrap().unwrap();
             let mut effects = engine::advance(&mut run.engine, &run.config);
+            // As the runner does when acceptance.md is there.
+            while engine::pending_acceptance_check(&run.engine) {
+                effects.extend(engine::resolve_acceptance_check(
+                    &mut run.engine,
+                    &run.config,
+                    true,
+                ));
+                effects.extend(engine::advance(&mut run.engine, &run.config));
+            }
             let spawn = engine::begin_step(&mut run.engine, &run.config);
             apply_effects(conn, &run, &effects, &mut vec![]).unwrap();
             save(conn, &mut run).unwrap();
@@ -2393,6 +2418,7 @@ mod tests {
             Outcome::Ok {
                 answer: Some("Done.".into()),
             },
+            false,
         );
         let run = get(&db.lock().unwrap(), &id).unwrap().unwrap();
         assert!(run.engine.running.is_none());
@@ -2414,6 +2440,7 @@ mod tests {
                 no_retry: false,
                 session_started: false,
             },
+            false,
         );
         let run = get(&db.lock().unwrap(), &id).unwrap().unwrap();
         assert!(run.engine.running.is_some(), "the next start reconciles it");
@@ -2513,7 +2540,8 @@ mod tests {
             stored.engine.execution,
             Outcome::Ok {
                 answer: Some("Done.".into())
-            }
+            },
+            false,
         ));
         db.lock()
             .unwrap()
@@ -2571,6 +2599,112 @@ mod tests {
         let err = runtime.launch_turn(&id, 1, &spec).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
         assert_eq!(launcher.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn r3_f3_the_session_evidence_is_merged_into_the_turn_end() {
+        // Even when storing it on arrival failed, the turn's end records it.
+        let conn = db();
+        let id = running_run(&conn);
+        let (db, runtime) = bare_runtime(conn);
+        let execution = get(&db.lock().unwrap(), &id)
+            .unwrap()
+            .unwrap()
+            .engine
+            .execution;
+        runtime.active.lock().unwrap().insert(
+            id.clone(),
+            Active {
+                executing: Some(execution),
+                ..Active::default()
+            },
+        );
+        assert!(runtime.finish_turn(
+            &id,
+            execution,
+            Outcome::Ok {
+                answer: Some("Done.".into())
+            },
+            true,
+        ));
+        assert!(
+            get(&db.lock().unwrap(), &id)
+                .unwrap()
+                .unwrap()
+                .engine
+                .session_started
+        );
+    }
+
+    #[test]
+    fn r3_f8_the_runner_checks_acceptance_before_implement() {
+        let conn = db();
+        let mut c = config("checked", "folder");
+        c.gates.grill = false;
+        let run = start(
+            &conn,
+            &FakeProvisioner::default(),
+            "w1",
+            None,
+            c,
+            &mut vec![],
+        )
+        .unwrap();
+        // Planning done; the after-Plan prompts ran; the check is next.
+        let mut stored = get(&conn, &run.id).unwrap().unwrap();
+        stored.engine.queue = vec![
+            engine::Step::AcceptanceCheck,
+            engine::Step::StageDone { stage: Stage::Plan },
+        ];
+        stored
+            .engine
+            .stages
+            .insert(Stage::Plan, StageState::Running);
+        save(&conn, &mut stored).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("ws-check-{}", uuid::Uuid::new_v4()));
+        let (db, runtime) = rooted_runtime(conn, root.clone());
+        assert!(runtime.next_turn(&run.id).is_none(), "nothing spawns");
+        let failed = get(&db.lock().unwrap(), &run.id).unwrap().unwrap();
+        let gate = failed.engine.gate.clone().unwrap();
+        assert_eq!((gate.kind.as_str(), gate.stage), ("failure", Stage::Plan));
+        // Restored, then retried: the check passes and Implement starts.
+        let feature = root
+            .join(&run.session_id)
+            .join("files/features")
+            .join(&run.name);
+        std::fs::create_dir_all(&feature).unwrap();
+        std::fs::write(feature.join("acceptance.md"), "# Acceptance\n").unwrap();
+        act(
+            &db.lock().unwrap(),
+            &run.id,
+            Action::Retry,
+            Some(&gate.id),
+            &mut vec![],
+        )
+        .unwrap();
+        let turn = runtime.next_turn(&run.id).expect("Implement starts");
+        assert_eq!(turn.spawn.stage, Stage::Implement);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn rooted_runtime(conn: Connection, root: PathBuf) -> (Arc<Mutex<Connection>>, Arc<Runtime>) {
+        let db = Arc::new(Mutex::new(conn));
+        let runtime = Runtime::new(
+            Arc::clone(&db),
+            Arc::new(Counting(Default::default())),
+            Arc::new(periodic_runner::SystemClock),
+            RuntimeHooks {
+                events_root: root.clone(),
+                session_root: root,
+                notify: Arc::new(|_| {}),
+                env: Arc::new(|_, _| vec![]),
+                release: Arc::new(|_| {}),
+                todos: Arc::new(|_| vec![]),
+            },
+        );
+        (db, runtime)
     }
 
     #[cfg(unix)]
