@@ -32,3 +32,31 @@ describe("focus-run requests (f14)", () => {
     expect(takeFocusRun(() => true)).toBeNull();
   });
 });
+
+describe("a run's Inbox item (f11, round 2)", () => {
+  const tile = (id: string, ws: string, type = "plan") => ({ id, workstream_id: ws, tile_type: type, title: id, config_json: "{}", created_at: "", updated_at: "" });
+  const deps = (tiles: ReturnType<typeof tile>[], run: { originWorkstreamId: string; childWorkstreamId: string | null; planTileId: string | null }) => {
+    const created: string[] = [];
+    return {
+      created,
+      deps: {
+        getRun: async () => run,
+        listTiles: async (ws: string) => tiles.filter((t) => t.workstream_id === ws),
+        createPlanTile: async (ws: string) => { created.push(ws); return tile("new", ws); },
+      },
+    };
+  };
+
+  it("opens the run's own Plan tile, another Plan tile of its workstream, or a new one", async () => {
+    const { runInboxTarget } = await import("../open-workstream");
+    let d = deps([tile("p1", "child"), tile("p0", "child")], { originWorkstreamId: "w", childWorkstreamId: "child", planTileId: "p1" });
+    expect(await runInboxTarget(d.deps, "r")).toEqual({ workstreamId: "child", tileId: "p1", created: null });
+    d = deps([tile("x", "w", "terminal"), tile("p2", "w")], { originWorkstreamId: "w", childWorkstreamId: null, planTileId: null });
+    expect(await runInboxTarget(d.deps, "r")).toEqual({ workstreamId: "w", tileId: "p2", created: null });
+    d = deps([tile("x", "w", "terminal")], { originWorkstreamId: "w", childWorkstreamId: null, planTileId: "gone" });
+    const made = await runInboxTarget(d.deps, "r");
+    expect(made).toMatchObject({ workstreamId: "w", tileId: "new" });
+    expect(made.created?.id).toBe("new");
+    expect(d.created).toEqual(["w"]);
+  });
+});

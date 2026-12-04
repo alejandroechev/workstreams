@@ -231,8 +231,8 @@ export class MemoryBackend implements Backend {
   featureRunAnswer(id: string, text: string, gateId?: string | null): Promise<FeatureRun> {
     return this.featureRuns.answer(id, text, gateId);
   }
-  featureRunStop(id: string, gateId?: string | null): Promise<FeatureRun> {
-    return this.featureRuns.stop(id, gateId);
+  featureRunStop(id: string): Promise<FeatureRun> {
+    return this.featureRuns.stop(id);
   }
   featureRunRetryStage(id: string, gateId?: string | null): Promise<FeatureRun> {
     return this.featureRuns.retry(id, gateId);
@@ -243,8 +243,8 @@ export class MemoryBackend implements Backend {
   featureRunUpdateConfig(id: string, config: FeatureRunConfig): Promise<FeatureRun> {
     return this.featureRuns.updateConfig(id, config);
   }
-  featureRunKillStage(id: string): Promise<FeatureRun> {
-    return this.featureRuns.killStage(id);
+  featureRunKillStage(id: string, execution: number): Promise<FeatureRun> {
+    return this.featureRuns.killStage(id, execution);
   }
   featureRunPhoneReply(id: string, text: string, gateId?: string | null): Promise<FeatureRun> {
     return this.featureRuns.phoneReply(id, text, gateId);
@@ -320,7 +320,8 @@ export class MemoryBackend implements Backend {
         return {
           ...message,
           workstream_name: ws?.name ?? message.workstream_name,
-          available: !!ws && this.tiles.has(message.tile_id),
+          // A feature run's item opens while its workstream exists (the app resolves the run).
+          available: !!ws && (this.tiles.has(message.tile_id) || message.tile_id.startsWith("feature-run:")),
         };
       }),
     });

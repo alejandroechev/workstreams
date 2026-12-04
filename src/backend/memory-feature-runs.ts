@@ -12,6 +12,7 @@ import {
   answerQuestion,
   approveGate,
   beginStep,
+  checkExecution,
   completeStep,
   configChanges,
   eventStartText,
@@ -21,6 +22,7 @@ import {
   retryStage,
   stopRun,
   newEngine,
+  STALE_GATE,
   type Effect,
   type FeatureRun,
   type FeatureRunDetail,
@@ -90,8 +92,15 @@ export interface FeatureRunHost {
 
 interface Pending {
   pid: number;
-  resolve: (outcome: StepOutcome) => void;
+  /** An outcome ends the turn now (killed, released); null lets it go on as scripted. */
+  resolve: (outcome: StepOutcome | null) => void;
   killed: boolean;
+}
+
+const GATE_REQUIRED = "Say which gate you are acting on: pass its id (engine.gate.id in feature_run.get).";
+function requireGate(gateId: string | null | undefined): string {
+  if (!gateId) throw new Error(GATE_REQUIRED);
+  return gateId;
 }
 
 const genId = () => (typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `id-${Math.random().toString(36).slice(2)}`);
@@ -259,24 +268,26 @@ export class MemoryFeatureRuns {
     return result.effects;
   }
 
+  // Gate actions name the gate they were made for (as feature_runs::act).
   approve(id: string, gateId?: string | null) {
-    return this.act(id, (run) => this.replace(run, approveGate(run.engine, run.config, gateId)));
+    return this.act(id, (run) => this.replace(run, approveGate(run.engine, run.config, requireGate(gateId))));
   }
   requestChanges(id: string, text: string, gateId?: string | null) {
-    return this.act(id, (run) => this.replace(run, requestChanges(run.engine, run.config, text, gateId)));
+    return this.act(id, (run) => this.replace(run, requestChanges(run.engine, run.config, text, requireGate(gateId))));
   }
   answer(id: string, text: string, gateId?: string | null) {
-    return this.act(id, (run) => this.replace(run, answerQuestion(run.engine, run.config, text, gateId)));
+    return this.act(id, (run) => this.replace(run, answerQuestion(run.engine, run.config, text, requireGate(gateId))));
   }
   retry(id: string, gateId?: string | null) {
-    return this.act(id, (run) => this.replace(run, retryStage(run.engine, run.config, gateId)));
+    return this.act(id, (run) => this.replace(run, retryStage(run.engine, run.config, requireGate(gateId))));
   }
   resume(id: string, text: string, gateId?: string | null) {
-    return this.act(id, (run) => this.replace(run, resumeWithInstructions(run.engine, run.config, text, gateId)));
+    return this.act(id, (run) => this.replace(run, resumeWithInstructions(run.engine, run.config, text, requireGate(gateId))));
   }
-  stop(id: string, gateId?: string | null) {
+  /** Run-level: stops whatever the run is doing; stored before the kill. */
+  stop(id: string) {
     return this.act(id, (run) => {
-      const effects = this.replace(run, stopRun(run.engine, gateId));
+      const effects = this.replace(run, stopRun(run.engine));
       this.killProcess(id);
       return effects;
     });
@@ -293,9 +304,10 @@ export class MemoryFeatureRuns {
     });
   }
 
-  async killStage(id: string): Promise<FeatureRun> {
+  async killStage(id: string, execution: number): Promise<FeatureRun> {
     const run = this.require(id);
     if (!run.engine.running) throw new Error("No stage is running.");
+    checkExecution(run.engine, execution);
     if (!this.killProcess(id)) {
       return this.act(id, (r) => this.replace(r, completeStep(r.engine, r.config, { status: "killed", sessionStarted: false })));
     }
@@ -304,8 +316,12 @@ export class MemoryFeatureRuns {
 
   async phoneReply(id: string, text: string, gateId?: string | null): Promise<FeatureRun> {
     const run = this.require(id);
+    if (!gateId) throw new Error("This reply doesn't say which gate it answers: reply to the run's latest message.");
     const word = text.trim().replace(/[.!]+$/, "").toLowerCase();
-    if (word === "stop") return this.stop(id, gateId);
+    if (word === "stop") {
+      if (run.engine.gate?.id !== gateId) throw new Error(STALE_GATE);
+      return this.stop(id);
+    }
     const kind = run.engine.gate?.kind;
     if (kind === "question") return this.answer(id, text.trim(), gateId);
     if (kind && kind !== "failure") {
@@ -469,15 +485,33 @@ export class MemoryFeatureRuns {
     const rule = this.matchRule(run, spawn);
     const outcome = rule?.outcome ?? "ok";
     const tools = rule?.tools ?? ["bash"];
-    if (outcome === "hang" || outcome === "hold") {
-      return new Promise<StepOutcome>((resolve) => {
-        this.pending.set(run.id, { pid, resolve, killed: false });
-      }).then((result) => {
-        if (result.status === "ok") this.log(run.id, spawn.stage, "message", "Done.", tools);
-        return result;
-      });
+    // As the native runner: the CLI's session start arrives before anything
+    // else and is stored as it arrives; a crash never got that far.
+    if (outcome !== "crash") {
+      const live = this.runs.get(run.id);
+      if (live) live.engine = { ...live.engine, sessionStarted: true };
     }
-    await new Promise((r) => setTimeout(r, this.delayMs));
+    // Every turn is registered while it runs, so Kill stage reaches it; a
+    // killed turn has no side effects.
+    const ended = new Promise<StepOutcome | null>((resolve) => {
+      this.pending.set(run.id, { pid, resolve, killed: false });
+    });
+    if (outcome !== "hang" && outcome !== "hold") {
+      setTimeout(() => {
+        const pending = this.pending.get(run.id);
+        if (pending?.pid !== pid) return;
+        this.pending.delete(run.id);
+        pending.resolve(null);
+      }, this.delayMs);
+    }
+    const early = await ended;
+    if (early) {
+      if (early.status === "ok") {
+        this.log(run.id, spawn.stage, "message", "Done.", tools);
+        if (spawn.kind === "turn" && (spawn.stage === "grill" || spawn.stage === "plan")) this.seedFeature(run, spawn.stage, true);
+      }
+      return early;
+    }
     if (outcome === "crash") {
       // A network error before the CLI printed anything: no evidence the session exists.
       return { status: "failed", error: "The run ended with exit code 1: Error: network unreachable", sessionStarted: false };

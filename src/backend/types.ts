@@ -342,26 +342,30 @@ export interface Backend {
   /** Runs started from a workstream (every run without one), newest first. */
   listFeatureRuns(originWorkstreamId?: string | null): Promise<FeatureRun[]>;
   getFeatureRun(id: string): Promise<FeatureRunDetail>;
-  /** Approves the gate the run waits at (grill, acceptance, plan, before ship). */
   /**
-   * Gate actions take the id of the gate they were made for: refused when
-   * another gate is open now (a stale screen or a delayed reply).
+   * Gate actions name the gate they were made for (`engine.gate.id`): refused
+   * without one, or when another gate is open now (a stale screen or a
+   * delayed reply). Approves the gate the run waits at (grill, acceptance,
+   * plan, before ship).
    */
-  featureRunApprove(id: string, gateId?: string | null): Promise<FeatureRun>;
+  featureRunApprove(id: string, gateId: string): Promise<FeatureRun>;
   /** Re-runs the gated stage with the text, then returns to the gate. */
-  featureRunRequestChanges(id: string, text: string, gateId?: string | null): Promise<FeatureRun>;
+  featureRunRequestChanges(id: string, text: string, gateId: string): Promise<FeatureRun>;
   /** Answers a NEEDS INPUT question; the session resumes with it. */
-  featureRunAnswer(id: string, text: string, gateId?: string | null): Promise<FeatureRun>;
-  /** Stops the run; its worktree and branch are kept. */
-  featureRunStop(id: string, gateId?: string | null): Promise<FeatureRun>;
-  featureRunRetryStage(id: string, gateId?: string | null): Promise<FeatureRun>;
-  featureRunResume(id: string, text: string, gateId?: string | null): Promise<FeatureRun>;
+  featureRunAnswer(id: string, text: string, gateId: string): Promise<FeatureRun>;
+  /** Stops the run, whatever it is doing (run-level); its worktree and branch are kept. */
+  featureRunStop(id: string): Promise<FeatureRun>;
+  featureRunRetryStage(id: string, gateId: string): Promise<FeatureRun>;
+  featureRunResume(id: string, text: string, gateId: string): Promise<FeatureRun>;
   /** Changes what hasn't started yet; each change is logged. */
   featureRunUpdateConfig(id: string, config: FeatureRunConfig): Promise<FeatureRun>;
-  /** Kills the running stage's process group; the run stops at a failure gate. */
-  featureRunKillStage(id: string): Promise<FeatureRun>;
-  /** A phone reply to a run's notification: an answer, "approve" or "stop". */
-  featureRunPhoneReply(id: string, text: string, gateId?: string | null): Promise<FeatureRun>;
+  /**
+   * Kills the running stage's process group; the run stops at a failure gate.
+   * Names the turn (`engine.execution`): refused once that turn ended.
+   */
+  featureRunKillStage(id: string, execution: number): Promise<FeatureRun>;
+  /** A phone reply to a run's notification: an answer, "approve" or "stop"; refused without the gate it answers. */
+  featureRunPhoneReply(id: string, text: string, gateId: string | null): Promise<FeatureRun>;
   featureRunWorkspace(workstreamId: string): Promise<FeatureRunWorkspace>;
   /** The saved reading order for a diff and its freshness, or null (ADR 032). */
   getDiffOrder(workstreamId: string, directory: string, mode: string, baseRef?: string | null): Promise<DiffOrderView | null>;

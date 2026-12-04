@@ -81,7 +81,7 @@ import { resumePhoneSession, type ResumeSessionDeps } from "./companion/resume-s
 import { replyToPeriodicSession } from "./companion/periodic-reply";
 import { featureRunThreadTiles, replyToFeatureRun, runIdOfThread } from "./companion/feature-run-reply";
 import { sidebarRuns, type FeatureRun } from "./domain/feature-run-engine";
-import { featureRunInBody, onOpenWorkstream, requestFocusRun } from "./domain/open-workstream";
+import { featureRunInBody, onOpenWorkstream, requestFocusRun, runInboxTarget } from "./domain/open-workstream";
 import { useSchedules, type ScheduleDraft } from "./schedules/useSchedules";
 import { ScheduleEditor } from "./schedules/ScheduleEditor";
 import { SchedulesModal } from "./schedules/SchedulesModal";
@@ -2284,14 +2284,38 @@ export default function App() {
     (message: AgentMessage) => {
       if (!message.is_read) void inbox.setRead(message.id, true).catch((error) => console.error("Failed to mark the message read:", error));
       setShowInbox(false);
+      const open = (wsId: string, tileId: string) => {
+        pendingTileFocus.current = { wsId, tileId };
+        if (wsId === activeWsId) applyPendingTileFocus(wsStatesRef.current);
+        else selectWorkstream(wsId);
+      };
       const runId = featureRunInBody(message.body);
-      if (runId) requestFocusRun(runId);
-      pendingTileFocus.current = { wsId: message.workstream_id, tileId: message.tile_id };
-      if (message.workstream_id === activeWsId) applyPendingTileFocus(wsStatesRef.current);
-      else selectWorkstream(message.workstream_id);
+      if (!runId) return open(message.workstream_id, message.tile_id);
+      // A run's item opens the run's own workstream at a Plan tile on the
+      // run, made when there is none (a run started from the CLI).
+      void runInboxTarget({
+        getRun: async (id) => (await backend.getFeatureRun(id)).run,
+        listTiles: (ws) => backend.listTiles(ws),
+        createPlanTile: async (ws) => {
+          const tile = await backend.createTile(ws, "plan", "Plan", "{}");
+          const layout = await backend.getLayout(ws).catch(() => null);
+          const order: string[] = JSON.parse(layout?.tile_order_json || "[]");
+          await backend.updateLayout(ws, { tile_order_json: JSON.stringify([...order, tile.id]) }).catch(() => {});
+          upsertTileLocally(tile);
+          return tile;
+        },
+      }, runId)
+        .then((target) => {
+          requestFocusRun(runId);
+          open(target.workstreamId, target.tileId);
+        })
+        .catch((error) => {
+          console.error("Couldn't open the run's Plan tile:", error);
+          open(message.workstream_id, message.tile_id);
+        });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [inbox, activeWsId, selectWorkstream],
+    [inbox, activeWsId, selectWorkstream, backend, upsertTileLocally],
   );
   useEffect(() => {
     if (pendingTileFocus.current?.wsId === activeWsId) applyPendingTileFocus(wsStates);

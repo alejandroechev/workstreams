@@ -501,9 +501,9 @@ test.describe("feature runs", () => {
     for (const [name, phone, expected] of settings) {
       const started = await startRun(page, { name, phone, gates: { ...allOff, grill: true } });
       await until(page, started.id, (r) => r.engine.gate?.kind === "grill");
-      await page.evaluate((id) => (window as unknown as W).__WS_BACKEND__.featureRunApprove(id), started.id);
+      await page.evaluate(async (id) => { const b = (window as unknown as W).__WS_BACKEND__; return b.featureRunApprove(id, (await b.getFeatureRun(id)).run.engine.gate!.id); }, started.id);
       await until(page, started.id, (r) => r.status === "failed");
-      await page.evaluate((id) => (window as unknown as W).__WS_BACKEND__.featureRunRetryStage(id), started.id);
+      await page.evaluate(async (id) => { const b = (window as unknown as W).__WS_BACKEND__; return b.featureRunRetryStage(id, (await b.getFeatureRun(id)).run.engine.gate!.id); }, started.id);
       await until(page, started.id, (r) => r.status === "done");
       const threads = await backendCall<Array<{ tileId: string; messages: unknown[] }>>(page, (b) => b.companionListSessions());
       expect(threads.find((t) => t.tileId === `feature-run:${started.id}`)?.messages.length ?? 0).toBe(expected);
@@ -537,7 +537,7 @@ test.describe("feature runs", () => {
   test("AT-18: the stage strip shows a run's progress and opens the right tab", async ({ page }) => {
     const started = await startRun(page, { gates: { grill: true, acceptance: true, plan: false, ship: true } });
     await until(page, started.id, (r) => r.engine.gate?.kind === "grill");
-    await page.evaluate((id) => (window as unknown as W).__WS_BACKEND__.featureRunApprove(id), started.id);
+    await page.evaluate(async (id) => { const b = (window as unknown as W).__WS_BACKEND__; return b.featureRunApprove(id, (await b.getFeatureRun(id)).run.engine.gate!.id); }, started.id);
     await until(page, started.id, (r) => r.engine.gate?.kind === "acceptance");
     await viewRun(page, "run");
     const expected = { idea: "done", grill: "done", plan: "waiting", implement: "not_started", review: "not_started", validate: "not_started", ship: "not_started" };
@@ -583,7 +583,7 @@ test.describe("feature runs", () => {
       const b = (window as unknown as W).__WS_BACKEND__;
       const { run } = await b.getFeatureRun(id);
       await b.featureRunUpdateConfig(id, { ...run.config, phone: "finish" });
-      await b.featureRunApprove(id);
+      await b.featureRunApprove(id, (await b.getFeatureRun(id)).run.engine.gate!.id);
     }, started.id);
     await until(page, started.id, (r) => r.status === "done");
     await viewRun(page, "run");
@@ -641,11 +641,38 @@ test.describe("feature runs", () => {
     await expect(planTile(page).getByText("Waiting for you").first()).toBeVisible();
   });
 
+  test("review round 2: a CLI-started run's Inbox item opens a new Plan tile on the run", async ({ page }) => {
+    // A run started from the CLI in a workstream with no Plan tile.
+    const wsId = await page.evaluate(async () => {
+      const b = (window as unknown as W).__WS_BACKEND__;
+      const ws = (await b.listWorkstreams()).find((w) => w.name === "other")!;
+      for (const t of await b.listTiles(ws.id)) if (t.tile_type === "plan") await b.deleteTile(t.id);
+      return ws.id;
+    });
+    const started = await page.evaluate(async (ws) => {
+      const config: FeatureRunConfig = {
+        idea: "From the CLI", name: "from-cli", model: null, stageModels: {}, where: "folder",
+        gates: { grill: true, acceptance: false, plan: false, ship: false }, agentMayAsk: true, phone: "every", skip: {}, events: [],
+      };
+      return (window as unknown as W).__WS_BACKEND__.startFeatureRun(ws, null, config);
+    }, wsId);
+    await until(page, started.id, (r) => r.engine.gate?.kind === "grill");
+    const inbox = await backendCall<{ agent_messages: Array<{ id: string; body: string; available: boolean }> }>(page, (b) => b.getPrInbox());
+    const item = inbox.agent_messages.find((m) => m.body.includes(`(feature-run:${started.id})`))!;
+    expect(item.available).toBe(true);
+    await openWorkstream(page, "workstreams");
+    await page.getByTestId("pr-inbox-button").click();
+    await page.getByTestId(`agent-message-open-${item.id}`).click();
+    await expect(page.locator(`[data-testid="plan-tile"][data-run-id="${started.id}"]`)).toBeVisible();
+    const plans = await page.evaluate(async (ws) => (await (window as unknown as W).__WS_BACKEND__.listTiles(ws)).filter((t) => t.tile_type === "plan").length, wsId);
+    expect(plans).toBe(1);
+  });
+
   test("AT-22: stages follow the repo's own rules about pushing", async ({ page }) => {
     const started = await startRun(page, { gates: { grill: true, acceptance: true, plan: true, ship: true }, events: [{ id: "push", when: "run:finish", text: "Push the branch and open a PR." }] });
     for (let i = 0; i < 4; i++) {
       await until(page, started.id, (r) => r.status === "waiting");
-      await page.evaluate((id) => (window as unknown as W).__WS_BACKEND__.featureRunApprove(id), started.id);
+      await page.evaluate(async (id) => { const b = (window as unknown as W).__WS_BACKEND__; return b.featureRunApprove(id, (await b.getFeatureRun(id)).run.engine.gate!.id); }, started.id);
     }
     await until(page, started.id, (r) => r.status === "done");
     const stagePrompts = (await spawns(page, started.id)).filter((s) => s.kind === "turn").map((s) => s.prompt);

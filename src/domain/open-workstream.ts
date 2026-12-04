@@ -52,3 +52,27 @@ export function onFocusRun(handler: (runId: string) => void): () => void {
   window.addEventListener(FOCUS_RUN_EVENT, listener);
   return () => window.removeEventListener(FOCUS_RUN_EVENT, listener);
 }
+
+interface RunInboxDeps<T extends { id: string; tile_type: string }> {
+  getRun(runId: string): Promise<{ originWorkstreamId: string; childWorkstreamId: string | null; planTileId: string | null }>;
+  listTiles(workstreamId: string): Promise<T[]>;
+  createPlanTile(workstreamId: string): Promise<T>;
+}
+
+/**
+ * Where an Inbox item about a run opens (ADR 049): the run's own workstream
+ * (the child of a new-worktree run) at the run's Plan tile, else another
+ * Plan tile there, else a new one (a run started from the CLI may have none).
+ */
+export async function runInboxTarget<T extends { id: string; tile_type: string }>(
+  deps: RunInboxDeps<T>,
+  runId: string,
+): Promise<{ workstreamId: string; tileId: string; created: T | null }> {
+  const run = await deps.getRun(runId);
+  const workstreamId = run.childWorkstreamId ?? run.originWorkstreamId;
+  const plans = (await deps.listTiles(workstreamId)).filter((t) => t.tile_type === "plan");
+  const existing = plans.find((t) => t.id === run.planTileId) ?? plans[0];
+  if (existing) return { workstreamId, tileId: existing.id, created: null };
+  const created = await deps.createPlanTile(workstreamId);
+  return { workstreamId, tileId: created.id, created };
+}

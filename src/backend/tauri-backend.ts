@@ -697,32 +697,32 @@ export class TauriBackend implements Backend {
   getFeatureRun(id: string): Promise<FeatureRunDetail> {
     return invoke<FeatureRunDetail>("feature_run_get", { id });
   }
-  featureRunApprove(id: string, gateId?: string | null): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_approve", { id, gateId: gateId ?? null });
+  featureRunApprove(id: string, gateId: string): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_approve", { id, gateId });
   }
-  featureRunRequestChanges(id: string, text: string, gateId?: string | null): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_request_changes", { id, text, gateId: gateId ?? null });
+  featureRunRequestChanges(id: string, text: string, gateId: string): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_request_changes", { id, text, gateId });
   }
-  featureRunAnswer(id: string, text: string, gateId?: string | null): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_answer", { id, text, gateId: gateId ?? null });
+  featureRunAnswer(id: string, text: string, gateId: string): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_answer", { id, text, gateId });
   }
-  featureRunStop(id: string, gateId?: string | null): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_stop", { id, gateId: gateId ?? null });
+  featureRunStop(id: string): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_stop", { id });
   }
-  featureRunRetryStage(id: string, gateId?: string | null): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_retry_stage", { id, gateId: gateId ?? null });
+  featureRunRetryStage(id: string, gateId: string): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_retry_stage", { id, gateId });
   }
-  featureRunResume(id: string, text: string, gateId?: string | null): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_resume", { id, text, gateId: gateId ?? null });
+  featureRunResume(id: string, text: string, gateId: string): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_resume", { id, text, gateId });
   }
   featureRunUpdateConfig(id: string, config: FeatureRunConfig): Promise<FeatureRun> {
     return invoke<FeatureRun>("feature_run_update_config", { id, config });
   }
-  featureRunKillStage(id: string): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_kill_stage", { id });
+  featureRunKillStage(id: string, execution: number): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_kill_stage", { id, execution });
   }
-  featureRunPhoneReply(id: string, text: string, gateId?: string | null): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_phone_reply", { id, text, gateId: gateId ?? null });
+  featureRunPhoneReply(id: string, text: string, gateId: string | null): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_phone_reply", { id, text, gateId });
   }
   featureRunWorkspace(workstreamId: string): Promise<FeatureRunWorkspace> {
     return invoke<FeatureRunWorkspace>("feature_run_workspace", { workstreamId });

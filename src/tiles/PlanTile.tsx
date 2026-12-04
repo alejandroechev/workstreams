@@ -752,7 +752,9 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
     <StageStrip
       stages={Object.fromEntries(STAGES.map((s) => [s.key, { state: viewedRun.engine.stages[s.key] }])) as Record<StageKey, StripStage>}
       marks={gateMarks(viewedRun.config.gates, viewedRun.engine.stages)}
-      onKill={viewedRun.engine.running ? () => void act(() => backend.featureRunKillStage(viewedRun.id)).catch(() => {}) : undefined}
+      onKill={viewedRun.engine.running
+        ? () => { const execution = viewedRun.engine.execution ?? 0; void act(() => backend.featureRunKillStage(viewedRun.id, execution)).catch(() => {}); }
+        : undefined}
       onSelect={openStage}
     />
   ) : selected && !runMode ? (
@@ -788,7 +790,7 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
           onAnswer={(text) => act(() => backend.featureRunAnswer(viewedRun.id, text, gate.id), false)}
           onRetry={() => act(() => backend.featureRunRetryStage(viewedRun.id, gate.id), false)}
           onResume={(text) => act(() => backend.featureRunResume(viewedRun.id, text, gate.id), false)}
-          onStop={() => act(() => backend.featureRunStop(viewedRun.id, gate.id), false)}
+          onStop={() => act(() => backend.featureRunStop(viewedRun.id), false)}
         />
       )}
       {runError && <div data-testid="feature-run-error" role="alert" style={{ color: "#f38ba8", fontSize: 12, padding: "4px 10px" }}>{runError}</div>}
@@ -991,7 +993,7 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
                           </button>
                         </>
                       ) : (
-                        <span>Changes{viewedRun.branch ? ` on ${viewedRun.branch}` : ""} against {viewedRun.baseBranch ?? "the base branch"} — the Repo Explorer diff view</span>
+                        <span>Changes{viewedRun.branch ? ` on ${viewedRun.branch}` : ""} since the run started{viewedRun.baseCommit ? ` (${viewedRun.baseCommit.slice(0, 7)})` : ""} — the Repo Explorer diff view</span>
                       )}
                     </div>
                     <div style={{ flex: 1, minHeight: 0 }}>
@@ -1003,7 +1005,8 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
                         workstreamVisible={workstreamVisible}
                         configJson={JSON.stringify({ viewState: changesCommit
                           ? { activeTab: "log", commitHash: changesCommit }
-                          : { activeTab: "diff", diffMode: "custom_branch", customDiffBranch: viewedRun.baseBranch ?? "main" } })}
+                          // The commit the run started from: an in-place run's branch moves with it.
+                          : { activeTab: "diff", diffMode: "custom_branch", customDiffBranch: viewedRun.baseCommit ?? viewedRun.baseBranch ?? "main" } })}
                       />
                     </div>
                   </div>

@@ -16,6 +16,13 @@ vi.mock("../feature-run/FeatureGraph", () => ({
     </div>
   ),
 }));
+const repoExplorerProps = vi.hoisted(() => vi.fn());
+vi.mock("../RepoExplorerTile", () => ({
+  default: (props: { configJson?: string }) => {
+    repoExplorerProps(props);
+    return <div data-testid="repo-explorer-stub" />;
+  },
+}));
 vi.mock("../../ui/MarkdownView", () => ({
   MarkdownView: ({ children }: { children: string }) => <div data-testid="md">{children}</div>,
 }));
@@ -476,5 +483,37 @@ describe("PlanTile feature runs (review round 1)", () => {
     await waitFor(() => expect(approve).toHaveBeenCalledWith(run.id, gateId));
     expect(await screen.findByText(/already handled/)).toBeTruthy();
     await waitFor(() => expect(commits).toHaveBeenCalledWith(run.directory, `${run.baseCommit}..HEAD`, expect.any(Array)));
+  });
+});
+
+describe("PlanTile feature runs (review round 2)", () => {
+  it("Changes diffs against the commit the run started from, and Kill names the running turn", async () => {
+    const { defaultConfig } = await import("../../domain/feature-runs");
+    const backend = new MemoryBackend();
+    backend.featureRunFakeDelayForTests(0);
+    backend.featureRunFakeScriptForTests([{ stage: "implement", outcome: "hang" }]);
+    const project = await backend.createProject("repo", "/repo", "#fff");
+    const ws = await backend.createWorkstream("ws", "/repo", { projectId: project.id, workstreamType: "base_repo" });
+    const run = await backend.startFeatureRun(ws.id, "t1", {
+      ...defaultConfig(), idea: "x", name: "in-place", where: "folder",
+      gates: { grill: false, acceptance: false, plan: false, ship: false },
+    });
+    await waitFor(async () => expect((await backend.getFeatureRun(run.id)).run.engine.running?.stage).toBe("implement"));
+    const execution = (await backend.getFeatureRun(run.id)).run.engine.execution;
+    const kill = vi.spyOn(backend, "featureRunKillStage");
+    const { requestFocusRun } = await import("../../domain/open-workstream");
+    requestFocusRun(run.id);
+    render(
+      <BackendProvider backend={backend}>
+        <PlanTile tileId="t1" isFocused linkedSessionIds={[]} workstreamId={ws.id} workstreamName="ws" />
+      </BackendProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("plan-tile").getAttribute("data-run-id")).toBe(run.id));
+    fireEvent.click(await screen.findByTestId("plan-tab-changes"));
+    await waitFor(() => expect(repoExplorerProps).toHaveBeenCalled());
+    const viewState = JSON.parse(repoExplorerProps.mock.calls[repoExplorerProps.mock.calls.length - 1][0].configJson).viewState;
+    expect(viewState).toMatchObject({ diffMode: "custom_branch", customDiffBranch: run.baseCommit });
+    fireEvent.click(await screen.findByRole("button", { name: /Kill stage/ }));
+    await waitFor(() => expect(kill).toHaveBeenCalledWith(run.id, execution));
   });
 });
