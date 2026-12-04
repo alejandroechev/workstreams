@@ -789,4 +789,22 @@ describe("review round 3", () => {
     r = drive(state, { ...config, gates: { ...config.gates, ship: false } }, () => ok(), []);
     expect(r.state.gate?.kind).toBe("ship");
   });
+
+  it("f8: Resume with instructions at the acceptance check checks the file again", () => {
+    const config = allOff();
+    const r = drive(newEngine(), config, () => ok(), [], [], false);
+    const resumed = resumeWithInstructions(r.state, config, "I restored it", r.state.gate!.id).state;
+    expect(drive(resumed, config, () => ok(), [], [], false).state.gate).toMatchObject({ kind: "failure", title: "acceptance.md is missing" });
+    expect(drive(resumed, config, () => ok(), [], [], true).state.status).toBe("done");
+  });
+
+  it("f5: Stop at a killed report prompt's failure gate stops the run, the kept gate included", () => {
+    const config = allOff({ gates: { grill: true, acceptance: false, plan: false, ship: false }, events: [event("ping", "run:wait")] });
+    const { state } = until(config, (s) => s.eventId === "ping");
+    const killed = completeStep(state, config, { status: "killed" }).state;
+    const stopped = stopRun(killed).state;
+    expect(stopped.status).toBe("stopped");
+    expect(stopped.gate).toBeNull();
+    expect(stopped.stages.grill).toBe("failed");
+  });
 });

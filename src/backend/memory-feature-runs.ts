@@ -510,32 +510,33 @@ export class MemoryFeatureRuns {
     // Every turn stays registered until it ends, so Kill stage reaches it at
     // any point; once killed it has no more side effects (todos, messages,
     // feature files).
-    let killedOutcome: StepOutcome | null = null;
+    let wasKilled = false;
     const ended = new Promise<StepOutcome | null>((resolve) => {
       this.pending.set(run.id, {
         pid,
         resolve: (value) => {
-          if (value?.status === "killed") killedOutcome = value;
+          if (value?.status === "killed") wasKilled = true;
           resolve(value);
         },
         killed: false,
       });
     });
-    const killed = () => killedOutcome !== null || this.pending.get(run.id)?.pid !== pid;
+    const KILLED: StepOutcome = { status: "killed" };
     const finish = <T,>(value: T): T => {
       if (this.pending.get(run.id)?.pid === pid) this.pending.delete(run.id);
       return value;
     };
     const wait = (ms: number) => Promise.race([new Promise<null>((r) => setTimeout(() => r(null), ms)), ended]);
     if (outcome === "hang" || outcome === "hold") {
-      const early = await ended;
-      if (!early || early.status !== "ok") return finish(early ?? { status: "killed" });
+      // Only a release (ok) or a kill ends these.
+      const early = (await ended)!;
+      if (early.status !== "ok") return finish(early);
       this.log(run.id, spawn.stage, "message", "Done.", tools);
       if (spawn.kind === "turn" && (spawn.stage === "grill" || spawn.stage === "plan")) this.seedFeature(run, spawn.stage, true);
       return finish(early);
     }
     await wait(this.delayMs);
-    if (killed()) return finish(killedOutcome ?? { status: "killed" });
+    if (wasKilled) return finish(KILLED);
     if (outcome === "crash") {
       // A network error before the CLI printed anything: no evidence the session exists.
       return finish({ status: "failed", error: "The run ended with exit code 1: Error: network unreachable", sessionStarted: false });
@@ -544,10 +545,10 @@ export class MemoryFeatureRuns {
     if (outcome === "no_answer") return finish({ status: "ok", answer: null });
     for (const change of rule?.todos ?? []) {
       await wait(Math.max(1, this.delayMs));
-      if (killed()) return finish(killedOutcome ?? { status: "killed" });
+      if (wasKilled) return finish(KILLED);
       await this.fakeTodo(run.id, change.id, change.status);
     }
-    if (killed()) return finish(killedOutcome ?? { status: "killed" });
+    if (wasKilled) return finish(KILLED);
     this.log(run.id, spawn.stage, "message", text, tools);
     if (spawn.kind === "turn" && (spawn.stage === "grill" || spawn.stage === "plan")) this.seedFeature(run, spawn.stage, outcome !== "no_acceptance");
     finish(null);
