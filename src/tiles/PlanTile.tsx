@@ -416,13 +416,17 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
     }
   }, [backend, runTileId, workstreamId]);
 
+  /** The run shown now: a read for another (a stale event) is dropped. */
+  const viewRunRef = useRef(viewRunId);
+  viewRunRef.current = viewRunId;
   const loadRun = useCallback(async () => {
     if (!viewRunId) {
-      setRunDetail(null);
+      if (viewRunRef.current === null) setRunDetail(null);
       return;
     }
     try {
-      setRunDetail(await backend.getFeatureRun(viewRunId));
+      const detail = await backend.getFeatureRun(viewRunId);
+      if (viewRunRef.current === viewRunId) setRunDetail(detail);
     } catch (err) {
       console.error("PlanTile getFeatureRun failed", err);
     }
@@ -433,12 +437,14 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
     void loadRuns();
     void loadRun();
     let unlisten: UnlistenFn | undefined;
+    let disposed = false;
     let debounce: ReturnType<typeof setTimeout> | undefined;
     listen<{ id: string }>("feature-run", () => {
       if (debounce) clearTimeout(debounce);
       debounce = setTimeout(() => { void loadRuns(); void loadRun(); }, 50);
-    }).then((fn) => { unlisten = fn; }).catch(() => {});
+    }).then((fn) => { if (disposed) fn(); else unlisten = fn; }).catch(() => {});
     return () => {
+      disposed = true;
       if (debounce) clearTimeout(debounce);
       if (unlisten) unlisten();
     };
@@ -470,6 +476,7 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
     if (!sessionId) return;
     let unlisten: UnlistenFn | undefined;
     let unlistenRun: UnlistenFn | undefined;
+    let disposed = false;
     let debounce: ReturnType<typeof setTimeout> | undefined;
     const later = () => {
       if (debounce) clearTimeout(debounce);
@@ -480,13 +487,14 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
     listen<{ sessionId: string }>("session-features-changed", (event) => {
       if (event.payload?.sessionId !== sessionId) return;
       later();
-    }).then((fn) => { unlisten = fn; }).catch(() => {});
+    }).then((fn) => { if (disposed) fn(); else unlisten = fn; }).catch(() => {});
     if (runMode) {
       listen<{ id: string }>("feature-run", (event) => {
         if (event.payload?.id === viewRunId) later();
-      }).then((fn) => { unlistenRun = fn; }).catch(() => {});
+      }).then((fn) => { if (disposed) fn(); else unlistenRun = fn; }).catch(() => {});
     }
     return () => {
+      disposed = true;
       if (debounce) clearTimeout(debounce);
       if (unlisten) unlisten();
       if (unlistenRun) unlistenRun();

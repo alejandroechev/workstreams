@@ -116,3 +116,18 @@ describe("New feature run", () => {
     fireEvent.click(radio("Only when the run finishes or fails"));
   });
 });
+
+describe("New feature run, a slow folder check", () => {
+  it("still warns about a dirty folder when Start comes before the check answers", async () => {
+    let answer!: (info: FeatureRunWorkspace) => void;
+    const startFeatureRun = vi.fn();
+    const backend = { startFeatureRun, featureRunWorkspace: vi.fn(() => new Promise<FeatureRunWorkspace>((r) => { answer = r; })) };
+    render(<NewFeatureRunDialog backend={backend as never} workstreamId="w1" planTileId={null} lastConfig={null} onStarted={vi.fn()} onClose={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("What do you want built?"), { target: { value: "Fix it" } });
+    fireEvent.click(screen.getByRole("radio", { name: "This workstream's folder" }));
+    fireEvent.click(screen.getByTestId("feature-run-start"));
+    answer({ directory: "/repo", isWorktree: false, hasRepo: true, branch: null, dirty: true });
+    expect(await screen.findByTestId("feature-run-dirty-warning")).toBeTruthy();
+    expect(startFeatureRun).not.toHaveBeenCalled();
+  });
+});

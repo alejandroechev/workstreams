@@ -45,15 +45,19 @@ export function NewFeatureRunDialog({ backend, workstreamId, workstreamName, pla
   const [starting, setStarting] = useState(false);
   const ideaRef = useRef<HTMLTextAreaElement>(null);
 
+  /** The folder check; Start waits for it, so a dirty folder always warns. */
+  const workspaceRead = useRef<Promise<FeatureRunWorkspace | null> | null>(null);
   useEffect(() => {
     ideaRef.current?.focus();
     let cancelled = false;
-    void backend.featureRunWorkspace(workstreamId).then((info) => {
-      if (cancelled) return;
+    const read = backend.featureRunWorkspace(workstreamId).catch(() => null);
+    workspaceRead.current = read;
+    void read.then((info) => {
+      if (cancelled || !info) return;
       setWorkspace(info);
       // A remembered "worktree" doesn't fit a workstream that isn't one.
       if (!info.isWorktree) setConfig((c) => (c.where === "worktree" ? { ...c, where: "new_worktree" } : c));
-    }).catch(() => {});
+    });
     return () => { cancelled = true; };
   }, [backend, workstreamId]);
 
@@ -71,7 +75,8 @@ export function NewFeatureRunDialog({ backend, workstreamId, workstreamName, pla
   const start = async (dirtyOk = false) => {
     setTried(true);
     if (problems.length > 0) return;
-    if (config.where === "folder" && workspace?.dirty && !dirtyOk) {
+    const info = workspace ?? (await workspaceRead.current);
+    if (config.where === "folder" && info?.dirty && !dirtyOk) {
       setConfirmDirty(true);
       return;
     }
