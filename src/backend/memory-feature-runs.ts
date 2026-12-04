@@ -36,6 +36,7 @@ import {
 } from "../domain/feature-run-engine";
 import { headlessArgv, needsInputQuestion } from "../domain/periodic-schedules";
 import { clip, NOTIFY_MAX } from "../domain/notify-clip";
+import { turnAnswer, type TurnEvent } from "../domain/turn-answer";
 import { recordTodoStatuses, type TodoTransition } from "../domain/todo-history";
 import type { Project, Tile, TileType, Workstream } from "../domain/types";
 
@@ -55,6 +56,8 @@ export interface FakeCopilotRule {
   outcome: "ok" | "crash" | "needs_input" | "hang" | "hold" | "review_failed" | "no_answer" | "no_acceptance";
   /** The turn prints nothing, its session start included (with hang: killed before the CLI started). */
   silent?: boolean;
+  /** A subagent (its events carry an agentId) whose own final answer comes before the main agent's reply. */
+  subagent?: string;
   /**
    * The agent ends the turn with Copilot's `task_complete` tool, as real runs
    * do: the reply (`text`) is its summary, the tool call is `task_complete`
@@ -123,6 +126,7 @@ export class MemoryFeatureRuns {
   private kills: Array<{ runId: string; pid: number }> = [];
   private worktrees: Array<{ branch: string; path: string }> = [];
   private dirty = new Set<string>();
+  private events: Array<{ runId: string; stage: StageKey; events: TurnEvent[] }> = [];
   private branches = new Set<string>();
   /** Runs whose session has an acceptance.md. */
   private acceptance = new Set<string>();
@@ -555,11 +559,34 @@ export class MemoryFeatureRuns {
       await this.fakeTodo(run.id, change.id, change.status);
     }
     if (wasKilled) return finish(KILLED);
-    this.log(run.id, spawn.stage, "message", text, tools);
+    // What the real CLI prints for this turn, read the way RunParser reads it.
+    const events: TurnEvent[] = [];
+    if (!rule?.silent) events.push({ type: "session.start", data: { sessionId: run.sessionId } });
+    if (rule?.subagent) {
+      const agentId = `sub-${pid}`;
+      events.push(
+        { type: "subagent.started", data: { agentName: "code-review" } },
+        { type: "assistant.message", data: { content: rule.subagent, phase: "final_answer" }, agentId },
+        { type: "subagent.completed", data: { agentName: "code-review" } },
+      );
+    }
+    events.push(rule?.taskComplete
+      ? { type: "session.task_complete", data: { summary: text, success: true } }
+      : { type: "assistant.message", data: { content: text, phase: "final_answer" } });
+    this.events.push({ runId: run.id, stage: spawn.stage, events });
+    const read = turnAnswer(events);
+    read.messages.forEach((message, i) => this.log(run.id, spawn.stage, "message", message, i === read.messages.length - 1 ? tools : []));
     if (spawn.kind === "turn" && (spawn.stage === "grill" || spawn.stage === "plan")) this.seedFeature(run, spawn.stage, outcome !== "no_acceptance");
     finish(null);
-    const question = needsInputQuestion(text);
-    if (question !== null) return { status: "needs_input", answer: text, question };
-    return { status: "ok", answer: text };
+    const answer = read.answer;
+    if (answer === null) return { status: "ok", answer: null };
+    const question = needsInputQuestion(answer);
+    if (question !== null) return { status: "needs_input", answer, question };
+    return { status: "ok", answer };
+  }
+
+  /** The events the fake printed for a run's turns of `stage`, last turn's. */
+  eventsFor(runId: string, stage: StageKey): TurnEvent[] {
+    return structuredClone([...this.events].reverse().find((e) => e.runId === runId && e.stage === stage)?.events ?? []);
   }
 }

@@ -99,6 +99,9 @@ impl RunParser {
             return false;
         };
         self.saw_json = true;
+        // A subagent's events carry its `agentId`: its tool calls show, but
+        // its words (and its own task_complete) are never the turn's answer.
+        let subagent = event["agentId"].as_str().is_some_and(|id| !id.is_empty());
         let data = &event["data"];
         let text = |key: &str| data[key].as_str().unwrap_or_default().to_string();
         match event["type"].as_str().unwrap_or_default() {
@@ -118,7 +121,7 @@ impl RunParser {
                 let name = text("toolName");
                 // Ending the turn with `task_complete`: its summary is the reply
                 // (also kept if the session event below never comes).
-                if name == "task_complete" {
+                if name == "task_complete" && !subagent {
                     if let Some(summary) = data["arguments"]["summary"].as_str() {
                         self.complete_task(summary);
                     }
@@ -130,7 +133,7 @@ impl RunParser {
                 });
                 true
             }
-            "session.task_complete" => self.complete_task(&text("summary")),
+            "session.task_complete" if !subagent => self.complete_task(&text("summary")),
             "tool.execution_complete" => {
                 let id = text("toolCallId");
                 if id.is_empty() {
@@ -151,7 +154,7 @@ impl RunParser {
                 }
                 true
             }
-            "assistant.message" => {
+            "assistant.message" if !subagent => {
                 let content = text("content");
                 if content.trim().is_empty() {
                     return false;
@@ -167,29 +170,27 @@ impl RunParser {
         }
     }
 
-    /// A turn ended with Copilot's `task_complete` tool: the message is empty
-    /// and the reply is its summary, kept as a message and, unless a
-    /// final-answer message came first, as the answer. True when it changed
-    /// what the run shows.
+    /// The main agent ended the turn with Copilot's `task_complete` tool: the
+    /// message is empty and the reply is its summary, kept as a message and as
+    /// the answer, over any earlier message (it is the turn's last word).
+    /// True when it changed what the run shows.
     fn complete_task(&mut self, summary: &str) -> bool {
         let summary = summary.trim();
         if summary.is_empty() {
             return false;
         }
+        self.final_seen = true;
+        self.answer = Some(summary.to_string());
         if self.messages.last().map(String::as_str) == Some(summary) {
             return false;
         }
         self.messages.push(summary.to_string());
-        if !self.final_seen {
-            self.final_seen = true;
-            self.answer = Some(summary.to_string());
-        }
         true
     }
 
-    /// The final answer: the last assistant message (its final-answer phase
-    /// wins, as does a `task_complete` summary), or the plain text when the
-    /// output wasn't JSON at all.
+    /// The final answer, the main agent's only: its `task_complete` summary,
+    /// else its final-answer message, else its last message; or the plain
+    /// text when the output wasn't JSON at all.
     pub fn answer(&self) -> Option<String> {
         self.answer.clone().or_else(|| {
             (!self.saw_json && !self.plain.trim().is_empty()).then(|| self.plain.trim().to_string())
@@ -724,13 +725,63 @@ mod tests {
         parser.ingest(r#"{"type":"session.task_complete","data":{"summary":"NEEDS INPUT: Which base?","success":true}}"#);
         let outcome = classify(&Exit::Code(0), &parser, "");
         assert_eq!(outcome.question.as_deref(), Some("Which base?"));
-        // A final-answer message said first stays the answer.
+        // The main agent's task_complete ends the turn: its summary wins even
+        // over an earlier final-answer message.
         let mut parser = RunParser::default();
         parser.ingest(
             r#"{"type":"assistant.message","data":{"content":"Done.","phase":"final_answer"}}"#,
         );
         parser.ingest(r#"{"type":"session.task_complete","data":{"summary":"Done, in short.","success":true}}"#);
-        assert_eq!(parser.answer().as_deref(), Some("Done."));
+        assert_eq!(parser.answer().as_deref(), Some("Done, in short."));
+    }
+
+    /// A turn that ran a subagent (real CLI shape, trimmed): the subagent's
+    /// events carry its `agentId`; the main agent's don't.
+    const WITH_SUBAGENT: &str = r#"{"type":"session.start","data":{"sessionId":"S"}}
+{"type":"assistant.message","data":{"content":"Asking a reviewer.","toolRequests":[{"toolCallId":"call_07b3","name":"task"}]}}
+{"type":"tool.execution_start","data":{"toolCallId":"call_07b3","toolName":"task","arguments":{}}}
+{"type":"subagent.started","data":{"toolCallId":"call_07b3","agentName":"code-review","agentDisplayName":"contributing-review"}}
+{"type":"assistant.message","data":{"content":"","toolRequests":[{"toolCallId":"toolu_01Gd","name":"bash"}]},"agentId":"4e410521-1d89-45cc-b584-af80aaf38df2"}
+{"type":"tool.execution_start","data":{"toolCallId":"toolu_01Gd","toolName":"bash","arguments":{}},"agentId":"4e410521-1d89-45cc-b584-af80aaf38df2"}
+{"type":"tool.execution_complete","data":{"toolCallId":"toolu_01Gd","success":true},"agentId":"4e410521-1d89-45cc-b584-af80aaf38df2"}
+{"type":"assistant.message","data":{"content":"**Verdict: pass**\n\nI found no significant issues in `CONTRIBUTING.md`.","phase":"final_answer"},"agentId":"4e410521-1d89-45cc-b584-af80aaf38df2"}
+{"type":"subagent.completed","data":{"toolCallId":"call_07b3","agentName":"code-review","totalToolCalls":2}}
+{"type":"tool.execution_complete","data":{"toolCallId":"call_07b3","success":true}}
+{"type":"assistant.message","data":{"content":"","toolRequests":[{"toolCallId":"call_9a1","name":"task_complete","arguments":{"summary":"NEEDS INPUT: Do you accept CONTRIBUTING.md as it is?"}}]}}
+{"type":"tool.execution_start","data":{"toolCallId":"call_9a1","toolName":"task_complete","arguments":{"summary":"NEEDS INPUT: Do you accept CONTRIBUTING.md as it is?"}}}
+{"type":"session.task_complete","data":{"summary":"NEEDS INPUT: Do you accept CONTRIBUTING.md as it is?","success":true}}"#;
+
+    #[test]
+    fn the_answer_comes_from_the_main_agent_never_a_subagent() {
+        let mut parser = RunParser::default();
+        for line in WITH_SUBAGENT.lines() {
+            parser.ingest(line);
+        }
+        let summary = "NEEDS INPUT: Do you accept CONTRIBUTING.md as it is?";
+        assert_eq!(parser.answer().as_deref(), Some(summary));
+        // The subagent's words aren't the run's messages; its tool calls still show.
+        assert_eq!(parser.messages, vec!["Asking a reviewer.", summary]);
+        assert!(parser.tools.iter().any(|t| t.name == "bash"));
+        let outcome = classify(&Exit::Code(0), &parser, "");
+        assert_eq!(outcome.status, "needs_input");
+        assert_eq!(
+            outcome.question.as_deref(),
+            Some("Do you accept CONTRIBUTING.md as it is?")
+        );
+        // Without a task_complete, a subagent's final answer still isn't the answer.
+        let mut parser = RunParser::default();
+        for line in WITH_SUBAGENT
+            .lines()
+            .filter(|l| !l.contains("task_complete"))
+        {
+            parser.ingest(line);
+        }
+        assert_eq!(parser.answer().as_deref(), Some("Asking a reviewer."));
+        // A subagent's own task_complete isn't the turn's end either.
+        let mut parser = RunParser::default();
+        parser.ingest(r#"{"type":"assistant.message","data":{"content":"Main reply."}}"#);
+        parser.ingest(r#"{"type":"tool.execution_start","data":{"toolCallId":"x","toolName":"task_complete","arguments":{"summary":"Subagent done."}},"agentId":"a1"}"#);
+        assert_eq!(parser.answer().as_deref(), Some("Main reply."));
     }
 
     #[test]

@@ -281,6 +281,9 @@ export class MemoryBackend implements Backend {
   featureRunWorktreesForTests(): Array<{ branch: string; path: string }> {
     return this.featureRuns.worktreeLog();
   }
+  featureRunEventsForTests(runId: string, stage: import("../domain/feature-runs").StageKey): import("../domain/turn-answer").TurnEvent[] {
+    return this.featureRuns.eventsFor(runId, stage);
+  }
   featureRunAcceptanceForTests(runId: string, present: boolean): void {
     this.featureRuns.setAcceptance(runId, present);
   }

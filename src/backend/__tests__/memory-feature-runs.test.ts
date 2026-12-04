@@ -357,4 +357,21 @@ describe("memory feature runs", () => {
     const log = (await backend.getFeatureRun(run.id)).log;
     expect(log.find((e) => e.kind === "message" && e.text === "Commits: fbda0ea [write-guide]")?.tools).toEqual(["task_complete"]);
   });
+
+  it("a subagent's final answer is not the turn's answer: the main agent's NEEDS INPUT opens the question (AT-10 fix)", async () => {
+    const { backend, ws } = await setup();
+    backend.featureRunFakeScriptForTests([{
+      stage: "implement", outcome: "ok", times: 1, taskComplete: true,
+      subagent: "**Verdict: pass**\n\nNo issues found.", text: "NEEDS INPUT: Do you accept CONTRIBUTING.md as it is?",
+    }]);
+    const run = await backend.startFeatureRun(ws.id, null, config({ where: "folder" }));
+    await until(async () => (await backend.getFeatureRun(run.id)).run.engine.gate?.kind === "question");
+    const detail = await backend.getFeatureRun(run.id);
+    expect(detail.run.engine.gate?.question).toBe("Do you accept CONTRIBUTING.md as it is?");
+    expect(detail.log.some((e) => e.text.includes("Verdict: pass"))).toBe(false);
+    // The fake printed what the real CLI does: the subagent's final answer under its agentId, then the main task_complete.
+    const events = backend.featureRunEventsForTests(run.id, "implement");
+    expect(events.map((e) => e.type)).toEqual(["session.start", "subagent.started", "assistant.message", "subagent.completed", "session.task_complete"]);
+    expect(events[2]).toMatchObject({ agentId: expect.any(String), data: { phase: "final_answer" } });
+  });
 });
