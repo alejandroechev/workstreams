@@ -21,4 +21,17 @@ describe("turnAnswer (mirror of RunParser's answer rule)", () => {
     ]).answer).toBe("Final");
     expect(turnAnswer([{ type: "session.task_complete", data: { summary: "Sub" }, agentId: sub }]).answer).toBeNull();
   });
+
+  it("skips empty messages and summaries, and doesn't repeat a summary the agent also said", () => {
+    expect(turnAnswer([
+      { type: "assistant.message", data: {} },
+      { type: "assistant.message", data: { content: "  " } },
+      { type: "session.task_complete", data: { summary: " " } },
+    ])).toEqual({ answer: null, messages: [] });
+    expect(turnAnswer([
+      { type: "assistant.message", data: { content: "Done." } },
+      { type: "session.task_complete", data: {} },
+      { type: "session.task_complete", data: { summary: "Done." } },
+    ])).toEqual({ answer: "Done.", messages: ["Done."] });
+  });
 });
