@@ -47,7 +47,17 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             tools_json TEXT NOT NULL DEFAULT '[]',
             at INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS feature_run_log_run_idx ON feature_run_log (run_id, seq);",
+        CREATE INDEX IF NOT EXISTS feature_run_log_run_idx ON feature_run_log (run_id, seq);
+        -- Each todo status the run saw, when it saw it (ADR 050): the session's
+        -- todos table keeps no history, so the runner records observed changes.
+        CREATE TABLE IF NOT EXISTS feature_run_todo_history (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES feature_runs(id) ON DELETE CASCADE,
+            todo_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS feature_run_todo_history_run_idx ON feature_run_todo_history (run_id, seq);",
     )
 }
 
@@ -85,11 +95,21 @@ pub struct LogEntry {
     pub at: i64,
 }
 
+/// A todo seen with a status at a time (ms).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoTransition {
+    pub todo_id: String,
+    pub status: String,
+    pub at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunDetail {
     pub run: FeatureRun,
     pub log: Vec<LogEntry>,
+    pub todo_history: Vec<TodoTransition>,
 }
 
 pub fn now_ms() -> i64 {
@@ -250,7 +270,58 @@ pub fn read_log(conn: &Connection, run_id: &str) -> Result<Vec<LogEntry>, String
 pub fn detail(conn: &Connection, id: &str) -> Result<RunDetail, String> {
     let run = require(conn, id)?;
     let log = read_log(conn, id)?;
-    Ok(RunDetail { run, log })
+    let todo_history = read_todo_history(conn, id)?;
+    Ok(RunDetail {
+        run,
+        log,
+        todo_history,
+    })
+}
+
+/// Records each todo whose status differs from the last one seen (or that is
+/// seen for the first time); true when anything was recorded.
+pub fn record_todo_statuses(
+    conn: &Connection,
+    run_id: &str,
+    todos: &[(String, String)],
+) -> Result<bool, String> {
+    let mut last: HashMap<String, String> = HashMap::new();
+    for t in read_todo_history(conn, run_id)? {
+        last.insert(t.todo_id, t.status);
+    }
+    let at = now_ms();
+    let mut changed = false;
+    for (id, status) in todos {
+        if last.get(id) == Some(status) {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO feature_run_todo_history (run_id, todo_id, status, at) VALUES (?1, ?2, ?3, ?4)",
+            params![run_id, id, status, at],
+        )
+        .map_err(|e| e.to_string())?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+pub fn read_todo_history(conn: &Connection, run_id: &str) -> Result<Vec<TodoTransition>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT todo_id, status, at FROM feature_run_todo_history WHERE run_id = ?1 ORDER BY seq",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([run_id], |row| {
+            Ok(TodoTransition {
+                todo_id: row.get(0)?,
+                status: row.get(1)?,
+                at: row.get(2)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())
 }
 
 // ── Notifications ────────────────────────────────────────────────────
@@ -750,6 +821,8 @@ struct Active {
 /// Builds a run's Copilot environment (the agent socket and identity).
 pub type EnvFn = dyn Fn(&Connection, &FeatureRun) -> Vec<(String, String)> + Send + Sync;
 pub type NotifyFn = dyn Fn(Notice) + Send + Sync;
+/// A session's todos as (id, status), read from its session.db.
+pub type TodosFn = dyn Fn(&str) -> Vec<(String, String)> + Send + Sync;
 
 /// Runs each run's turns, one at a time per run, any number of runs at once.
 pub struct Runtime {
@@ -761,6 +834,8 @@ pub struct Runtime {
     pub notify: Arc<NotifyFn>,
     /// The environment a run's Copilot process gets (the agent socket).
     pub env: Arc<EnvFn>,
+    /// Reads a run's session todos, to record their status history.
+    pub todos: Arc<TodosFn>,
     active: Mutex<HashMap<String, Active>>,
 }
 
@@ -823,6 +898,7 @@ impl Runtime {
         events_root: PathBuf,
         notify: Arc<NotifyFn>,
         env: Arc<EnvFn>,
+        todos: Arc<TodosFn>,
     ) -> Arc<Self> {
         Arc::new(Runtime {
             db,
@@ -831,8 +907,20 @@ impl Runtime {
             events_root,
             notify,
             env,
+            todos,
             active: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Re-reads the run's session todos and records what changed; true when
+    /// something did. Called on stage changes and after each finished tool
+    /// call, since a tool call (sql, or a shell sqlite3) is how todos change.
+    fn observe_todos(&self, id: &str, session_id: &str) -> bool {
+        let todos = (self.todos)(session_id);
+        match self.db.lock() {
+            Ok(db) => record_todo_statuses(&db, id, &todos).unwrap_or(false),
+            Err(_) => false,
+        }
     }
 
     pub fn kick(self: &Arc<Self>, id: &str) {
@@ -928,6 +1016,7 @@ impl Runtime {
         let _ = save(&db, &mut run);
         notices.push(Notice::Run(id.to_string()));
         drop(db);
+        self.observe_todos(id, &run.session_id);
         self.emit(notices);
         match (spawn, launch) {
             (Some(spawn), Some(Ok(launch))) => Some((run, spawn, launch)),
@@ -948,12 +1037,17 @@ impl Runtime {
 
     fn finish_turn(&self, id: &str, outcome: Outcome) {
         let mut notices = vec![];
+        let mut session = None;
         if let Ok(db) = self.db.lock() {
             if let Ok(Some(mut run)) = get(&db, id) {
                 let effects = engine::complete_step(&mut run.engine, &run.config, outcome);
                 let _ = apply_effects(&db, &run, &effects, &mut notices);
                 let _ = save(&db, &mut run);
+                session = Some(run.session_id);
             }
+        }
+        if let Some(session) = session {
+            self.observe_todos(id, &session);
         }
         notices.push(Notice::Run(id.to_string()));
         self.emit(notices);
@@ -977,6 +1071,7 @@ impl Runtime {
             let events = self.events_root.join(format!("{}.jsonl", run.id));
             let mut logged_messages = 0usize;
             let mut logged_tools = 0usize;
+            let mut finished_tools = 0usize;
             let mut pending_tools: Vec<String> = vec![];
             let stage = spawn.stage;
             let result = periodic_runner::execute(
@@ -1001,6 +1096,13 @@ impl Runtime {
                             pending_tools.push(tool.name.clone());
                         }
                         logged_tools = tools.len();
+                        let finished = tools.iter().filter(|t| t.status != "running").count();
+                        if finished > finished_tools {
+                            finished_tools = finished;
+                            if self.observe_todos(id, &run.session_id) {
+                                (self.notify)(Notice::Run(id.to_string()));
+                            }
+                        }
                         if messages.len() > logged_messages {
                             if let Ok(db) = self.db.lock() {
                                 for message in &messages[logged_messages..] {
@@ -1548,6 +1650,52 @@ mod tests {
         assert_eq!(args.iter().filter(|a| *a == "--model").count(), 1);
     }
 
+    #[test]
+    fn todo_statuses_are_recorded_as_they_change() {
+        let conn = db();
+        let run = start(
+            &conn,
+            &FakeProvisioner::default(),
+            "w1",
+            None,
+            config("history", "folder"),
+            &mut vec![],
+        )
+        .unwrap();
+        let todos = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(id, status)| (id.to_string(), status.to_string()))
+                .collect()
+        };
+        assert!(record_todo_statuses(
+            &conn,
+            &run.id,
+            &todos(&[("a", "pending"), ("b", "pending")])
+        )
+        .unwrap());
+        assert!(!record_todo_statuses(
+            &conn,
+            &run.id,
+            &todos(&[("a", "pending"), ("b", "pending")])
+        )
+        .unwrap());
+        assert!(record_todo_statuses(
+            &conn,
+            &run.id,
+            &todos(&[("a", "in_progress"), ("b", "pending")])
+        )
+        .unwrap());
+        let history = detail(&conn, &run.id).unwrap().todo_history;
+        assert_eq!(
+            history
+                .iter()
+                .map(|t| (t.todo_id.as_str(), t.status.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("a", "pending"), ("b", "pending"), ("a", "in_progress")]
+        );
+        assert!(history.iter().all(|t| t.at > 0));
+    }
+
     #[cfg(unix)]
     mod process {
         use super::*;
@@ -1594,6 +1742,97 @@ mod tests {
             panic!("the run never got there")
         }
 
+        /// Marks todo `a` done as the Implement turn starts, then reports a
+        /// finished `sql` tool call and holds the turn open.
+        struct TodoFake {
+            todos: Arc<Mutex<Vec<(String, String)>>>,
+        }
+
+        impl Launcher for TodoFake {
+            fn launch(&self, spec: &LaunchSpec) -> std::io::Result<Child> {
+                let prompt =
+                    spec.args[spec.args.iter().position(|a| a == "-p").unwrap() + 1].clone();
+                let script = if prompt.contains("Stage: Implement") {
+                    *self.todos.lock().unwrap() = vec![("a".into(), "done".into())];
+                    r#"echo '{"type":"tool.execution_start","data":{"toolCallId":"c1","toolName":"sql"}}'; echo '{"type":"tool.execution_complete","data":{"toolCallId":"c1","success":true}}'; sleep 600"#
+                } else {
+                    r#"echo '{"type":"assistant.message","data":{"content":"Done.","phase":"final_answer"}}'"#
+                };
+                let mut real = spec.clone();
+                real.program = "sh".into();
+                real.args = vec!["-c".into(), script.into()];
+                periodic_runner::SystemLauncher.launch(&real)
+            }
+        }
+
+        #[test]
+        fn a_tool_call_that_changes_a_todo_is_recorded_and_announced_mid_turn() {
+            let conn = db();
+            let mut c = config("todos", "folder");
+            c.gates = Gates {
+                grill: false,
+                acceptance: false,
+                plan: false,
+                ship: false,
+            };
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target/tmp")
+                .join(format!("ws-feature-run-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let run = start(
+                &conn,
+                &FakeProvisioner::default(),
+                "w1",
+                None,
+                c,
+                &mut vec![],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE feature_runs SET directory = ?2 WHERE id = ?1",
+                params![run.id, dir.to_string_lossy()],
+            )
+            .unwrap();
+            let db = Arc::new(Mutex::new(conn));
+            let todos = Arc::new(Mutex::new(vec![("a".to_string(), "pending".to_string())]));
+            let read = Arc::clone(&todos);
+            let runtime = Runtime::new(
+                Arc::clone(&db),
+                Arc::new(TodoFake {
+                    todos: Arc::clone(&todos),
+                }),
+                Arc::new(periodic_runner::SystemClock),
+                dir.clone(),
+                Arc::new(|_| {}),
+                Arc::new(|_, _| vec![]),
+                Arc::new(move |_| read.lock().unwrap().clone()),
+            );
+            runtime.kick(&run.id);
+            let mut history = vec![];
+            for _ in 0..400 {
+                history = read_todo_history(&db.lock().unwrap(), &run.id).unwrap();
+                if history.len() == 2 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert_eq!(
+                history
+                    .iter()
+                    .map(|t| (t.todo_id.as_str(), t.status.as_str()))
+                    .collect::<Vec<_>>(),
+                vec![("a", "pending"), ("a", "done")]
+            );
+            // Still in the Implement turn: the change was seen mid-turn.
+            let current = get(&db.lock().unwrap(), &run.id).unwrap().unwrap();
+            assert!(current.engine.running.is_some());
+            while !runtime.kill_process(&run.id) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            wait_for(&db, &run.id, |r| r.status == "failed");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
         #[test]
         fn the_runner_drives_one_session_and_kill_stage_stops_the_process() {
             let conn = db();
@@ -1636,6 +1875,7 @@ mod tests {
                 dir.clone(),
                 Arc::new(move |n| sink.lock().unwrap().push(n)),
                 Arc::new(|_, _| vec![]),
+                Arc::new(|_| vec![]),
             );
             runtime.kick(&run.id);
             let running = wait_for(&db, &run.id, |r| {

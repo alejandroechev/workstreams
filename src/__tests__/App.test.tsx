@@ -382,6 +382,7 @@ function createBackend(): Backend {
     getCurrentSessionPlan: vi.fn(),
     listSessionTodoDeps: vi.fn(),
     listSessionTodos: vi.fn(),
+    listSessionReviewFindings: vi.fn(),
     listSessionFeatures: vi.fn(async () => ({
       features: [],
       currentPlanId: null,

@@ -6384,6 +6384,64 @@ fn query_session_current_plan_impl(conn: &Connection) -> Option<String> {
     .ok()
 }
 
+/// A row of the session's `plan_review_findings` (adversarial-review skill),
+/// for the Plan graph's drill-down (ADR 050).
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ReviewFindingEntry {
+    pub id: String,
+    pub plan_id: String,
+    pub severity: Option<String>,
+    pub file: Option<String>,
+    pub line: Option<i64>,
+    pub body: String,
+    pub status: String,
+    pub todo_id: Option<String>,
+}
+
+#[tauri::command]
+fn query_session_review_findings(session_id: String) -> Result<Vec<ReviewFindingEntry>, String> {
+    match open_session_db_ro(&session_id) {
+        Some(conn) => query_session_review_findings_impl(&conn),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// `todo_id` is a later column of the table: older session.dbs lack it.
+fn query_session_review_findings_impl(
+    conn: &Connection,
+) -> Result<Vec<ReviewFindingEntry>, String> {
+    if !table_exists(conn, "plan_review_findings") {
+        return Ok(Vec::new());
+    }
+    let has_todo_id = conn
+        .prepare(
+            "SELECT name FROM pragma_table_info('plan_review_findings') WHERE name = 'todo_id'",
+        )
+        .and_then(|mut stmt| stmt.exists([]))
+        .unwrap_or(false);
+    let sql = format!(
+        "SELECT id, plan_id, severity, file, line, body, status, {} FROM plan_review_findings ORDER BY created_at, id",
+        if has_todo_id { "todo_id" } else { "NULL" }
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(ReviewFindingEntry {
+                id: row.get(0)?,
+                plan_id: row.get(1)?,
+                severity: row.get(2)?,
+                file: row.get(3)?,
+                line: row.get(4)?,
+                body: row.get(5)?,
+                status: row.get(6)?,
+                todo_id: row.get(7)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct TodoDepEntry {
     pub todo_id: String,
@@ -6399,6 +6457,19 @@ fn query_session_todo_deps(session_id: String) -> Result<Vec<TodoDepEntry>, Stri
         None => return Ok(Vec::new()),
     };
     query_session_todo_deps_impl(&conn)
+}
+
+/// A session's todos as (id, status), for a feature run's status history.
+fn session_todo_statuses(conn: &Connection) -> Vec<(String, String)> {
+    if !table_exists(conn, "todos") {
+        return Vec::new();
+    }
+    let Ok(mut stmt) = conn.prepare("SELECT id, status FROM todos ORDER BY rowid") else {
+        return Vec::new();
+    };
+    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
 }
 
 fn query_session_todo_deps_impl(conn: &Connection) -> Result<Vec<TodoDepEntry>, String> {
@@ -7454,6 +7525,11 @@ pub fn run() {
                             .map(|env| env.into_iter().collect())
                             .unwrap_or_default()
                     }),
+                    Arc::new(|session_id| {
+                        open_session_db_ro(session_id)
+                            .map(|conn| session_todo_statuses(&conn))
+                            .unwrap_or_default()
+                    }),
                 ));
             }
             // Open the agent channel. A failure here must not stop the app:
@@ -7684,6 +7760,7 @@ pub fn run() {
             query_session_plans,
             query_session_current_plan,
             query_session_todo_deps,
+            query_session_review_findings,
             list_session_features,
             watch_session_features,
             unwatch_session_features,
@@ -9078,6 +9155,54 @@ Body here.
         assert!(edge_set.contains(&("a".to_string(), "b".to_string())));
         assert!(edge_set.contains(&("a".to_string(), "c".to_string())));
         assert!(edge_set.contains(&("b".to_string(), "d".to_string())));
+    }
+
+    #[test]
+    fn query_session_review_findings_reads_rows_with_or_without_todo_id() {
+        let conn = fresh_mem_db();
+        assert!(query_session_review_findings_impl(&conn)
+            .unwrap()
+            .is_empty());
+        conn.execute_batch(
+            "CREATE TABLE plan_review_findings (id TEXT PRIMARY KEY, review_id TEXT NOT NULL,
+               plan_id TEXT NOT NULL, severity TEXT, file TEXT, line INTEGER, body TEXT NOT NULL,
+               status TEXT NOT NULL DEFAULT 'open', resolution TEXT,
+               created_at TEXT NOT NULL DEFAULT (datetime('now')));
+             INSERT INTO plan_review_findings (id, review_id, plan_id, severity, file, line, body)
+               VALUES ('f1', 'r1', 'p1', 'high', 'a.rs', 3, 'queue-payload drops a field');",
+        )
+        .unwrap();
+        let rows = query_session_review_findings_impl(&conn).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].body, "queue-payload drops a field");
+        assert_eq!(rows[0].todo_id, None);
+        conn.execute_batch(
+            "ALTER TABLE plan_review_findings ADD COLUMN todo_id TEXT;
+             UPDATE plan_review_findings SET todo_id = 'queue-payload';",
+        )
+        .unwrap();
+        let rows = query_session_review_findings_impl(&conn).unwrap();
+        assert_eq!(rows[0].todo_id.as_deref(), Some("queue-payload"));
+        assert_eq!(rows[0].line, Some(3));
+    }
+
+    #[test]
+    fn session_todo_statuses_reads_ids_and_statuses() {
+        let conn = fresh_mem_db();
+        assert!(session_todo_statuses(&conn).is_empty());
+        conn.execute_batch(
+            "CREATE TABLE todos (id TEXT PRIMARY KEY, title TEXT, status TEXT);
+             INSERT INTO todos VALUES ('a', 'A', 'done');
+             INSERT INTO todos VALUES ('b', 'B', 'pending');",
+        )
+        .unwrap();
+        assert_eq!(
+            session_todo_statuses(&conn),
+            vec![
+                ("a".to_string(), "done".to_string()),
+                ("b".to_string(), "pending".to_string())
+            ]
+        );
     }
 
     #[test]

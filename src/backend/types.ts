@@ -392,6 +392,8 @@ export interface Backend {
   getCurrentSessionPlan(sessionId: string): Promise<string | null>;
   listSessionTodoDeps(sessionId: string): Promise<SessionTodoDep[]>;
   listSessionTodos(sessionId: string): Promise<SessionTodo[]>;
+  /** The session's adversarial-review findings (`plan_review_findings`); empty without the table. */
+  listSessionReviewFindings(sessionId: string): Promise<SessionReviewFinding[]>;
   /**
    * A plan's acceptance tests, as `after-grill` records them.
    *
@@ -666,6 +668,18 @@ export interface AcceptanceTest {
   last_run_at: string | null;
   evidence: string | null;
   notes: string | null;
+}
+
+/** A row of a session's `plan_review_findings` (adversarial-review skill). */
+export interface SessionReviewFinding {
+  id: string;
+  plan_id: string;
+  severity: string | null;
+  file: string | null;
+  line: number | null;
+  body: string;
+  status: string;
+  todo_id: string | null;
 }
 
 export interface SessionTodo {

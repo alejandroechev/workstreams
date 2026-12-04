@@ -768,6 +768,10 @@ export class TauriBackend implements Backend {
     return invoke<import("./types").SessionTodoDep[]>("query_session_todo_deps", { sessionId });
   }
 
+  async listSessionReviewFindings(sessionId: string): Promise<import("./types").SessionReviewFinding[]> {
+    return invoke<import("./types").SessionReviewFinding[]>("query_session_review_findings", { sessionId });
+  }
+
   async listSessionTodos(sessionId: string): Promise<import("./types").SessionTodo[]> {
     return invoke<import("./types").SessionTodo[]>("query_session_todos", { sessionId });
   }

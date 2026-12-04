@@ -196,6 +196,12 @@ export class MemoryBackend implements Backend {
       if (session) session.prompt = title;
     },
     seedSessionFeatures: (sessionId, payload) => this.seedSessionFeatures(sessionId, payload),
+    sessionTodos: (sessionId) => (this.sessionTodos.get(sessionId) ?? []).map((t) => ({ id: t.id, status: t.status })),
+    setSessionTodoStatus: (sessionId, todoId, status) => {
+      const todo = this.sessionTodos.get(sessionId)?.find((t) => t.id === todoId);
+      if (!todo) throw new Error(`No todo ${todoId} in session ${sessionId}`);
+      todo.status = status;
+    },
     copilotCommand: (wsId) => {
       const projectId = this.workstreams.get(wsId)?.project_id;
       return (projectId ? this.projects.get(projectId)?.copilot_command : null) ?? null;
@@ -248,6 +254,14 @@ export class MemoryBackend implements Backend {
   /** E2E seam: what the fake Copilot answers, per stage or event prompt. */
   featureRunFakeScriptForTests(rules: FakeCopilotRule[]): void {
     this.featureRuns.setScript(rules);
+  }
+  /** E2E seam: the fake agent changes a todo of the run's session (a `sql` tool call). */
+  featureRunFakeTodoForTests(runId: string, todoId: string, status: string): Promise<void> {
+    return this.featureRuns.fakeTodo(runId, todoId, status);
+  }
+  /** E2E seam: the fake agent says something (with tool calls) in the running stage. */
+  featureRunFakeMessageForTests(runId: string, text: string, tools: string[] = []): void {
+    this.featureRuns.fakeMessage(runId, text, tools);
   }
   featureRunFakeDelayForTests(ms: number): void {
     this.featureRuns.delayMs = ms;
@@ -3346,7 +3360,16 @@ export class MemoryBackend implements Backend {
     return view ? structuredClone(view) : null;
   }
 
-  async gitLog(_directory: string, _limit?: number): Promise<Array<{ hash: string; short_hash: string; message: string; author: string; date: string }>> {
+  private gitLogs = new Map<string, Array<{ hash: string; short_hash: string; message: string; author: string; date: string }>>();
+
+  /** Test seam: a folder's git log, newest first. */
+  seedGitLog(directory: string, commits: Array<{ hash: string; short_hash: string; message: string; author: string; date: string }>): void {
+    this.gitLogs.set(directory, structuredClone(commits));
+  }
+
+  async gitLog(directory: string, limit?: number): Promise<Array<{ hash: string; short_hash: string; message: string; author: string; date: string }>> {
+    const seeded = this.gitLogs.get(directory);
+    if (seeded) return structuredClone(seeded.slice(0, limit ?? seeded.length));
     return [
       { hash: "abc1234567890", short_hash: "abc1234", message: "Initial commit", author: "Dev", date: "2 days ago" },
       { hash: "def4567890123", short_hash: "def4567", message: "Add feature", author: "Dev", date: "1 day ago" },
@@ -3381,8 +3404,26 @@ export class MemoryBackend implements Backend {
     return null;
   }
 
-  async listSessionTodoDeps(_sessionId: string): Promise<import("./types").SessionTodoDep[]> {
-    return [];
+  private sessionTodoDeps = new Map<string, import("./types").SessionTodoDep[]>();
+
+  /** Test seam: a session's todo_deps rows. */
+  seedSessionTodoDeps(sessionId: string, deps: import("./types").SessionTodoDep[]): void {
+    this.sessionTodoDeps.set(sessionId, structuredClone(deps));
+  }
+
+  async listSessionTodoDeps(sessionId: string): Promise<import("./types").SessionTodoDep[]> {
+    return structuredClone(this.sessionTodoDeps.get(sessionId) ?? []);
+  }
+
+  private reviewFindings = new Map<string, import("./types").SessionReviewFinding[]>();
+
+  /** Test seam: a session's plan_review_findings rows. */
+  seedSessionReviewFindings(sessionId: string, findings: import("./types").SessionReviewFinding[]): void {
+    this.reviewFindings.set(sessionId, structuredClone(findings));
+  }
+
+  async listSessionReviewFindings(sessionId: string): Promise<import("./types").SessionReviewFinding[]> {
+    return structuredClone(this.reviewFindings.get(sessionId) ?? []);
   }
 
   private sessionTodos = new Map<string, import("./types").SessionTodo[]>();

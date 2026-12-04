@@ -408,3 +408,20 @@ describe("PlanTile acceptance tab", () => {
     });
   });
 });
+
+describe("PlanTile graph", () => {
+  afterEach(() => { delete (window as { __WS_PLAN_GRAPH_POLL_MS__?: number }).__WS_PLAN_GRAPH_POLL_MS__; });
+  const todo = (id: string, status: string) => ({ id, title: id, description: null, status, plan_id: "alpha-plan" });
+
+  it("re-reads the todos on the graph's fallback poll, for an interactive session", async () => {
+    (window as { __WS_PLAN_GRAPH_POLL_MS__?: number }).__WS_PLAN_GRAPH_POLL_MS__ = 30;
+    const backend = setup({ features: [feat("alpha")], currentPlanId: null });
+    backend.seedSessionTodos("sess-1", [todo("a", "pending")]);
+    await waitFor(() => expect(screen.getByTestId("plan-tab-graph")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("plan-tab-graph"));
+    await waitFor(() => expect(screen.getByTestId("graph-node-a").getAttribute("data-status")).toBe("pending"));
+    expect(screen.getByTestId("plan-graph").getAttribute("data-hint")).toMatch(/every minute/);
+    backend.seedSessionTodos("sess-1", [todo("a", "done")]);
+    await waitFor(() => expect(screen.getByTestId("graph-node-a").getAttribute("data-status")).toBe("done"));
+  });
+});

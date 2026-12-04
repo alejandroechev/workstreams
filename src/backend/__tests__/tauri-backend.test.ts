@@ -666,6 +666,8 @@ describe("TauriBackend", () => {
     expect(invoke).toHaveBeenCalledWith("query_session_todo_deps", { sessionId: "s1" });
     await backend.listSessionTodos("s1");
     expect(invoke).toHaveBeenCalledWith("query_session_todos", { sessionId: "s1" });
+    await backend.listSessionReviewFindings("s1");
+    expect(invoke).toHaveBeenCalledWith("query_session_review_findings", { sessionId: "s1" });
   });
 
   it("session file comment commands map to snake_case Tauri commands", async () => {

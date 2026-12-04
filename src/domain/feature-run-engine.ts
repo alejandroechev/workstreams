@@ -12,6 +12,7 @@
  * only "report" event prompts (when waiting, when the run fails) run while
  * it is open.
  */
+import type { TodoTransition } from "./todo-history";
 import {
   GATE_LABELS,
   STAGES,
@@ -536,6 +537,8 @@ export interface FeatureRunLogEntry {
 export interface FeatureRunDetail {
   run: FeatureRun;
   log: FeatureRunLogEntry[];
+  /** Each todo status the run saw, oldest first (ADR 050). */
+  todoHistory: TodoTransition[];
 }
 
 /** Where a workstream's run could change code, for the start dialog. */

@@ -31,6 +31,7 @@ import {
 import type { FeatureRun, FeatureRunDetail } from "../domain/feature-run-engine";
 import { useBackend } from "../backend/context";
 import { parseViewState } from "../domain/tile-view-state";
+import { graphPollMs } from "../domain/todo-history";
 import { useTileViewStatePersist } from "../domain/useTileViewStatePersist";
 import {
   applyFilter,
@@ -461,6 +462,20 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
     setAcceptanceTests(tests);
   }, [backend, sessionId]);
 
+  /** Re-reads the todos and their dependencies, for the live graph (ADR 050). */
+  const sessionRef = useRef(sessionId);
+  sessionRef.current = sessionId;
+  const loadTodos = useCallback(async () => {
+    if (!sessionId) return;
+    const [allTodos, allDeps] = await Promise.all([
+      backend.listSessionTodos(sessionId).catch(() => null),
+      backend.listSessionTodoDeps(sessionId).catch(() => null),
+    ]);
+    if (sessionRef.current !== sessionId) return;
+    if (allTodos) setTodos(allTodos);
+    if (allDeps) setDeps(allDeps);
+  }, [backend, sessionId]);
+
   const load = useCallback(async () => {
     if (!sessionId) return;
     try {
@@ -490,8 +505,12 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
       later();
     }).then((fn) => { if (disposed) fn(); else unlisten = fn; }).catch(() => {});
     if (runMode) {
+      // A run's events (a tool call that changed a todo, a stage change)
+      // refresh the graph straight away.
       listen<{ id: string }>("feature-run", (event) => {
-        if (event.payload?.id === viewRunId) later();
+        if (event.payload?.id !== viewRunId) return;
+        void loadTodos();
+        later();
       }).then((fn) => { if (disposed) fn(); else unlistenRun = fn; }).catch(() => {});
     }
     return () => {
@@ -501,7 +520,19 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
       if (unlistenRun) unlistenRun();
       backend.unwatchSessionFeatures(sessionId).catch(() => {});
     };
-  }, [backend, sessionId, load, runMode, viewRunId]);
+  }, [backend, sessionId, load, loadTodos, runMode, viewRunId]);
+
+  // The graph's fallback poll, which also serves interactive sessions: their
+  // todos change in a session.db no run reports on.
+  const graphShown = activeTab === "graph";
+  useEffect(() => {
+    if (!graphShown || !sessionId || !workstreamVisible) return;
+    const timer = setInterval(() => {
+      void loadTodos();
+      if (viewRunId) void loadRun();
+    }, graphPollMs());
+    return () => clearInterval(timer);
+  }, [graphShown, sessionId, workstreamVisible, loadTodos, loadRun, viewRunId]);
 
   // Per-feature heavier loads when the selection changes.
   useEffect(() => {

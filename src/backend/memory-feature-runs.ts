@@ -30,6 +30,7 @@ import {
   type StepOutcome,
 } from "../domain/feature-run-engine";
 import { headlessArgv, needsInputQuestion } from "../domain/periodic-schedules";
+import { recordTodoStatuses, type TodoTransition } from "../domain/todo-history";
 import type { Project, Tile, TileType, Workstream } from "../domain/types";
 
 /** What a scripted turn does. */
@@ -48,6 +49,8 @@ export interface FakeCopilotRule {
   /** The final message; defaults per outcome. */
   text?: string;
   tools?: string[];
+  /** Todo status changes an ok turn makes before answering, one `sql` call each. */
+  todos?: Array<{ id: string; status: string }>;
 }
 
 export interface FeatureRunSpawn {
@@ -75,6 +78,8 @@ export interface FeatureRunHost {
   postInbox(workstreamId: string, tileId: string, title: string, body: string): Promise<void>;
   postPhone(thread: string, workstreamId: string, text: string, title: string): Promise<void>;
   seedSessionFeatures(sessionId: string, payload: import("./types").SessionFeaturesPayload): void;
+  sessionTodos(sessionId: string): Array<{ id: string; status: string }>;
+  setSessionTodoStatus(sessionId: string, todoId: string, status: string): void;
   copilotCommand(workstreamId: string): string | null;
   emit(event: string, payload: unknown): void;
 }
@@ -90,6 +95,7 @@ const genId = () => (typeof crypto !== "undefined" && "randomUUID" in crypto ? c
 export class MemoryFeatureRuns {
   private runs = new Map<string, FeatureRun>();
   private logs = new Map<string, FeatureRunLogEntry[]>();
+  private history = new Map<string, TodoTransition[]>();
   private spawns: FeatureRunSpawn[] = [];
   private kills: Array<{ runId: string; pid: number }> = [];
   private worktrees: Array<{ branch: string; path: string }> = [];
@@ -120,6 +126,20 @@ export class MemoryFeatureRuns {
     if (dirty) this.dirty.add(directory);
     else this.dirty.delete(directory);
   }
+  /** The agent changing a todo with a `sql` tool call, as the run's events show it. */
+  async fakeTodo(runId: string, todoId: string, status: string): Promise<void> {
+    const run = this.require(runId);
+    this.host.setSessionTodoStatus(run.sessionId, todoId, status);
+    this.log(runId, run.engine.running?.stage ?? "implement", "message", `Set ${todoId} to ${status.replace("_", " ")}.`, ["sql"]);
+    this.observeTodos(runId);
+    this.announce(runId);
+  }
+  /** An agent message (with its tool calls) in the running stage. */
+  fakeMessage(runId: string, text: string, tools: string[] = []): void {
+    const run = this.require(runId);
+    this.log(runId, run.engine.running?.stage ?? "implement", "message", text, tools);
+    this.announce(runId);
+  }
   /** Ends a `hold` turn with an ok answer. */
   release(runId: string): void {
     const pending = this.pending.get(runId);
@@ -138,7 +158,7 @@ export class MemoryFeatureRuns {
 
   async get(id: string): Promise<FeatureRunDetail> {
     const run = this.require(id);
-    return structuredClone({ run, log: this.logs.get(id) ?? [] });
+    return structuredClone({ run, log: this.logs.get(id) ?? [], todoHistory: this.history.get(id) ?? [] });
   }
 
   async workspace(workstreamId: string): Promise<FeatureRunWorkspace> {
@@ -292,6 +312,17 @@ export class MemoryFeatureRuns {
     this.logs.set(runId, list);
   }
 
+  /** Records the todos whose status changed since last seen; true when any did. */
+  private observeTodos(runId: string): boolean {
+    const run = this.runs.get(runId);
+    if (!run) return false;
+    const history = this.history.get(runId) ?? [];
+    const changes = recordTodoStatuses(history, this.host.sessionTodos(run.sessionId), Date.now());
+    if (changes.length === 0) return false;
+    this.history.set(runId, [...history, ...changes]);
+    return true;
+  }
+
   private async applyEffects(run: FeatureRun, effects: Effect[]): Promise<void> {
     for (const effect of effects) {
       if (effect.kind === "log") {
@@ -354,6 +385,7 @@ export class MemoryFeatureRuns {
       const spawn = begun.spawn;
       this.log(id, spawn.stage, spawn.kind === "event" ? "event" : "stage",
         spawn.eventId ? eventStartText(run.config, spawn.eventId, "run:finish") : `Turn started${spawn.model ? ` (model ${spawn.model})` : ""}.`);
+      this.observeTodos(id);
       const outcome = await this.execute(run, spawn);
       const current = this.runs.get(id);
       if (!current) break;
@@ -361,6 +393,7 @@ export class MemoryFeatureRuns {
       current.engine = done.state;
       current.status = current.engine.status;
       current.updatedAt = Date.now();
+      this.observeTodos(id);
       await this.applyEffects(current, done.effects);
       this.announce(id);
     }
@@ -417,6 +450,10 @@ export class MemoryFeatureRuns {
     }
     const text = rule?.text ?? (outcome === "needs_input" ? "NEEDS INPUT: Should Retry reuse the quality?" : outcome === "review_failed" ? "REVIEW FAILED: 1 finding still open." : spawn.kind === "event" ? `Done: ${spawn.eventId}.` : `${stageLabel(spawn.stage)} done.`);
     if (outcome === "no_answer") return { status: "ok", answer: null };
+    for (const change of rule?.todos ?? []) {
+      await new Promise((r) => setTimeout(r, Math.max(1, this.delayMs)));
+      await this.fakeTodo(run.id, change.id, change.status);
+    }
     this.log(run.id, spawn.stage, "message", text, tools);
     if (spawn.kind === "turn" && (spawn.stage === "grill" || spawn.stage === "plan")) this.seedFeature(run, spawn.stage);
     const question = needsInputQuestion(text);

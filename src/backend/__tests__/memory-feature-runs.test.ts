@@ -129,4 +129,51 @@ describe("memory feature runs", () => {
     expect((await backend.getFeatureRun(gated.id)).run.status).toBe("stopped");
     await expect(backend.featureRunPhoneReply(gated.id, "approve")).rejects.toThrow();
   });
+
+  it("the fake Copilot changes todos mid-turn: the run records their status history and announces each change", async () => {
+    const { backend, ws } = await setup();
+    const events: unknown[] = [];
+    (window as unknown as { __WS_EMIT__?: (e: string, p?: unknown) => void }).__WS_EMIT__ = (e, p) => { if (e === "feature-run") events.push(p); };
+    backend.featureRunFakeScriptForTests([{ stage: "implement", outcome: "hold" }]);
+    const run = await backend.startFeatureRun(ws.id, null, config({ where: "folder" }));
+    backend.seedSessionTodos(run.sessionId, [
+      { id: "a", title: "A", description: null, status: "pending", plan_id: "demo-run-plan" },
+      { id: "b", title: "B", description: null, status: "pending", plan_id: "demo-run-plan" },
+    ]);
+    await until(async () => (await backend.getFeatureRun(run.id)).run.engine.running?.stage === "implement");
+    events.length = 0;
+    await backend.featureRunFakeTodoForTests(run.id, "a", "in_progress");
+    backend.featureRunFakeMessageForTests(run.id, "Writing the test for a.", ["sql", "edit"]);
+    await backend.featureRunFakeTodoForTests(run.id, "a", "done");
+    expect(events.length).toBeGreaterThanOrEqual(2);
+    expect((await backend.listSessionTodos(run.sessionId)).find((t) => t.id === "a")?.status).toBe("done");
+    const detail = await backend.getFeatureRun(run.id);
+    expect(detail.todoHistory.filter((h) => h.todoId === "a").map((h) => h.status)).toEqual(["pending", "in_progress", "done"]);
+    expect(detail.log.some((e) => e.kind === "message" && e.text === "Writing the test for a." && e.tools.join() === "sql,edit")).toBe(true);
+    delete (window as unknown as { __WS_EMIT__?: unknown }).__WS_EMIT__;
+  });
+
+  it("a scripted turn can move todos, one tool call each", async () => {
+    const { backend, ws } = await setup();
+    backend.featureRunFakeScriptForTests([{ stage: "implement", outcome: "ok", todos: [{ id: "a", status: "in_progress" }, { id: "a", status: "done" }] }]);
+    const run = await backend.startFeatureRun(ws.id, null, config({ where: "folder" }));
+    backend.seedSessionTodos(run.sessionId, [{ id: "a", title: "A", description: null, status: "pending", plan_id: "demo-run-plan" }]);
+    await until(async () => (await backend.getFeatureRun(run.id)).run.status === "done");
+    const detail = await backend.getFeatureRun(run.id);
+    expect(detail.todoHistory.map((h) => h.status)).toEqual(["pending", "in_progress", "done"]);
+  });
+
+  it("seeded commits, todo dependencies and review findings are what the reads return", async () => {
+    const backend = new MemoryBackend();
+    backend.seedGitLog("/repo", [{ hash: "h1", short_hash: "h1", message: "feat: a\n\nTodo: a", author: "Dev", date: "now" }]);
+    expect((await backend.gitLog("/repo")).map((c) => c.hash)).toEqual(["h1"]);
+    expect((await backend.gitLog("/elsewhere")).length).toBeGreaterThan(0);
+    backend.seedSessionTodoDeps("s1", [{ todo_id: "b", depends_on: "a" }]);
+    expect(await backend.listSessionTodoDeps("s1")).toEqual([{ todo_id: "b", depends_on: "a" }]);
+    expect(await backend.listSessionTodoDeps("s2")).toEqual([]);
+    const finding = { id: "f1", plan_id: "p", severity: "high", file: "a.ts", line: 3, body: "a leaks", status: "open", todo_id: "a" };
+    backend.seedSessionReviewFindings("s1", [finding]);
+    expect(await backend.listSessionReviewFindings("s1")).toEqual([finding]);
+    expect(await backend.listSessionReviewFindings("s2")).toEqual([]);
+  });
 });
