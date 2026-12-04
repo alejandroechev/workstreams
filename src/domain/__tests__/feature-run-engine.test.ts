@@ -1,0 +1,381 @@
+import { describe, expect, it } from "vitest";
+import { defaultConfig, type FeatureRunConfig, type StageKey } from "../feature-runs";
+import {
+  ASK_OFF_INSTRUCTION,
+  ASK_ON_INSTRUCTION,
+  approveGate,
+  beginStep,
+  completeStep,
+  configChanges,
+  advance,
+  answerQuestion,
+  newEngine,
+  requestChanges,
+  resumeWithInstructions,
+  retryStage,
+  stopRun,
+  type Effect,
+  type EngineState,
+  type StepOutcome,
+  type Spawn,
+} from "../feature-run-engine";
+
+const ok = (answer = "Done."): StepOutcome => ({ status: "ok", answer });
+const crash: StepOutcome = { status: "failed", error: "The run ended with exit code 1" };
+
+/** Drives a run to its next wait, answering each spawn from `script`. */
+function drive(state: EngineState, config: FeatureRunConfig, script: (spawn: Spawn, n: number) => StepOutcome, log: Spawn[] = [], effects: Effect[] = []) {
+  for (let guard = 0; guard < 100; guard++) {
+    const advanced = advance(state, config);
+    state = advanced.state;
+    effects.push(...advanced.effects);
+    const begun = beginStep(state, config);
+    if (!begun) return { state, log, effects };
+    state = begun.state;
+    log.push(begun.spawn);
+    const done = completeStep(state, config, script(begun.spawn, log.length));
+    state = done.state;
+    effects.push(...done.effects);
+  }
+  throw new Error("did not settle");
+}
+
+const allOff = (over: Partial<FeatureRunConfig> = {}): FeatureRunConfig => ({
+  ...defaultConfig(), idea: "Add a CONTRIBUTING.md", name: "demo-run",
+  gates: { grill: false, acceptance: false, plan: false, ship: false }, ...over,
+});
+
+const stagesOf = (s: EngineState) => s.stages;
+
+describe("the stage runner", () => {
+  it("runs the stages in order in one session, and Skip skips (AT-5)", () => {
+    const config = allOff({ skip: { validate: true }, events: [{ id: "after-v", when: "after:validate", text: "Note it." }] });
+    const { state, log, effects } = drive(newEngine(), config, () => ok());
+    expect(log.map((s) => s.stage)).toEqual(["grill", "plan", "implement", "review"]);
+    expect(log.map((s) => s.first)).toEqual([true, false, false, false]);
+    expect(log[0].prompt).toContain("grill-me");
+    expect(log[1].prompt).toContain("after-grill");
+    expect(log[2].prompt).toContain("todo id in each commit message");
+    expect(log[3].prompt).toContain("adversarial-review");
+    expect(state.status).toBe("done");
+    expect(stagesOf(state)).toEqual({ idea: "done", grill: "done", plan: "done", implement: "done", review: "done", validate: "skipped", ship: "done" });
+    expect(effects.some((e) => e.kind === "log" && e.entry.text.includes("after-v"))).toBe(false);
+    expect(effects.filter((e) => e.kind === "notify").map((e) => e.kind === "notify" && e.event)).toEqual(["finish"]);
+  });
+
+  it("tells the agent to take every recommendation when the grill gate is off (AT-9)", () => {
+    const { log } = drive(newEngine(), allOff(), () => ok());
+    expect(log[0].prompt).toMatch(/every question.*Recommendation.*Blocking/s);
+    expect(log[0].prompt).toContain("reco (auto)");
+    expect(log[1].stage).toBe("plan");
+  });
+
+  it("no stage prompt adds rules about pushing, PRs or deploys (AT-22)", () => {
+    const config = allOff({ gates: { grill: true, acceptance: true, plan: true, ship: true } });
+    let state = newEngine();
+    const all: Spawn[] = [];
+    for (let i = 0; i < 6; i++) {
+      const r = drive(state, config, () => ok(), all);
+      state = r.state;
+      if (state.gate) state = approveGate(state, config).state;
+    }
+    expect(state.status).toBe("done");
+    for (const spawn of all) expect(spawn.prompt).not.toMatch(/\bpush|\bPRs?\b|pull request|deploy/i);
+  });
+
+  it("uses the stage's model override and names the other-family rule in Review (AT-21)", () => {
+    const config = allOff({ model: "claude-x", stageModels: { review: "gpt-y" } });
+    const { log } = drive(newEngine(), config, () => ok());
+    expect(log.map((s) => s.model)).toEqual(["claude-x", "claude-x", "claude-x", "gpt-y", "claude-x"]);
+    expect(log[3].prompt).toContain("other model family");
+    const plain = drive(newEngine(), allOff(), () => ok()).log;
+    expect(plain.every((s) => s.model === null)).toBe(true);
+  });
+});
+
+describe("gates", () => {
+  it("waits at the grill gate and continues on approval (AT-7)", () => {
+    const config = allOff({ gates: { grill: true, acceptance: false, plan: false, ship: false } });
+    let { state, effects } = drive(newEngine(), config, () => ok());
+    expect(state.status).toBe("waiting");
+    expect(state.stages.grill).toBe("waiting");
+    expect(state.gate).toMatchObject({ kind: "grill", title: "Grill" });
+    expect(effects.filter((e) => e.kind === "notify").map((e) => e.kind === "notify" && e.event)).toEqual(["gate"]);
+    const approved = approveGate(state, config);
+    state = approved.state;
+    const advanced = advance(state, config);
+    expect(advanced.state.stages.grill).toBe("done");
+    expect(beginStep(advanced.state, config)?.spawn.stage).toBe("plan");
+  });
+
+  it("requests changes, returns to the gate, and approval moves on (AT-8)", () => {
+    const config = allOff({ gates: { grill: false, acceptance: true, plan: false, ship: false } });
+    let r = drive(newEngine(), config, () => ok());
+    expect(r.state.gate?.kind).toBe("acceptance");
+    expect(r.state.stages.plan).toBe("waiting");
+    let state = requestChanges(r.state, config, "Add a test for the empty state").state;
+    r = drive(state, config, () => ok(), []);
+    expect(r.log).toHaveLength(1);
+    expect(r.log[0]).toMatchObject({ stage: "plan", first: false });
+    expect(r.log[0].prompt).toContain("Add a test for the empty state");
+    expect(r.state.gate?.kind).toBe("acceptance");
+    state = approveGate(r.state, config).state;
+    r = drive(state, config, () => ok(), []);
+    expect(r.log.map((s) => s.stage)).toEqual(["plan", "implement", "review", "validate"]);
+    expect(r.log[0].prompt).toContain("approved the acceptance tests");
+  });
+
+  it("stops at a gate: the run is stopped", () => {
+    const config = allOff({ gates: { grill: true, acceptance: false, plan: false, ship: false } });
+    const { state } = drive(newEngine(), config, () => ok());
+    const stopped = stopRun(state).state;
+    expect(stopped.status).toBe("stopped");
+    expect(stopped.gate).toBeNull();
+    expect(beginStep(advance(stopped, config).state, config)).toBeNull();
+  });
+
+  it("the ship gate waits before Ship, and turning it off mid-run skips the wait (AT-17)", () => {
+    const config = allOff({ gates: { grill: false, acceptance: false, plan: false, ship: true } });
+    let state = newEngine();
+    let r = drive(state, config, (s) => (s.stage === "implement" ? ok() : ok()));
+    expect(r.state.gate?.kind).toBe("ship");
+    expect(r.state.stages.ship).toBe("waiting");
+    // Off before Ship started: no wait.
+    const off = { ...config, gates: { ...config.gates, ship: false } };
+    state = newEngine();
+    r = drive(state, off, () => ok());
+    expect(r.state.status).toBe("done");
+  });
+});
+
+describe("questions", () => {
+  const asks = (spawn: Spawn, n: number): StepOutcome =>
+    spawn.stage === "implement" && n === 3 ? { status: "needs_input", answer: "NEEDS INPUT: Should Retry reuse the quality?", question: "Should Retry reuse the quality?" } : ok();
+
+  it("pauses when the agent may ask, and the reply resumes the session (AT-10 A)", () => {
+    const config = allOff();
+    const r = drive(newEngine(), config, asks);
+    expect(r.log[0].prompt).toContain(ASK_ON_INSTRUCTION);
+    expect(r.state.gate).toMatchObject({ kind: "question", question: "Should Retry reuse the quality?" });
+    expect(r.state.stages.implement).toBe("waiting");
+    const next = drive(answerQuestion(r.state, config, "Reuse it").state, config, () => ok(), []);
+    expect(next.log[0]).toMatchObject({ stage: "implement", first: false });
+    expect(next.log[0].prompt).toContain("Reuse it");
+    expect(next.state.status).toBe("done");
+  });
+
+  it("logs an assumption and goes on when asking is off (AT-10 B)", () => {
+    const config = allOff({ agentMayAsk: false });
+    const r = drive(newEngine(), config, asks);
+    expect(r.log.every((s) => s.prompt.includes(ASK_OFF_INSTRUCTION))).toBe(true);
+    expect(ASK_OFF_INSTRUCTION).toContain("decide and state your assumption");
+    expect(r.state.gate).toBeNull();
+    expect(r.state.status).toBe("done");
+    expect(r.effects.some((e) => e.kind === "log" && e.entry.kind === "assumption" && e.entry.text.includes("Should Retry reuse the quality?"))).toBe(true);
+  });
+});
+
+describe("failures", () => {
+  const notifyFail = { id: "notify-fail", when: "run:fail" as const, text: "Tell me it failed." };
+
+  it("retries a crash once, then stops at a failure gate that fires the fail prompts (AT-11)", () => {
+    const config = allOff({ events: [notifyFail] });
+    const r = drive(newEngine(), config, (s) => (s.stage === "implement" ? crash : ok()));
+    expect(r.log.filter((s) => s.stage === "implement" && s.kind === "turn")).toHaveLength(2);
+    expect(r.state.status).toBe("failed");
+    expect(r.state.gate).toMatchObject({ kind: "failure", stage: "implement" });
+    expect(r.state.stages.implement).toBe("failed");
+    expect(r.log.filter((s) => s.eventId === "notify-fail")).toHaveLength(1);
+    expect(r.log[r.log.length - 1].prompt).toContain("Tell me it failed.");
+    const resumed = drive(resumeWithInstructions(r.state, config, "Use the smaller fixture").state, config, () => ok(), []);
+    expect(resumed.log[0]).toMatchObject({ stage: "implement", first: false });
+    expect(resumed.log[0].prompt).toContain("Use the smaller fixture");
+    expect(resumed.state.status).toBe("done");
+  });
+
+  it("Retry stage re-runs the failed step", () => {
+    const config = allOff();
+    const r = drive(newEngine(), config, (s) => (s.stage === "validate" ? crash : ok()));
+    const retried = drive(retryStage(r.state, config).state, config, () => ok(), []);
+    expect(retried.log[0].stage).toBe("validate");
+    expect(retried.state.status).toBe("done");
+  });
+
+  it("a kill marks the stage failed without firing the fail prompts (AT-12)", () => {
+    const config = allOff({ events: [notifyFail] });
+    let state = newEngine();
+    let spawn: Spawn | undefined;
+    for (let i = 0; i < 10; i++) {
+      state = advance(state, config).state;
+      const begun = beginStep(state, config)!;
+      state = begun.state;
+      spawn = begun.spawn;
+      if (spawn.stage === "implement") break;
+      state = completeStep(state, config, ok()).state;
+    }
+    expect(state.running?.stage).toBe("implement");
+    const killed = completeStep(state, config, { status: "killed" });
+    const after = drive(killed.state, config, () => ok(), []);
+    expect(after.state.gate).toMatchObject({ kind: "failure", title: "You killed the Implement stage" });
+    expect(after.state.stages.implement).toBe("failed");
+    expect(after.log).toHaveLength(0);
+    expect(after.state.running).toBeNull();
+  });
+
+  it("a review still failing after round 3 is a failure gate", () => {
+    const config = allOff();
+    const r = drive(newEngine(), config, (s) => (s.stage === "review" ? ok("REVIEW FAILED: 1 finding open") : ok()));
+    expect(r.state.gate).toMatchObject({ kind: "failure", stage: "review", title: "Review still failing after round 3" });
+  });
+
+  it("an answer it can't read is a failure without a retry", () => {
+    const config = allOff();
+    const r = drive(newEngine(), config, (s) => (s.stage === "grill" ? { status: "ok", answer: null } : ok()));
+    expect(r.log).toHaveLength(1);
+    expect(r.state.gate?.kind).toBe("failure");
+  });
+});
+
+describe("event prompts", () => {
+  const events = [
+    { id: "draft-pr", when: "after:plan" as const, text: "Create a draft PR." },
+    { id: "push", when: "run:finish" as const, text: "Push the branch." },
+    { id: "apk", when: "event:push" as const, text: "Build the APK." },
+    { id: "notes", when: "after:implement" as const, text: "Write notes." },
+  ];
+
+  it("run on their triggers, in the session, and chain (AT-13)", () => {
+    const config = allOff({ events });
+    const { log, state } = drive(newEngine(), config, () => ok());
+    expect(log.map((s) => s.eventId ?? s.stage)).toEqual(["grill", "plan", "draft-pr", "implement", "notes", "review", "validate", "push", "apk"]);
+    expect(log.slice(1).every((s) => !s.first)).toBe(true);
+    expect(log.find((s) => s.eventId === "apk")?.prompt).toContain("Build the APK.");
+    expect(state.status).toBe("done");
+  });
+
+  it("a failed prompt stops at a failure gate and its chain doesn't run", () => {
+    const config = allOff({ events: [...events, { id: "notify-fail", when: "run:fail" as const, text: "Tell me." }] });
+    const { log, state } = drive(newEngine(), config, (s) => (s.eventId === "push" ? crash : ok()));
+    expect(log.some((s) => s.eventId === "apk")).toBe(false);
+    expect(state.gate).toMatchObject({ kind: "failure" });
+    // A finish prompt's failure only reports: it fires no fail prompts.
+    expect(log.some((s) => s.eventId === "notify-fail")).toBe(false);
+  });
+
+  it("an after-stage prompt's failure fires the fail prompts", () => {
+    const config = allOff({ events: [...events, { id: "notify-fail", when: "run:fail" as const, text: "Tell me." }] });
+    const { log, state } = drive(newEngine(), config, (s) => (s.eventId === "notes" ? crash : ok()));
+    expect(log.filter((s) => s.eventId === "notify-fail")).toHaveLength(1);
+    expect(state.gate?.kind).toBe("failure");
+    const retried = drive(retryStage(state, config).state, config, () => ok(), []);
+    expect(retried.log.map((s) => s.eventId ?? s.stage)).toEqual(["notes", "review", "validate", "push", "apk"]);
+  });
+
+  it("when-waiting prompts run while the run waits", () => {
+    const config = allOff({ gates: { grill: true, acceptance: false, plan: false, ship: false }, events: [{ id: "ping", when: "run:wait", text: "Ping me." }] });
+    const { log, state } = drive(newEngine(), config, () => ok());
+    expect(log.map((s) => s.eventId ?? s.stage)).toEqual(["grill", "ping"]);
+    expect(state.gate?.kind).toBe("grill");
+  });
+
+  it("a config edit mid-run applies to what hasn't started (AT-17)", () => {
+    const config = allOff({ gates: { grill: false, acceptance: false, plan: false, ship: true } });
+    let state = newEngine();
+    for (let i = 0; i < 10; i++) {
+      state = advance(state, config).state;
+      const begun = beginStep(state, config)!;
+      state = begun.state;
+      if (begun.spawn.stage === "implement") break;
+      state = completeStep(state, config, ok()).state;
+    }
+    const edited = { ...config, gates: { ...config.gates, ship: false }, events: [{ id: "review-note", when: "after:review" as const, text: "Note the review." }] };
+    const changes = configChanges(config, edited);
+    expect(changes).toEqual(["Gate “Before ship” turned off.", "Event prompt review-note added (after Review)."]);
+    state = completeStep(state, edited, ok()).state;
+    const r = drive(state, edited, () => ok(), []);
+    expect(r.log.map((s) => s.eventId ?? s.stage)).toEqual(["review", "review-note", "validate"]);
+    expect(r.state.status).toBe("done");
+  });
+});
+
+describe("restart safety", () => {
+  it("a step left running fails at once", () => {
+    const config = allOff();
+    let state = advance(newEngine(), config).state;
+    state = beginStep(state, config)!.state;
+    const recovered = completeStep(state, config, { status: "failed", error: "The app closed while this stage ran." , noRetry: true });
+    expect(recovered.state.gate?.kind).toBe("failure");
+    const stages: StageKey[] = ["grill"];
+    expect(stages.map((s) => recovered.state.stages[s])).toEqual(["failed"]);
+  });
+});
+
+describe("helpers", () => {
+  it("routes notifications to the phone per the run's setting (AT-15)", async () => {
+    const { phoneWants } = await import("../feature-run-engine");
+    const events = ["gate", "question", "failure", "finish"] as const;
+    expect(events.filter((e) => phoneWants("none", e))).toEqual([]);
+    expect(events.filter((e) => phoneWants("finish", e))).toEqual(["failure", "finish"]);
+    expect(events.filter((e) => phoneWants("every", e))).toEqual(["gate", "question", "failure", "finish"]);
+  });
+
+  it("describes every kind of config change", () => {
+    const before = allOff({ events: [{ id: "a", when: "run:finish", text: "x" }, { id: "b", when: "run:finish", text: "y" }] });
+    const after: FeatureRunConfig = {
+      ...before, agentMayAsk: false, phone: "none", skip: { review: true }, model: "m", stageModels: { review: "r" },
+      events: [{ id: "a", when: "run:fail", text: "x" }],
+    };
+    expect(configChanges(before, after)).toEqual([
+      "“Let the agent stop and ask me” turned off.",
+      "Phone notifications set to None.",
+      "Review set to Skip.",
+      "Model for Review set to r.",
+      "Model set to m.",
+      "Event prompt a changed.",
+      "Event prompt b removed.",
+    ]);
+  });
+
+  it("refuses actions that don't fit the gate", () => {
+    const config = allOff({ gates: { grill: true, acceptance: false, plan: false, ship: false } });
+    const { state } = drive(newEngine(), config, () => ok());
+    expect(() => answerQuestion(state, config, "x")).toThrow("isn't waiting for an answer");
+    expect(() => retryStage(state, config)).toThrow("isn't waiting at a failure");
+    expect(() => requestChanges(state, config, " ")).toThrow("Say what should change.");
+    expect(() => stopRun(stopRun(state).state)).toThrow("already stopped");
+  });
+
+  it("an event removed mid-run doesn't run, and a resumed event prompt carries the instructions", () => {
+    const events = [{ id: "notes", when: "after:implement" as const, text: "Write notes." }];
+    const config = allOff({ events });
+    const r = drive(newEngine(), config, (s) => (s.eventId === "notes" ? crash : ok()));
+    const resumed = drive(resumeWithInstructions(r.state, config, "Shorter").state, config, () => ok(), []);
+    expect(resumed.log[0].prompt).toContain("Shorter");
+    expect(resumed.log[0].prompt).toContain("Write notes.");
+    const gone = drive(retryStage(r.state, config).state, allOff(), () => ok(), []);
+    expect(gone.log.map((s) => s.eventId ?? s.stage)).toEqual(["review", "validate"]);
+  });
+
+  it("Request changes at the ship gate runs a turn and comes back", () => {
+    const config = allOff({ gates: { grill: false, acceptance: false, plan: true, ship: true } });
+    let r = drive(newEngine(), config, () => ok());
+    expect(r.state.gate?.kind).toBe("plan");
+    r = drive(requestChanges(r.state, config, "Fewer todos").state, config, () => ok(), []);
+    expect(r.state.gate?.kind).toBe("plan");
+    r = drive(approveGate(r.state, config).state, config, () => ok(), []);
+    expect(r.state.gate?.kind).toBe("ship");
+    r = drive(requestChanges(r.state, config, "Tidy the README").state, config, () => ok(), []);
+    expect(r.log.map((s) => s.stage)).toEqual(["ship"]);
+    expect(r.state.gate?.kind).toBe("ship");
+    r = drive(approveGate(r.state, config).state, config, () => ok(), []);
+    expect(r.state.status).toBe("done");
+  });
+
+  it("a skipped Ship still runs the finish prompts", () => {
+    const config = allOff({ skip: { ship: true }, events: [{ id: "push", when: "run:finish", text: "Push." }] });
+    const r = drive(newEngine(), config, () => ok());
+    expect(r.state.stages.ship).toBe("skipped");
+    expect(r.log.map((s) => s.eventId ?? s.stage).slice(-1)).toEqual(["push"]);
+    expect(r.state.status).toBe("done");
+  });
+});
