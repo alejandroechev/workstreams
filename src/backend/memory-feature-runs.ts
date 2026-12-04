@@ -1,0 +1,426 @@
+/**
+ * Feature runs in memory (ADR 049): the run engine of
+ * `src/domain/feature-run-engine.ts` driven by a fake Copilot that replays
+ * scripted outcomes per stage or event prompt, with a spawn log (argv,
+ * session, model, prompt) and a kill log for E2E. Mirrors what
+ * `src-tauri/src/feature_runs.rs` stores and notifies.
+ */
+import { stageLabel, validateConfig, validateEventPrompts, type FeatureRunConfig, type StageKey } from "../domain/feature-runs";
+import {
+  advance,
+  answerQuestion,
+  approveGate,
+  beginStep,
+  completeStep,
+  configChanges,
+  eventStartText,
+  phoneWants,
+  requestChanges,
+  resumeWithInstructions,
+  retryStage,
+  stopRun,
+  newEngine,
+  type Effect,
+  type FeatureRun,
+  type FeatureRunDetail,
+  type FeatureRunLogEntry,
+  type FeatureRunWorkspace,
+  type LogKind,
+  type Spawn,
+  type StepOutcome,
+} from "../domain/feature-run-engine";
+import { headlessArgv, needsInputQuestion } from "../domain/periodic-schedules";
+import type { Project, Tile, TileType, Workstream } from "../domain/types";
+
+/** What a scripted turn does. */
+export interface FakeCopilotRule {
+  stage?: StageKey;
+  eventId?: string;
+  /** Only for the run with this name. */
+  run?: string;
+  /** How many turns it answers; unlimited when absent. */
+  times?: number;
+  /**
+   * ok (a message and a tool call), crash (exit 1), needs_input, hang (until
+   * killed), hold (until released), review_failed or no_answer.
+   */
+  outcome: "ok" | "crash" | "needs_input" | "hang" | "hold" | "review_failed" | "no_answer";
+  /** The final message; defaults per outcome. */
+  text?: string;
+  tools?: string[];
+}
+
+export interface FeatureRunSpawn {
+  runId: string;
+  runName: string;
+  kind: Spawn["kind"];
+  stage: StageKey;
+  eventId: string | null;
+  prompt: string;
+  model: string | null;
+  first: boolean;
+  sessionId: string;
+  program: string;
+  args: string[];
+  cwd: string;
+  pid: number;
+}
+
+/** What the run engine needs from the rest of the memory backend. */
+export interface FeatureRunHost {
+  workstream(id: string): Workstream | undefined;
+  project(id: string): Project | undefined;
+  createWorkstream(name: string, directory: string, opts: { projectId?: string; workstreamType?: string; worktreeBranch?: string }): Promise<Workstream>;
+  createTile(workstreamId: string, type: TileType, title: string, config: string): Promise<Tile>;
+  postInbox(workstreamId: string, tileId: string, title: string, body: string): Promise<void>;
+  postPhone(thread: string, workstreamId: string, text: string, title: string): Promise<void>;
+  seedSessionFeatures(sessionId: string, payload: import("./types").SessionFeaturesPayload): void;
+  copilotCommand(workstreamId: string): string | null;
+  emit(event: string, payload: unknown): void;
+}
+
+interface Pending {
+  pid: number;
+  resolve: (outcome: StepOutcome) => void;
+  killed: boolean;
+}
+
+const genId = () => (typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `id-${Math.random().toString(36).slice(2)}`);
+
+export class MemoryFeatureRuns {
+  private runs = new Map<string, FeatureRun>();
+  private logs = new Map<string, FeatureRunLogEntry[]>();
+  private spawns: FeatureRunSpawn[] = [];
+  private kills: Array<{ runId: string; pid: number }> = [];
+  private worktrees: Array<{ branch: string; path: string }> = [];
+  private dirty = new Set<string>();
+  private rules: FakeCopilotRule[] = [];
+  private pending = new Map<string, Pending>();
+  private driving = new Map<string, { dirty: boolean }>();
+  private seq = 0;
+  private nextPid = 40_000;
+  delayMs = 20;
+
+  constructor(private host: FeatureRunHost) {}
+
+  // ── Test seams ──────────────────────────────────────────────────────
+  setScript(rules: FakeCopilotRule[]): void {
+    this.rules = structuredClone(rules);
+  }
+  spawnLog(runId?: string): FeatureRunSpawn[] {
+    return structuredClone(this.spawns.filter((s) => !runId || s.runId === runId));
+  }
+  killLog(): Array<{ runId: string; pid: number }> {
+    return structuredClone(this.kills);
+  }
+  worktreeLog(): Array<{ branch: string; path: string }> {
+    return structuredClone(this.worktrees);
+  }
+  setDirty(directory: string, dirty: boolean): void {
+    if (dirty) this.dirty.add(directory);
+    else this.dirty.delete(directory);
+  }
+  /** Ends a `hold` turn with an ok answer. */
+  release(runId: string): void {
+    const pending = this.pending.get(runId);
+    if (!pending) throw new Error(`No turn is running in ${runId}`);
+    this.pending.delete(runId);
+    pending.resolve({ status: "ok", answer: "Done." });
+  }
+
+  // ── Reads ───────────────────────────────────────────────────────────
+  async list(origin?: string | null): Promise<FeatureRun[]> {
+    return [...this.runs.values()]
+      .filter((r) => !origin || r.originWorkstreamId === origin)
+      .sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
+      .map((r) => structuredClone(r));
+  }
+
+  async get(id: string): Promise<FeatureRunDetail> {
+    const run = this.require(id);
+    return structuredClone({ run, log: this.logs.get(id) ?? [] });
+  }
+
+  async workspace(workstreamId: string): Promise<FeatureRunWorkspace> {
+    const ws = this.host.workstream(workstreamId);
+    if (!ws) throw new Error(`No workstream ${workstreamId}`);
+    return {
+      directory: ws.directory,
+      isWorktree: ws.workstream_type === "worktree",
+      hasRepo: !!ws.project_id && !!this.host.project(ws.project_id),
+      branch: ws.worktree_branch ?? ws.git_branch ?? null,
+      dirty: !!ws.directory && this.dirty.has(ws.directory),
+    };
+  }
+
+  private require(id: string): FeatureRun {
+    const run = this.runs.get(id);
+    if (!run) throw new Error(`No feature run ${id}`);
+    return run;
+  }
+
+  // ── Start ───────────────────────────────────────────────────────────
+  async start(originWorkstreamId: string, planTileId: string | null, input: FeatureRunConfig): Promise<FeatureRun> {
+    const problems = validateConfig(input);
+    if (problems.length > 0) throw new Error(problems.join(" "));
+    const ws = this.host.workstream(originWorkstreamId);
+    if (!ws) throw new Error(`No workstream ${originWorkstreamId}`);
+    const config = structuredClone(input);
+    const project = ws.project_id ? this.host.project(ws.project_id) : undefined;
+    let directory = ws.directory;
+    let branch = ws.worktree_branch ?? ws.git_branch ?? null;
+    const baseBranch = branch ?? "main";
+    let childWorkstreamId: string | null = null;
+    let planTile = planTileId;
+    const id = genId();
+    if (config.where === "new_worktree") {
+      if (!project) throw new Error("This workstream has no repository, so a run can't get a new worktree. Choose This workstream's folder.");
+      branch = `feature/${config.name}`;
+      directory = `${project.directory}-worktrees/feature-${config.name}`;
+      if (this.worktrees.some((w) => w.path === directory)) throw new Error(`There is already a folder at ${directory}; choose another name.`);
+      this.worktrees.push({ branch, path: directory });
+      const child = await this.host.createWorkstream(`feature: ${config.name}`, directory, { projectId: project.id, workstreamType: "worktree", worktreeBranch: branch });
+      const tile = await this.host.createTile(child.id, "plan", "Plan", JSON.stringify({ featureRunId: id }));
+      await this.host.createTile(child.id, "file_explorer", "Repo Explorer", "{}");
+      childWorkstreamId = child.id;
+      planTile = tile.id;
+    } else if (config.where === "worktree" && ws.workstream_type !== "worktree") {
+      throw new Error("This workstream isn't a worktree.");
+    }
+    if (!directory) throw new Error("This workstream has no folder.");
+    const now = Date.now() + this.runs.size;
+    const run: FeatureRun = {
+      id, name: config.name, originWorkstreamId, childWorkstreamId, planTileId: planTile, where: config.where,
+      directory, branch, baseBranch, sessionId: genId(), config, engine: newEngine(), status: "running",
+      createdAt: now, updatedAt: now,
+    };
+    this.runs.set(id, run);
+    this.log(id, "idea", "config", `Started “${run.name}” in ${directory}${branch ? ` on ${branch}` : ""}.`);
+    if (childWorkstreamId) this.host.emit("state-changed", { entity: "workstream", id: childWorkstreamId, action: "created" });
+    this.announce(id);
+    this.kick(id);
+    return structuredClone(run);
+  }
+
+  // ── Actions ─────────────────────────────────────────────────────────
+  private async act(id: string, apply: (run: FeatureRun) => Effect[]): Promise<FeatureRun> {
+    const run = this.require(id);
+    const effects = apply(run);
+    run.status = run.engine.status;
+    run.updatedAt = Date.now();
+    await this.applyEffects(run, effects);
+    this.announce(id);
+    this.kick(id);
+    return structuredClone(run);
+  }
+
+  private replace(run: FeatureRun, result: { state: FeatureRun["engine"]; effects: Effect[] }): Effect[] {
+    run.engine = result.state;
+    return result.effects;
+  }
+
+  approve(id: string) {
+    return this.act(id, (run) => this.replace(run, approveGate(run.engine, run.config)));
+  }
+  requestChanges(id: string, text: string) {
+    return this.act(id, (run) => this.replace(run, requestChanges(run.engine, run.config, text)));
+  }
+  answer(id: string, text: string) {
+    return this.act(id, (run) => this.replace(run, answerQuestion(run.engine, run.config, text)));
+  }
+  retry(id: string) {
+    return this.act(id, (run) => this.replace(run, retryStage(run.engine, run.config)));
+  }
+  resume(id: string, text: string) {
+    return this.act(id, (run) => this.replace(run, resumeWithInstructions(run.engine, run.config, text)));
+  }
+  stop(id: string) {
+    return this.act(id, (run) => {
+      const effects = this.replace(run, stopRun(run.engine));
+      this.killProcess(id);
+      return effects;
+    });
+  }
+  updateConfig(id: string, next: FeatureRunConfig) {
+    const problems = validateEventPrompts(next.events);
+    if (problems.length > 0) return Promise.reject(new Error(problems.join(" ")));
+    return this.act(id, (run) => {
+      const config = { ...structuredClone(next), idea: run.config.idea, name: run.config.name, where: run.config.where };
+      const stage = run.engine.running?.stage ?? run.engine.gate?.stage ?? "idea";
+      const effects: Effect[] = configChanges(run.config, config).map((text) => ({ kind: "log", entry: { stage, kind: "config", text } }));
+      run.config = config;
+      return effects;
+    });
+  }
+
+  async killStage(id: string): Promise<FeatureRun> {
+    const run = this.require(id);
+    if (!run.engine.running) throw new Error("No stage is running.");
+    if (!this.killProcess(id)) {
+      return this.act(id, (r) => this.replace(r, completeStep(r.engine, r.config, { status: "killed" })));
+    }
+    return structuredClone(run);
+  }
+
+  async phoneReply(id: string, text: string): Promise<FeatureRun> {
+    const run = this.require(id);
+    const word = text.trim().replace(/[.!]+$/, "").toLowerCase();
+    if (word === "stop") return this.stop(id);
+    const kind = run.engine.gate?.kind;
+    if (kind === "question") return this.answer(id, text.trim());
+    if (kind && kind !== "failure") {
+      if (word === "approve") return this.approve(id);
+      throw new Error("This run is waiting at a gate: reply “approve” or “stop”.");
+    }
+    throw new Error("This run isn't waiting for a reply.");
+  }
+
+  private killProcess(id: string): boolean {
+    const pending = this.pending.get(id);
+    if (!pending) return false;
+    this.pending.delete(id);
+    pending.killed = true;
+    this.kills.push({ runId: id, pid: pending.pid });
+    pending.resolve({ status: "killed" });
+    return true;
+  }
+
+  // ── Effects and notifications ───────────────────────────────────────
+  private log(runId: string, stage: StageKey, kind: LogKind, text: string, tools: string[] = []): void {
+    const list = this.logs.get(runId) ?? [];
+    list.push({ seq: ++this.seq, stage, kind, text, tools, at: Date.now() });
+    this.logs.set(runId, list);
+  }
+
+  private async applyEffects(run: FeatureRun, effects: Effect[]): Promise<void> {
+    for (const effect of effects) {
+      if (effect.kind === "log") {
+        this.log(run.id, effect.entry.stage, effect.entry.kind, effect.entry.text);
+        continue;
+      }
+      const headline = effect.event === "finish"
+        ? `Feature run “${run.name}” finished`
+        : effect.event === "failure"
+          ? `Feature run “${run.name}”: ${effect.title}`
+          : `Feature run “${run.name}” is waiting: ${effect.title}`;
+      const body = `${stageLabel(effect.stage)} · ${run.directory}\n\n${effect.text}`;
+      if (effect.event !== "finish") {
+        await this.host.postInbox(run.originWorkstreamId, run.planTileId ?? `feature-run:${run.id}`, headline.slice(0, 120), body);
+        this.host.emit("state-changed", { entity: "agent_message", id: "", action: "added" });
+      }
+      if (phoneWants(run.config.phone, effect.event)) {
+        const reply = effect.event === "question" ? "\n\nReply to answer." : effect.event === "gate" ? "\n\nReply “approve” or “stop”." : "";
+        await this.host.postPhone(`feature-run:${run.id}`, run.originWorkstreamId, `${headline}\n${effect.text}${reply}`, `Feature run: ${run.name}`);
+        this.host.emit("state-changed", { entity: "companion_message", id: "", action: "added" });
+      }
+    }
+  }
+
+  private announce(id: string): void {
+    this.host.emit("feature-run", { id });
+  }
+
+  // ── The runner ──────────────────────────────────────────────────────
+  private kick(id: string): void {
+    const active = this.driving.get(id);
+    if (active) {
+      active.dirty = true;
+      return;
+    }
+    this.driving.set(id, { dirty: false });
+    void this.drive(id);
+  }
+
+  private async drive(id: string): Promise<void> {
+    for (;;) {
+      const run = this.runs.get(id);
+      if (!run) break;
+      const advanced = advance(run.engine, run.config);
+      run.engine = advanced.state;
+      const begun = beginStep(run.engine, run.config);
+      if (begun) run.engine = begun.state;
+      run.status = run.engine.status;
+      await this.applyEffects(run, advanced.effects);
+      if (!begun) {
+        this.announce(id);
+        const active = this.driving.get(id);
+        if (active?.dirty) {
+          active.dirty = false;
+          continue;
+        }
+        this.driving.delete(id);
+        return;
+      }
+      const spawn = begun.spawn;
+      this.log(id, spawn.stage, spawn.kind === "event" ? "event" : "stage",
+        spawn.eventId ? eventStartText(run.config, spawn.eventId, "run:finish") : `Turn started${spawn.model ? ` (model ${spawn.model})` : ""}.`);
+      const outcome = await this.execute(run, spawn);
+      const current = this.runs.get(id);
+      if (!current) break;
+      const done = completeStep(current.engine, current.config, outcome);
+      current.engine = done.state;
+      current.status = current.engine.status;
+      current.updatedAt = Date.now();
+      await this.applyEffects(current, done.effects);
+      this.announce(id);
+    }
+    this.driving.delete(id);
+  }
+
+  private matchRule(run: FeatureRun, spawn: Spawn): FakeCopilotRule | null {
+    const rule = this.rules.find((r) =>
+      (r.times === undefined || r.times > 0)
+      && (!r.run || r.run === run.name)
+      && (r.eventId ? r.eventId === spawn.eventId : spawn.kind === "turn" && (!r.stage || r.stage === spawn.stage)));
+    if (rule && rule.times !== undefined) rule.times -= 1;
+    return rule ?? null;
+  }
+
+  private seedFeature(run: FeatureRun, stage: StageKey): void {
+    const dir = `/sessions/${run.sessionId}/files/features/${run.name}`;
+    const plan = stage !== "grill";
+    this.host.seedSessionFeatures(run.sessionId, {
+      features: [{
+        name: run.name, hasGrillMe: true, hasPlan: plan, grillMePath: `${dir}/grill-me.md`, planPath: plan ? `${dir}/plan.md` : null,
+        planId: plan ? `${run.name}-plan` : null, planTitle: plan ? run.name : null, planStatus: plan ? "active" : null,
+        planCreatedAt: plan ? new Date().toISOString() : null, derivedStatus: plan ? "active" : "drafting",
+        todosTotal: 0, todosDone: 0, todosInProgress: 0, todosBlocked: 0, lastTouchedAt: new Date().toISOString(),
+      }],
+      currentPlanId: plan ? `${run.name}-plan` : null,
+    });
+  }
+
+  private async execute(run: FeatureRun, spawn: Spawn): Promise<StepOutcome> {
+    const command = this.host.copilotCommand(run.originWorkstreamId);
+    const { program, args } = headlessArgv(command, spawn.prompt, run.sessionId, spawn.first);
+    if (spawn.model && !/(^|\s)--model(=|\s|$)/.test(command ?? "")) args.push("--model", spawn.model);
+    const pid = ++this.nextPid;
+    this.spawns.push({
+      runId: run.id, runName: run.name, kind: spawn.kind, stage: spawn.stage, eventId: spawn.eventId ?? null, prompt: spawn.prompt,
+      model: spawn.model, first: spawn.first, sessionId: run.sessionId, program, args, cwd: run.directory, pid,
+    });
+    this.announce(run.id);
+    const rule = this.matchRule(run, spawn);
+    const outcome = rule?.outcome ?? "ok";
+    const tools = rule?.tools ?? ["bash"];
+    if (outcome === "hang" || outcome === "hold") {
+      return new Promise<StepOutcome>((resolve) => {
+        this.pending.set(run.id, { pid, resolve, killed: false });
+      }).then((result) => {
+        if (result.status === "ok") this.log(run.id, spawn.stage, "message", "Done.", tools);
+        return result;
+      });
+    }
+    await new Promise((r) => setTimeout(r, this.delayMs));
+    if (outcome === "crash") {
+      return { status: "failed", error: "The run ended with exit code 1: Error: network unreachable" };
+    }
+    const text = rule?.text ?? (outcome === "needs_input" ? "NEEDS INPUT: Should Retry reuse the quality?" : outcome === "review_failed" ? "REVIEW FAILED: 1 finding still open." : spawn.kind === "event" ? `Done: ${spawn.eventId}.` : `${stageLabel(spawn.stage)} done.`);
+    if (outcome === "no_answer") return { status: "ok", answer: null };
+    this.log(run.id, spawn.stage, "message", text, tools);
+    if (spawn.kind === "turn" && (spawn.stage === "grill" || spawn.stage === "plan")) this.seedFeature(run, spawn.stage);
+    const question = needsInputQuestion(text);
+    if (question !== null) return { status: "needs_input", answer: text, question };
+    return { status: "ok", answer: text };
+  }
+}

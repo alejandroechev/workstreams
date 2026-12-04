@@ -30,6 +30,39 @@ describe("TauriBackend", () => {
     expect(invoke).toHaveBeenNthCalledWith(5, "reset_pr_inbox_mutes");
   });
 
+  it("maps the feature run commands (ADR 049)", async () => {
+    invoke.mockResolvedValue({ id: "r1" });
+    const config = { idea: "x" } as never;
+    await backend.startFeatureRun("w1", "t1", config);
+    await backend.listFeatureRuns("w1");
+    await backend.getFeatureRun("r1");
+    await backend.featureRunApprove("r1");
+    await backend.featureRunRequestChanges("r1", "more");
+    await backend.featureRunAnswer("r1", "yes");
+    await backend.featureRunStop("r1");
+    await backend.featureRunRetryStage("r1");
+    await backend.featureRunResume("r1", "go");
+    await backend.featureRunUpdateConfig("r1", config);
+    await backend.featureRunKillStage("r1");
+    await backend.featureRunPhoneReply("r1", "approve");
+    await backend.featureRunWorkspace("w1");
+    expect(invoke.mock.calls).toEqual([
+      ["feature_run_start", { originWorkstreamId: "w1", planTileId: "t1", config }],
+      ["feature_run_list", { originWorkstreamId: "w1" }],
+      ["feature_run_get", { id: "r1" }],
+      ["feature_run_approve", { id: "r1" }],
+      ["feature_run_request_changes", { id: "r1", text: "more" }],
+      ["feature_run_answer", { id: "r1", text: "yes" }],
+      ["feature_run_stop", { id: "r1" }],
+      ["feature_run_retry_stage", { id: "r1" }],
+      ["feature_run_resume", { id: "r1", text: "go" }],
+      ["feature_run_update_config", { id: "r1", config }],
+      ["feature_run_kill_stage", { id: "r1" }],
+      ["feature_run_phone_reply", { id: "r1", text: "approve" }],
+      ["feature_run_workspace", { workstreamId: "w1" }],
+    ]);
+  });
+
   it("maps the Prompt image commands (ADR 048)", async () => {
     invoke.mockResolvedValue({ id: "a1" });
     await backend.diagramPromptImage("b1", "fox", "landscape", { elementId: "e", dataURL: "data:x" }, "medium");

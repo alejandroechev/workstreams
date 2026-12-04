@@ -4,6 +4,8 @@ import type { PeriodicRun, PeriodicRunKind, PeriodicSchedule } from "../domain/p
 import type { DiagramAddition, DiagramBoard, PromptImageQuality, PromptImageShape } from "../diagram/types";
 import { invoke } from "@tauri-apps/api/core";
 import type { WorkLane } from "../domain/work-lanes";
+import type { FeatureRun, FeatureRunDetail, FeatureRunWorkspace } from "../domain/feature-run-engine";
+import type { FeatureRunConfig } from "../domain/feature-runs";
 import type { PrInboxSnapshot, PrWatchMode, PrInboxMute } from "../domain/pr-inbox";
 import type { BranchScope, PipelineMode, PipelineStatus } from "../domain/pipeline-inbox";
 import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem, SyncThresholds } from "../domain/sync-monitor";
@@ -682,6 +684,47 @@ export class TauriBackend implements Backend {
 
   async diagramImageCancel(id: string): Promise<void> {
     await invoke("diagram_image_cancel", { id });
+  }
+
+  // Feature runs (ADR 049)
+  startFeatureRun(originWorkstreamId: string, planTileId: string | null, config: FeatureRunConfig): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_start", { originWorkstreamId, planTileId, config });
+  }
+  listFeatureRuns(originWorkstreamId?: string | null): Promise<FeatureRun[]> {
+    return invoke<FeatureRun[]>("feature_run_list", { originWorkstreamId: originWorkstreamId ?? null });
+  }
+  getFeatureRun(id: string): Promise<FeatureRunDetail> {
+    return invoke<FeatureRunDetail>("feature_run_get", { id });
+  }
+  featureRunApprove(id: string): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_approve", { id });
+  }
+  featureRunRequestChanges(id: string, text: string): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_request_changes", { id, text });
+  }
+  featureRunAnswer(id: string, text: string): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_answer", { id, text });
+  }
+  featureRunStop(id: string): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_stop", { id });
+  }
+  featureRunRetryStage(id: string): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_retry_stage", { id });
+  }
+  featureRunResume(id: string, text: string): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_resume", { id, text });
+  }
+  featureRunUpdateConfig(id: string, config: FeatureRunConfig): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_update_config", { id, config });
+  }
+  featureRunKillStage(id: string): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_kill_stage", { id });
+  }
+  featureRunPhoneReply(id: string, text: string): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_phone_reply", { id, text });
+  }
+  featureRunWorkspace(workstreamId: string): Promise<FeatureRunWorkspace> {
+    return invoke<FeatureRunWorkspace>("feature_run_workspace", { workstreamId });
   }
 
   async getDiffOrder(workstreamId: string, directory: string, mode: string, baseRef?: string | null): Promise<DiffOrderView | null> {

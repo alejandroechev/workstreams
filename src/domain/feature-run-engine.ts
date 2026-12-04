@@ -501,3 +501,65 @@ export function phoneWants(setting: FeatureRunConfig["phone"], event: NotifyEven
   if (setting === "finish") return event === "failure" || event === "finish";
   return true;
 }
+
+/** A run as both backends return it (`FeatureRun` in feature_runs.rs). */
+export interface FeatureRun {
+  id: string;
+  name: string;
+  originWorkstreamId: string;
+  /** The "feature: <name>" workstream of a new-worktree run. */
+  childWorkstreamId: string | null;
+  /** The Plan tile that shows the run (the child's, or the one it started from). */
+  planTileId: string | null;
+  where: FeatureRunConfig["where"];
+  directory: string;
+  branch: string | null;
+  baseBranch: string | null;
+  sessionId: string;
+  config: FeatureRunConfig;
+  engine: EngineState;
+  status: RunStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface FeatureRunLogEntry {
+  seq: number;
+  stage: StageKey;
+  kind: LogKind;
+  text: string;
+  /** Tool calls made before this message, folded under it. */
+  tools: string[];
+  at: number;
+}
+
+export interface FeatureRunDetail {
+  run: FeatureRun;
+  log: FeatureRunLogEntry[];
+}
+
+/** Where a workstream's run could change code, for the start dialog. */
+export interface FeatureRunWorkspace {
+  directory: string | null;
+  isWorktree: boolean;
+  hasRepo: boolean;
+  branch: string | null;
+  /** The folder has uncommitted changes. */
+  dirty: boolean;
+}
+
+/** The sidebar badge of a run: running, needs you, failed or done. */
+export function runBadge(run: Pick<FeatureRun, "status">): "running" | "needs you" | "failed" | "done" | "stopped" {
+  switch (run.status) {
+    case "waiting":
+      return "needs you";
+    case "failed":
+      return "failed";
+    case "done":
+      return "done";
+    case "stopped":
+      return "stopped";
+    default:
+      return "running";
+  }
+}

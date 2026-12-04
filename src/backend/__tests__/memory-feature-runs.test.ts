@@ -1,0 +1,132 @@
+import { describe, expect, it } from "vitest";
+import { defaultConfig, type FeatureRunConfig } from "../../domain/feature-runs";
+import { MemoryBackend } from "../memory-backend";
+
+const settle = () => new Promise((r) => setTimeout(r, 0));
+async function until(check: () => boolean | Promise<boolean>, tries = 200) {
+  for (let i = 0; i < tries; i++) {
+    if (await check()) return;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error("timed out");
+}
+
+async function setup() {
+  const backend = new MemoryBackend();
+  backend.featureRunFakeDelayForTests(0);
+  const project = await backend.createProject("repo", "/repo", "#fff");
+  const ws = await backend.createWorkstream("workstreams", "/repo", { projectId: project.id, workstreamType: "base_repo" });
+  const plan = await backend.createTile(ws.id, "plan", "Plan", "{}");
+  return { backend, ws, plan };
+}
+
+const config = (over: Partial<FeatureRunConfig> = {}): FeatureRunConfig => ({
+  ...defaultConfig(), idea: "Add a CONTRIBUTING.md", name: "demo-run",
+  gates: { grill: false, acceptance: false, plan: false, ship: false }, ...over,
+});
+
+describe("memory feature runs", () => {
+  it("a new-worktree run gets a branch, a worktree and a child workstream with a Plan tile and Repo Explorer", async () => {
+    const { backend, ws, plan } = await setup();
+    const run = await backend.startFeatureRun(ws.id, plan.id, config({ gates: { grill: true, acceptance: false, plan: false, ship: false } }));
+    expect(run.branch).toBe("feature/demo-run");
+    expect(backend.featureRunWorktreesForTests()).toEqual([{ branch: "feature/demo-run", path: run.directory }]);
+    const child = (await backend.listWorkstreams()).find((w) => w.id === run.childWorkstreamId)!;
+    expect(child.name).toBe("feature: demo-run");
+    const tiles = await backend.listTiles(child.id);
+    expect(tiles.map((t) => t.tile_type)).toEqual(["plan", "file_explorer"]);
+    expect(JSON.parse(tiles[0].config_json)).toEqual({ featureRunId: run.id });
+    await until(async () => (await backend.getFeatureRun(run.id)).run.status === "waiting");
+    const detail = await backend.getFeatureRun(run.id);
+    expect(detail.run.engine.gate?.kind).toBe("grill");
+    // The grill is in the run's session for Answer mode.
+    const features = await backend.listSessionFeatures(run.sessionId);
+    expect(features.features[0]).toMatchObject({ name: "demo-run", hasGrillMe: true });
+    // Inbox item and phone message.
+    const inbox = (await backend.getPrInbox()).agent_messages ?? [];
+    expect(inbox.filter((m) => m.level === "needs-you")).toHaveLength(1);
+    const threads = await backend.companionListSessions();
+    expect(threads.find((t) => t.tileId === `feature-run:${run.id}`)?.prompt).toBe("Feature run: demo-run");
+    await backend.featureRunApprove(run.id);
+    await until(async () => (await backend.getFeatureRun(run.id)).run.status === "done");
+    expect(backend.featureRunSpawnsForTests(run.id).map((s) => s.stage)).toEqual(["grill", "plan", "implement", "review", "validate"]);
+  });
+
+  it("runs in this workstream's folder, refuses a worktree for a plain workstream, and reports dirtiness", async () => {
+    const { backend, ws } = await setup();
+    backend.setDirtyForTests("/repo", true);
+    expect(await backend.featureRunWorkspace(ws.id)).toMatchObject({ directory: "/repo", isWorktree: false, hasRepo: true, dirty: true });
+    const run = await backend.startFeatureRun(ws.id, null, config({ where: "folder" }));
+    expect(run.childWorkstreamId).toBeNull();
+    expect(run.directory).toBe("/repo");
+    await expect(backend.startFeatureRun(ws.id, null, config({ name: "x", where: "worktree" }))).rejects.toThrow("isn't a worktree");
+    await expect(backend.startFeatureRun(ws.id, null, config({ name: "Bad Name" }))).rejects.toThrow("lowercase");
+    expect((await backend.listFeatureRuns(ws.id)).map((r) => r.id)).toEqual([run.id]);
+  });
+
+  it("the fake Copilot replays crashes, questions, hangs and failing event prompts; kill and actions move the run", async () => {
+    const { backend, ws } = await setup();
+    backend.featureRunFakeScriptForTests([
+      { stage: "implement", outcome: "crash", times: 2 },
+      { eventId: "push", outcome: "crash" },
+      { stage: "grill", outcome: "needs_input", text: "NEEDS INPUT: Which?", times: 1 },
+    ]);
+    const run = await backend.startFeatureRun(ws.id, null, config({ where: "folder", events: [
+      { id: "notify-fail", when: "run:fail", text: "Tell me." },
+      { id: "push", when: "run:finish", text: "Push." },
+      { id: "apk", when: "event:push", text: "Build." },
+    ] }));
+    await until(async () => (await backend.getFeatureRun(run.id)).run.engine.gate?.kind === "question");
+    await backend.featureRunAnswer(run.id, "Reuse it");
+    await until(async () => (await backend.getFeatureRun(run.id)).run.status === "failed");
+    let spawns = backend.featureRunSpawnsForTests(run.id);
+    expect(spawns.filter((s) => s.stage === "implement" && s.kind === "turn")).toHaveLength(2);
+    expect(spawns.filter((s) => s.eventId === "notify-fail")).toHaveLength(1);
+    expect(spawns[1].prompt).toContain("Reuse it");
+    expect(spawns[0].args).toContain(`--session-id=${run.sessionId}`);
+    expect(spawns[1].args).toContain(`--resume=${run.sessionId}`);
+    await backend.featureRunResume(run.id, "Use the smaller fixture");
+    await until(async () => (await backend.getFeatureRun(run.id)).run.status === "failed");
+    spawns = backend.featureRunSpawnsForTests(run.id);
+    expect(spawns.some((s) => s.eventId === "apk")).toBe(false);
+    expect((await backend.getFeatureRun(run.id)).run.engine.gate?.title).toContain("push");
+
+    backend.featureRunFakeScriptForTests([{ stage: "implement", outcome: "hang" }]);
+    const hung = await backend.startFeatureRun(ws.id, null, config({ name: "hung", where: "folder" }));
+    await until(async () => (await backend.getFeatureRun(hung.id)).run.engine.running?.stage === "implement");
+    await backend.featureRunKillStage(hung.id);
+    await until(async () => (await backend.getFeatureRun(hung.id)).run.status === "failed");
+    expect(backend.featureRunKillsForTests()).toHaveLength(1);
+    const killed = await backend.getFeatureRun(hung.id);
+    expect(killed.run.engine.gate?.title).toBe("You killed the Implement stage");
+    await backend.featureRunStop(hung.id);
+    expect((await backend.getFeatureRun(hung.id)).run.status).toBe("stopped");
+    await expect(backend.featureRunKillStage(hung.id)).rejects.toThrow("No stage is running");
+  });
+
+  it("holds a stage until released, logs config edits, and routes phone replies", async () => {
+    const { backend, ws } = await setup();
+    backend.featureRunFakeScriptForTests([{ stage: "implement", outcome: "hold" }]);
+    const run = await backend.startFeatureRun(ws.id, null, config({ where: "folder", gates: { grill: false, acceptance: false, plan: false, ship: true } }));
+    await until(async () => (await backend.getFeatureRun(run.id)).run.engine.running?.stage === "implement");
+    const current = (await backend.getFeatureRun(run.id)).run.config;
+    await backend.featureRunUpdateConfig(run.id, { ...current, gates: { ...current.gates, ship: false }, events: [{ id: "review-note", when: "after:review", text: "Note." }] });
+    await expect(backend.featureRunUpdateConfig(run.id, { ...current, events: [{ id: "a", when: "event:a", text: "x" }] })).rejects.toThrow("a → a");
+    backend.featureRunReleaseForTests(run.id);
+    await until(async () => (await backend.getFeatureRun(run.id)).run.status === "done");
+    const detail = await backend.getFeatureRun(run.id);
+    expect(detail.log.filter((e) => e.kind === "config").map((e) => e.text)).toContain("Gate “Before ship” turned off.");
+    expect(backend.featureRunSpawnsForTests(run.id).map((s) => s.eventId ?? s.stage)).toEqual(["grill", "plan", "implement", "review", "review-note", "validate"]);
+    expect(detail.log.some((e) => e.kind === "message" && e.tools.length > 0)).toBe(true);
+
+    const gated = await backend.startFeatureRun(ws.id, null, config({ name: "gated", where: "folder", gates: { grill: true, acceptance: false, plan: false, ship: false } }));
+    await until(async () => (await backend.getFeatureRun(gated.id)).run.status === "waiting");
+    await expect(backend.featureRunPhoneReply(gated.id, "maybe")).rejects.toThrow("approve");
+    await backend.featureRunPhoneReply(gated.id, "approve");
+    await settle();
+    expect((await backend.getFeatureRun(gated.id)).run.engine.gate).toBeNull();
+    await backend.featureRunPhoneReply(gated.id, "stop");
+    expect((await backend.getFeatureRun(gated.id)).run.status).toBe("stopped");
+    await expect(backend.featureRunPhoneReply(gated.id, "approve")).rejects.toThrow();
+  });
+});

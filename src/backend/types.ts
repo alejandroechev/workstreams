@@ -3,6 +3,8 @@ import type { DiffOrderView } from "../domain/diff-reading-order";
 import type { PeriodicRun, PeriodicRunKind, PeriodicSchedule, ScheduleFrequency } from "../domain/periodic-schedules";
 import type { DiagramAddition, DiagramBoard, PromptImageQuality, PromptImageShape } from "../diagram/types";
 import type { WorkLane } from "../domain/work-lanes";
+import type { FeatureRun, FeatureRunDetail, FeatureRunWorkspace } from "../domain/feature-run-engine";
+import type { FeatureRunConfig } from "../domain/feature-runs";
 import type { PrInboxMute, PrInboxSnapshot, PrWatchMode } from "../domain/pr-inbox";
 import type { BranchScope, PipelineMode, PipelineStatus } from "../domain/pipeline-inbox";
 import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem, SyncThresholds } from "../domain/sync-monitor";
@@ -332,6 +334,29 @@ export interface Backend {
   companionPostAppMessage(tileId: string, workstreamId: string, kind: "prompt" | "result", text: string, at: number): Promise<void>;
   /** An Inbox entry the app raises itself about a tile (not rate limited). */
   postAppInboxMessage(workstreamId: string, tileId: string, level: string, title: string, body: string): Promise<void>;
+  // Feature runs (ADR 049)
+  /** Starts a run; a new-worktree run gets its branch, worktree and child workstream first. */
+  startFeatureRun(originWorkstreamId: string, planTileId: string | null, config: FeatureRunConfig): Promise<FeatureRun>;
+  /** Runs started from a workstream (every run without one), newest first. */
+  listFeatureRuns(originWorkstreamId?: string | null): Promise<FeatureRun[]>;
+  getFeatureRun(id: string): Promise<FeatureRunDetail>;
+  /** Approves the gate the run waits at (grill, acceptance, plan, before ship). */
+  featureRunApprove(id: string): Promise<FeatureRun>;
+  /** Re-runs the gated stage with the text, then returns to the gate. */
+  featureRunRequestChanges(id: string, text: string): Promise<FeatureRun>;
+  /** Answers a NEEDS INPUT question; the session resumes with it. */
+  featureRunAnswer(id: string, text: string): Promise<FeatureRun>;
+  /** Stops the run; its worktree and branch are kept. */
+  featureRunStop(id: string): Promise<FeatureRun>;
+  featureRunRetryStage(id: string): Promise<FeatureRun>;
+  featureRunResume(id: string, text: string): Promise<FeatureRun>;
+  /** Changes what hasn't started yet; each change is logged. */
+  featureRunUpdateConfig(id: string, config: FeatureRunConfig): Promise<FeatureRun>;
+  /** Kills the running stage's process group; the run stops at a failure gate. */
+  featureRunKillStage(id: string): Promise<FeatureRun>;
+  /** A phone reply to a run's notification: an answer, "approve" or "stop". */
+  featureRunPhoneReply(id: string, text: string): Promise<FeatureRun>;
+  featureRunWorkspace(workstreamId: string): Promise<FeatureRunWorkspace>;
   /** The saved reading order for a diff and its freshness, or null (ADR 032). */
   getDiffOrder(workstreamId: string, directory: string, mode: string, baseRef?: string | null): Promise<DiffOrderView | null>;
   // Diagram tile boards (ADR 043)

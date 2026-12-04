@@ -379,3 +379,10 @@ describe("helpers", () => {
     expect(r.state.status).toBe("done");
   });
 });
+
+describe("run badges", () => {
+  it("maps a run's status to its sidebar badge", async () => {
+    const { runBadge } = await import("../feature-run-engine");
+    expect(["running", "waiting", "failed", "done", "stopped"].map((status) => runBadge({ status: status as never }))).toEqual(["running", "needs you", "failed", "done", "stopped"]);
+  });
+});

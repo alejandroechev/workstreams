@@ -126,6 +126,9 @@ import { resolveLabelNames } from "../domain/task-labels";
 import { isGeneratedByUs } from "../domain/devlog-render";
 import { parseTraceFile, type TraceFile } from "../domain/trace-format";
 import { rewriteTileCwd } from "../domain/worktree-change";
+import { MemoryFeatureRuns, type FakeCopilotRule, type FeatureRunSpawn } from "./memory-feature-runs";
+import type { FeatureRun, FeatureRunDetail, FeatureRunWorkspace } from "../domain/feature-run-engine";
+import type { FeatureRunConfig } from "../domain/feature-runs";
 import { projectOwningPath } from "../domain/worktree-path";
 import {
   transitionLoop,
@@ -179,6 +182,92 @@ const PLANNING_CHANGED_MEANWHILE = "The draft changed meanwhile (an agent or ano
 
 export class MemoryBackend implements Backend {
   private prInbox: PrInboxSnapshot = { items: [], repos: [], mutes: [] };
+
+  // ── Feature runs (mirror of src-tauri/src/feature_runs.rs, ADR 049) ──
+  private featureRuns = new MemoryFeatureRuns({
+    workstream: (id) => this.workstreams.get(id),
+    project: (id) => this.projects.get(id),
+    createWorkstream: (name, directory, opts) => this.createWorkstream(name, directory, opts),
+    createTile: (ws, type, title, config) => this.createTile(ws, type, title, config),
+    postInbox: (ws, tile, title, body) => this.postAppInboxMessage(ws, tile, "needs-you", title, body),
+    postPhone: async (thread, ws, text, title) => {
+      await this.companionPostAppMessage(thread, ws, "result", text, Date.now());
+      const session = this.companionSessions.get(thread);
+      if (session) session.prompt = title;
+    },
+    seedSessionFeatures: (sessionId, payload) => this.seedSessionFeatures(sessionId, payload),
+    copilotCommand: (wsId) => {
+      const projectId = this.workstreams.get(wsId)?.project_id;
+      return (projectId ? this.projects.get(projectId)?.copilot_command : null) ?? null;
+    },
+    emit: (event, payload) => {
+      if (typeof window === "undefined") return;
+      (window as unknown as { __WS_EMIT__?: (e: string, p?: unknown) => void }).__WS_EMIT__?.(event, payload);
+    },
+  });
+
+  startFeatureRun(originWorkstreamId: string, planTileId: string | null, config: FeatureRunConfig): Promise<FeatureRun> {
+    return this.featureRuns.start(originWorkstreamId, planTileId, config);
+  }
+  listFeatureRuns(originWorkstreamId?: string | null): Promise<FeatureRun[]> {
+    return this.featureRuns.list(originWorkstreamId);
+  }
+  getFeatureRun(id: string): Promise<FeatureRunDetail> {
+    return this.featureRuns.get(id);
+  }
+  featureRunApprove(id: string): Promise<FeatureRun> {
+    return this.featureRuns.approve(id);
+  }
+  featureRunRequestChanges(id: string, text: string): Promise<FeatureRun> {
+    return this.featureRuns.requestChanges(id, text);
+  }
+  featureRunAnswer(id: string, text: string): Promise<FeatureRun> {
+    return this.featureRuns.answer(id, text);
+  }
+  featureRunStop(id: string): Promise<FeatureRun> {
+    return this.featureRuns.stop(id);
+  }
+  featureRunRetryStage(id: string): Promise<FeatureRun> {
+    return this.featureRuns.retry(id);
+  }
+  featureRunResume(id: string, text: string): Promise<FeatureRun> {
+    return this.featureRuns.resume(id, text);
+  }
+  featureRunUpdateConfig(id: string, config: FeatureRunConfig): Promise<FeatureRun> {
+    return this.featureRuns.updateConfig(id, config);
+  }
+  featureRunKillStage(id: string): Promise<FeatureRun> {
+    return this.featureRuns.killStage(id);
+  }
+  featureRunPhoneReply(id: string, text: string): Promise<FeatureRun> {
+    return this.featureRuns.phoneReply(id, text);
+  }
+  featureRunWorkspace(workstreamId: string): Promise<FeatureRunWorkspace> {
+    return this.featureRuns.workspace(workstreamId);
+  }
+  /** E2E seam: what the fake Copilot answers, per stage or event prompt. */
+  featureRunFakeScriptForTests(rules: FakeCopilotRule[]): void {
+    this.featureRuns.setScript(rules);
+  }
+  featureRunFakeDelayForTests(ms: number): void {
+    this.featureRuns.delayMs = ms;
+  }
+  /** E2E seam: every Copilot invocation of a run (argv, session, model, prompt). */
+  featureRunSpawnsForTests(runId?: string): FeatureRunSpawn[] {
+    return this.featureRuns.spawnLog(runId);
+  }
+  featureRunKillsForTests(): Array<{ runId: string; pid: number }> {
+    return this.featureRuns.killLog();
+  }
+  featureRunWorktreesForTests(): Array<{ branch: string; path: string }> {
+    return this.featureRuns.worktreeLog();
+  }
+  featureRunReleaseForTests(runId: string): void {
+    this.featureRuns.release(runId);
+  }
+  setDirtyForTests(directory: string, dirty: boolean): void {
+    this.featureRuns.setDirty(directory, dirty);
+  }
 
   seedPrInboxItems(items: PrInboxItem[]): void {
     this.prInbox.items = structuredClone(items);
@@ -2898,8 +2987,15 @@ export class MemoryBackend implements Backend {
     return "";
   }
 
+  private diffFiles: Array<{ path: string; status: "A" | "M" | "D" | "R" }> = [];
+
+  /** Test seam: what every diff lists. */
+  seedDiffFiles(files: Array<{ path: string; status: "A" | "M" | "D" | "R" }>): void {
+    this.diffFiles = structuredClone(files);
+  }
+
   async gitDiffFilesWithStatus(_directory: string, _mode: string, _baseRef?: string | null): Promise<Array<{ path: string; status: "A" | "M" | "D" | "R" }>> {
-    return [];
+    return structuredClone(this.diffFiles);
   }
 
   async gitDiffFileSides(_directory: string, _filePath: string, _mode: string, _baseRef?: string | null): Promise<{ before: string; after: string }> {
@@ -3289,8 +3385,15 @@ export class MemoryBackend implements Backend {
     return [];
   }
 
-  async listSessionTodos(_sessionId: string): Promise<import("./types").SessionTodo[]> {
-    return [];
+  private sessionTodos = new Map<string, import("./types").SessionTodo[]>();
+
+  /** Test seam: a session's todos, as its session.db would hold them. */
+  seedSessionTodos(sessionId: string, todos: import("./types").SessionTodo[]): void {
+    this.sessionTodos.set(sessionId, structuredClone(todos));
+  }
+
+  async listSessionTodos(sessionId: string): Promise<import("./types").SessionTodo[]> {
+    return structuredClone(this.sessionTodos.get(sessionId) ?? []);
   }
 
   /** Seeded by tests and the E2E harness; empty otherwise. */
