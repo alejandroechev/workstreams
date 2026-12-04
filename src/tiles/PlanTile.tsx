@@ -1,9 +1,8 @@
 // @test-skip: tile shell composition; pure helpers + component tests live separately
-import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef, lazy, Suspense } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { MarkdownView } from "../ui/MarkdownView";
-import { MermaidDiagram } from "../ui/MermaidDiagram";
 import { FileEditorView, type MarkdownViewState } from "../files/FileEditorView";
 import type { BufferSnapshot } from "../files/FileBufferRegistry";
 import { MarkdownModeSelector } from "../ui/components/MarkdownModeSelector";
@@ -31,7 +30,6 @@ import {
 } from "../domain/feature-runs";
 import type { FeatureRun, FeatureRunDetail } from "../domain/feature-run-engine";
 import { useBackend } from "../backend/context";
-import { buildTodoDepsMermaid } from "../domain/todo-deps-mermaid";
 import { parseViewState } from "../domain/tile-view-state";
 import { useTileViewStatePersist } from "../domain/useTileViewStatePersist";
 import {
@@ -59,6 +57,9 @@ import {
   CodeBracketSquareIcon,
   AdjustmentsHorizontalIcon,
 } from "@heroicons/react/24/outline";
+
+/** React Flow and dagre load only when the Graph tab is shown (ADR 050). */
+const FeatureGraph = lazy(() => import("./feature-run/FeatureGraph"));
 
 interface Props {
   tileId: string;
@@ -956,9 +957,17 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
                   );
                 })()}
                 {shownTab === "graph" && (
-                  <div style={{ height: "100%" }}>
+                  <div data-testid="plan-graph-tab" style={{ height: "100%", display: "flex", minHeight: 0 }}>
                     {selected?.planId ? (
-                      <MermaidDiagram source={buildTodoDepsMermaid(planTodos, deps)} />
+                      <Suspense fallback={<div style={{ padding: 12, opacity: 0.6, fontSize: 12 }}>Loading the graph…</div>}>
+                        <FeatureGraph
+                          todos={planTodos}
+                          deps={deps}
+                          hint={viewedRun
+                            ? "Live from the run's session — refreshed on the run's events and every minute"
+                            : "From this session's todos — refreshed every minute"}
+                        />
+                      </Suspense>
                     ) : (
                       <div style={{ padding: 12, opacity: 0.6, fontSize: 12 }}>No plan yet.</div>
                     )}

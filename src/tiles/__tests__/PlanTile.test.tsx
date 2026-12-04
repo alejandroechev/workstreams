@@ -7,8 +7,12 @@ import type { AcceptanceTest, FeatureSummary, SessionFeaturesPayload } from "../
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => "# plan body") }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
-vi.mock("../../ui/MermaidDiagram", () => ({
-  MermaidDiagram: ({ source }: { source: string }) => <div data-testid="mermaid">{source}</div>,
+vi.mock("../feature-run/FeatureGraph", () => ({
+  default: ({ todos, hint }: { todos: { id: string; status: string }[]; hint?: string }) => (
+    <div data-testid="plan-graph" data-hint={hint}>
+      {todos.map((t) => <span key={t.id} data-testid={`graph-node-${t.id}`} data-status={t.status} />)}
+    </div>
+  ),
 }));
 vi.mock("../../ui/MarkdownView", () => ({
   MarkdownView: ({ children }: { children: string }) => <div data-testid="md">{children}</div>,
@@ -178,7 +182,8 @@ describe("PlanTile shell", () => {
     await waitFor(() => expect(screen.getByTestId("plan-tab-overview")).toBeTruthy());
     // Graph tab
     fireEvent.click(screen.getByTestId("plan-tab-graph"));
-    expect(screen.getByTestId("mermaid")).toBeTruthy();
+    expect(await screen.findByTestId("plan-graph")).toBeTruthy();
+    expect(document.querySelector('[data-testid="plan-graph-tab"] .mermaid')).toBeNull();
     // Grill tab
     fireEvent.click(screen.getByTestId("plan-tab-grill"));
     await waitFor(() => expect(screen.getAllByTestId("md").length).toBeGreaterThan(0));
