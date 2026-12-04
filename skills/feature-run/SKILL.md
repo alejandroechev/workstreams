@@ -58,19 +58,21 @@ stage's state, and `log` the typed run log.
 ## Act on it (only when the user asked you to)
 
 ```sh
-workstreams agent call feature_run.approve id=<id>                 # the gate it waits at
-echo "Add a test for the empty state" | workstreams agent call feature_run.request_changes id=<id> text=@-
-echo "Reuse it" | workstreams agent call feature_run.answer id=<id> text=@-   # a NEEDS INPUT question
-workstreams agent call feature_run.retry_stage id=<id>             # at a failure gate
-echo "Use the smaller fixture" | workstreams agent call feature_run.resume id=<id> text=@-
-workstreams agent call feature_run.kill_stage id=<id>              # stops the running stage
+workstreams agent call feature_run.approve id=<id> gate=<gate id>                 # the gate it waits at
+echo "Add a test for the empty state" | workstreams agent call feature_run.request_changes id=<id> gate=<gate id> text=@-
+echo "Reuse it" | workstreams agent call feature_run.answer id=<id> gate=<gate id> text=@-   # a NEEDS INPUT question
+workstreams agent call feature_run.retry_stage id=<id> gate=<gate id>             # at a failure gate
+echo "Use the smaller fixture" | workstreams agent call feature_run.resume id=<id> gate=<gate id> text=@-
+workstreams agent call feature_run.kill_stage id=<id> execution=<n>              # stops the running stage
 workstreams agent call feature_run.stop id=<id>                    # keeps worktree and branch
 workstreams agent call feature_run.update_config id=<id> config='{"gates":{"grill":false,"acceptance":true,"plan":false,"ship":false}}'
 ```
 
-Pass the gate's id from `feature_run.get` (`engine.gate.id`) as `gate=<id>` to
-approve, request_changes, answer, retry_stage, resume or stop: the call is
-refused if the run has moved on to another gate since you read it.
+Gate actions (approve, request_changes, answer, retry_stage, resume) require
+the gate's id from `feature_run.get` (`engine.gate.id`) as `gate=<id>`: the
+call is refused without it, or if the run has moved on to another gate since
+you read it. `kill_stage` requires `execution=<engine.execution>` (the turn
+you mean). `stop` takes no gate: it stops the run whatever it is doing.
 
 `update_config` only affects stages and event prompts that haven't started;
 each change is noted in the run's log. Stopping and killing are destructive:

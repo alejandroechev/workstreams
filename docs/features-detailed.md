@@ -675,16 +675,20 @@ headless Copilot session ([ADR 049](adrs/049-feature-runs.md)):
   gate); a failing finish prompt stops at a failure gate. An event prompt's child runs only after it
   succeeds; its `NEEDS INPUT:` waits for your reply. A plan turn that wrote no
   `acceptance.md` stops at a failure gate instead of the acceptance gate.
-- **Stale actions are refused:** every gate has an id; a click, CLI call
-  (`gate=<id>`) or phone reply for a gate the run has already left says so
-  instead of acting on the next one.
+- **Stale actions are refused:** every gate has an id, and every gate action
+  (a click, a CLI call with `gate=<id>`, a phone reply) names the gate it was
+  made for; one without it, or for a gate the run has already left, says so
+  instead of acting on the next one. *Stop run* works at any time. *Kill
+  stage* names the turn it means, so a late click can't kill the next one.
 - **Where to watch:** a new-worktree run gets a "feature: <name>" workstream
   nested under the starting one (Plan tile on the run, Repo Explorer on the
   worktree), listed with its badge in the starting Plan tile. Its branch is
   always new: a `feature/<name>` that already exists is refused. A run in
   place shows behind a *This session's features* / *Run: <name>* switcher.
   Inbox items about a run go to its own workstream even while the Inbox is
-  muted, and opening one focuses the run.
+  muted, and opening one focuses the run in a Plan tile (one is added when
+  the workstream has none). *Changes* shows the diff since the commit the run
+  started from.
 - **The stage strip** tops the Plan tile for every feature: not started,
   running, waiting for you, done, failed, skipped; click a stage to open its
   tab. For a run, gated stages show *● you* and Kill stage shows while one
