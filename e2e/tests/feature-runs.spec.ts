@@ -202,7 +202,8 @@ test.describe("feature runs", () => {
       await expect(dialog.getByRole("switch", { name })).toHaveAttribute("aria-checked", on);
     }
     await expect(dialog.getByRole("radio", { name: "Every gate, question and failure, and when it finishes" })).toBeChecked();
-    await expect(dialog.getByRole("checkbox", { name: /^Skip / })).toHaveCount(6);
+    // Ship can't be skipped: its prompts only run past the before-ship gate.
+    await expect(dialog.getByRole("checkbox", { name: /^Skip / })).toHaveCount(5);
     await expect(dialog.getByTestId("feature-run-event-row")).toHaveCount(0);
     for (const id of ["draft-pr", "push", "ready", "deploy", "phone-summary"]) await expect(dialog.getByTestId(`feature-run-quick-${id}`)).toBeVisible();
     await expect(dialog.getByText(/preset/i)).toHaveCount(0);
@@ -453,11 +454,15 @@ test.describe("feature runs", () => {
     expect(all.slice(1).every((s) => sessionArg(s) === `--resume=${started.sessionId}`)).toBe(true);
     for (const e of events) expect(all.find((s) => s.eventId === e.id)!.prompt.startsWith(e.text)).toBe(true);
 
+    // A "when the run finishes" prompt only reports its own failure (review
+    // round 1, f6): logged, no failure gate, and its chain is skipped.
     await script(page, [{ eventId: "push", outcome: "crash" }]);
     const failing = await startRun(page, { name: "failing", gates: allOff, events });
-    await until(page, failing.id, (r) => r.status === "failed");
+    await until(page, failing.id, (r) => r.status === "done");
     expect((await spawns(page, failing.id)).some((s) => s.eventId === "apk")).toBe(false);
-    expect((await run(page, failing.id)).run.engine.gate?.kind).toBe("failure");
+    const detail = await run(page, failing.id);
+    expect(detail.run.engine.gate).toBeNull();
+    expect(detail.log.some((e) => e.kind === "error" && e.text.includes("push"))).toBe(true);
   });
 
   test("AT-14: the config refuses chain cycles and bad ids, and renaming keeps chains", async ({ page }) => {
@@ -624,6 +629,20 @@ test.describe("feature runs", () => {
     const bSpawns = await spawns(page, b.id);
     expect(bSpawns.map((s) => [s.stage, model(s)])).toEqual([["grill", "claude-opus-5.5"], ["plan", "claude-opus-5.5"], ["implement", "claude-opus-5.5"], ["review", "gpt-6.2-sol"], ["validate", "claude-opus-5.5"]]);
     for (const id of [a.id, b.id]) expect((await spawns(page, id)).find((s) => s.stage === "review")!.prompt).toContain("other model family");
+  });
+
+  test("review round 1: a gate's Inbox item is kept while muted and opening it focuses the run", async ({ page }) => {
+    await backendCall(page, (b) => b.setInboxMute(true));
+    const started = await startRun(page, { name: "focus-me", gates: { ...allOff, plan: true } });
+    await until(page, started.id, (r) => r.engine.gate?.kind === "plan");
+    await openWorkstream(page, "other");
+    const inbox = await backendCall<{ agent_messages: Array<{ id: string; body: string }> }>(page, (b) => b.getPrInbox());
+    const item = inbox.agent_messages.find((m) => m.body.includes(`(feature-run:${started.id})`))!;
+    expect(item).toBeTruthy();
+    await page.getByTestId("pr-inbox-button").click();
+    await page.getByTestId(`agent-message-open-${item.id}`).click();
+    await expect(planTile(page)).toHaveAttribute("data-run-id", started.id);
+    await expect(planTile(page).getByText("Waiting for you").first()).toBeVisible();
   });
 
   test("AT-22: stages follow the repo's own rules about pushing", async ({ page }) => {

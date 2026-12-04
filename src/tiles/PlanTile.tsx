@@ -16,7 +16,7 @@ import { RunLog } from "./feature-run/RunLog";
 import { RunOverview } from "./feature-run/RunOverview";
 import { RunsBar } from "./feature-run/RunsBar";
 import { StageStrip } from "./feature-run/StageStrip";
-import { requestOpenWorkstream } from "../domain/open-workstream";
+import { onFocusRun, requestOpenWorkstream, takeFocusRun } from "../domain/open-workstream";
 import {
   STAGES,
   STAGE_TAB,
@@ -636,19 +636,21 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
     return () => { cancelled = true; };
   }, [backend, runMode, workstreamId]);
 
-  // The commits of the run's folder (or the workstream's), re-read as the
-  // run moves; those naming one of the plan's todos are the feature's.
+  // The commits naming one of the plan's todos (whole messages): a run's are
+  // those since the commit it started from; an interactive feature's are
+  // found by id over the whole history. Re-read as the run moves.
   const commitDir = runMode ? viewedRun?.directory ?? null : workspaceDir;
+  const commitRange = runMode && viewedRun?.baseCommit ? `${viewedRun.baseCommit}..HEAD` : null;
   const runUpdatedAt = viewedRun?.updatedAt;
   useEffect(() => {
     if (!commitDir || !todoKey) { setGitCommits([]); return; }
     let cancelled = false;
-    backend.gitLog(commitDir, 200)
+    backend.gitTodoCommits(commitDir, commitRange, todoKey.split(","))
       .then((log) => { if (!cancelled) setGitCommits(log); })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [backend, commitDir, todoKey, runUpdatedAt]);
-  const commits = gitCommits.filter((c) => planTodos.some((t) => mentionsTodo(c.message, t.id))).length;
+  }, [backend, commitDir, commitRange, todoKey, runUpdatedAt]);
+  const commits = gitCommits.filter((c) => planTodos.some((t) => mentionsTodo(c.body ?? c.message, t.id))).length;
 
   const selectedTodoId = selectedTodo && selectedTodo.feature === effectiveName ? selectedTodo.id : null;
   const drawerTodo = selectedTodoId ? planTodos.find((t) => t.id === selectedTodoId) ?? null : null;
@@ -665,17 +667,29 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
     return () => { cancelled = true; };
   }, [backend, runMode, sessionId, selectedTodoId, runUpdatedAt]);
 
-  const act = useCallback(async (action: () => Promise<unknown>) => {
+  /** `report` off: the caller shows the error itself (the banner does). */
+  const act = useCallback(async (action: () => Promise<unknown>, report = true) => {
     setRunError(null);
     try {
       await action();
       await loadRun();
       await loadRuns();
     } catch (err) {
-      setRunError(err instanceof Error ? err.message : String(err));
+      if (report) setRunError(err instanceof Error ? err.message : String(err));
       throw err;
     }
   }, [loadRun, loadRuns]);
+
+  // An Inbox item about a run focuses it (ADR 049): now, or once its runs load.
+  useEffect(() => {
+    const owns = (id: string) => id === runTileId || runs.some((run) => run.id === id);
+    const focus = () => {
+      const id = takeFocusRun(owns);
+      if (id && id !== runTileId) { setShownRunId(id); setChangesCommit(null); setActiveTab("overview"); }
+    };
+    focus();
+    return onFocusRun(focus);
+  }, [runs, runTileId]);
 
   const runsBar = !runTileId && workstreamId ? (
     <RunsBar
@@ -769,15 +783,15 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
           key={`${gate.kind}-${gate.stage}-${gate.title}`}
           gate={gate}
           onOpenTab={(tab) => openStage(tab === "grill" ? "grill" : "plan")}
-          onApprove={() => act(() => backend.featureRunApprove(viewedRun.id))}
-          onRequestChanges={(text) => act(() => backend.featureRunRequestChanges(viewedRun.id, text))}
-          onAnswer={(text) => act(() => backend.featureRunAnswer(viewedRun.id, text))}
-          onRetry={() => act(() => backend.featureRunRetryStage(viewedRun.id))}
-          onResume={(text) => act(() => backend.featureRunResume(viewedRun.id, text))}
-          onStop={() => act(() => backend.featureRunStop(viewedRun.id))}
+          onApprove={() => act(() => backend.featureRunApprove(viewedRun.id, gate.id), false)}
+          onRequestChanges={(text) => act(() => backend.featureRunRequestChanges(viewedRun.id, text, gate.id), false)}
+          onAnswer={(text) => act(() => backend.featureRunAnswer(viewedRun.id, text, gate.id), false)}
+          onRetry={() => act(() => backend.featureRunRetryStage(viewedRun.id, gate.id), false)}
+          onResume={(text) => act(() => backend.featureRunResume(viewedRun.id, text, gate.id), false)}
+          onStop={() => act(() => backend.featureRunStop(viewedRun.id, gate.id), false)}
         />
       )}
-      {runError && !gate && <div role="alert" style={{ color: "#f38ba8", fontSize: 12, padding: "4px 10px" }}>{runError}</div>}
+      {runError && <div data-testid="feature-run-error" role="alert" style={{ color: "#f38ba8", fontSize: 12, padding: "4px 10px" }}>{runError}</div>}
       <div style={{ flex: 1, display: "flex", minHeight: 0 }}>
         {/* Sidebar */}
         {!runMode && (
@@ -996,7 +1010,8 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
                 )}
                 {shownTab === "acceptance" && (() => {
                   const folder = selected ? (selected.grillMePath ?? selected.planPath)?.split("/").slice(0, -1).join("/") : null;
-                  const acceptancePath = folder ? `${folder}/acceptance.md` : null;
+                  // Discovered on its own: a run that skips the grill has no grill-me.md to derive it from.
+                  const acceptancePath = selected?.acceptancePath ?? (folder ? `${folder}/acceptance.md` : null);
                   const reviewing = acceptancePath !== null && acceptanceMode === "review";
                   const atGate = viewedRun && gate?.kind === "acceptance";
                   return (
@@ -1020,7 +1035,7 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
                           <AcceptanceReviewView
                             key={acceptancePath}
                             path={acceptancePath}
-                            onApprove={atGate ? () => act(() => backend.featureRunApprove(viewedRun.id)) : undefined}
+                            onApprove={atGate ? () => act(() => backend.featureRunApprove(viewedRun.id, gate.id)) : undefined}
                           />
                         ) : (
                           <AcceptanceTab
@@ -1123,7 +1138,7 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
                             <GrillAnswerView
                               key={selected.grillMePath}
                               path={selected.grillMePath}
-                              onFinished={viewedRun && gate?.kind === "grill" ? () => act(() => backend.featureRunApprove(viewedRun.id)) : undefined}
+                              onFinished={viewedRun && gate?.kind === "grill" ? () => act(() => backend.featureRunApprove(viewedRun.id, gate.id)) : undefined}
                               finishHint={viewedRun && gate?.kind === "grill" ? "The run continues." : undefined}
                             />
                           </div>

@@ -447,3 +447,34 @@ describe("PlanTile graph", () => {
     expect(screen.queryByTestId("todo-drawer")).toBeNull();
   });
 });
+
+describe("PlanTile feature runs (review round 1)", () => {
+  it("an Inbox focus shows the run; gate actions name their gate; commits are read over the run's range", async () => {
+    const { defaultConfig } = await import("../../domain/feature-runs");
+    const { requestFocusRun } = await import("../../domain/open-workstream");
+    const backend = new MemoryBackend();
+    backend.featureRunFakeDelayForTests(0);
+    const project = await backend.createProject("repo", "/repo", "#fff");
+    const ws = await backend.createWorkstream("ws", "/repo", { projectId: project.id, workstreamType: "base_repo" });
+    const run = await backend.startFeatureRun(ws.id, "t1", {
+      ...defaultConfig(), idea: "x", name: "focus-me", where: "folder",
+      gates: { grill: false, acceptance: false, plan: true, ship: false },
+    });
+    await waitFor(async () => expect((await backend.getFeatureRun(run.id)).run.engine.gate?.kind).toBe("plan"));
+    const gateId = (await backend.getFeatureRun(run.id)).run.engine.gate!.id;
+    backend.seedSessionTodos(run.sessionId, [{ id: "a", title: "A", description: null, status: "pending", plan_id: "focus-me-plan" }]);
+    const approve = vi.spyOn(backend, "featureRunApprove").mockRejectedValueOnce(new Error("That gate was already handled"));
+    const commits = vi.spyOn(backend, "gitTodoCommits");
+    requestFocusRun(run.id);
+    render(
+      <BackendProvider backend={backend}>
+        <PlanTile tileId="t1" isFocused linkedSessionIds={[]} workstreamId={ws.id} workstreamName="ws" />
+      </BackendProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("plan-tile").getAttribute("data-run-id")).toBe(run.id));
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(approve).toHaveBeenCalledWith(run.id, gateId));
+    expect(await screen.findByText(/already handled/)).toBeTruthy();
+    await waitFor(() => expect(commits).toHaveBeenCalledWith(run.directory, `${run.baseCommit}..HEAD`, expect.any(Array)));
+  });
+});
