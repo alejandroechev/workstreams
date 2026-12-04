@@ -73,7 +73,9 @@ gate and whether the agent may ask), so a mid-run config edit never changes
 how the outcome of a started turn is read. Event prompts on a trigger run one
 at a time from a `fire` step that picks the next one not run yet from the
 config of that moment, so edits (order, additions, removals) to prompts that
-haven't started apply. Nothing advances while a turn is unresolved (its end
+haven't started apply. A prompt runs at most once per activation of its root
+trigger, across its whole chain (`activations`), so trigger edits mid-chain
+can't loop (a → b → a). Nothing advances while a turn is unresolved (its end
 couldn't be stored): the runner stops there until Kill stage or the next app
 start resolves it.
 
@@ -86,7 +88,9 @@ it means (`engine.execution`, a counter per handed-out turn) and is refused
 once that turn ended. The engine only resumes a session (`--resume`) on
 positive evidence that it exists: the CLI's session-start signal
 (`Progress::SessionStarted`), stored the moment it arrives, apart from how the
-turn ends — an answer or exit code 0 is not evidence.
+turn ends — an answer or exit code 0 is not evidence; the runner reads every
+output line (none is dropped between checks) and merges the evidence into
+whatever end it records.
 
 ### Gates, questions and failures
 
@@ -97,8 +101,10 @@ turn ends — an answer or exit code 0 is not evidence.
   finish the round in Answer mode; the **acceptance gate** when you approve in
   Acceptance Review (an *Approve — the run continues* button). **Request
   changes** re-runs the stage in the same session with your text and returns to
-  the gate. **Stop run** ends the run and keeps its worktree and branch. A gate
-  waits indefinitely.
+  the gate — the revision carries the gate it was asked at (`reopen`) and
+  reopens it on success even if that gate was turned off meanwhile, so no
+  revision at Before ship releases the ship prompts unapproved. **Stop run**
+  ends the run and keeps its worktree and branch. A gate waits indefinitely.
 - With the **grill gate off** the grill prompt tells the agent to answer every
   question with its Recommendation, Blocking ones included, recorded as
   `reco (auto)`. With the acceptance gate off the plan prompt approves the
@@ -112,17 +118,22 @@ turn ends — an answer or exit code 0 is not evidence.
   3 opens a **failure gate** (Retry stage / Resume with instructions / Stop run)
   that fires the "when the run fails" event prompts. **Kill stage** (shown only
   while a stage runs) kills the turn's process group by PID, marks the stage
-  failed and opens the failure gate *without* those prompts. Killing a report
-  prompt (when waiting / when the run fails) only reports it: any gate the run
-  waits at stays. A turn launches only while it may still run — not once the
+  failed and opens the failure gate *without* those prompts. An explicit Kill of
+  a report prompt (when waiting / when the run fails) also opens a failure
+  gate without those prompts, and keeps the gate the run waited at
+  (`previous`, with its continuation): Retry or Resume runs the prompt again,
+  then that gate is back. Report prompts that fail on their own stay
+  report-only. A turn launches only while it may still run — not once the
   app quits or it was killed — decided under the lock the kill and shutdown
   take, with the PID registered under it.
 - Every planning turn whose end would open the acceptance gate or go past
   planning (an answer, or a question while asking is off; with the acceptance
   gate on or off) first checks that `acceptance.md` exists; without it the run
-  stops at a recoverable failure gate (Retry stage). Acceptance Review opens
-  the discovered `acceptance.md` directly, not a path derived from
-  grill-me.md.
+  stops at a recoverable failure gate (Retry stage). The file is checked once
+  more at the Plan→Implement transition (an `acceptance_check` step after the
+  after-Plan prompts, which may have removed it), and again on retry or after
+  a restart. Acceptance Review opens the discovered `acceptance.md` directly,
+  not a path derived from grill-me.md.
 
 ### Event prompts
 
@@ -179,8 +190,9 @@ from the grill's Status, acceptance approval, the plan's todos, plan.md's
 `review_status` and the validation results. A run adds the **Log** (grouped by
 stage in stage order; tool calls folded; gate actions, event prompts, errors,
 config changes and assumptions typed), **Changes** (the Repo Explorer diff view
-against the commit the run started from, so an in-place run shows its own
-changes) and **Config** (mid-run edits that apply only to
+in an `exact_base` mode: the commit the run started from vs HEAD exactly, no
+merge base, so a reset or rebase can't hide it; other diff views keep their
+merge-base behaviour) and **Config** (mid-run edits that apply only to
 stages and prompts that haven't started, each logged) tabs. The Graph tab
 became a live React Flow graph with a drill-down in M2
 ([ADR 050](050-live-plan-graph.md)).
@@ -197,8 +209,9 @@ gate, question and failure whatever the phone setting, **even while the Inbox
 is muted** (muting silences alerts, not these), in the run's own workstream
 (the child for a new-worktree run) and Plan tile; the body ends with
 `(feature-run:<id>)`. Opening the item resolves the run and opens its
-workstream at its Plan tile (another Plan tile there, or a new one when there
-is none — a run started from the CLI in place), focused on the run; such an
+workstream at its Plan tile (another Plan tile there bound to the run or to
+none — never one bound to another run — or a new one), and focuses the run in
+that tile only; such an
 item stays openable while its workstream exists. Notification
 texts are clipped to 4 000 characters; phone messages follow the run's setting (none / only finish or
 fail / every gate, question, failure and finish, the default) on a thread
