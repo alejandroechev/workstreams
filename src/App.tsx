@@ -81,7 +81,7 @@ import { resumePhoneSession, type ResumeSessionDeps } from "./companion/resume-s
 import { replyToPeriodicSession } from "./companion/periodic-reply";
 import { featureRunThreadTiles, replyToFeatureRun, runIdOfThread } from "./companion/feature-run-reply";
 import { sidebarRuns, type FeatureRun } from "./domain/feature-run-engine";
-import { onOpenWorkstream } from "./domain/open-workstream";
+import { featureRunInBody, onOpenWorkstream, requestFocusRun } from "./domain/open-workstream";
 import { useSchedules, type ScheduleDraft } from "./schedules/useSchedules";
 import { ScheduleEditor } from "./schedules/ScheduleEditor";
 import { SchedulesModal } from "./schedules/SchedulesModal";
@@ -2284,6 +2284,8 @@ export default function App() {
     (message: AgentMessage) => {
       if (!message.is_read) void inbox.setRead(message.id, true).catch((error) => console.error("Failed to mark the message read:", error));
       setShowInbox(false);
+      const runId = featureRunInBody(message.body);
+      if (runId) requestFocusRun(runId);
       pendingTileFocus.current = { wsId: message.workstream_id, tileId: message.tile_id };
       if (message.workstream_id === activeWsId) applyPendingTileFocus(wsStatesRef.current);
       else selectWorkstream(message.workstream_id);
@@ -2366,7 +2368,10 @@ export default function App() {
     ): Promise<void> => {
       // A reply to a feature run's notification answers or approves it (ADR 049).
       if (runIdOfThread(target.tileId)) {
-        return replyToFeatureRun({ reply: (id, text) => backend.featureRunPhoneReply(id, text) }, target, guard);
+        return replyToFeatureRun({
+          reply: (id, text, gate) => backend.featureRunPhoneReply(id, text, gate),
+          currentGate: async (id) => (await backend.getFeatureRun(id)).run.engine.gate?.id ?? null,
+        }, target, guard);
       }
       return periodicPhoneReply.current(target, guard) ?? resumePhoneSession(resumeDeps(), { ...target, guard, requestId, now: Date.now() });
     },

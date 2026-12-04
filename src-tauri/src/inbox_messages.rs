@@ -113,6 +113,27 @@ pub fn send(
 /// schedule pausing itself, ADR 044). Validated like an agent's message but
 /// not rate limited: the app sends at most one per event. `None` when the
 /// Inbox is muted and the entry was dropped (ADR 045).
+/// An entry the app must keep whatever the Inbox's Mute all says (a feature
+/// run's gate, question or failure, ADR 049): mute silences alerts, not these.
+pub fn post_mandatory(
+    db: &Connection,
+    workstream_id: &str,
+    tile_id: &str,
+    level: &str,
+    title: &str,
+    body: &str,
+) -> Result<(), String> {
+    check(level, title, body)?;
+    db.execute(
+        "INSERT INTO agent_messages (id, workstream_id, workstream_name, tile_id, level, title, body, is_read, created_at)
+        VALUES (?1, ?2, COALESCE((SELECT name FROM workstreams WHERE id=?2), ''), ?3, ?4, ?5, ?6, 0,
+          strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+        params![uuid::Uuid::new_v4().to_string(), workstream_id, tile_id, level, title.trim(), body],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub fn post_from_app(
     db: &Connection,
     workstream_id: &str,

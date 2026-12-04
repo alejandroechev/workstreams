@@ -110,6 +110,7 @@ import type {
   NewPeriodicSchedule,
   PeriodicSchedulePatch,
   StartPeriodicRun,
+  TodoCommit,
 } from "./types";
 import type {
   Task,
@@ -189,7 +190,7 @@ export class MemoryBackend implements Backend {
     project: (id) => this.projects.get(id),
     createWorkstream: (name, directory, opts) => this.createWorkstream(name, directory, opts),
     createTile: (ws, type, title, config) => this.createTile(ws, type, title, config),
-    postInbox: (ws, tile, title, body) => this.postAppInboxMessage(ws, tile, "needs-you", title, body),
+    postInbox: async (ws, tile, title, body) => this.postMandatoryInboxMessage(ws, tile, "needs-you", title, body),
     postPhone: async (thread, ws, text, title) => {
       await this.companionPostAppMessage(thread, ws, "result", text, Date.now());
       const session = this.companionSessions.get(thread);
@@ -221,23 +222,23 @@ export class MemoryBackend implements Backend {
   getFeatureRun(id: string): Promise<FeatureRunDetail> {
     return this.featureRuns.get(id);
   }
-  featureRunApprove(id: string): Promise<FeatureRun> {
-    return this.featureRuns.approve(id);
+  featureRunApprove(id: string, gateId?: string | null): Promise<FeatureRun> {
+    return this.featureRuns.approve(id, gateId);
   }
-  featureRunRequestChanges(id: string, text: string): Promise<FeatureRun> {
-    return this.featureRuns.requestChanges(id, text);
+  featureRunRequestChanges(id: string, text: string, gateId?: string | null): Promise<FeatureRun> {
+    return this.featureRuns.requestChanges(id, text, gateId);
   }
-  featureRunAnswer(id: string, text: string): Promise<FeatureRun> {
-    return this.featureRuns.answer(id, text);
+  featureRunAnswer(id: string, text: string, gateId?: string | null): Promise<FeatureRun> {
+    return this.featureRuns.answer(id, text, gateId);
   }
-  featureRunStop(id: string): Promise<FeatureRun> {
-    return this.featureRuns.stop(id);
+  featureRunStop(id: string, gateId?: string | null): Promise<FeatureRun> {
+    return this.featureRuns.stop(id, gateId);
   }
-  featureRunRetryStage(id: string): Promise<FeatureRun> {
-    return this.featureRuns.retry(id);
+  featureRunRetryStage(id: string, gateId?: string | null): Promise<FeatureRun> {
+    return this.featureRuns.retry(id, gateId);
   }
-  featureRunResume(id: string, text: string): Promise<FeatureRun> {
-    return this.featureRuns.resume(id, text);
+  featureRunResume(id: string, text: string, gateId?: string | null): Promise<FeatureRun> {
+    return this.featureRuns.resume(id, text, gateId);
   }
   featureRunUpdateConfig(id: string, config: FeatureRunConfig): Promise<FeatureRun> {
     return this.featureRuns.updateConfig(id, config);
@@ -245,8 +246,12 @@ export class MemoryBackend implements Backend {
   featureRunKillStage(id: string): Promise<FeatureRun> {
     return this.featureRuns.killStage(id);
   }
-  featureRunPhoneReply(id: string, text: string): Promise<FeatureRun> {
-    return this.featureRuns.phoneReply(id, text);
+  featureRunPhoneReply(id: string, text: string, gateId?: string | null): Promise<FeatureRun> {
+    return this.featureRuns.phoneReply(id, text, gateId);
+  }
+  /** E2E seam: a branch that already exists in the repo. */
+  seedBranchForTests(name: string): void {
+    this.featureRuns.seedBranch(name);
   }
   featureRunWorkspace(workstreamId: string): Promise<FeatureRunWorkspace> {
     return this.featureRuns.workspace(workstreamId);
@@ -342,15 +347,22 @@ export class MemoryBackend implements Backend {
     return structuredClone(message);
   }
 
+  /** As inbox_messages::post_mandatory: validated, kept even while the Inbox is muted. */
+  postMandatoryInboxMessage(workstreamId: string, tileId: string, level: string, title: string, body: string): void {
+    const problem = checkAgentMessage(level, title, body);
+    if (problem) throw new Error(problem);
+    this.agentMessages.push({
+      id: generateId(), workstream_id: workstreamId, workstream_name: this.workstreams.get(workstreamId)?.name ?? "",
+      tile_id: tileId, level, title: title.trim(), body, is_read: false, created_at: new Date().toISOString(), available: true,
+    });
+  }
+
   /** As inbox_messages::post_from_app: validated, not rate limited. */
   async postAppInboxMessage(workstreamId: string, tileId: string, level: string, title: string, body: string): Promise<void> {
     const problem = checkAgentMessage(level, title, body);
     if (problem) throw new Error(problem);
     if (this.isInboxMuted()) return;
-    this.agentMessages.push({
-      id: generateId(), workstream_id: workstreamId, workstream_name: this.workstreams.get(workstreamId)?.name ?? "",
-      tile_id: tileId, level, title: title.trim(), body, is_read: false, created_at: new Date().toISOString(), available: true,
-    });
+    this.postMandatoryInboxMessage(workstreamId, tileId, level, title, body);
   }
 
   // ── Periodic schedules (mirror of src-tauri/src/periodic_schedules.rs, ADR 044/046) ──
@@ -3374,6 +3386,16 @@ export class MemoryBackend implements Backend {
       { hash: "abc1234567890", short_hash: "abc1234", message: "Initial commit", author: "Dev", date: "2 days ago" },
       { hash: "def4567890123", short_hash: "def4567", message: "Add feature", author: "Dev", date: "1 day ago" },
     ];
+  }
+
+  async gitTodoCommits(directory: string, range: string | null, ids: string[]): Promise<TodoCommit[]> {
+    const log = (this.gitLogs.get(directory) ?? []).map((c) => ({ ...c, message: c.message.split("\n")[0], body: c.message }));
+    if (range !== null) {
+      const base = range.split("..")[0];
+      const end = log.findIndex((c) => c.hash === base);
+      return end < 0 ? log : log.slice(0, end);
+    }
+    return ids.length === 0 ? [] : log.filter((c) => ids.some((id) => c.body.includes(id)));
   }
 
   async gitShowCommit(_directory: string, _hash: string): Promise<string> {

@@ -8,7 +8,7 @@ afterEach(cleanup);
 
 const run: FeatureRun = {
   id: "r1", name: "demo-run", originWorkstreamId: "w1", childWorkstreamId: "w2", planTileId: "t", where: "new_worktree",
-  directory: "/wt/demo", branch: "feature/demo-run", baseBranch: "master", sessionId: "S1",
+  directory: "/wt/demo", branch: "feature/demo-run", baseBranch: "master", baseCommit: null, sessionId: "S1",
   config: { ...defaultConfig(), idea: "Add a CONTRIBUTING.md", name: "demo-run", events: [{ id: "draft-pr", when: "after:plan", text: "Draft PR." }] },
   engine: { ...newEngine(), stages: { ...newEngine().stages, review: "done" } }, status: "done", createdAt: 0, updatedAt: 0,
 };

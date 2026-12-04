@@ -59,6 +59,14 @@ describe("commitsForTodo / findingsForTodo", () => {
     expect(commitsForTodo(commits, "queue-payload").map((c) => c.hash)).toEqual(["1"]);
   });
 
+  it("reads the whole message when the commit has one (f16)", () => {
+    const commits = [
+      { hash: "1", short_hash: "1", message: "feat: x", body: "feat: x\n\nTodo: queue-payload", author: "", date: "" },
+      { hash: "2", short_hash: "2", message: "feat: y", body: "feat: y\n\nTodo: queue-payload-extra", author: "", date: "" },
+    ];
+    expect(commitsForTodo(commits, "queue-payload").map((c) => c.hash)).toEqual(["1"]);
+  });
+
   it("keeps findings for the todo, by todo_id or by naming it", () => {
     const f = (id: string, todo_id: string | null, body: string) => ({ id, plan_id: "p", severity: null, file: null, line: null, body, status: "open", todo_id });
     const findings = [f("1", "queue-payload", "x"), f("2", null, "queue-payload drops a field"), f("3", "other", "y")];

@@ -27,6 +27,7 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             directory TEXT NOT NULL,
             branch TEXT,
             base_branch TEXT,
+            base_commit TEXT,
             session_id TEXT NOT NULL,
             command TEXT,
             config_json TEXT NOT NULL,
@@ -58,7 +59,17 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS feature_run_todo_history_run_idx ON feature_run_todo_history (run_id, seq);",
-    )
+    )?;
+    // Runs stored before the immutable diff base existed (f11).
+    let has_base: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('feature_runs') WHERE name = 'base_commit'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_base == 0 {
+        conn.execute("ALTER TABLE feature_runs ADD COLUMN base_commit TEXT", [])?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -74,6 +85,8 @@ pub struct FeatureRun {
     pub directory: String,
     pub branch: Option<String>,
     pub base_branch: Option<String>,
+    /// The commit the run started from: Changes and commits are base..HEAD.
+    pub base_commit: Option<String>,
     pub session_id: String,
     #[serde(skip)]
     pub command: Option<String>,
@@ -120,7 +133,8 @@ pub fn now_ms() -> i64 {
 }
 
 const COLUMNS: &str = "id, name, origin_workstream_id, child_workstream_id, plan_tile_id, where_kind,
-    directory, branch, base_branch, session_id, command, config_json, engine_json, status, created_at, updated_at";
+    directory, branch, base_branch, session_id, command, config_json, engine_json, status, created_at, updated_at,
+    base_commit";
 
 fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FeatureRun> {
     let config: String = row.get(11)?;
@@ -145,12 +159,13 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FeatureRun> {
         status: row.get(13)?,
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
+        base_commit: row.get(16)?,
     })
 }
 
 pub fn insert(conn: &Connection, run: &FeatureRun) -> Result<(), String> {
     conn.execute(
-        &format!("INSERT INTO feature_runs ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"),
+        &format!("INSERT INTO feature_runs ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
         params![
             run.id,
             run.name,
@@ -168,6 +183,7 @@ pub fn insert(conn: &Connection, run: &FeatureRun) -> Result<(), String> {
             run.engine.status,
             run.created_at,
             run.updated_at,
+            run.base_commit,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -335,9 +351,24 @@ pub enum Notice {
     Workstreams,
 }
 
-/// The id of a run's phone thread (a companion session without a tile).
+/// The id of a run's phone thread (a companion session without a tile), and
+/// of its agent identity.
 pub fn phone_thread(run_id: &str) -> String {
     format!("feature-run:{run_id}")
+}
+
+/// The longest text a run puts in a notification, well under the 20 000
+/// characters the Inbox and the phone accept.
+pub const NOTIFY_MAX: usize = 4000;
+
+/// `text` cut to `max` characters, with an ellipsis when cut.
+pub fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 /// Posts a run's notice to its phone thread, opening it named after the run.
@@ -348,7 +379,7 @@ fn post_phone(conn: &Connection, run: &FeatureRun, text: &str) -> Result<(), Str
         &thread,
         &run.origin_workstream_id,
         "result",
-        text,
+        &clip(text, NOTIFY_MAX),
         now_ms(),
     )?;
     conn.execute(
@@ -359,14 +390,47 @@ fn post_phone(conn: &Connection, run: &FeatureRun, text: &str) -> Result<(), Str
     Ok(())
 }
 
+/// Where a run's Inbox item opens: the run's own workstream (the child of a
+/// new-worktree run) and its Plan tile.
+pub fn inbox_destination(run: &FeatureRun) -> (String, String) {
+    let workstream = run
+        .child_workstream_id
+        .clone()
+        .unwrap_or_else(|| run.origin_workstream_id.clone());
+    let tile = run
+        .plan_tile_id
+        .clone()
+        .unwrap_or_else(|| phone_thread(&run.id));
+    (workstream, tile)
+}
+
 /// Stores the engine's effects: log lines, and for each gate, question and
-/// failure an Inbox needs-you item (always) and a phone message (per the
-/// run's setting); the finish only goes to the phone.
+/// failure an Inbox needs-you item (always, even when the Inbox is muted) and
+/// a phone message (per the run's setting); the finish only goes to the
+/// phone. Payloads are bounded.
 pub fn apply_effects(
     conn: &Connection,
     run: &FeatureRun,
     effects: &[Effect],
     notices: &mut Vec<Notice>,
+) -> Result<(), String> {
+    let mut phone = vec![];
+    store_effects(conn, run, effects, notices, &mut phone)?;
+    for text in phone {
+        post_phone(conn, run, &text)?;
+    }
+    Ok(())
+}
+
+/// Stores log lines and Inbox items; phone texts are returned in `phone`,
+/// to post once the run's state is committed (the companion thread keeps
+/// its own transaction).
+fn store_effects(
+    conn: &Connection,
+    run: &FeatureRun,
+    effects: &[Effect],
+    notices: &mut Vec<Notice>,
+    phone: &mut Vec<String>,
 ) -> Result<(), String> {
     for effect in effects {
         match effect {
@@ -378,25 +442,29 @@ pub fn apply_effects(
                 stage,
                 title,
                 text,
+                gate_id,
             } => {
                 let headline = match *event {
                     "finish" => format!("Feature run “{}” finished", run.name),
                     "failure" => format!("Feature run “{}”: {title}", run.name),
                     _ => format!("Feature run “{}” is waiting: {title}", run.name),
                 };
-                let body = format!("{} · {}\n\n{text}", stage.label(), run.directory);
+                let text = clip(text, NOTIFY_MAX);
                 if *event != "finish" {
-                    let tile = run
-                        .plan_tile_id
-                        .clone()
-                        .unwrap_or_else(|| phone_thread(&run.id));
-                    let headline: String = headline.chars().take(120).collect();
-                    crate::inbox_messages::post_from_app(
+                    let (workstream, tile) = inbox_destination(run);
+                    // The marker lets the Plan tile show this run when the item opens.
+                    let body = format!(
+                        "{} · {}\n\n{text}\n\n({})",
+                        stage.label(),
+                        run.directory,
+                        phone_thread(&run.id)
+                    );
+                    crate::inbox_messages::post_mandatory(
                         conn,
-                        &run.origin_workstream_id,
+                        &workstream,
                         &tile,
                         "needs-you",
-                        &headline,
+                        &clip(&headline, 120),
                         &body,
                     )?;
                     notices.push(Notice::Inbox);
@@ -407,10 +475,38 @@ pub fn apply_effects(
                         "gate" => "\n\nReply “approve” or “stop”.",
                         _ => "",
                     };
-                    post_phone(conn, run, &format!("{headline}\n{text}{reply}"))?;
+                    let tag = gate_id
+                        .as_deref()
+                        .map(|id| format!(" [{id}]"))
+                        .unwrap_or_default();
+                    phone.push(format!("{headline}{tag}\n{text}{reply}"));
                     notices.push(Notice::Phone);
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Applies effects and stores the run in one transaction: all of it, or
+/// nothing (f15).
+pub fn commit(
+    conn: &Connection,
+    run: &mut FeatureRun,
+    effects: &[Effect],
+    notices: &mut Vec<Notice>,
+) -> Result<(), String> {
+    let mut phone = vec![];
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    store_effects(&tx, run, effects, notices, &mut phone)?;
+    save(&tx, run)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    for text in phone {
+        if let Err(error) = post_phone(conn, run, &text) {
+            eprintln!(
+                "[feature-run] couldn't post to the phone thread of {}: {error}",
+                run.id
+            );
         }
     }
     Ok(())
@@ -496,6 +592,7 @@ pub struct StartPlan {
     pub project_directory: Option<String>,
     pub branch: Option<String>,
     pub base_branch: Option<String>,
+    pub base_commit: Option<String>,
     pub command: Option<String>,
 }
 
@@ -541,21 +638,34 @@ pub fn plan_start(
         project_directory: origin.project_directory,
         branch,
         base_branch: origin.branch,
+        base_commit: None,
         command,
     })
 }
 
-/// Creates a new-worktree run's worktree and branch; the git work runs
-/// without the database lock when the caller can arrange it.
+/// Creates a new-worktree run's worktree on a fresh branch from an explicitly
+/// resolved base (an existing `feature/<name>` is refused), and records the
+/// commit the run starts from; the git work runs without the database lock
+/// when the caller can arrange it.
 pub fn provision(plan: &mut StartPlan, provisioner: &dyn Provisioner) -> Result<(), String> {
     if plan.config.where_kind != "new_worktree" {
+        let dir = plan.directory.clone().unwrap_or_default();
+        plan.base_commit = provisioner.resolve_commit(&dir, "HEAD");
         return Ok(());
     }
     let project = plan.project_directory.clone().unwrap_or_default();
     let branch = plan.branch.clone().unwrap_or_default();
-    if plan.base_branch.is_none() {
-        plan.base_branch = provisioner.default_branch(&project);
+    if provisioner.branch_exists(&project, &branch) {
+        return Err(format!(
+            "A branch {branch} already exists; choose another name for the run."
+        ));
     }
+    let base = plan
+        .base_branch
+        .clone()
+        .or_else(|| provisioner.default_branch(&project))
+        .ok_or("Couldn't tell which branch the run should start from.")?;
+    plan.base_branch = Some(base.clone());
     let derived = provisioner.derive_worktree_path(&project, &branch)?;
     if derived.exists {
         return Err(format!(
@@ -563,7 +673,8 @@ pub fn provision(plan: &mut StartPlan, provisioner: &dyn Provisioner) -> Result<
             derived.path
         ));
     }
-    let path = provisioner.create_worktree(&project, &branch, None)?;
+    let path = provisioner.create_worktree(&project, &branch, Some(&base))?;
+    plan.base_commit = provisioner.resolve_commit(&path, "HEAD");
     plan.directory = Some(path);
     Ok(())
 }
@@ -579,11 +690,12 @@ pub fn record_start(
         .directory
         .clone()
         .ok_or("The run has no folder to work in.")?;
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let mut child = None;
     let mut plan_tile = plan.plan_tile_id.clone();
     if plan.config.where_kind == "new_worktree" {
         let ws = crate::insert_workstream(
-            conn,
+            &tx,
             crate::NewWorkstream {
                 name: format!("feature: {}", plan.config.name),
                 directory: Some(directory.clone()),
@@ -595,14 +707,14 @@ pub fn record_start(
             },
         )?;
         let tile = crate::insert_tile(
-            conn,
+            &tx,
             &ws.id,
             "plan",
             Some("Plan".into()),
             Some(serde_json::json!({ "featureRunId": plan.id }).to_string()),
         )?;
         crate::insert_tile(
-            conn,
+            &tx,
             &ws.id,
             "file_explorer",
             Some("Repo Explorer".into()),
@@ -610,7 +722,6 @@ pub fn record_start(
         )?;
         plan_tile = Some(tile.id);
         child = Some(ws.id);
-        notices.push(Notice::Workstreams);
     }
     let now = now_ms();
     let run = FeatureRun {
@@ -623,6 +734,7 @@ pub fn record_start(
         directory,
         branch: plan.branch.clone(),
         base_branch: plan.base_branch.clone(),
+        base_commit: plan.base_commit.clone(),
         session_id: uuid::Uuid::new_v4().to_string(),
         command: plan.command.clone(),
         config: plan.config,
@@ -631,23 +743,31 @@ pub fn record_start(
         created_at: now,
         updated_at: now,
     };
-    insert(conn, &run)?;
+    insert(&tx, &run)?;
     append_log(
-        conn,
+        &tx,
         &run.id,
         Stage::Idea,
         "config",
         &format!(
-            "Started “{}” in {}{}.",
+            "Started “{}” in {}{}{}.",
             run.name,
             run.directory,
             run.branch
                 .as_deref()
                 .map(|b| format!(" on {b}"))
+                .unwrap_or_default(),
+            run.base_commit
+                .as_deref()
+                .map(|c| format!(" from {}", &c[..c.len().min(10)]))
                 .unwrap_or_default()
         ),
         &[],
     )?;
+    tx.commit().map_err(|e| e.to_string())?;
+    if run.child_workstream_id.is_some() {
+        notices.push(Notice::Workstreams);
+    }
     notices.push(Notice::Run(run.id.clone()));
     Ok(run)
 }
@@ -680,41 +800,47 @@ pub enum Action {
 }
 
 /// Applies a person's action to a run, stores it, and says what changed.
-/// The caller kicks the runner (`kick`) so the run goes on.
+/// With `expected_gate`, a gate action is refused unless that gate is still
+/// the one open (a delayed reply or a stale screen). The caller kicks the
+/// runner (`kick`) so the run goes on.
 pub fn act(
     conn: &Connection,
     id: &str,
     action: Action,
+    expected_gate: Option<&str>,
     notices: &mut Vec<Notice>,
 ) -> Result<FeatureRun, String> {
     let mut run = require(conn, id)?;
+    let expected = expected_gate.filter(|g| !g.is_empty());
     let effects = match action {
-        Action::Approve => engine::approve_gate(&mut run.engine, &run.config)?,
+        Action::Approve => engine::approve_gate(&mut run.engine, &run.config, expected)?,
         Action::RequestChanges(text) => {
-            engine::request_changes(&mut run.engine, &run.config, &text)?
+            engine::request_changes(&mut run.engine, &run.config, &text, expected)?
         }
-        Action::Answer(text) => engine::answer_question(&mut run.engine, &run.config, &text)?,
-        Action::Retry => engine::retry_stage(&mut run.engine, &run.config)?,
+        Action::Answer(text) => {
+            engine::answer_question(&mut run.engine, &run.config, &text, expected)?
+        }
+        Action::Retry => engine::retry_stage(&mut run.engine, &run.config, expected)?,
         Action::Resume(text) => {
-            engine::resume_with_instructions(&mut run.engine, &run.config, &text)?
+            engine::resume_with_instructions(&mut run.engine, &run.config, &text, expected)?
         }
         Action::Stop => {
-            let effects = engine::stop_run(&mut run.engine)?;
+            let effects = engine::stop_run(&mut run.engine, expected)?;
             if let Some(runtime) = runtime() {
                 runtime.kill_process(id);
             }
             effects
         }
         Action::UpdateConfig(config) => {
-            let problems = engine::validate_events(&config.events);
-            if !problems.is_empty() {
-                return Err(problems.join(" "));
-            }
             let mut next = *config;
             // What a run is, and where, is fixed once it started.
             next.idea = run.config.idea.clone();
             next.name = run.config.name.clone();
             next.where_kind = run.config.where_kind.clone();
+            let problems = engine::validate_config(&next);
+            if !problems.is_empty() {
+                return Err(problems.join(" "));
+            }
             let stage = run
                 .engine
                 .running
@@ -734,30 +860,37 @@ pub fn act(
                 .collect()
         }
     };
-    apply_effects(conn, &run, &effects, notices)?;
-    save(conn, &mut run)?;
+    commit(conn, &mut run, &effects, notices)?;
     notices.push(Notice::Run(id.to_string()));
     Ok(run)
 }
 
 /// A phone reply to a run's notification: "approve" or "stop" at a gate,
-/// otherwise the answer to the agent's question.
+/// otherwise the answer to the agent's question. `gate` is the gate the
+/// phone saw: a reply for an earlier gate is refused.
 pub fn phone_reply(
     conn: &Connection,
     id: &str,
     text: &str,
+    gate: Option<&str>,
     notices: &mut Vec<Notice>,
 ) -> Result<FeatureRun, String> {
     let run = require(conn, id)?;
     let word = text.trim().trim_end_matches(['.', '!']).to_lowercase();
     if word == "stop" {
-        return act(conn, id, Action::Stop, notices);
+        return act(conn, id, Action::Stop, gate, notices);
     }
     let kind = run.engine.gate.as_ref().map(|g| g.kind.clone());
     match kind.as_deref() {
-        Some("question") => act(conn, id, Action::Answer(text.trim().to_string()), notices),
+        Some("question") => act(
+            conn,
+            id,
+            Action::Answer(text.trim().to_string()),
+            gate,
+            notices,
+        ),
         Some("grill" | "acceptance" | "plan" | "ship") if word == "approve" => {
-            act(conn, id, Action::Approve, notices)
+            act(conn, id, Action::Approve, gate, notices)
         }
         Some("grill" | "acceptance" | "plan" | "ship") => {
             Err("This run is waiting at a gate: reply “approve” or “stop”.".into())
@@ -767,8 +900,8 @@ pub fn phone_reply(
 }
 
 /// Kill stage: stops the running turn's process group (by PID). The runner
-/// then records the stage failed at a failure gate. With no runner (the app
-/// restarted meanwhile), the kill is recorded at once.
+/// then records the stage failed at a failure gate. With no runner driving
+/// the run (the app restarted meanwhile), the kill is recorded at once.
 pub fn kill_stage(
     conn: &Connection,
     id: &str,
@@ -781,15 +914,20 @@ pub fn kill_stage(
     if runtime().is_some_and(|r| r.kill_process(id)) {
         return Ok(run);
     }
-    let effects = engine::complete_step(&mut run.engine, &run.config, Outcome::Killed);
-    apply_effects(conn, &run, &effects, notices)?;
-    save(conn, &mut run)?;
+    let effects = engine::complete_step(
+        &mut run.engine,
+        &run.config,
+        Outcome::Killed {
+            session_started: false,
+        },
+    );
+    commit(conn, &mut run, &effects, notices)?;
     notices.push(Notice::Run(id.to_string()));
     Ok(run)
 }
 
-/// At app start: a run left mid-turn lost that turn, so it stops at a
-/// failure gate. Returns the runs changed.
+/// At app start: a run left mid-turn (or between turns) stops at a
+/// recoverable failure gate. Returns the runs changed.
 pub fn interrupt_stale(conn: &Connection) -> Result<Vec<String>, String> {
     let mut changed = vec![];
     for mut run in list(conn, None)? {
@@ -801,42 +939,90 @@ pub fn interrupt_stale(conn: &Connection) -> Result<Vec<String>, String> {
             continue;
         }
         let mut notices = vec![];
-        apply_effects(conn, &run, &effects, &mut notices)?;
-        save(conn, &mut run)?;
+        commit(conn, &mut run, &effects, &mut notices)?;
         changed.push(run.id.clone());
     }
     Ok(changed)
+}
+
+/// Whether the run's session left acceptance.md under `session_root`.
+pub fn acceptance_written(session_root: &std::path::Path, run: &FeatureRun) -> bool {
+    session_root
+        .join(&run.session_id)
+        .join("files/features")
+        .join(&run.name)
+        .join("acceptance.md")
+        .is_file()
+}
+
+/// The environment of one turn of a run: the agent socket, and a fresh
+/// identity for the run (tile `feature-run:<id>`) scoped to the run's own
+/// workstream, so concurrent runs never revoke each other's (f13).
+pub fn run_env(
+    run: &FeatureRun,
+    identities: &crate::agent_registry::IdentityRegistry,
+    socket: Option<String>,
+) -> Vec<(String, String)> {
+    let (workstream, _) = inbox_destination(run);
+    let tile = phone_thread(&run.id);
+    let mut env = vec![
+        ("WORKSTREAMS_ACTIVE_WS".to_string(), workstream.clone()),
+        ("WORKSTREAMS_ACTIVE_TILE".to_string(), tile.clone()),
+        (
+            crate::agent_registry::TOKEN_ENV_VAR.to_string(),
+            identities.issue(&tile, &workstream),
+        ),
+    ];
+    if let Some(socket) = socket {
+        env.push((crate::agent_socket::SOCKET_ENV_VAR.to_string(), socket));
+    }
+    env
 }
 
 // ── The stage runner ─────────────────────────────────────────────────
 
 #[derive(Default)]
 struct Active {
+    /// The last turn handed out; each turn has its own id.
+    turns: u64,
+    /// The turn executing now, if any.
+    executing: Option<u64>,
     pid: Option<u32>,
+    /// The turn a Kill stage was asked for; only that turn is killed.
+    killed: Option<u64>,
     /// An action arrived while the runner was finishing: look again.
     dirty: bool,
-    killed: bool,
 }
 
 /// Builds a run's Copilot environment (the agent socket and identity).
 pub type EnvFn = dyn Fn(&Connection, &FeatureRun) -> Vec<(String, String)> + Send + Sync;
+/// Revokes what `EnvFn` issued for a run, once its turn ended.
+pub type ReleaseFn = dyn Fn(&str) + Send + Sync;
 pub type NotifyFn = dyn Fn(Notice) + Send + Sync;
 /// A session's todos as (id, status), read from its session.db.
 pub type TodosFn = dyn Fn(&str) -> Vec<(String, String)> + Send + Sync;
+
+/// What a runner needs besides the database, launcher and clock.
+pub struct RuntimeHooks {
+    /// Where each run's JSONL events are kept.
+    pub events_root: PathBuf,
+    /// Where Copilot keeps sessions (`~/.copilot/session-state`).
+    pub session_root: PathBuf,
+    pub notify: Arc<NotifyFn>,
+    pub env: Arc<EnvFn>,
+    pub release: Arc<ReleaseFn>,
+    pub todos: Arc<TodosFn>,
+}
 
 /// Runs each run's turns, one at a time per run, any number of runs at once.
 pub struct Runtime {
     pub db: Arc<Mutex<Connection>>,
     pub launcher: Arc<dyn Launcher>,
     pub clock: Arc<dyn Clock>,
-    /// Where each run's JSONL events are kept.
-    pub events_root: PathBuf,
-    pub notify: Arc<NotifyFn>,
-    /// The environment a run's Copilot process gets (the agent socket).
-    pub env: Arc<EnvFn>,
-    /// Reads a run's session todos, to record their status history.
-    pub todos: Arc<TodosFn>,
+    hooks: RuntimeHooks,
     active: Mutex<HashMap<String, Active>>,
+    /// Set when the app quits: nothing new spawns and no outcome is recorded.
+    shutting_down: std::sync::atomic::AtomicBool,
 }
 
 static RUNTIME: OnceLock<Arc<Runtime>> = OnceLock::new();
@@ -890,33 +1076,40 @@ pub fn turn_argv(
     Ok((program, args))
 }
 
+/// The turn a runner handed out.
+struct Turn {
+    id: u64,
+    run: FeatureRun,
+    spawn: engine::Spawn,
+    launch: LaunchSpec,
+}
+
 impl Runtime {
     pub fn new(
         db: Arc<Mutex<Connection>>,
         launcher: Arc<dyn Launcher>,
         clock: Arc<dyn Clock>,
-        events_root: PathBuf,
-        notify: Arc<NotifyFn>,
-        env: Arc<EnvFn>,
-        todos: Arc<TodosFn>,
+        hooks: RuntimeHooks,
     ) -> Arc<Self> {
         Arc::new(Runtime {
             db,
             launcher,
             clock,
-            events_root,
-            notify,
-            env,
-            todos,
+            hooks,
             active: Mutex::new(HashMap::new()),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    fn quitting(&self) -> bool {
+        self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Re-reads the run's session todos and records what changed; true when
     /// something did. Called on stage changes and after each finished tool
     /// call, since a tool call (sql, or a shell sqlite3) is how todos change.
     fn observe_todos(&self, id: &str, session_id: &str) -> bool {
-        let todos = (self.todos)(session_id);
+        let todos = (self.hooks.todos)(session_id);
         match self.db.lock() {
             Ok(db) => record_todo_statuses(&db, id, &todos).unwrap_or(false),
             Err(_) => false,
@@ -924,6 +1117,9 @@ impl Runtime {
     }
 
     pub fn kick(self: &Arc<Self>, id: &str) {
+        if self.quitting() {
+            return;
+        }
         let mut active = self.active.lock().unwrap();
         if let Some(entry) = active.get_mut(id) {
             entry.dirty = true;
@@ -936,31 +1132,43 @@ impl Runtime {
         std::thread::spawn(move || me.drive(&id));
     }
 
-    /// Kills the run's running turn by PID; false when this runner isn't
-    /// driving the run. A turn not spawned yet is killed as it spawns.
+    /// Kills the run's executing turn by PID (a turn not spawned yet is
+    /// killed as it spawns); false when no turn of the run executes here.
+    /// Callers hold the database lock, as the runner does when it hands a
+    /// turn out and records its end, so a late kill can't reach the next turn.
     pub fn kill_process(&self, id: &str) -> bool {
         let mut active = self.active.lock().unwrap();
-        match active.get_mut(id) {
-            Some(entry) => {
-                entry.killed = true;
-                if let Some(pid) = entry.pid {
-                    periodic_runner::kill_tree(pid);
-                }
-                true
-            }
-            None => false,
+        let Some(entry) = active.get_mut(id) else {
+            return false;
+        };
+        let Some(turn) = entry.executing else {
+            return false;
+        };
+        entry.killed = Some(turn);
+        if let Some(pid) = entry.pid {
+            periodic_runner::kill_tree(pid);
         }
+        true
     }
 
     pub fn is_driving(&self, id: &str) -> bool {
         self.active.lock().unwrap().contains_key(id)
     }
 
-    pub fn kill_all(&self) {
+    /// App shutdown: nothing new spawns, every running turn is killed by PID,
+    /// and its end is not recorded (the next start reconciles it). Waits up
+    /// to `wait` for the runners to stop.
+    pub fn kill_all(&self, wait: std::time::Duration) {
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         for entry in self.active.lock().unwrap().values() {
             if let Some(pid) = entry.pid {
                 periodic_runner::kill_tree(pid);
             }
+        }
+        let deadline = std::time::Instant::now() + wait;
+        while std::time::Instant::now() < deadline && !self.active.lock().unwrap().is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 
@@ -968,29 +1176,24 @@ impl Runtime {
         let mut seen: Vec<Notice> = vec![];
         for notice in notices {
             if !seen.contains(&notice) {
-                (self.notify)(notice.clone());
+                (self.hooks.notify)(notice.clone());
                 seen.push(notice);
             }
         }
     }
 
-    /// Takes the run's next turn, under the lock; None when it waits or ended.
-    fn next_turn(&self, id: &str) -> Option<(FeatureRun, engine::Spawn, LaunchSpec)> {
+    /// Takes the run's next turn, under the lock; None when it waits, ended,
+    /// the app is quitting, or its state couldn't be stored (then nothing
+    /// spawns).
+    fn next_turn(&self, id: &str) -> Option<Turn> {
+        if self.quitting() {
+            return None;
+        }
         let db = self.db.lock().ok()?;
         let mut run = get(&db, id).ok()??;
         let mut notices = vec![];
         let mut effects = engine::advance(&mut run.engine, &run.config);
         let spawn = engine::begin_step(&mut run.engine, &run.config);
-        let launch = spawn.as_ref().map(|spawn| {
-            turn_argv(run.command.as_deref(), spawn, &run.session_id).map(|(program, args)| {
-                LaunchSpec {
-                    program,
-                    args,
-                    cwd: run.directory.clone(),
-                    env: (self.env)(&db, &run),
-                }
-            })
-        });
         if let Some(spawn) = &spawn {
             effects.push(Effect::Log {
                 stage: spawn.stage,
@@ -1012,17 +1215,42 @@ impl Runtime {
                 },
             });
         }
-        let _ = apply_effects(&db, &run, &effects, &mut notices);
-        let _ = save(&db, &mut run);
+        if let Err(error) = commit(&db, &mut run, &effects, &mut notices) {
+            eprintln!("[feature-run] couldn't store run {id}; nothing spawns: {error}");
+            return None;
+        }
+        let turn = spawn.map(|spawn| {
+            let launch = turn_argv(run.command.as_deref(), &spawn, &run.session_id).map(
+                |(program, args)| LaunchSpec {
+                    program,
+                    args,
+                    cwd: run.directory.clone(),
+                    env: (self.hooks.env)(&db, &run),
+                },
+            );
+            let mut active = self.active.lock().unwrap();
+            let entry = active.entry(id.to_string()).or_default();
+            entry.turns += 1;
+            entry.executing = Some(entry.turns);
+            entry.pid = None;
+            entry.killed = None;
+            (entry.turns, spawn, launch)
+        });
         notices.push(Notice::Run(id.to_string()));
         drop(db);
         self.observe_todos(id, &run.session_id);
         self.emit(notices);
-        match (spawn, launch) {
-            (Some(spawn), Some(Ok(launch))) => Some((run, spawn, launch)),
-            (Some(_), Some(Err(error))) => {
+        match turn {
+            Some((turn_id, spawn, Ok(launch))) => Some(Turn {
+                id: turn_id,
+                run,
+                spawn,
+                launch,
+            }),
+            Some((turn_id, _, Err(error))) => {
                 self.finish_turn(
                     id,
+                    turn_id,
                     Outcome::Failed {
                         error,
                         no_retry: true,
@@ -1031,18 +1259,52 @@ impl Runtime {
                 );
                 self.next_turn(id)
             }
-            _ => None,
+            None => None,
         }
     }
 
-    fn finish_turn(&self, id: &str, outcome: Outcome) {
+    /// Records a turn's end, under the database lock: a Kill stage for this
+    /// turn makes it killed; a kill that came after the end is a no-op. While
+    /// the app quits nothing is recorded (the next start reconciles it).
+    fn finish_turn(&self, id: &str, turn: u64, outcome: Outcome) {
         let mut notices = vec![];
         let mut session = None;
         if let Ok(db) = self.db.lock() {
+            let killed = match self.active.lock().unwrap().get_mut(id) {
+                Some(entry) => {
+                    let killed = entry.killed == Some(turn);
+                    entry.executing = None;
+                    entry.pid = None;
+                    entry.killed = None;
+                    killed
+                }
+                None => false,
+            };
+            (self.hooks.release)(id);
+            if self.quitting() {
+                return;
+            }
             if let Ok(Some(mut run)) = get(&db, id) {
+                let outcome = if killed {
+                    Outcome::Killed {
+                        session_started: matches!(
+                            outcome,
+                            Outcome::Ok { .. }
+                                | Outcome::NeedsInput { .. }
+                                | Outcome::Failed {
+                                    session_started: true,
+                                    ..
+                                }
+                        ),
+                    }
+                } else {
+                    let exists = acceptance_written(&self.hooks.session_root, &run);
+                    engine::acceptance_guard(&run.engine, &run.config, outcome, exists)
+                };
                 let effects = engine::complete_step(&mut run.engine, &run.config, outcome);
-                let _ = apply_effects(&db, &run, &effects, &mut notices);
-                let _ = save(&db, &mut run);
+                if let Err(error) = commit(&db, &mut run, &effects, &mut notices) {
+                    eprintln!("[feature-run] couldn't store the end of a turn of {id}: {error}");
+                }
                 session = Some(run.session_id);
             }
         }
@@ -1053,12 +1315,31 @@ impl Runtime {
         self.emit(notices);
     }
 
+    /// Stores that the session exists, as soon as the turn shows it does, so
+    /// a retry resumes it even after a kill or a restart (f9).
+    fn mark_session_started(&self, id: &str) {
+        if let Ok(db) = self.db.lock() {
+            if let Ok(Some(mut run)) = get(&db, id) {
+                if !run.engine.session_started {
+                    run.engine.session_started = true;
+                    let _ = save(&db, &mut run);
+                }
+            }
+        }
+    }
+
     fn drive(self: Arc<Self>, id: &str) {
         loop {
-            let Some((run, spawn, launch)) = self.next_turn(id) else {
+            let Some(Turn {
+                id: turn,
+                run,
+                spawn,
+                launch,
+            }) = self.next_turn(id)
+            else {
                 let mut active = self.active.lock().unwrap();
                 match active.get_mut(id) {
-                    Some(entry) if entry.dirty => {
+                    Some(entry) if entry.dirty && !self.quitting() => {
                         entry.dirty = false;
                         continue;
                     }
@@ -1068,11 +1349,12 @@ impl Runtime {
                     }
                 }
             };
-            let events = self.events_root.join(format!("{}.jsonl", run.id));
+            let events = self.hooks.events_root.join(format!("{}.jsonl", run.id));
             let mut logged_messages = 0usize;
             let mut logged_tools = 0usize;
             let mut finished_tools = 0usize;
             let mut pending_tools: Vec<String> = vec![];
+            let mut evidence = run.engine.session_started;
             let stage = spawn.stage;
             let result = periodic_runner::execute(
                 self.launcher.as_ref(),
@@ -1084,7 +1366,7 @@ impl Runtime {
                     Progress::Spawned(pid) => {
                         if let Some(entry) = self.active.lock().unwrap().get_mut(id) {
                             entry.pid = Some(pid);
-                            if entry.killed {
+                            if entry.killed == Some(turn) || self.quitting() {
                                 periodic_runner::kill_tree(pid);
                             }
                         }
@@ -1092,6 +1374,10 @@ impl Runtime {
                     Progress::Changed {
                         tools, messages, ..
                     } => {
+                        if !evidence && (!tools.is_empty() || !messages.is_empty()) {
+                            evidence = true;
+                            self.mark_session_started(id);
+                        }
                         for tool in tools.iter().skip(logged_tools) {
                             pending_tools.push(tool.name.clone());
                         }
@@ -1100,7 +1386,7 @@ impl Runtime {
                         if finished > finished_tools {
                             finished_tools = finished;
                             if self.observe_todos(id, &run.session_id) {
-                                (self.notify)(Notice::Run(id.to_string()));
+                                (self.hooks.notify)(Notice::Run(id.to_string()));
                             }
                         }
                         if messages.len() > logged_messages {
@@ -1117,7 +1403,7 @@ impl Runtime {
                                 }
                             }
                             logged_messages = messages.len();
-                            (self.notify)(Notice::Run(id.to_string()));
+                            (self.hooks.notify)(Notice::Run(id.to_string()));
                         }
                     }
                 },
@@ -1127,34 +1413,24 @@ impl Runtime {
                     let _ = append_log(&db, id, stage, "message", "Tool calls", &pending_tools);
                 }
             }
-            let killed = {
-                let mut active = self.active.lock().unwrap();
-                let entry = active.entry(id.to_string()).or_default();
-                entry.pid = None;
-                std::mem::take(&mut entry.killed)
+            let outcome = match result.status.as_str() {
+                "ok" => Outcome::Ok {
+                    answer: result.answer.clone(),
+                },
+                "needs_input" => Outcome::NeedsInput {
+                    answer: result.answer.clone().unwrap_or_default(),
+                    question: result.question.clone().unwrap_or_default(),
+                },
+                _ => Outcome::Failed {
+                    error: result
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "The turn failed".into()),
+                    no_retry: false,
+                    session_started: result.session_started || evidence,
+                },
             };
-            let outcome = if killed {
-                Outcome::Killed
-            } else {
-                match result.status.as_str() {
-                    "ok" => Outcome::Ok {
-                        answer: result.answer.clone(),
-                    },
-                    "needs_input" => Outcome::NeedsInput {
-                        answer: result.answer.clone().unwrap_or_default(),
-                        question: result.question.clone().unwrap_or_default(),
-                    },
-                    _ => Outcome::Failed {
-                        error: result
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| "The turn failed".into()),
-                        no_retry: false,
-                        session_started: result.session_started || result.exit_code.is_some(),
-                    },
-                }
-            };
-            self.finish_turn(id, outcome);
+            self.finish_turn(id, turn, outcome);
         }
     }
 }
@@ -1183,6 +1459,7 @@ mod tests {
     #[derive(Default)]
     struct FakeProvisioner {
         made: Mutex<Vec<(String, String)>>,
+        bases: Mutex<Vec<Option<String>>>,
     }
 
     impl Provisioner for FakeProvisioner {
@@ -1192,12 +1469,19 @@ mod tests {
                 exists: branch.ends_with("taken"),
             })
         }
+        fn branch_exists(&self, _: &str, branch: &str) -> bool {
+            branch.ends_with("existing")
+        }
+        fn resolve_commit(&self, directory: &str, rev: &str) -> Option<String> {
+            Some(format!("sha:{directory}:{rev}"))
+        }
         fn create_worktree(
             &self,
             project: &str,
             branch: &str,
-            _: Option<&str>,
+            base: Option<&str>,
         ) -> Result<String, String> {
+            self.bases.lock().unwrap().push(base.map(str::to_string));
             self.made
                 .lock()
                 .unwrap()
@@ -1433,7 +1717,7 @@ mod tests {
                     .kind,
                 "grill"
             );
-            act(&conn, &run.id, Action::Approve, &mut vec![]).unwrap();
+            act(&conn, &run.id, Action::Approve, None, &mut vec![]).unwrap();
             // A failure, then a retry to the end.
             let mut stored = get(&conn, &run.id).unwrap().unwrap();
             engine::advance(&mut stored.engine, &stored.config);
@@ -1449,7 +1733,7 @@ mod tests {
             );
             apply_effects(&conn, &stored, &effects, &mut vec![]).unwrap();
             save(&conn, &mut stored).unwrap();
-            act(&conn, &run.id, Action::Retry, &mut vec![]).unwrap();
+            act(&conn, &run.id, Action::Retry, None, &mut vec![]).unwrap();
             settle(&conn, &run.id);
             assert_eq!(get(&conn, &run.id).unwrap().unwrap().status, "done");
             assert_eq!(phone_count(&conn, &run.id), expected, "phone {phone}");
@@ -1492,10 +1776,10 @@ mod tests {
         )
         .unwrap();
         settle(&conn, &run.id);
-        assert!(phone_reply(&conn, &run.id, "sure", &mut vec![])
+        assert!(phone_reply(&conn, &run.id, "sure", None, &mut vec![])
             .unwrap_err()
             .contains("approve"));
-        let moved = phone_reply(&conn, &run.id, "Approve", &mut vec![]).unwrap();
+        let moved = phone_reply(&conn, &run.id, "Approve", None, &mut vec![]).unwrap();
         assert!(moved.engine.gate.is_none());
         settle(&conn, &run.id);
         // Acceptance gate next: request changes, then a config edit, then stop.
@@ -1505,6 +1789,7 @@ mod tests {
             &conn,
             &run.id,
             Action::RequestChanges("More tests".into()),
+            None,
             &mut vec![],
         )
         .unwrap();
@@ -1520,6 +1805,7 @@ mod tests {
             &conn,
             &run.id,
             Action::UpdateConfig(Box::new(edited)),
+            None,
             &mut vec![],
         )
         .unwrap();
@@ -1542,13 +1828,14 @@ mod tests {
             &conn,
             &run.id,
             Action::UpdateConfig(Box::new(cyclic)),
+            None,
             &mut vec![]
         )
         .unwrap_err()
         .contains("a → b → a"));
-        let stopped = phone_reply(&conn, &run.id, "stop", &mut vec![]).unwrap();
+        let stopped = phone_reply(&conn, &run.id, "stop", None, &mut vec![]).unwrap();
         assert_eq!(stopped.status, "stopped");
-        assert!(act(&conn, &run.id, Action::Approve, &mut vec![]).is_err());
+        assert!(act(&conn, &run.id, Action::Approve, None, &mut vec![]).is_err());
         let log = read_log(&conn, &run.id).unwrap();
         let kinds: Vec<&str> = log.iter().map(|e| e.kind.as_str()).collect();
         assert!(kinds.contains(&"config") && kinds.contains(&"gate") && kinds.contains(&"error"));
@@ -1588,7 +1875,7 @@ mod tests {
         assert!(kill_stage(&conn, &run.id, &mut vec![])
             .unwrap_err()
             .contains("No stage"));
-        act(&conn, &run.id, Action::Retry, &mut vec![]).unwrap();
+        act(&conn, &run.id, Action::Retry, None, &mut vec![]).unwrap();
         let mut stored = get(&conn, &run.id).unwrap().unwrap();
         engine::advance(&mut stored.engine, &stored.config);
         engine::begin_step(&mut stored.engine, &stored.config).unwrap();
@@ -1602,7 +1889,7 @@ mod tests {
         );
         apply_effects(&conn, &stored, &effects, &mut vec![]).unwrap();
         save(&conn, &mut stored).unwrap();
-        let answered = phone_reply(&conn, &run.id, "Reuse it", &mut vec![]).unwrap();
+        let answered = phone_reply(&conn, &run.id, "Reuse it", None, &mut vec![]).unwrap();
         assert!(answered.engine.gate.is_none());
         let mut stored = answered.clone();
         engine::advance(&mut stored.engine, &stored.config);
@@ -1694,6 +1981,337 @@ mod tests {
             vec![("a", "pending"), ("b", "pending"), ("a", "in_progress")]
         );
         assert!(history.iter().all(|t| t.at > 0));
+    }
+
+    #[test]
+    fn f10_f11_a_new_worktree_starts_fresh_from_its_resolved_base_and_records_the_commit() {
+        let conn = db();
+        let provisioner = FakeProvisioner::default();
+        let run = start(
+            &conn,
+            &provisioner,
+            "w1",
+            None,
+            config("fresh", "new_worktree"),
+            &mut vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            provisioner.bases.lock().unwrap().as_slice(),
+            [Some("master".to_string())]
+        );
+        assert_eq!(
+            run.base_commit.as_deref(),
+            Some("sha:/wt/feature-fresh:HEAD")
+        );
+        assert_eq!(
+            get(&conn, &run.id).unwrap().unwrap().base_commit,
+            run.base_commit
+        );
+        let refused = start(
+            &conn,
+            &provisioner,
+            "w1",
+            None,
+            config("existing", "new_worktree"),
+            &mut vec![],
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused,
+            "A branch feature/existing already exists; choose another name for the run."
+        );
+        assert_eq!(provisioner.made.lock().unwrap().len(), 1);
+        // In place: the folder's commit at the start, not its moving branch.
+        let here = start(
+            &conn,
+            &provisioner,
+            "w1",
+            None,
+            config("here", "folder"),
+            &mut vec![],
+        )
+        .unwrap();
+        assert_eq!(here.base_commit.as_deref(), Some("sha:/repo:HEAD"));
+    }
+
+    #[test]
+    fn f14_a_child_runs_gate_item_opens_its_own_workstream_even_when_muted_and_f15_bounds_it() {
+        let conn = db();
+        crate::inbox_mute::mute(&conn, None).unwrap();
+        assert!(crate::inbox_mute::is_muted(&conn).unwrap());
+        let run = start(
+            &conn,
+            &FakeProvisioner::default(),
+            "w1",
+            Some("t-origin"),
+            config("child", "new_worktree"),
+            &mut vec![],
+        )
+        .unwrap();
+        let mut stored = get(&conn, &run.id).unwrap().unwrap();
+        engine::advance(&mut stored.engine, &stored.config);
+        engine::begin_step(&mut stored.engine, &stored.config).unwrap();
+        let long = "x".repeat(30_000);
+        let effects = engine::complete_step(
+            &mut stored.engine,
+            &stored.config,
+            Outcome::NeedsInput {
+                answer: format!("NEEDS INPUT: {long}"),
+                question: long,
+            },
+        );
+        commit(&conn, &mut stored, &effects, &mut vec![]).unwrap();
+        let (ws, tile, body): (String, String, String) = conn
+            .query_row(
+                "SELECT workstream_id, tile_id, body FROM agent_messages WHERE level = 'needs-you'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(Some(ws), run.child_workstream_id);
+        assert_eq!(Some(tile), run.plan_tile_id);
+        assert!(body.chars().count() < 4_500, "{}", body.len());
+        assert!(body.contains('…'));
+        assert!(body.ends_with(&format!("({})", phone_thread(&run.id))));
+        let phone: String = conn
+            .query_row(
+                "SELECT text FROM companion_messages WHERE tile_id = ?1",
+                [phone_thread(&run.id)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(phone.chars().count() <= NOTIFY_MAX);
+        assert!(phone.contains(&format!("[{}]", stored.engine.gate.as_ref().unwrap().id)));
+    }
+
+    #[test]
+    fn f8_a_phone_reply_for_an_earlier_gate_is_refused() {
+        let conn = db();
+        let mut c = config("stale", "folder");
+        c.gates.grill = true;
+        let run = start(
+            &conn,
+            &FakeProvisioner::default(),
+            "w1",
+            None,
+            c,
+            &mut vec![],
+        )
+        .unwrap();
+        settle(&conn, &run.id);
+        let grill = get(&conn, &run.id)
+            .unwrap()
+            .unwrap()
+            .engine
+            .gate
+            .unwrap()
+            .id;
+        phone_reply(&conn, &run.id, "approve", Some(&grill), &mut vec![]).unwrap();
+        settle(&conn, &run.id);
+        let refused =
+            phone_reply(&conn, &run.id, "approve", Some(&grill), &mut vec![]).unwrap_err();
+        assert_eq!(refused, engine::STALE_GATE);
+        assert_eq!(
+            phone_reply(&conn, &run.id, "stop", Some(&grill), &mut vec![]).unwrap_err(),
+            engine::STALE_GATE
+        );
+        let current = get(&conn, &run.id)
+            .unwrap()
+            .unwrap()
+            .engine
+            .gate
+            .unwrap()
+            .id;
+        assert_eq!(
+            phone_reply(&conn, &run.id, "stop", Some(&current), &mut vec![])
+                .unwrap()
+                .status,
+            "stopped"
+        );
+    }
+
+    #[test]
+    fn f13_each_run_gets_its_own_identity_scoped_to_its_workstream() {
+        let conn = db();
+        let provisioner = FakeProvisioner::default();
+        let a = start(
+            &conn,
+            &provisioner,
+            "w1",
+            Some("t-origin"),
+            config("a", "folder"),
+            &mut vec![],
+        )
+        .unwrap();
+        let b = start(
+            &conn,
+            &provisioner,
+            "w1",
+            Some("t-origin"),
+            config("b", "new_worktree"),
+            &mut vec![],
+        )
+        .unwrap();
+        let identities = crate::agent_registry::IdentityRegistry::new();
+        let token = |env: &[(String, String)]| {
+            env.iter()
+                .find(|(k, _)| k == crate::agent_registry::TOKEN_ENV_VAR)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let ta = token(&run_env(&a, &identities, None));
+        let tb = token(&run_env(&b, &identities, None));
+        let ws = |t: &str| {
+            identities
+                .resolve(Some(t))
+                .unwrap()
+                .workstream_id()
+                .map(str::to_string)
+        };
+        assert_eq!(ws(&ta).as_deref(), Some("w1"));
+        assert_eq!(ws(&tb), b.child_workstream_id);
+        identities.forget_tile(&phone_thread(&a.id));
+        assert!(identities.resolve(Some(&ta)).is_err());
+        assert!(identities.resolve(Some(&tb)).is_ok());
+    }
+
+    fn bare_runtime(conn: Connection) -> (Arc<Mutex<Connection>>, Arc<Runtime>) {
+        let db = Arc::new(Mutex::new(conn));
+        let runtime = Runtime::new(
+            Arc::clone(&db),
+            Arc::new(periodic_runner::SystemLauncher),
+            Arc::new(periodic_runner::SystemClock),
+            RuntimeHooks {
+                events_root: PathBuf::from("."),
+                session_root: PathBuf::from("."),
+                notify: Arc::new(|_| {}),
+                env: Arc::new(|_, _| vec![]),
+                release: Arc::new(|_| {}),
+                todos: Arc::new(|_| vec![]),
+            },
+        );
+        (db, runtime)
+    }
+
+    fn running_run(conn: &Connection) -> String {
+        let mut c = config("turns", "folder");
+        c.gates.grill = false;
+        let run = start(
+            conn,
+            &FakeProvisioner::default(),
+            "w1",
+            None,
+            c,
+            &mut vec![],
+        )
+        .unwrap();
+        let mut stored = get(conn, &run.id).unwrap().unwrap();
+        engine::advance(&mut stored.engine, &stored.config);
+        engine::begin_step(&mut stored.engine, &stored.config).unwrap();
+        save(conn, &mut stored).unwrap();
+        run.id
+    }
+
+    #[test]
+    fn f3_a_kill_only_reaches_the_turn_it_was_meant_for() {
+        let conn = db();
+        let id = running_run(&conn);
+        let (db, runtime) = bare_runtime(conn);
+        // No turn executing: a late kill does nothing and is remembered nowhere.
+        runtime
+            .active
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Active::default());
+        assert!(!runtime.kill_process(&id));
+        assert_eq!(runtime.active.lock().unwrap()[&id].killed, None);
+        // A kill for turn 1 doesn't make turn 2 killed.
+        {
+            let mut active = runtime.active.lock().unwrap();
+            let entry = active.get_mut(&id).unwrap();
+            entry.executing = Some(1);
+        }
+        assert!(runtime.kill_process(&id));
+        runtime
+            .active
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .executing = Some(2);
+        runtime.finish_turn(
+            &id,
+            2,
+            Outcome::Ok {
+                answer: Some("Done.".into()),
+            },
+        );
+        let run = get(&db.lock().unwrap(), &id).unwrap().unwrap();
+        assert!(run.engine.running.is_none());
+        assert_ne!(run.engine.stages[&Stage::Grill], StageState::Failed);
+        assert!(run.engine.gate.is_none(), "turn 2 finished, not killed");
+    }
+
+    #[test]
+    fn f4_while_the_app_quits_no_turn_starts_and_no_end_is_recorded() {
+        let conn = db();
+        let id = running_run(&conn);
+        let (db, runtime) = bare_runtime(conn);
+        runtime.kill_all(std::time::Duration::from_millis(0));
+        runtime.finish_turn(
+            &id,
+            1,
+            Outcome::Failed {
+                error: "killed".into(),
+                no_retry: false,
+                session_started: false,
+            },
+        );
+        let run = get(&db.lock().unwrap(), &id).unwrap().unwrap();
+        assert!(run.engine.running.is_some(), "the next start reconciles it");
+        assert!(runtime.next_turn(&id).is_none());
+        runtime.kick(&id);
+        assert!(!runtime.is_driving(&id));
+        // The next start: a recoverable failure gate, no automatic retry.
+        interrupt_stale(&db.lock().unwrap()).unwrap();
+        let run = get(&db.lock().unwrap(), &id).unwrap().unwrap();
+        assert_eq!(run.engine.gate.unwrap().kind, "failure");
+    }
+
+    #[test]
+    fn f15_a_state_that_cant_be_stored_spawns_nothing() {
+        let conn = db();
+        let mut c = config("nostore", "folder");
+        c.gates.grill = false;
+        let run = start(
+            &conn,
+            &FakeProvisioner::default(),
+            "w1",
+            None,
+            c,
+            &mut vec![],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER no_saves BEFORE UPDATE ON feature_runs BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+        let (db, runtime) = bare_runtime(conn);
+        assert!(runtime.next_turn(&run.id).is_none());
+        assert!(runtime
+            .active
+            .lock()
+            .unwrap()
+            .get(&run.id)
+            .is_none_or(|e| e.executing.is_none()));
+        let log = read_log(&db.lock().unwrap(), &run.id).unwrap();
+        assert_eq!(
+            log.len(),
+            1,
+            "the turn's log line was rolled back with the state"
+        );
     }
 
     #[cfg(unix)]
@@ -1802,10 +2420,14 @@ mod tests {
                     todos: Arc::clone(&todos),
                 }),
                 Arc::new(periodic_runner::SystemClock),
-                dir.clone(),
-                Arc::new(|_| {}),
-                Arc::new(|_, _| vec![]),
-                Arc::new(move |_| read.lock().unwrap().clone()),
+                RuntimeHooks {
+                    events_root: dir.clone(),
+                    session_root: dir.clone(),
+                    notify: Arc::new(|_| {}),
+                    env: Arc::new(|_, _| vec![]),
+                    release: Arc::new(|_| {}),
+                    todos: Arc::new(move |_| read.lock().unwrap().clone()),
+                },
             );
             runtime.kick(&run.id);
             let mut history = vec![];
@@ -1872,10 +2494,14 @@ mod tests {
                 Arc::clone(&db),
                 fake.clone(),
                 Arc::new(periodic_runner::SystemClock),
-                dir.clone(),
-                Arc::new(move |n| sink.lock().unwrap().push(n)),
-                Arc::new(|_, _| vec![]),
-                Arc::new(|_| vec![]),
+                RuntimeHooks {
+                    events_root: dir.clone(),
+                    session_root: dir.clone(),
+                    notify: Arc::new(move |n| sink.lock().unwrap().push(n)),
+                    env: Arc::new(|_, _| vec![]),
+                    release: Arc::new(|_| {}),
+                    todos: Arc::new(|_| vec![]),
+                },
             );
             runtime.kick(&run.id);
             let running = wait_for(&db, &run.id, |r| {
@@ -1904,6 +2530,7 @@ mod tests {
                     &db,
                     &run.id,
                     Action::Resume("Continue with less".into()),
+                    None,
                     &mut vec![],
                 )
                 .unwrap();

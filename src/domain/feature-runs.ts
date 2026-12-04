@@ -58,7 +58,8 @@ export const STAGES: readonly StageInfo[] = [
   { key: "implement", label: "Implement", gates: [], skippable: true, skill: null },
   { key: "review", label: "Review", gates: [], skippable: true, skill: "adversarial-review" },
   { key: "validate", label: "Validate", gates: [], skippable: true, skill: "validate-acceptance" },
-  { key: "ship", label: "Ship", gates: ["ship"], skippable: true, skill: null },
+  // Not skippable: Ship is the before-ship gate and your prompts after it.
+  { key: "ship", label: "Ship", gates: ["ship"], skippable: false, skill: null },
 ];
 
 export const STAGE_TAB: Record<StageKey, RunTab> = {
@@ -136,6 +137,7 @@ export function validateConfig(config: FeatureRunConfig): string[] {
   if (!config.idea.trim()) problems.push("Describe what you want built.");
   if (!config.name.trim()) problems.push("Give the run a name.");
   else if (!NAME_RE.test(config.name)) problems.push("The name may only use lowercase letters, digits and dashes.");
+  if (config.skip.ship) problems.push("Ship can't be skipped: its event prompts only run past the before-ship gate.");
   return [...problems, ...validateEventPrompts(config.events)];
 }
 

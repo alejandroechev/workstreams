@@ -231,6 +231,12 @@ pub trait Provisioner: Send + Sync {
         false
     }
 
+    /// The commit `rev` names in `directory`'s repo (a feature run's diff
+    /// base), when it can be told.
+    fn resolve_commit(&self, _directory: &str, _rev: &str) -> Option<String> {
+        None
+    }
+
     /// The repo's default branch name (`main`), when it can be told.
     fn default_branch(&self, _project_directory: &str) -> Option<String> {
         None
@@ -989,7 +995,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "feature_run.approve",
         log_params: &["id"],
-        summary: "Approve the gate a feature run waits at (grill, acceptance, plan or before ship) so it goes on (params: id)",
+        summary: "Approve the gate a feature run waits at (grill, acceptance, plan or before ship) so it goes on (params: id; gate = the gate id from feature_run.get, optional: refused when another gate is open now)",
         requires_identity: true,
         destructive: false,
         handler: feature_run_approve,
@@ -997,7 +1003,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "feature_run.request_changes",
         log_params: &["id"],
-        summary: "At a gate: re-run the stage in the run's session with your text, then come back to the gate (params: id, text; text=@- reads stdin)",
+        summary: "At a gate: re-run the stage in the run's session with your text, then come back to the gate (params: id, text, gate optional as in approve; text=@- reads stdin)",
         requires_identity: true,
         destructive: false,
         handler: feature_run_request_changes,
@@ -1005,7 +1011,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "feature_run.answer",
         log_params: &["id"],
-        summary: "Answer the agent's NEEDS INPUT question; the session resumes with it (params: id, text; text=@- reads stdin)",
+        summary: "Answer the agent's NEEDS INPUT question; the session resumes with it (params: id, text, gate optional as in approve; text=@- reads stdin)",
         requires_identity: true,
         destructive: false,
         handler: feature_run_answer,
@@ -1013,7 +1019,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "feature_run.stop",
         log_params: &["id"],
-        summary: "Stop a feature run; its worktree and branch are kept (params: id)",
+        summary: "Stop a feature run; its worktree and branch are kept (params: id, gate optional as in approve)",
         requires_identity: true,
         destructive: true,
         handler: feature_run_stop,
@@ -1029,7 +1035,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "feature_run.retry_stage",
         log_params: &["id"],
-        summary: "At a failure gate: run the failed stage or event prompt again (params: id)",
+        summary: "At a failure gate: run the failed stage or event prompt again (params: id, gate optional as in approve)",
         requires_identity: true,
         destructive: false,
         handler: feature_run_retry_stage,
@@ -1037,7 +1043,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "feature_run.resume",
         log_params: &["id"],
-        summary: "At a failure gate: resume the session with your instructions (params: id, text; text=@- reads stdin)",
+        summary: "At a failure gate: resume the session with your instructions (params: id, text, gate optional as in approve; text=@- reads stdin)",
         requires_identity: true,
         destructive: false,
         handler: feature_run_resume,
@@ -4023,7 +4029,8 @@ fn feature_run_act(
 ) -> Result<CommandOutcome, AgentError> {
     let run = feature_run_target(context, params)?;
     let mut notices = vec![];
-    let run = crate::feature_runs::act(context.db, &run.id, action, &mut notices)
+    let gate = optional_str(params, "gate");
+    let run = crate::feature_runs::act(context.db, &run.id, action, gate.as_deref(), &mut notices)
         .map_err(feature_run_error)?;
     Ok(feature_run_changed(&run, notices, label))
 }
@@ -8401,11 +8408,28 @@ mod tests {
         .unwrap_err();
         assert_eq!(refused.code, "FEATURE_RUN");
         assert!(refused.message.contains("isn't waiting for an answer"));
+        // An action for a gate that is no longer open is refused (f8).
+        let gate = got.data["run"]["engine"]["gate"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let stale = call(
+            &db,
+            &me,
+            "feature_run.approve",
+            serde_json::json!({"id": id, "gate": "g999"}),
+        )
+        .unwrap_err();
+        assert!(
+            stale.message.contains("already handled"),
+            "{}",
+            stale.message
+        );
         call(
             &db,
             &me,
             "feature_run.request_changes",
-            serde_json::json!({"id": id, "text": "More questions"}),
+            serde_json::json!({"id": id, "text": "More questions", "gate": gate}),
         )
         .unwrap();
         let mut config: serde_json::Value = got.data["run"]["config"].clone();

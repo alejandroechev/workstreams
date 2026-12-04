@@ -86,10 +86,12 @@ describe("memory feature runs", () => {
     expect(spawns[0].args).toContain(`--session-id=${run.sessionId}`);
     expect(spawns[1].args).toContain(`--resume=${run.sessionId}`);
     await backend.featureRunResume(run.id, "Use the smaller fixture");
-    await until(async () => (await backend.getFeatureRun(run.id)).run.status === "failed");
+    // A "when the run finishes" prompt only reports its own failure: no gate, no chain.
+    await until(async () => (await backend.getFeatureRun(run.id)).run.status === "done");
     spawns = backend.featureRunSpawnsForTests(run.id);
+    expect(spawns.some((s) => s.eventId === "push")).toBe(true);
     expect(spawns.some((s) => s.eventId === "apk")).toBe(false);
-    expect((await backend.getFeatureRun(run.id)).run.engine.gate?.title).toContain("push");
+    expect((await backend.getFeatureRun(run.id)).run.engine.gate).toBeNull();
 
     backend.featureRunFakeScriptForTests([{ stage: "implement", outcome: "hang" }]);
     const hung = await backend.startFeatureRun(ws.id, null, config({ name: "hung", where: "folder" }));
@@ -175,5 +177,63 @@ describe("memory feature runs", () => {
     backend.seedSessionReviewFindings("s1", [finding]);
     expect(await backend.listSessionReviewFindings("s1")).toEqual([finding]);
     expect(await backend.listSessionReviewFindings("s2")).toEqual([]);
+  });
+
+  describe("review round 1", () => {
+    it("f16: todo commits carry whole messages, over a run's range or found by id", async () => {
+      const backend = new MemoryBackend();
+      backend.seedGitLog("/repo", [
+        { hash: "h3", short_hash: "h3", message: "noise", author: "Dev", date: "now" },
+        { hash: "h2", short_hash: "h2", message: "feat: a\n\nTodo: a", author: "Dev", date: "now" },
+        { hash: "h1", short_hash: "h1", message: "before\n\nTodo: a", author: "Dev", date: "then" },
+      ]);
+      const range = await backend.gitTodoCommits("/repo", "h1..HEAD", []);
+      expect(range.map((c) => [c.hash, c.message])).toEqual([["h3", "noise"], ["h2", "feat: a"]]);
+      expect(range[1].body).toBe("feat: a\n\nTodo: a");
+      expect((await backend.gitTodoCommits("/repo", null, ["a"])).map((c) => c.hash)).toEqual(["h2", "h1"]);
+      expect(await backend.gitTodoCommits("/repo", null, [])).toEqual([]);
+    });
+
+    it("f10/f11: refuses an existing feature branch and records the commit it starts from", async () => {
+      const { backend, ws } = await setup();
+      backend.seedBranchForTests("feature/taken");
+      await expect(backend.startFeatureRun(ws.id, null, config({ name: "taken" }))).rejects.toThrow("already exists");
+      const run = await backend.startFeatureRun(ws.id, null, config());
+      expect(run.baseCommit).toMatch(/^[0-9a-f]{40}$/);
+      await expect(backend.startFeatureRun(ws.id, null, config())).rejects.toThrow("already exists");
+    });
+
+    it("f8/f14/f15: gate ids guard actions; the Inbox item goes to the child workstream even when muted, focuses the run, and is bounded", async () => {
+      const { backend, ws } = await setup();
+      await backend.setInboxMute(true);
+      const idea = "x".repeat(10);
+      backend.featureRunFakeScriptForTests([{ stage: "grill", outcome: "needs_input", text: `NEEDS INPUT: ${"why ".repeat(3000)}`, times: 1 }]);
+      const run = await backend.startFeatureRun(ws.id, null, config({ idea }));
+      await until(async () => (await backend.getFeatureRun(run.id)).run.engine.gate?.kind === "question");
+      const gate = (await backend.getFeatureRun(run.id)).run.engine.gate!;
+      expect(gate.id).toMatch(/^g\d+$/);
+      await expect(backend.featureRunAnswer(run.id, "late", "g999")).rejects.toThrow("already handled");
+      const inbox = (await backend.getPrInbox()).agent_messages ?? [];
+      const item = inbox.find((m) => m.body.includes(`(feature-run:${run.id})`))!;
+      expect(item.workstream_id).toBe(run.childWorkstreamId);
+      expect(item.body.length).toBeLessThan(4200);
+      const thread = (await backend.companionListSessions()).find((t) => t.tileId === `feature-run:${run.id}`)!;
+      expect(thread.messages.some((m) => m.text.includes(`[${gate.id}]`))).toBe(true);
+      expect(thread.messages.every((m) => m.text.length <= 4000)).toBe(true);
+      await backend.featureRunAnswer(run.id, "fine", gate.id);
+      await until(async () => (await backend.getFeatureRun(run.id)).run.status === "done");
+    });
+
+    it("f12: a plan turn that wrote no acceptance.md opens a recoverable failure gate instead of the acceptance gate", async () => {
+      const { backend, ws } = await setup();
+      backend.featureRunFakeScriptForTests([{ stage: "plan", outcome: "no_acceptance", times: 1 }]);
+      const run = await backend.startFeatureRun(ws.id, null, config({ where: "folder", gates: { grill: false, acceptance: true, plan: false, ship: false } }));
+      await until(async () => (await backend.getFeatureRun(run.id)).run.status === "failed");
+      expect((await backend.getFeatureRun(run.id)).run.engine.gate?.text).toContain("acceptance.md");
+      await backend.featureRunRetryStage(run.id);
+      await until(async () => (await backend.getFeatureRun(run.id)).run.engine.gate?.kind === "acceptance");
+      const features = await backend.listSessionFeatures(run.sessionId);
+      expect(features.features[0].acceptancePath).toMatch(/acceptance\.md$/);
+    });
   });
 });

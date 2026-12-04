@@ -5,8 +5,9 @@
  * session, model, prompt) and a kill log for E2E. Mirrors what
  * `src-tauri/src/feature_runs.rs` stores and notifies.
  */
-import { stageLabel, validateConfig, validateEventPrompts, type FeatureRunConfig, type StageKey } from "../domain/feature-runs";
+import { stageLabel, validateConfig, type FeatureRunConfig, type StageKey } from "../domain/feature-runs";
 import {
+  acceptanceGuard,
   advance,
   answerQuestion,
   approveGate,
@@ -30,6 +31,7 @@ import {
   type StepOutcome,
 } from "../domain/feature-run-engine";
 import { headlessArgv, needsInputQuestion } from "../domain/periodic-schedules";
+import { clip, NOTIFY_MAX } from "../domain/notify-clip";
 import { recordTodoStatuses, type TodoTransition } from "../domain/todo-history";
 import type { Project, Tile, TileType, Workstream } from "../domain/types";
 
@@ -43,9 +45,10 @@ export interface FakeCopilotRule {
   times?: number;
   /**
    * ok (a message and a tool call), crash (exit 1), needs_input, hang (until
-   * killed), hold (until released), review_failed or no_answer.
+   * killed), hold (until released), review_failed, no_answer, or no_acceptance
+   * (an ok plan turn that wrote no acceptance.md).
    */
-  outcome: "ok" | "crash" | "needs_input" | "hang" | "hold" | "review_failed" | "no_answer";
+  outcome: "ok" | "crash" | "needs_input" | "hang" | "hold" | "review_failed" | "no_answer" | "no_acceptance";
   /** The final message; defaults per outcome. */
   text?: string;
   tools?: string[];
@@ -75,6 +78,7 @@ export interface FeatureRunHost {
   project(id: string): Project | undefined;
   createWorkstream(name: string, directory: string, opts: { projectId?: string; workstreamType?: string; worktreeBranch?: string }): Promise<Workstream>;
   createTile(workstreamId: string, type: TileType, title: string, config: string): Promise<Tile>;
+  /** A mandatory Inbox item: kept even while the Inbox is muted. */
   postInbox(workstreamId: string, tileId: string, title: string, body: string): Promise<void>;
   postPhone(thread: string, workstreamId: string, text: string, title: string): Promise<void>;
   seedSessionFeatures(sessionId: string, payload: import("./types").SessionFeaturesPayload): void;
@@ -100,6 +104,9 @@ export class MemoryFeatureRuns {
   private kills: Array<{ runId: string; pid: number }> = [];
   private worktrees: Array<{ branch: string; path: string }> = [];
   private dirty = new Set<string>();
+  private branches = new Set<string>();
+  /** Runs whose session has an acceptance.md. */
+  private acceptance = new Set<string>();
   private rules: FakeCopilotRule[] = [];
   private pending = new Map<string, Pending>();
   private driving = new Map<string, { dirty: boolean }>();
@@ -122,6 +129,10 @@ export class MemoryFeatureRuns {
   }
   worktreeLog(): Array<{ branch: string; path: string }> {
     return structuredClone(this.worktrees);
+  }
+  /** A branch that already exists in the repo (local or remote). */
+  seedBranch(name: string): void {
+    this.branches.add(name);
   }
   setDirty(directory: string, dirty: boolean): void {
     if (dirty) this.dirty.add(directory);
@@ -193,15 +204,21 @@ export class MemoryFeatureRuns {
     let directory = ws.directory;
     let branch = ws.worktree_branch ?? ws.git_branch ?? null;
     const baseBranch = branch ?? "main";
+    // As the native start: the commit the run starts from is its diff base.
+    const baseCommit = `${(this.nextPid++).toString(16)}0000000000000000000000000000000000000`.slice(0, 40);
     let childWorkstreamId: string | null = null;
     let planTile = planTileId;
     const id = genId();
     if (config.where === "new_worktree") {
       if (!project) throw new Error("This workstream has no repository, so a run can't get a new worktree. Choose This workstream's folder.");
       branch = `feature/${config.name}`;
+      if (this.branches.has(branch) || this.worktrees.some((w) => w.branch === branch)) {
+        throw new Error(`A branch ${branch} already exists; choose another name for the run.`);
+      }
       directory = `${project.directory}-worktrees/feature-${config.name}`;
       if (this.worktrees.some((w) => w.path === directory)) throw new Error(`There is already a folder at ${directory}; choose another name.`);
       this.worktrees.push({ branch, path: directory });
+      this.branches.add(branch);
       const child = await this.host.createWorkstream(`feature: ${config.name}`, directory, { projectId: project.id, workstreamType: "worktree", worktreeBranch: branch });
       const tile = await this.host.createTile(child.id, "plan", "Plan", JSON.stringify({ featureRunId: id }));
       await this.host.createTile(child.id, "file_explorer", "Repo Explorer", "{}");
@@ -214,7 +231,7 @@ export class MemoryFeatureRuns {
     const now = Date.now() + this.runs.size;
     const run: FeatureRun = {
       id, name: config.name, originWorkstreamId, childWorkstreamId, planTileId: planTile, where: config.where,
-      directory, branch, baseBranch, sessionId: genId(), config, engine: newEngine(), status: "running",
+      directory, branch, baseBranch, baseCommit, sessionId: genId(), config, engine: newEngine(), status: "running",
       createdAt: now, updatedAt: now,
     };
     this.runs.set(id, run);
@@ -242,33 +259,33 @@ export class MemoryFeatureRuns {
     return result.effects;
   }
 
-  approve(id: string) {
-    return this.act(id, (run) => this.replace(run, approveGate(run.engine, run.config)));
+  approve(id: string, gateId?: string | null) {
+    return this.act(id, (run) => this.replace(run, approveGate(run.engine, run.config, gateId)));
   }
-  requestChanges(id: string, text: string) {
-    return this.act(id, (run) => this.replace(run, requestChanges(run.engine, run.config, text)));
+  requestChanges(id: string, text: string, gateId?: string | null) {
+    return this.act(id, (run) => this.replace(run, requestChanges(run.engine, run.config, text, gateId)));
   }
-  answer(id: string, text: string) {
-    return this.act(id, (run) => this.replace(run, answerQuestion(run.engine, run.config, text)));
+  answer(id: string, text: string, gateId?: string | null) {
+    return this.act(id, (run) => this.replace(run, answerQuestion(run.engine, run.config, text, gateId)));
   }
-  retry(id: string) {
-    return this.act(id, (run) => this.replace(run, retryStage(run.engine, run.config)));
+  retry(id: string, gateId?: string | null) {
+    return this.act(id, (run) => this.replace(run, retryStage(run.engine, run.config, gateId)));
   }
-  resume(id: string, text: string) {
-    return this.act(id, (run) => this.replace(run, resumeWithInstructions(run.engine, run.config, text)));
+  resume(id: string, text: string, gateId?: string | null) {
+    return this.act(id, (run) => this.replace(run, resumeWithInstructions(run.engine, run.config, text, gateId)));
   }
-  stop(id: string) {
+  stop(id: string, gateId?: string | null) {
     return this.act(id, (run) => {
-      const effects = this.replace(run, stopRun(run.engine));
+      const effects = this.replace(run, stopRun(run.engine, gateId));
       this.killProcess(id);
       return effects;
     });
   }
   updateConfig(id: string, next: FeatureRunConfig) {
-    const problems = validateEventPrompts(next.events);
-    if (problems.length > 0) return Promise.reject(new Error(problems.join(" ")));
     return this.act(id, (run) => {
       const config = { ...structuredClone(next), idea: run.config.idea, name: run.config.name, where: run.config.where };
+      const problems = validateConfig(config);
+      if (problems.length > 0) throw new Error(problems.join(" "));
       const stage = run.engine.running?.stage ?? run.engine.gate?.stage ?? "idea";
       const effects: Effect[] = configChanges(run.config, config).map((text) => ({ kind: "log", entry: { stage, kind: "config", text } }));
       run.config = config;
@@ -280,19 +297,19 @@ export class MemoryFeatureRuns {
     const run = this.require(id);
     if (!run.engine.running) throw new Error("No stage is running.");
     if (!this.killProcess(id)) {
-      return this.act(id, (r) => this.replace(r, completeStep(r.engine, r.config, { status: "killed" })));
+      return this.act(id, (r) => this.replace(r, completeStep(r.engine, r.config, { status: "killed", sessionStarted: false })));
     }
     return structuredClone(run);
   }
 
-  async phoneReply(id: string, text: string): Promise<FeatureRun> {
+  async phoneReply(id: string, text: string, gateId?: string | null): Promise<FeatureRun> {
     const run = this.require(id);
     const word = text.trim().replace(/[.!]+$/, "").toLowerCase();
-    if (word === "stop") return this.stop(id);
+    if (word === "stop") return this.stop(id, gateId);
     const kind = run.engine.gate?.kind;
-    if (kind === "question") return this.answer(id, text.trim());
+    if (kind === "question") return this.answer(id, text.trim(), gateId);
     if (kind && kind !== "failure") {
-      if (word === "approve") return this.approve(id);
+      if (word === "approve") return this.approve(id, gateId);
       throw new Error("This run is waiting at a gate: reply “approve” or “stop”.");
     }
     throw new Error("This run isn't waiting for a reply.");
@@ -304,7 +321,8 @@ export class MemoryFeatureRuns {
     this.pending.delete(id);
     pending.killed = true;
     this.kills.push({ runId: id, pid: pending.pid });
-    pending.resolve({ status: "killed" });
+    // The turn ran long enough to be killed: its session exists.
+    pending.resolve({ status: "killed", sessionStarted: true });
     return true;
   }
 
@@ -343,14 +361,17 @@ export class MemoryFeatureRuns {
         : effect.event === "failure"
           ? `Feature run “${run.name}”: ${effect.title}`
           : `Feature run “${run.name}” is waiting: ${effect.title}`;
-      const body = `${stageLabel(effect.stage)} · ${run.directory}\n\n${effect.text}`;
+      const text = clip(effect.text, NOTIFY_MAX);
       if (effect.event !== "finish") {
-        await this.host.postInbox(run.originWorkstreamId, run.planTileId ?? `feature-run:${run.id}`, headline.slice(0, 120), body);
+        // The run's own workstream (the child of a new-worktree run), and a marker the Plan tile focuses the run by.
+        const body = `${stageLabel(effect.stage)} · ${run.directory}\n\n${text}\n\n(feature-run:${run.id})`;
+        await this.host.postInbox(run.childWorkstreamId ?? run.originWorkstreamId, run.planTileId ?? `feature-run:${run.id}`, clip(headline, 120), body);
         this.host.emit("state-changed", { entity: "agent_message", id: "", action: "added" });
       }
       if (phoneWants(run.config.phone, effect.event)) {
         const reply = effect.event === "question" ? "\n\nReply to answer." : effect.event === "gate" ? "\n\nReply “approve” or “stop”." : "";
-        await this.host.postPhone(`feature-run:${run.id}`, run.originWorkstreamId, `${headline}\n${effect.text}${reply}`, `Feature run: ${run.name}`);
+        const tag = effect.gateId ? ` [${effect.gateId}]` : "";
+        await this.host.postPhone(`feature-run:${run.id}`, run.originWorkstreamId, clip(`${headline}${tag}\n${text}${reply}`, NOTIFY_MAX), `Feature run: ${run.name}`);
         this.host.emit("state-changed", { entity: "companion_message", id: "", action: "added" });
       }
     }
@@ -398,7 +419,7 @@ export class MemoryFeatureRuns {
       const outcome = await this.execute(run, spawn);
       const current = this.runs.get(id);
       if (!current) break;
-      const done = completeStep(current.engine, current.config, outcome);
+      const done = completeStep(current.engine, current.config, acceptanceGuard(current.engine, current.config, outcome, this.acceptance.has(id)));
       current.engine = done.state;
       current.status = current.engine.status;
       current.updatedAt = Date.now();
@@ -418,12 +439,15 @@ export class MemoryFeatureRuns {
     return rule ?? null;
   }
 
-  private seedFeature(run: FeatureRun, stage: StageKey): void {
+  private seedFeature(run: FeatureRun, stage: StageKey, writesAcceptance: boolean): void {
     const dir = `/sessions/${run.sessionId}/files/features/${run.name}`;
     const plan = stage !== "grill";
+    if (plan && writesAcceptance) this.acceptance.add(run.id);
+    const grill = run.engine.stages.grill !== "skipped";
     this.host.seedSessionFeatures(run.sessionId, {
       features: [{
-        name: run.name, hasGrillMe: true, hasPlan: plan, grillMePath: `${dir}/grill-me.md`, planPath: plan ? `${dir}/plan.md` : null,
+        name: run.name, hasGrillMe: grill, hasPlan: plan, grillMePath: grill ? `${dir}/grill-me.md` : null, planPath: plan ? `${dir}/plan.md` : null,
+        acceptancePath: this.acceptance.has(run.id) ? `${dir}/acceptance.md` : null,
         planId: plan ? `${run.name}-plan` : null, planTitle: plan ? run.name : null, planStatus: plan ? "active" : null,
         planCreatedAt: plan ? new Date().toISOString() : null, derivedStatus: plan ? "active" : "drafting",
         todosTotal: 0, todosDone: 0, todosInProgress: 0, todosBlocked: 0, lastTouchedAt: new Date().toISOString(),
@@ -455,7 +479,8 @@ export class MemoryFeatureRuns {
     }
     await new Promise((r) => setTimeout(r, this.delayMs));
     if (outcome === "crash") {
-      return { status: "failed", error: "The run ended with exit code 1: Error: network unreachable" };
+      // A network error before the CLI printed anything: no evidence the session exists.
+      return { status: "failed", error: "The run ended with exit code 1: Error: network unreachable", sessionStarted: false };
     }
     const text = rule?.text ?? (outcome === "needs_input" ? "NEEDS INPUT: Should Retry reuse the quality?" : outcome === "review_failed" ? "REVIEW FAILED: 1 finding still open." : spawn.kind === "event" ? `Done: ${spawn.eventId}.` : `${stageLabel(spawn.stage)} done.`);
     if (outcome === "no_answer") return { status: "ok", answer: null };
@@ -464,7 +489,7 @@ export class MemoryFeatureRuns {
       await this.fakeTodo(run.id, change.id, change.status);
     }
     this.log(run.id, spawn.stage, "message", text, tools);
-    if (spawn.kind === "turn" && (spawn.stage === "grill" || spawn.stage === "plan")) this.seedFeature(run, spawn.stage);
+    if (spawn.kind === "turn" && (spawn.stage === "grill" || spawn.stage === "plan")) this.seedFeature(run, spawn.stage, outcome !== "no_acceptance");
     const question = needsInputQuestion(text);
     if (question !== null) return { status: "needs_input", answer: text, question };
     return { status: "ok", answer: text };

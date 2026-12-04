@@ -369,6 +369,7 @@ function createBackend(): Backend {
     companionPostAppMessage: vi.fn(async () => {}),
     postAppInboxMessage: vi.fn(async () => {}),
     gitLog: vi.fn(),
+    gitTodoCommits: vi.fn(async () => []),
     gitShowCommit: vi.fn(),
     gitCurrentBranch: vi.fn(),
     gitListBranches: vi.fn(async () => ["main"]),

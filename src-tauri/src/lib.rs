@@ -819,11 +819,12 @@ fn feature_run_action(
     state: &State<'_, AppState>,
     id: &str,
     action: feature_runs::Action,
+    gate_id: Option<String>,
 ) -> Result<feature_runs::FeatureRun, String> {
     let mut notices = vec![];
     let run = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
-        feature_runs::act(&db, id, action, &mut notices)?
+        feature_runs::act(&db, id, action, gate_id.as_deref(), &mut notices)?
     };
     announce_feature(app, notices);
     feature_runs::kick(id);
@@ -835,8 +836,9 @@ fn feature_run_approve(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    gate_id: Option<String>,
 ) -> Result<feature_runs::FeatureRun, String> {
-    feature_run_action(&app, &state, &id, feature_runs::Action::Approve)
+    feature_run_action(&app, &state, &id, feature_runs::Action::Approve, gate_id)
 }
 
 #[tauri::command]
@@ -845,12 +847,14 @@ fn feature_run_request_changes(
     state: State<'_, AppState>,
     id: String,
     text: String,
+    gate_id: Option<String>,
 ) -> Result<feature_runs::FeatureRun, String> {
     feature_run_action(
         &app,
         &state,
         &id,
         feature_runs::Action::RequestChanges(text),
+        gate_id,
     )
 }
 
@@ -860,8 +864,15 @@ fn feature_run_answer(
     state: State<'_, AppState>,
     id: String,
     text: String,
+    gate_id: Option<String>,
 ) -> Result<feature_runs::FeatureRun, String> {
-    feature_run_action(&app, &state, &id, feature_runs::Action::Answer(text))
+    feature_run_action(
+        &app,
+        &state,
+        &id,
+        feature_runs::Action::Answer(text),
+        gate_id,
+    )
 }
 
 #[tauri::command]
@@ -869,8 +880,9 @@ fn feature_run_stop(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    gate_id: Option<String>,
 ) -> Result<feature_runs::FeatureRun, String> {
-    feature_run_action(&app, &state, &id, feature_runs::Action::Stop)
+    feature_run_action(&app, &state, &id, feature_runs::Action::Stop, gate_id)
 }
 
 #[tauri::command]
@@ -878,8 +890,9 @@ fn feature_run_retry_stage(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    gate_id: Option<String>,
 ) -> Result<feature_runs::FeatureRun, String> {
-    feature_run_action(&app, &state, &id, feature_runs::Action::Retry)
+    feature_run_action(&app, &state, &id, feature_runs::Action::Retry, gate_id)
 }
 
 #[tauri::command]
@@ -888,8 +901,15 @@ fn feature_run_resume(
     state: State<'_, AppState>,
     id: String,
     text: String,
+    gate_id: Option<String>,
 ) -> Result<feature_runs::FeatureRun, String> {
-    feature_run_action(&app, &state, &id, feature_runs::Action::Resume(text))
+    feature_run_action(
+        &app,
+        &state,
+        &id,
+        feature_runs::Action::Resume(text),
+        gate_id,
+    )
 }
 
 #[tauri::command]
@@ -904,6 +924,7 @@ fn feature_run_update_config(
         &state,
         &id,
         feature_runs::Action::UpdateConfig(Box::new(config)),
+        None,
     )
 }
 
@@ -929,11 +950,12 @@ fn feature_run_phone_reply(
     state: State<'_, AppState>,
     id: String,
     text: String,
+    gate_id: Option<String>,
 ) -> Result<feature_runs::FeatureRun, String> {
     let mut notices = vec![];
     let run = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
-        feature_runs::phone_reply(&db, &id, &text, &mut notices)?
+        feature_runs::phone_reply(&db, &id, &text, gate_id.as_deref(), &mut notices)?
     };
     announce_feature(&app, notices);
     feature_runs::kick(&id);
@@ -2585,6 +2607,17 @@ impl agent_registry::Provisioner for AppProvisioner {
             || remote_branch_ref(project_directory, branch).is_some()
     }
 
+    fn resolve_commit(&self, directory: &str, rev: &str) -> Option<String> {
+        git_cmd()
+            .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
+            .current_dir(directory)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|sha| !sha.is_empty())
+    }
+
     fn default_branch(&self, project_directory: &str) -> Option<String> {
         detect_default_remote_branch(project_directory)
             .or_else(|| detect_local_default_branch(project_directory))
@@ -3690,6 +3723,91 @@ fn git_log(directory: String, limit: Option<u32>) -> Result<Vec<GitCommit>, Stri
         })
         .collect();
     Ok(commits)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TodoCommit {
+    hash: String,
+    short_hash: String,
+    /// The subject line.
+    message: String,
+    author: String,
+    date: String,
+    /// The whole message, where a todo id may sit in the body.
+    body: String,
+}
+
+/// Commits that may name a plan's todos, with their whole messages (ADR 050,
+/// f16): every commit of `range` (a run's `base..HEAD`), or, with no range,
+/// the commits whose message contains one of `ids` (`git log --grep`), so a
+/// long history isn't cut at a page. The caller matches whole ids.
+fn git_todo_commits_inner(
+    directory: &str,
+    range: Option<&str>,
+    ids: &[String],
+) -> Result<Vec<TodoCommit>, String> {
+    let mut args: Vec<String> = vec![
+        "log".into(),
+        "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ar%x1f%B%x1e".into(),
+    ];
+    match range {
+        Some(range) => {
+            if range.starts_with('-') {
+                return Err("A commit range can't start with '-'.".into());
+            }
+            args.push(range.to_string());
+        }
+        None => {
+            if ids.is_empty() {
+                return Ok(vec![]);
+            }
+            args.push("--fixed-strings".into());
+            args.extend(ids.iter().map(|id| format!("--grep={id}")));
+        }
+    }
+    args.push("--".into());
+    let output = git_cmd()
+        .args(&args)
+        .current_dir(directory)
+        .output()
+        .map_err(|e| format!("Failed to run git: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git error: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(stdout
+        .split('\u{1e}')
+        .filter_map(|record| {
+            let parts: Vec<&str> = record
+                .trim_start_matches('\n')
+                .splitn(6, '\u{1f}')
+                .collect();
+            (parts.len() == 6).then(|| TodoCommit {
+                hash: parts[0].to_string(),
+                short_hash: parts[1].to_string(),
+                message: parts[2].to_string(),
+                author: parts[3].to_string(),
+                date: parts[4].to_string(),
+                body: parts[5].trim_end().to_string(),
+            })
+        })
+        .collect())
+}
+
+#[tauri::command]
+async fn git_todo_commits(
+    directory: String,
+    range: Option<String>,
+    ids: Vec<String>,
+) -> Result<Vec<TodoCommit>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git_todo_commits_inner(&directory, range.as_deref(), &ids)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -6508,6 +6626,9 @@ pub struct FeatureSummary {
     pub has_plan: bool,
     pub grill_me_path: Option<String>,
     pub plan_path: Option<String>,
+    /// `<feature>/acceptance.md`, found on its own (a run may skip the grill).
+    #[serde(default)]
+    pub acceptance_path: Option<String>,
     pub plan_id: Option<String>,
     pub plan_title: Option<String>,
     pub plan_status: Option<String>,
@@ -6551,6 +6672,7 @@ struct RawFolderRow {
     has_plan: bool,
     grill_me_path: Option<String>,
     plan_path: Option<String>,
+    acceptance_path: Option<String>,
     files_last_mtime: Option<String>,
 }
 
@@ -6703,13 +6825,18 @@ fn list_feature_folders(features_dir: &std::path::Path) -> Vec<RawFolderRow> {
         } else {
             None
         };
-        let files_last_mtime = newest_mtime_iso(&[&grill, &plan]);
+        let acceptance = path.join("acceptance.md");
+        let acceptance_path = acceptance
+            .is_file()
+            .then(|| acceptance.to_string_lossy().to_string());
+        let files_last_mtime = newest_mtime_iso(&[&grill, &plan, &acceptance]);
         out.push(RawFolderRow {
             name,
             has_grill_me,
             has_plan,
             grill_me_path,
             plan_path,
+            acceptance_path,
             files_last_mtime,
         });
     }
@@ -6824,6 +6951,7 @@ fn make_summary(folder: &RawFolderRow, plan: Option<&RawPlanRow>) -> FeatureSumm
         has_plan: folder.has_plan,
         grill_me_path: folder.grill_me_path.clone(),
         plan_path: folder.plan_path.clone(),
+        acceptance_path: folder.acceptance_path.clone(),
         plan_id: plan.map(|p| p.id.clone()),
         plan_title: plan.map(|p| p.title.clone()),
         plan_status: plan.map(|p| p.status.clone()),
@@ -6844,6 +6972,7 @@ fn make_orphan_summary(p: &RawPlanRow) -> FeatureSummary {
         has_plan: false,
         grill_me_path: None,
         plan_path: None,
+        acceptance_path: None,
         plan_id: Some(p.id.clone()),
         plan_title: Some(p.title.clone()),
         plan_status: Some(p.status.clone()),
@@ -7512,24 +7641,37 @@ pub fn run() {
                     .map(std::path::Path::to_path_buf)
                     .unwrap_or_else(|| std::path::PathBuf::from("."))
                     .join("feature-runs");
+                let release_ids = Arc::clone(&identities);
                 feature_runs::install(feature_runs::Runtime::new(
                     Arc::clone(&state.db),
                     Arc::new(periodic_runner::SystemLauncher),
                     Arc::new(periodic_runner::SystemClock),
-                    events_root,
-                    Arc::new(move |notice| emit_feature_notice(&handle, notice)),
-                    Arc::new(move |db, run| {
-                        run.plan_tile_id
-                            .as_deref()
-                            .and_then(|tile| workstream_env_from_db(db, tile, &identities))
-                            .map(|env| env.into_iter().collect())
-                            .unwrap_or_default()
-                    }),
-                    Arc::new(|session_id| {
-                        open_session_db_ro(session_id)
-                            .map(|conn| session_todo_statuses(&conn))
-                            .unwrap_or_default()
-                    }),
+                    feature_runs::RuntimeHooks {
+                        events_root,
+                        session_root: diagram_image::default_state_root()
+                            .unwrap_or_else(|| std::path::PathBuf::from(".copilot-state")),
+                        notify: Arc::new(move |notice| emit_feature_notice(&handle, notice)),
+                        // A fresh identity per turn, for the run itself (f13).
+                        env: Arc::new(move |_db, run| {
+                            #[cfg(unix)]
+                            let socket = Some(
+                                agent_socket::resolve_socket_path()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                            );
+                            #[cfg(not(unix))]
+                            let socket = None;
+                            feature_runs::run_env(run, &identities, socket)
+                        }),
+                        release: Arc::new(move |run_id| {
+                            release_ids.forget_tile(&feature_runs::phone_thread(run_id))
+                        }),
+                        todos: Arc::new(|session_id| {
+                            open_session_db_ro(session_id)
+                                .map(|conn| session_todo_statuses(&conn))
+                                .unwrap_or_default()
+                        }),
+                    },
                 ));
             }
             // Open the agent channel. A failure here must not stop the app:
@@ -7772,6 +7914,7 @@ pub fn run() {
             is_sqlite_file,
             // Git log & branch
             git_log,
+            git_todo_commits,
             git_branch_tracking_info,
             git_show_commit,
             git_current_branch,
@@ -7832,7 +7975,7 @@ pub fn run() {
                 state.pty.close_all();
                 state.periodic_runs.kill_all();
                 if let Some(runtime) = feature_runs::runtime() {
-                    runtime.kill_all();
+                    runtime.kill_all(std::time::Duration::from_secs(2));
                 }
                 // Nothing new starts, every generation is cancelled, and their
                 // workers get up to 2 s to remove their run folders (ADR 048).
@@ -8069,6 +8212,66 @@ mod tests {
     fn rewrite_tile_cwd_errors_on_malformed_json() {
         let err = rewrite_tile_cwd("{ not json", "terminal", "C:/new").unwrap_err();
         assert!(err.contains("Invalid tile config JSON"));
+    }
+
+    #[test]
+    fn todo_commits_read_whole_messages_over_a_range_or_by_grep() {
+        // f16: the todo id may sit in the body, and the run's commits may be
+        // more than any fixed page.
+        let dir = std::env::temp_dir().join(format!("ws-todo-commits-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().to_string();
+        let git = |args: &[&str]| {
+            git_cmd()
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("git")
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Before the run\n\nfr-old",
+        ]);
+        let base = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout).unwrap();
+        git(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Add the store\n\nTodo: fr-run-store",
+        ]);
+        for i in 0..205 {
+            git(&["commit", "-q", "--allow-empty", "-m", &format!("noise {i}")]);
+        }
+        git(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Not it\n\nfr-run-store-extra",
+        ]);
+
+        let range = format!("{}..HEAD", base.trim());
+        let all = git_todo_commits_inner(&root, Some(&range), &[]).unwrap();
+        assert_eq!(all.len(), 207, "every commit of the range, no page limit");
+        assert!(all.iter().all(|c| !c.body.contains("fr-old")));
+        let store = all.iter().find(|c| c.message == "Add the store").unwrap();
+        assert!(store.body.contains("Todo: fr-run-store"));
+
+        // An interactive session: git greps the whole history for the ids.
+        let grep =
+            git_todo_commits_inner(&root, None, &["fr-run-store".into(), "fr-old".into()]).unwrap();
+        let subjects: Vec<_> = grep.iter().map(|c| c.message.as_str()).collect();
+        assert_eq!(subjects, ["Not it", "Add the store", "Before the run"]);
+        assert!(git_todo_commits_inner(&root, None, &[]).unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -10146,6 +10349,7 @@ Body here.
             has_plan: false,
             grill_me_path: Some("/x/alpha/grill-me.md".into()),
             plan_path: None,
+            acceptance_path: None,
             files_last_mtime: Some("2026-06-01T00:00:00.000Z".into()),
         }];
         let out = reconcile_features(folders, Vec::new());
@@ -10183,6 +10387,7 @@ Body here.
                 has_plan: true,
                 grill_me_path: None,
                 plan_path: None,
+                acceptance_path: None,
                 files_last_mtime: None,
             },
             RawFolderRow {
@@ -10191,6 +10396,7 @@ Body here.
                 has_plan: true,
                 grill_me_path: None,
                 plan_path: None,
+                acceptance_path: None,
                 files_last_mtime: None,
             },
         ];
@@ -10233,6 +10439,7 @@ Body here.
             has_plan: true,
             grill_me_path: None,
             plan_path: None,
+            acceptance_path: None,
             files_last_mtime: None,
         }];
         let plans = vec![
@@ -10275,6 +10482,7 @@ Body here.
             has_plan: false,
             grill_me_path: None,
             plan_path: None,
+            acceptance_path: None,
             files_last_mtime: None,
         }];
         let plans = vec![RawPlanRow {
@@ -10329,6 +10537,19 @@ Body here.
         assert_eq!(folders[1].name, "beta");
         assert!(folders[1].has_grill_me && !folders[1].has_plan);
         assert!(folders[1].plan_path.is_none());
+        assert!(folders[1].acceptance_path.is_none());
+
+        // f12: a run that skipped the grill has acceptance.md without grill-me.md or plan.md.
+        std::fs::create_dir_all(features.join("gamma")).unwrap();
+        std::fs::write(features.join("gamma").join("acceptance.md"), b"c").unwrap();
+        let folders = list_feature_folders(&features);
+        let gamma = folders.iter().find(|f| f.name == "gamma").unwrap();
+        assert!(!gamma.has_grill_me && !gamma.has_plan);
+        assert!(gamma
+            .acceptance_path
+            .as_deref()
+            .unwrap()
+            .ends_with("gamma/acceptance.md"));
 
         std::fs::remove_dir_all(&tmp).ok();
     }

@@ -36,7 +36,7 @@ describe("TauriBackend", () => {
     await backend.startFeatureRun("w1", "t1", config);
     await backend.listFeatureRuns("w1");
     await backend.getFeatureRun("r1");
-    await backend.featureRunApprove("r1");
+    await backend.featureRunApprove("r1", "g1");
     await backend.featureRunRequestChanges("r1", "more");
     await backend.featureRunAnswer("r1", "yes");
     await backend.featureRunStop("r1");
@@ -44,22 +44,24 @@ describe("TauriBackend", () => {
     await backend.featureRunResume("r1", "go");
     await backend.featureRunUpdateConfig("r1", config);
     await backend.featureRunKillStage("r1");
-    await backend.featureRunPhoneReply("r1", "approve");
+    await backend.featureRunPhoneReply("r1", "approve", "g2");
     await backend.featureRunWorkspace("w1");
+    await backend.gitTodoCommits("/r", "abc..HEAD", ["t1"]);
     expect(invoke.mock.calls).toEqual([
       ["feature_run_start", { originWorkstreamId: "w1", planTileId: "t1", config }],
       ["feature_run_list", { originWorkstreamId: "w1" }],
       ["feature_run_get", { id: "r1" }],
-      ["feature_run_approve", { id: "r1" }],
-      ["feature_run_request_changes", { id: "r1", text: "more" }],
-      ["feature_run_answer", { id: "r1", text: "yes" }],
-      ["feature_run_stop", { id: "r1" }],
-      ["feature_run_retry_stage", { id: "r1" }],
-      ["feature_run_resume", { id: "r1", text: "go" }],
+      ["feature_run_approve", { id: "r1", gateId: "g1" }],
+      ["feature_run_request_changes", { id: "r1", text: "more", gateId: null }],
+      ["feature_run_answer", { id: "r1", text: "yes", gateId: null }],
+      ["feature_run_stop", { id: "r1", gateId: null }],
+      ["feature_run_retry_stage", { id: "r1", gateId: null }],
+      ["feature_run_resume", { id: "r1", text: "go", gateId: null }],
       ["feature_run_update_config", { id: "r1", config }],
       ["feature_run_kill_stage", { id: "r1" }],
-      ["feature_run_phone_reply", { id: "r1", text: "approve" }],
+      ["feature_run_phone_reply", { id: "r1", text: "approve", gateId: "g2" }],
       ["feature_run_workspace", { workstreamId: "w1" }],
+      ["git_todo_commits", { directory: "/r", range: "abc..HEAD", ids: ["t1"] }],
     ]);
   });
 

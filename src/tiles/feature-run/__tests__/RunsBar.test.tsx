@@ -8,7 +8,7 @@ afterEach(cleanup);
 
 const run = (name: string, child: string | null, status: FeatureRun["status"]): FeatureRun => ({
   id: `id-${name}`, name, originWorkstreamId: "w1", childWorkstreamId: child, planTileId: null, where: child ? "new_worktree" : "folder",
-  directory: "/x", branch: null, baseBranch: null, sessionId: "S", config: { ...defaultConfig(), idea: "x", name }, engine: newEngine(), status,
+  directory: "/x", branch: null, baseBranch: null, baseCommit: null, sessionId: "S", config: { ...defaultConfig(), idea: "x", name }, engine: newEngine(), status,
   createdAt: 0, updatedAt: 0,
 });
 

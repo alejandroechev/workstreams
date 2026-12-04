@@ -65,6 +65,7 @@ describe("feature run config defaults", () => {
     expect(validateConfig({ ...defaultConfig(), idea: "x", name: "" })).toContain("Give the run a name.");
     expect(validateConfig({ ...defaultConfig(), idea: "x", name: "bad name" })).toContain("The name may only use lowercase letters, digits and dashes.");
     expect(validateConfig({ ...defaultConfig(), idea: "x", name: "ok-1" })).toEqual([]);
+    expect(validateConfig({ ...defaultConfig(), idea: "x", name: "ok-1", skip: { ship: true } })).toEqual(["Ship can't be skipped: its event prompts only run past the before-ship gate."]);
   });
 });
 
@@ -72,7 +73,7 @@ describe("stages", () => {
   it("lists the seven stages in order with their tabs", () => {
     expect(STAGES.map((s) => s.label)).toEqual(["Idea", "Grill", "Spec · Acceptance · Plan", "Implement", "Review", "Validate", "Ship"]);
     expect(STAGE_TAB).toEqual({ idea: "overview", grill: "grill", plan: "acceptance", implement: "graph", review: "log", validate: "acceptance", ship: "changes" });
-    expect(STAGES.filter((s) => s.skippable).map((s) => s.key)).toEqual(["grill", "plan", "implement", "review", "validate", "ship"]);
+    expect(STAGES.filter((s) => s.skippable).map((s) => s.key)).toEqual(["grill", "plan", "implement", "review", "validate"]);
     expect(STAGES.find((s) => s.key === "grill")?.gates).toEqual(["grill"]);
     expect(STAGES.find((s) => s.key === "plan")?.gates).toEqual(["acceptance", "plan"]);
     expect(STAGES.find((s) => s.key === "ship")?.gates).toEqual(["ship"]);

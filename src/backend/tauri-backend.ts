@@ -26,6 +26,7 @@ import type {
   NewPeriodicSchedule,
   PeriodicSchedulePatch,
   StartPeriodicRun,
+  TodoCommit,
 } from "./types";
 import type {
   Task,
@@ -696,23 +697,23 @@ export class TauriBackend implements Backend {
   getFeatureRun(id: string): Promise<FeatureRunDetail> {
     return invoke<FeatureRunDetail>("feature_run_get", { id });
   }
-  featureRunApprove(id: string): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_approve", { id });
+  featureRunApprove(id: string, gateId?: string | null): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_approve", { id, gateId: gateId ?? null });
   }
-  featureRunRequestChanges(id: string, text: string): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_request_changes", { id, text });
+  featureRunRequestChanges(id: string, text: string, gateId?: string | null): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_request_changes", { id, text, gateId: gateId ?? null });
   }
-  featureRunAnswer(id: string, text: string): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_answer", { id, text });
+  featureRunAnswer(id: string, text: string, gateId?: string | null): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_answer", { id, text, gateId: gateId ?? null });
   }
-  featureRunStop(id: string): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_stop", { id });
+  featureRunStop(id: string, gateId?: string | null): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_stop", { id, gateId: gateId ?? null });
   }
-  featureRunRetryStage(id: string): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_retry_stage", { id });
+  featureRunRetryStage(id: string, gateId?: string | null): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_retry_stage", { id, gateId: gateId ?? null });
   }
-  featureRunResume(id: string, text: string): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_resume", { id, text });
+  featureRunResume(id: string, text: string, gateId?: string | null): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_resume", { id, text, gateId: gateId ?? null });
   }
   featureRunUpdateConfig(id: string, config: FeatureRunConfig): Promise<FeatureRun> {
     return invoke<FeatureRun>("feature_run_update_config", { id, config });
@@ -720,8 +721,8 @@ export class TauriBackend implements Backend {
   featureRunKillStage(id: string): Promise<FeatureRun> {
     return invoke<FeatureRun>("feature_run_kill_stage", { id });
   }
-  featureRunPhoneReply(id: string, text: string): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_phone_reply", { id, text });
+  featureRunPhoneReply(id: string, text: string, gateId?: string | null): Promise<FeatureRun> {
+    return invoke<FeatureRun>("feature_run_phone_reply", { id, text, gateId: gateId ?? null });
   }
   featureRunWorkspace(workstreamId: string): Promise<FeatureRunWorkspace> {
     return invoke<FeatureRunWorkspace>("feature_run_workspace", { workstreamId });
@@ -729,6 +730,10 @@ export class TauriBackend implements Backend {
 
   async getDiffOrder(workstreamId: string, directory: string, mode: string, baseRef?: string | null): Promise<DiffOrderView | null> {
     return invoke<DiffOrderView | null>("get_diff_order", { workstreamId, directory, mode, baseRef: baseRef ?? null });
+  }
+
+  gitTodoCommits(directory: string, range: string | null, ids: string[]): Promise<TodoCommit[]> {
+    return invoke<TodoCommit[]>("git_todo_commits", { directory, range, ids });
   }
 
   async gitLog(directory: string, limit?: number): Promise<Array<{ hash: string; short_hash: string; message: string; author: string; date: string }>> {

@@ -188,9 +188,18 @@ pub enum Step {
         prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attempt: Option<u32>,
+        /// The gate the running turn's prompt named (grill: grill; plan main:
+        /// acceptance), so its outcome is read the way it was asked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate: Option<bool>,
+        /// Whether the running turn's prompt let the agent ask.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask: Option<bool>,
     },
     Event {
         id: String,
+        /// The trigger it was queued for; edited since, it doesn't run here.
+        when: String,
         root: String,
         stage: Stage,
         report: bool,
@@ -198,12 +207,22 @@ pub enum Step {
         prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attempt: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask: Option<bool>,
     },
     Enter {
         stage: Stage,
     },
     StageDone {
         stage: Stage,
+    },
+    /// Runs the event prompts on a trigger, as the config lists them when it
+    /// is reached.
+    Fire {
+        when: String,
+        root: String,
+        stage: Stage,
+        report: bool,
     },
     Finish,
 }
@@ -214,7 +233,8 @@ impl Step {
             Step::Turn { stage, .. }
             | Step::Event { stage, .. }
             | Step::Enter { stage }
-            | Step::StageDone { stage } => *stage,
+            | Step::StageDone { stage }
+            | Step::Fire { stage, .. } => *stage,
             Step::Finish => Stage::Ship,
         }
     }
@@ -230,10 +250,31 @@ impl Step {
         }
     }
 
+    fn snapshot_ask(&self) -> Option<bool> {
+        match self {
+            Step::Turn { ask, .. } | Step::Event { ask, .. } => *ask,
+            _ => None,
+        }
+    }
+
     fn with_attempt(&self, value: Option<u32>) -> Step {
         let mut step = self.clone();
         if let Step::Turn { attempt, .. } | Step::Event { attempt, .. } = &mut step {
             *attempt = value;
+        }
+        step
+    }
+
+    /// Without the running turn's snapshot: a re-run is prompted afresh.
+    fn stripped(&self) -> Step {
+        let mut step = self.clone();
+        match &mut step {
+            Step::Turn { gate, ask, .. } => {
+                *gate = None;
+                *ask = None;
+            }
+            Step::Event { ask, .. } => *ask = None,
+            _ => {}
         }
         step
     }
@@ -242,6 +283,10 @@ impl Step {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Gate {
+    /// Unique per run (`g<n>`): a delayed reply or action for an earlier gate
+    /// is refused.
+    #[serde(default)]
+    pub id: String,
     /// grill, acceptance, plan, ship, question or failure.
     pub kind: String,
     pub stage: Stage,
@@ -250,6 +295,8 @@ pub struct Gate {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,
+    /// What Retry / Resume runs again (failure gates), or what an answer
+    /// resumes (questions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_step: Option<Step>,
     pub continuation: Vec<Step>,
@@ -265,6 +312,8 @@ pub struct EngineState {
     pub gate: Option<Gate>,
     pub running: Option<Step>,
     pub session_started: bool,
+    #[serde(default)]
+    pub gate_seq: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -279,6 +328,8 @@ pub struct Spawn {
     pub first: bool,
 }
 
+/// A turn's result. `session_started` is positive evidence that the turn
+/// created the session; it is never inferred from an exit code.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Ok {
@@ -293,7 +344,9 @@ pub enum Outcome {
         no_retry: bool,
         session_started: bool,
     },
-    Killed,
+    Killed {
+        session_started: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -311,15 +364,21 @@ pub enum Effect {
         stage: Stage,
         title: String,
         text: String,
+        gate_id: Option<String>,
     },
 }
 
 pub const ASK_ON_INSTRUCTION: &str = "(From Workstreams: this is an unattended feature run. If you need a decision or information from the user before you can go on, do not guess: stop, and begin your final reply with NEEDS INPUT: followed by your question. The run waits for their answer.)";
 pub const ASK_OFF_INSTRUCTION: &str = "(From Workstreams: this is an unattended feature run and nobody answers questions during it. When you need a decision, decide and state your assumption in your reply, then continue.)";
 pub const REVIEW_FAILED_MARKER: &str = "REVIEW FAILED:";
+/// Why a gate action is refused when its gate is no longer the open one.
+pub const STALE_GATE: &str =
+    "That gate was already handled: the run has moved on. Look at it again before acting.";
+pub const NO_ACCEPTANCE: &str =
+    "after-grill didn't write acceptance.md, so there is nothing to review at the acceptance gate";
 
-pub fn compose_prompt(body: &str, config: &Config) -> String {
-    let suffix = if config.agent_may_ask {
+pub fn compose_prompt(body: &str, ask: bool) -> String {
+    let suffix = if ask {
         ASK_ON_INSTRUCTION
     } else {
         ASK_OFF_INSTRUCTION
@@ -339,8 +398,9 @@ fn preamble(config: &Config) -> String {
     )
 }
 
-/// The prompt of a stage's own turn (`stagePrompt` in TS).
-pub fn stage_prompt(config: &Config, stage: Stage, phase: Phase) -> String {
+/// The prompt of a stage's own turn (`stagePrompt` in TS); `grill_skipped`
+/// makes planning work from the idea alone.
+pub fn stage_prompt(config: &Config, stage: Stage, phase: Phase, grill_skipped: bool) -> String {
     let intro = preamble(config);
     let dir = feature_dir(config);
     match stage {
@@ -356,15 +416,21 @@ pub fn stage_prompt(config: &Config, stage: Stage, phase: Phase) -> String {
         Stage::Plan if phase == Phase::Rest => format!(
             "{intro}\n\nThe user approved the acceptance tests: mark {dir}acceptance.md approved, then go on with the after-grill skill and write plan.md and its todos."
         ),
-        Stage::Plan => format!(
-            "{intro}\n\nStage: Spec · Acceptance · Plan. Use the after-grill skill on {dir}grill-me.md (when there is no grill, work from the idea: {}).\n\n{}",
-            config.idea,
-            if config.gates.acceptance {
-                "Write spec.md and acceptance.md, then stop: the user reviews the acceptance tests in Acceptance Review, and the run goes on when they approve them."
+        Stage::Plan => {
+            let source = if grill_skipped {
+                format!("There is no grill for this run (the Grill stage was skipped), so there is no grill-me.md: don't look for one or stop for it. Use the after-grill skill working from the idea alone:\n\n{}", config.idea)
             } else {
-                "Nobody reviews the acceptance tests in this run: mark acceptance.md approved yourself and go on to write plan.md and its todos in this turn."
-            }
-        ),
+                format!("Use the after-grill skill on {dir}grill-me.md.")
+            };
+            format!(
+                "{intro}\n\nStage: Spec · Acceptance · Plan. {source}\n\n{}",
+                if config.gates.acceptance {
+                    format!("Write spec.md and {dir}acceptance.md, then stop: the user reviews the acceptance tests in Acceptance Review, and the run goes on when they approve them.")
+                } else {
+                    "Nobody reviews the acceptance tests in this run: mark acceptance.md approved yourself and go on to write plan.md and its todos in this turn.".to_string()
+                }
+            )
+        }
         Stage::Implement => format!(
             "{intro}\n\nStage: Implement. Implement the plan in {dir}plan.md, todo by todo, following this repository's AGENTS.md. Include the todo id in each commit message."
         ),
@@ -394,6 +460,10 @@ pub fn reply_prompt(text: &str, stage: Stage) -> String {
         "The user's answer: {text}\nContinue the {} stage.",
         stage.label()
     )
+}
+
+pub fn event_reply_prompt(text: &str, id: &str, original: &str) -> String {
+    format!("The user's answer: {text}\nContinue the event prompt “{id}”:\n\n{original}")
 }
 
 pub fn resume_prompt(text: &str, stage: Stage) -> String {
@@ -552,6 +622,12 @@ pub fn validate_config(config: &Config) -> Vec<String> {
     if !["none", "finish", "every"].contains(&config.phone.as_str()) {
         problems.push("Choose the phone notifications.".to_string());
     }
+    if config.skipped(Stage::Ship) {
+        problems.push(
+            "Ship can't be skipped: its event prompts only run past the before-ship gate."
+                .to_string(),
+        );
+    }
     problems.extend(validate_events(&config.events));
     problems
 }
@@ -571,6 +647,7 @@ pub fn new_engine() -> EngineState {
         gate: None,
         running: None,
         session_started: false,
+        gate_seq: 0,
     }
 }
 
@@ -582,20 +659,18 @@ fn log(effects: &mut Vec<Effect>, stage: Stage, entry: &'static str, text: impl 
     });
 }
 
-fn event_steps(config: &Config, when: &str, stage: Stage, report: bool, root: &str) -> Vec<Step> {
-    config
-        .events
-        .iter()
-        .filter(|e| e.when == when)
-        .map(|e| Step::Event {
-            id: e.id.clone(),
-            root: root.to_string(),
-            stage,
-            report,
-            prompt: None,
-            attempt: None,
-        })
-        .collect()
+/// run:wait, run:fail and run:finish prompts only report their own failure.
+fn is_report(when: &str) -> bool {
+    matches!(when, "run:wait" | "run:fail" | "run:finish")
+}
+
+fn fire(when: &str, stage: Stage) -> Step {
+    Step::Fire {
+        when: when.to_string(),
+        root: when.to_string(),
+        stage,
+        report: is_report(when),
+    }
 }
 
 fn prepend(state: &mut EngineState, steps: Vec<Step>) {
@@ -604,13 +679,12 @@ fn prepend(state: &mut EngineState, steps: Vec<Step>) {
     state.queue.extend(rest);
 }
 
-fn complete_stage(state: &mut EngineState, config: &Config, stage: Stage) {
+fn complete_stage(state: &mut EngineState, stage: Stage) {
     let mut steps = if matches!(
         stage,
         Stage::Plan | Stage::Implement | Stage::Review | Stage::Validate
     ) {
-        let when = format!("after:{}", stage.key());
-        event_steps(config, &when, stage, false, &when)
+        vec![fire(&format!("after:{}", stage.key()), stage)]
     } else {
         vec![]
     };
@@ -618,23 +692,25 @@ fn complete_stage(state: &mut EngineState, config: &Config, stage: Stage) {
     prepend(state, steps);
 }
 
-fn ship_steps(state: &mut EngineState, config: &Config) {
-    if state.stages.get(&Stage::Ship) != Some(&StageState::Skipped) {
-        state.stages.insert(Stage::Ship, StageState::Running);
-    }
-    let mut steps = event_steps(config, "run:finish", Stage::Ship, false, "run:finish");
-    steps.push(Step::Finish);
-    prepend(state, steps);
+fn ship_steps(state: &mut EngineState) {
+    state.stages.insert(Stage::Ship, StageState::Running);
+    prepend(state, vec![fire("run:finish", Stage::Ship), Step::Finish]);
 }
 
+fn next_gate_id(state: &mut EngineState) -> String {
+    state.gate_seq += 1;
+    format!("g{}", state.gate_seq)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn open_gate(
     state: &mut EngineState,
-    config: &Config,
     effects: &mut Vec<Effect>,
     kind: &str,
     stage: Stage,
     phase: Phase,
     question: Option<String>,
+    resume: Option<Step>,
 ) {
     let is_question = kind == "question";
     let title = if is_question {
@@ -647,18 +723,20 @@ fn open_gate(
     } else {
         gate_text(kind).to_string()
     };
+    let id = next_gate_id(state);
     let continuation = std::mem::take(&mut state.queue);
     state.gate = Some(Gate {
+        id: id.clone(),
         kind: kind.to_string(),
         stage,
         phase,
         title: title.clone(),
         text: text.clone(),
         question: question.clone(),
-        failed_step: None,
+        failed_step: resume,
         continuation,
     });
-    state.queue = event_steps(config, "run:wait", stage, true, "run:wait");
+    state.queue = vec![fire("run:wait", stage)];
     state.status = "waiting".into();
     state.stages.insert(stage, StageState::Waiting);
     let line = if is_question {
@@ -672,36 +750,40 @@ fn open_gate(
         stage,
         title,
         text,
+        gate_id: Some(id),
     });
 }
 
+/// A failure gate; `step` None when there is nothing to re-run (a restart
+/// between turns).
 fn open_failure(
     state: &mut EngineState,
-    config: &Config,
     effects: &mut Vec<Effect>,
-    step: &Step,
+    step: Option<&Step>,
+    stage: Stage,
     title: String,
     text: String,
     fire_fail: bool,
 ) {
-    let stage = step.stage();
     let phase = match step {
-        Step::Turn { phase, .. } => *phase,
+        Some(Step::Turn { phase, .. }) => *phase,
         _ => Phase::Main,
     };
+    let id = next_gate_id(state);
     let continuation = std::mem::take(&mut state.queue);
     state.gate = Some(Gate {
+        id: id.clone(),
         kind: "failure".into(),
         stage,
         phase,
         title: title.clone(),
         text: text.clone(),
         question: None,
-        failed_step: Some(step.with_attempt(Some(0))),
+        failed_step: step.map(|s| s.stripped().with_attempt(Some(0))),
         continuation,
     });
     state.queue = if fire_fail {
-        event_steps(config, "run:fail", stage, true, "run:fail")
+        vec![fire("run:fail", stage)]
     } else {
         vec![]
     };
@@ -713,6 +795,7 @@ fn open_failure(
         stage,
         title,
         text,
+        gate_id: Some(id),
     });
 }
 
@@ -723,14 +806,17 @@ fn after_phase(
     step: &Step,
     answer: &str,
 ) {
-    let Step::Turn { stage, phase, .. } = step else {
+    let Step::Turn {
+        stage, phase, gate, ..
+    } = step
+    else {
         return;
     };
     let (stage, phase) = (*stage, *phase);
     match stage {
         Stage::Grill => {
-            if config.gates.grill {
-                return open_gate(state, config, effects, "grill", stage, phase, None);
+            if gate.unwrap_or(config.gates.grill) {
+                return open_gate(state, effects, "grill", stage, phase, None, None);
             }
             log(
                 effects,
@@ -738,16 +824,16 @@ fn after_phase(
                 "gate",
                 "Grill gate off: the agent took every recommendation (reco (auto)).",
             );
-            complete_stage(state, config, stage)
+            complete_stage(state, stage)
         }
         Stage::Plan => {
-            if phase == Phase::Main && config.gates.acceptance {
-                return open_gate(state, config, effects, "acceptance", stage, phase, None);
+            if phase == Phase::Main && gate.unwrap_or(config.gates.acceptance) {
+                return open_gate(state, effects, "acceptance", stage, phase, None, None);
             }
             if config.gates.plan {
-                return open_gate(state, config, effects, "plan", stage, phase, None);
+                return open_gate(state, effects, "plan", stage, phase, None, None);
             }
-            complete_stage(state, config, stage)
+            complete_stage(state, stage)
         }
         Stage::Review => {
             let trimmed =
@@ -762,23 +848,23 @@ fn after_phase(
                 };
                 return open_failure(
                     state,
-                    config,
                     effects,
-                    step,
+                    Some(step),
+                    stage,
                     "Review still failing after round 3".into(),
                     findings,
                     true,
                 );
             }
-            complete_stage(state, config, stage)
+            complete_stage(state, stage)
         }
         Stage::Ship => {
             if config.gates.ship {
-                return open_gate(state, config, effects, "ship", stage, phase, None);
+                return open_gate(state, effects, "ship", stage, phase, None, None);
             }
-            ship_steps(state, config)
+            ship_steps(state)
         }
-        _ => complete_stage(state, config, stage),
+        _ => complete_stage(state, stage),
     }
 }
 
@@ -796,23 +882,60 @@ pub fn advance(state: &mut EngineState, config: &Config) -> Vec<Effect> {
         let Some(front) = state.queue.first().cloned() else {
             break;
         };
-        if let Step::Event { id, stage, .. } = &front {
-            if !config.events.iter().any(|e| &e.id == id) {
+        if let Step::Event {
+            id, when, stage, ..
+        } = &front
+        {
+            let event = config.events.iter().find(|e| &e.id == id);
+            if event.is_none_or(|e| &e.when != when) {
                 state.queue.remove(0);
                 log(
                     &mut effects,
                     *stage,
                     "event",
-                    format!("Event prompt {id} was removed from the config, so it didn't run."),
+                    format!(
+                        "Event prompt {id} was {}, so it didn't run here.",
+                        if event.is_some() {
+                            "moved to another trigger"
+                        } else {
+                            "removed from the config"
+                        }
+                    ),
                 );
                 continue;
             }
         }
-        if front.is_work() || state.gate.is_some() {
+        if front.is_work() {
+            break;
+        }
+        if state.gate.is_some() && !matches!(front, Step::Fire { report: true, .. }) {
             break;
         }
         state.queue.remove(0);
         match front {
+            Step::Fire {
+                when,
+                root,
+                stage,
+                report,
+            } => {
+                let events = config
+                    .events
+                    .iter()
+                    .filter(|e| e.when == when)
+                    .map(|e| Step::Event {
+                        id: e.id.clone(),
+                        when: when.clone(),
+                        root: root.clone(),
+                        stage,
+                        report,
+                        prompt: None,
+                        attempt: None,
+                        ask: None,
+                    })
+                    .collect();
+                prepend(state, events);
+            }
             Step::StageDone { stage } => {
                 state.stages.insert(stage, StageState::Done);
                 if let Some(next) = stage.next() {
@@ -820,22 +943,19 @@ pub fn advance(state: &mut EngineState, config: &Config) -> Vec<Effect> {
                 }
             }
             Step::Enter { stage: Stage::Ship } => {
-                if config.skipped(Stage::Ship) {
-                    state.stages.insert(Stage::Ship, StageState::Skipped);
-                    log(&mut effects, Stage::Ship, "stage", "Skipped.");
-                    ship_steps(state, config);
-                } else if config.gates.ship {
+                // Ship can't be skipped: its prompts only run past the gate.
+                if config.gates.ship {
                     open_gate(
                         state,
-                        config,
                         &mut effects,
                         "ship",
                         Stage::Ship,
                         Phase::Main,
                         None,
+                        None,
                     );
                 } else {
-                    ship_steps(state, config);
+                    ship_steps(state);
                 }
             }
             Step::Enter { stage } => {
@@ -854,6 +974,8 @@ pub fn advance(state: &mut EngineState, config: &Config) -> Vec<Effect> {
                             phase: Phase::Main,
                             prompt: None,
                             attempt: None,
+                            gate: None,
+                            ask: None,
                         }],
                     );
                 }
@@ -869,6 +991,7 @@ pub fn advance(state: &mut EngineState, config: &Config) -> Vec<Effect> {
                     stage: Stage::Ship,
                     title: "Finished".into(),
                     text: format!("The run “{}” finished.", config.name),
+                    gate_id: None,
                 });
             }
             Step::Turn { .. } | Step::Event { .. } => unreachable!(),
@@ -891,8 +1014,9 @@ pub fn begin_step(state: &mut EngineState, config: &Config) -> Option<Spawn> {
         return None;
     }
     state.queue.remove(0);
-    state.running = Some(front.with_attempt(Some(front.attempt() + 1)));
     let first = !state.session_started;
+    let ask_now = config.agent_may_ask;
+    let attempt = Some(front.attempt() + 1);
     match front {
         Step::Turn {
             stage,
@@ -900,18 +1024,40 @@ pub fn begin_step(state: &mut EngineState, config: &Config) -> Option<Spawn> {
             prompt,
             ..
         } => {
-            let body = prompt.unwrap_or_else(|| stage_prompt(config, stage, phase));
+            let gate = match (stage, phase) {
+                (Stage::Grill, _) => Some(config.gates.grill),
+                (Stage::Plan, Phase::Main) => Some(config.gates.acceptance),
+                _ => None,
+            };
+            let grill_skipped = state.stages.get(&Stage::Grill) == Some(&StageState::Skipped);
+            let body = prompt
+                .clone()
+                .unwrap_or_else(|| stage_prompt(config, stage, phase, grill_skipped));
+            state.running = Some(Step::Turn {
+                stage,
+                phase,
+                prompt,
+                attempt,
+                gate,
+                ask: Some(ask_now),
+            });
             Some(Spawn {
                 kind: "turn",
                 stage,
                 event_id: None,
-                prompt: compose_prompt(&body, config),
+                prompt: compose_prompt(&body, ask_now),
                 model: config.stage_model(stage),
                 first,
             })
         }
         Step::Event {
-            id, stage, prompt, ..
+            id,
+            when,
+            root,
+            stage,
+            report,
+            prompt,
+            ..
         } => {
             let text = config
                 .events
@@ -919,16 +1065,57 @@ pub fn begin_step(state: &mut EngineState, config: &Config) -> Option<Spawn> {
                 .find(|e| e.id == id)
                 .map(|e| e.text.clone())
                 .unwrap_or_default();
+            let body = prompt.clone().unwrap_or(text);
+            state.running = Some(Step::Event {
+                id: id.clone(),
+                when,
+                root,
+                stage,
+                report,
+                prompt,
+                attempt,
+                ask: Some(ask_now),
+            });
             Some(Spawn {
                 kind: "event",
                 stage,
                 event_id: Some(id),
-                prompt: compose_prompt(&prompt.unwrap_or(text), config),
+                prompt: compose_prompt(&body, ask_now),
                 model: config.run_model(),
                 first,
             })
         }
         _ => None,
+    }
+}
+
+/// Whether the running turn is the plan turn that must leave acceptance.md
+/// for its gate (the runner checks the file before the gate opens).
+pub fn needs_acceptance_check(state: &EngineState, config: &Config) -> bool {
+    matches!(
+        &state.running,
+        Some(Step::Turn { stage: Stage::Plan, phase: Phase::Main, gate, .. })
+            if gate.unwrap_or(config.gates.acceptance)
+    )
+}
+
+/// A plan turn about to open the acceptance gate without acceptance.md is a
+/// recoverable failure instead (`acceptanceGuard` in TS).
+pub fn acceptance_guard(
+    state: &EngineState,
+    config: &Config,
+    outcome: Outcome,
+    acceptance_exists: bool,
+) -> Outcome {
+    match outcome {
+        Outcome::Ok { .. } if needs_acceptance_check(state, config) && !acceptance_exists => {
+            Outcome::Failed {
+                error: NO_ACCEPTANCE.into(),
+                no_retry: true,
+                session_started: true,
+            }
+        }
+        other => other,
     }
 }
 
@@ -942,6 +1129,102 @@ pub fn event_start_text(config: &Config, id: &str) -> String {
     )
 }
 
+fn complete_event(
+    state: &mut EngineState,
+    config: &Config,
+    effects: &mut Vec<Effect>,
+    step: &Step,
+    outcome: Outcome,
+) {
+    let Step::Event {
+        id,
+        root,
+        stage,
+        report,
+        ask,
+        ..
+    } = step
+    else {
+        return;
+    };
+    let stage = *stage;
+    let fail = |state: &mut EngineState, effects: &mut Vec<Effect>, error: String| {
+        if *report {
+            log(
+                effects,
+                stage,
+                "error",
+                format!("Event prompt “{id}” failed: {error}. Nothing chained to it runs."),
+            );
+        } else {
+            open_failure(
+                state,
+                effects,
+                Some(step),
+                stage,
+                format!("Event prompt “{id}” failed"),
+                format!("{error}. Nothing chained to it runs."),
+                true,
+            );
+        }
+    };
+    match outcome {
+        Outcome::Failed { error, .. } => return fail(state, effects, error),
+        Outcome::NeedsInput { question, .. } => {
+            if !ask.unwrap_or(config.agent_may_ask) {
+                log(
+                    effects,
+                    stage,
+                    "assumption",
+                    format!("Event prompt “{id}” asked “{question}”; asking is off, so it decides and states its assumption."),
+                );
+            } else if state.gate.is_some() {
+                return fail(
+                    state,
+                    effects,
+                    format!("it asked “{question}”, and the run is already waiting for you"),
+                );
+            } else {
+                let resume = step.stripped().with_attempt(Some(0));
+                return open_gate(
+                    state,
+                    effects,
+                    "question",
+                    stage,
+                    Phase::Main,
+                    Some(question),
+                    Some(resume),
+                );
+            }
+        }
+        Outcome::Ok { answer } => {
+            if answer.as_deref().is_none_or(|a| a.trim().is_empty()) {
+                return fail(
+                    state,
+                    effects,
+                    "it ended without an answer that could be read".into(),
+                );
+            }
+        }
+        Outcome::Killed { .. } => return,
+    }
+    log(
+        effects,
+        stage,
+        "event",
+        format!("→ Event prompt “{id}” done."),
+    );
+    prepend(
+        state,
+        vec![Step::Fire {
+            when: format!("event:{id}"),
+            root: root.clone(),
+            stage,
+            report: *report,
+        }],
+    );
+}
+
 /// Applies the outcome of the running turn.
 pub fn complete_step(state: &mut EngineState, config: &Config, outcome: Outcome) -> Vec<Effect> {
     let mut effects = vec![];
@@ -952,63 +1235,46 @@ pub fn complete_step(state: &mut EngineState, config: &Config, outcome: Outcome)
         return effects;
     }
     match &outcome {
-        Outcome::Killed => {}
+        Outcome::Ok { .. } | Outcome::NeedsInput { .. } => state.session_started = true,
         Outcome::Failed {
             session_started, ..
-        } => state.session_started |= *session_started,
-        _ => state.session_started = true,
+        }
+        | Outcome::Killed { session_started } => state.session_started |= *session_started,
     }
     let stage = step.stage();
-    if outcome == Outcome::Killed {
+    if let Outcome::Killed { .. } = outcome {
+        if let Step::Event {
+            id, report: true, ..
+        } = &step
+        {
+            if state.gate.is_some() {
+                // A report prompt killed while the run waits: its gate stays.
+                log(
+                    &mut effects,
+                    stage,
+                    "error",
+                    format!("You killed the event prompt “{id}”. Nothing chained to it runs."),
+                );
+                return effects;
+            }
+        }
         log(&mut effects, stage, "error", "You killed the stage.");
         open_failure(
             state,
-            config,
             &mut effects,
-            &step,
+            Some(&step),
+            stage,
             format!("You killed the {} stage", stage.label()),
             "Its process was stopped. Retry it, resume with instructions, or stop the run.".into(),
             false,
         );
         return effects;
     }
-    if let Step::Event {
-        id, root, report, ..
-    } = &step
-    {
-        if let Outcome::Failed { error, .. } = &outcome {
-            if *report {
-                log(
-                    &mut effects,
-                    stage,
-                    "error",
-                    format!("Event prompt “{id}” failed: {error}. Nothing chained to it runs."),
-                );
-            } else {
-                let fire_fail = root != "run:finish" && root != "run:fail";
-                open_failure(
-                    state,
-                    config,
-                    &mut effects,
-                    &step,
-                    format!("Event prompt “{id}” failed"),
-                    format!("{error}. Nothing chained to it runs."),
-                    fire_fail,
-                );
-            }
-            return effects;
-        }
-        log(
-            &mut effects,
-            stage,
-            "event",
-            format!("→ Event prompt “{id}” done."),
-        );
-        let when = format!("event:{id}");
-        let children = event_steps(config, &when, stage, *report, root);
-        prepend(state, children);
+    if let Step::Event { .. } = step {
+        complete_event(state, config, &mut effects, &step, outcome);
         return effects;
     }
+    let ask = step.snapshot_ask().unwrap_or(config.agent_may_ask);
     match outcome {
         Outcome::Failed {
             error, no_retry, ..
@@ -1020,33 +1286,33 @@ pub fn complete_step(state: &mut EngineState, config: &Config, outcome: Outcome)
                     "error",
                     format!("{error}. Retrying once."),
                 );
-                prepend(state, vec![step]);
+                prepend(state, vec![step.stripped()]);
                 return effects;
             }
             open_failure(
                 state,
-                config,
                 &mut effects,
-                &step,
+                Some(&step),
+                stage,
                 format!("The {} stage failed", stage.label()),
                 error,
                 true,
             );
         }
         Outcome::NeedsInput { answer, question } => {
-            if config.agent_may_ask {
+            if ask {
                 let phase = match &step {
                     Step::Turn { phase, .. } => *phase,
                     _ => Phase::Main,
                 };
                 open_gate(
                     state,
-                    config,
                     &mut effects,
                     "question",
                     stage,
                     phase,
                     Some(question),
+                    None,
                 );
             } else {
                 log(
@@ -1062,22 +1328,32 @@ pub fn complete_step(state: &mut EngineState, config: &Config, outcome: Outcome)
             Some(answer) => after_phase(state, config, &mut effects, &step, &answer),
             None => open_failure(
                 state,
-                config,
                 &mut effects,
-                &step,
+                Some(&step),
+                stage,
                 format!("The {} stage failed", stage.label()),
                 "It ended without an answer that could be read.".into(),
                 true,
             ),
         },
-        Outcome::Killed => {}
+        Outcome::Killed { .. } => {}
     }
     effects
 }
 
-/// Closes the open gate when it is one of `kinds`; the gate's queue goes on
-/// after any report prompts still waiting.
-fn resolve_gate(state: &mut EngineState, kinds: &[&str], what: &str) -> Result<Gate, String> {
+/// Closes the open gate when it is one of `kinds` (and the one expected);
+/// the gate's queue goes on after any report prompts still waiting.
+fn resolve_gate(
+    state: &mut EngineState,
+    kinds: &[&str],
+    what: &str,
+    expected: Option<&str>,
+) -> Result<Gate, String> {
+    if let Some(expected) = expected {
+        if state.gate.as_ref().map(|g| g.id.as_str()) != Some(expected) {
+            return Err(STALE_GATE.into());
+        }
+    }
     let gate = state
         .gate
         .as_ref()
@@ -1098,8 +1374,12 @@ fn resume_with(state: &mut EngineState, gate: Gate, steps: Vec<Step>) {
 
 const APPROVABLE: [&str; 4] = ["grill", "acceptance", "plan", "ship"];
 
-pub fn approve_gate(state: &mut EngineState, config: &Config) -> Result<Vec<Effect>, String> {
-    let gate = resolve_gate(state, &APPROVABLE, "at a gate")?;
+pub fn approve_gate(
+    state: &mut EngineState,
+    _config: &Config,
+    expected: Option<&str>,
+) -> Result<Vec<Effect>, String> {
+    let gate = resolve_gate(state, &APPROVABLE, "at a gate", expected)?;
     let mut effects = vec![];
     log(
         &mut effects,
@@ -1109,15 +1389,17 @@ pub fn approve_gate(state: &mut EngineState, config: &Config) -> Result<Vec<Effe
     );
     let reports = std::mem::take(&mut state.queue);
     match gate.kind.as_str() {
-        "grill" => complete_stage(state, config, Stage::Grill),
+        "grill" => complete_stage(state, Stage::Grill),
         "acceptance" => state.queue.push(Step::Turn {
             stage: Stage::Plan,
             phase: Phase::Rest,
             prompt: None,
             attempt: None,
+            gate: None,
+            ask: None,
         }),
-        "plan" => complete_stage(state, config, Stage::Plan),
-        _ => ship_steps(state, config),
+        "plan" => complete_stage(state, Stage::Plan),
+        _ => ship_steps(state),
     }
     let head = std::mem::take(&mut state.queue);
     state.queue = reports;
@@ -1129,11 +1411,12 @@ pub fn request_changes(
     state: &mut EngineState,
     _config: &Config,
     text: &str,
+    expected: Option<&str>,
 ) -> Result<Vec<Effect>, String> {
     if text.trim().is_empty() {
         return Err("Say what should change.".into());
     }
-    let gate = resolve_gate(state, &APPROVABLE, "at a gate")?;
+    let gate = resolve_gate(state, &APPROVABLE, "at a gate", expected)?;
     let mut effects = vec![];
     log(
         &mut effects,
@@ -1148,6 +1431,8 @@ pub fn request_changes(
         phase: gate.phase,
         prompt: Some(changes_prompt(text, &gate.title, gate.stage)),
         attempt: None,
+        gate: None,
+        ask: None,
     };
     resume_with(state, gate, vec![step]);
     Ok(effects)
@@ -1155,13 +1440,14 @@ pub fn request_changes(
 
 pub fn answer_question(
     state: &mut EngineState,
-    _config: &Config,
+    config: &Config,
     text: &str,
+    expected: Option<&str>,
 ) -> Result<Vec<Effect>, String> {
     if text.trim().is_empty() {
         return Err("Write an answer.".into());
     }
-    let gate = resolve_gate(state, &["question"], "for an answer")?;
+    let gate = resolve_gate(state, &["question"], "for an answer", expected)?;
     let mut effects = vec![];
     log(
         &mut effects,
@@ -1169,18 +1455,51 @@ pub fn answer_question(
         "gate",
         format!("You replied: “{text}”"),
     );
-    let step = Step::Turn {
-        stage: gate.stage,
-        phase: gate.phase,
-        prompt: Some(reply_prompt(text, gate.stage)),
-        attempt: None,
+    let step = match gate.failed_step.clone() {
+        Some(Step::Event {
+            id,
+            when,
+            root,
+            stage,
+            report,
+            ..
+        }) => {
+            let original = config
+                .events
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.text.clone())
+                .unwrap_or_default();
+            Step::Event {
+                prompt: Some(event_reply_prompt(text, &id, &original)),
+                id,
+                when,
+                root,
+                stage,
+                report,
+                attempt: None,
+                ask: None,
+            }
+        }
+        _ => Step::Turn {
+            stage: gate.stage,
+            phase: gate.phase,
+            prompt: Some(reply_prompt(text, gate.stage)),
+            attempt: None,
+            gate: None,
+            ask: None,
+        },
     };
     resume_with(state, gate, vec![step]);
     Ok(effects)
 }
 
-pub fn retry_stage(state: &mut EngineState, _config: &Config) -> Result<Vec<Effect>, String> {
-    let gate = resolve_gate(state, &["failure"], "at a failure")?;
+pub fn retry_stage(
+    state: &mut EngineState,
+    _config: &Config,
+    expected: Option<&str>,
+) -> Result<Vec<Effect>, String> {
+    let gate = resolve_gate(state, &["failure"], "at a failure", expected)?;
     let mut effects = vec![];
     log(&mut effects, gate.stage, "gate", "You retried the stage.");
     let step: Vec<Step> = gate.failed_step.iter().cloned().collect();
@@ -1192,11 +1511,12 @@ pub fn resume_with_instructions(
     state: &mut EngineState,
     config: &Config,
     text: &str,
+    expected: Option<&str>,
 ) -> Result<Vec<Effect>, String> {
     if text.trim().is_empty() {
         return Err("Write the instructions.".into());
     }
-    let gate = resolve_gate(state, &["failure"], "at a failure")?;
+    let gate = resolve_gate(state, &["failure"], "at a failure", expected)?;
     let mut effects = vec![];
     log(
         &mut effects,
@@ -1215,9 +1535,12 @@ pub fn resume_with_instructions(
             phase,
             prompt: Some(resume_prompt(text, stage)),
             attempt,
+            gate: None,
+            ask: None,
         }],
         Some(Step::Event {
             id,
+            when,
             root,
             stage,
             report,
@@ -1231,12 +1554,14 @@ pub fn resume_with_instructions(
                 .map(|e| e.text.clone())
                 .unwrap_or_default();
             vec![Step::Event {
+                prompt: Some(format!("The user's instructions: {text}\n\n{original}")),
                 id,
+                when,
                 root,
                 stage,
                 report,
-                prompt: Some(format!("The user's instructions: {text}\n\n{original}")),
                 attempt,
+                ask: None,
             }]
         }
         _ => vec![],
@@ -1245,9 +1570,14 @@ pub fn resume_with_instructions(
     Ok(effects)
 }
 
-pub fn stop_run(state: &mut EngineState) -> Result<Vec<Effect>, String> {
+pub fn stop_run(state: &mut EngineState, expected: Option<&str>) -> Result<Vec<Effect>, String> {
     if finished(state) {
         return Err(format!("The run is already {}.", state.status));
+    }
+    if let Some(expected) = expected {
+        if state.gate.as_ref().map(|g| g.id.as_str()) != Some(expected) {
+            return Err(STALE_GATE.into());
+        }
     }
     let mut effects = vec![];
     let at = state
@@ -1273,31 +1603,40 @@ pub fn stop_run(state: &mut EngineState) -> Result<Vec<Effect>, String> {
     Ok(effects)
 }
 
-/// A run found mid-turn when the app starts: that turn is lost, so the run
-/// stops at a failure gate (restart safety).
+/// A run found mid-turn, or between turns, when the app starts: that turn is
+/// lost, so the run stops at a recoverable failure gate that keeps the rest
+/// of the run (`interrupt` in TS).
 pub fn interrupt(state: &mut EngineState, config: &Config) -> Vec<Effect> {
     if finished(state) {
         return vec![];
     }
     let mut effects = vec![];
-    if state.running.is_none() {
-        if state.status != "running" {
-            return effects;
-        }
-        effects.extend(advance(state, config));
-        if begin_step(state, config).is_none() {
-            return effects;
-        }
+    if state.running.is_some() {
+        effects.extend(complete_step(
+            state,
+            config,
+            Outcome::Failed {
+                error: "The app closed while this stage ran".into(),
+                no_retry: true,
+                session_started: false,
+            },
+        ));
     }
-    effects.extend(complete_step(
-        state,
-        config,
-        Outcome::Failed {
-            error: "The app closed while this stage ran".into(),
-            no_retry: true,
-            session_started: false,
-        },
-    ));
+    if state.status == "running" && state.gate.is_none() {
+        let stage = Stage::ALL
+            .into_iter()
+            .find(|s| state.stages.get(s) == Some(&StageState::Running))
+            .unwrap_or(Stage::Ship);
+        open_failure(
+            state,
+            &mut effects,
+            None,
+            stage,
+            "The app closed while the run was going".into(),
+            "Retry to go on from where it was.".into(),
+            false,
+        );
+    }
     effects
 }
 
@@ -1540,13 +1879,13 @@ mod tests {
         assert_eq!(state.gate.as_ref().unwrap().kind, "acceptance");
         assert_eq!(state.stages[&Stage::Plan], StageState::Waiting);
         assert_eq!(state.status, "waiting");
-        request_changes(&mut state, &config, "Add a test for the empty state").unwrap();
+        request_changes(&mut state, &config, "Add a test for the empty state", None).unwrap();
         let (spawns, _) = drive(&mut state, &config, &|_, _| ok());
         assert_eq!(spawns.len(), 1);
         assert!(!spawns[0].first);
         assert!(spawns[0].prompt.contains("Add a test for the empty state"));
         assert_eq!(state.gate.as_ref().unwrap().kind, "acceptance");
-        approve_gate(&mut state, &config).unwrap();
+        approve_gate(&mut state, &config, None).unwrap();
         let (spawns, _) = drive(&mut state, &config, &|_, _| ok());
         assert_eq!(names(&spawns), ["plan", "implement", "review", "validate"]);
         assert!(spawns[0].prompt.contains("approved the acceptance tests"));
@@ -1560,10 +1899,10 @@ mod tests {
         assert!(effects
             .iter()
             .any(|e| matches!(e, Effect::Notify { event: "gate", .. })));
-        stop_run(&mut state).unwrap();
+        stop_run(&mut state, None).unwrap();
         assert_eq!(state.status, "stopped");
         assert!(begin_step(&mut state, &grill).is_none());
-        assert!(stop_run(&mut state).is_err());
+        assert!(stop_run(&mut state, None).is_err());
     }
 
     #[test]
@@ -1586,7 +1925,7 @@ mod tests {
             state.gate.as_ref().unwrap().question.as_deref(),
             Some("Reuse?")
         );
-        answer_question(&mut state, &config, "Reuse it").unwrap();
+        answer_question(&mut state, &config, "Reuse it", None).unwrap();
         let (spawns, _) = drive(&mut state, &config, &asks);
         assert_eq!(spawns[0].stage, Stage::Implement);
         assert!(spawns[0].prompt.contains("Reuse it"));
@@ -1640,7 +1979,7 @@ mod tests {
                 .count(),
             1
         );
-        resume_with_instructions(&mut state, &config, "Use the smaller fixture").unwrap();
+        resume_with_instructions(&mut state, &config, "Use the smaller fixture", None).unwrap();
         let (spawns, _) = drive(&mut state, &config, &|_, _| ok());
         assert!(spawns[0].prompt.contains("Use the smaller fixture"));
         assert_eq!(state.status, "done");
@@ -1661,13 +2000,19 @@ mod tests {
             }
             complete_step(&mut state, &config, ok());
         }
-        complete_step(&mut state, &config, Outcome::Killed);
+        complete_step(
+            &mut state,
+            &config,
+            Outcome::Killed {
+                session_started: false,
+            },
+        );
         let (spawns, _) = drive(&mut state, &config, &|_, _| ok());
         assert!(spawns.is_empty());
         let gate = state.gate.as_ref().unwrap();
         assert_eq!(gate.title, "You killed the Implement stage");
         assert_eq!(state.stages[&Stage::Implement], StageState::Failed);
-        retry_stage(&mut state, &config).unwrap();
+        retry_stage(&mut state, &config, None).unwrap();
         let (spawns, _) = drive(&mut state, &config, &|_, _| ok());
         assert_eq!(spawns[0].stage, Stage::Implement);
     }
@@ -1720,7 +2065,7 @@ mod tests {
             ]
         );
         assert!(spawns[8].prompt.starts_with("Build the APK."));
-        // A finish prompt's failure: a failure gate, no chain, no fail prompts.
+        // A finish prompt's failure only reports: no gate, no chain, no fail prompts (f6).
         let mut state = new_engine();
         let (spawns, _) = drive(&mut state, &config, &|s, _| {
             if s.event_id.as_deref() == Some("push") {
@@ -1731,7 +2076,8 @@ mod tests {
         });
         assert!(!names(&spawns).contains(&"apk".to_string()));
         assert!(!names(&spawns).contains(&"notify-fail".to_string()));
-        assert_eq!(state.gate.as_ref().unwrap().kind, "failure");
+        assert!(state.gate.is_none());
+        assert_eq!(state.status, "done");
         // An after-stage prompt's failure fires them; retry goes on in order.
         let mut state = new_engine();
         let (spawns, _) = drive(&mut state, &config, &|s, _| {
@@ -1742,7 +2088,7 @@ mod tests {
             }
         });
         assert_eq!(names(&spawns).last().unwrap(), "notify-fail");
-        retry_stage(&mut state, &config).unwrap();
+        retry_stage(&mut state, &config, None).unwrap();
         let (spawns, _) = drive(&mut state, &config, &|_, _| ok());
         assert_eq!(
             names(&spawns),
@@ -1872,5 +2218,247 @@ mod tests {
         assert_eq!(parsed.where_kind, "folder");
         assert!(parsed.skipped(Stage::Validate));
         assert_eq!(parsed.stage_model(Stage::Review).as_deref(), Some("m"));
+    }
+
+    fn turn_until(state: &mut EngineState, config: &Config, until: &dyn Fn(&Spawn) -> bool) {
+        loop {
+            advance(state, config);
+            let spawn = begin_step(state, config).unwrap();
+            if until(&spawn) {
+                return;
+            }
+            complete_step(state, config, ok());
+        }
+    }
+
+    #[test]
+    fn f1_ship_cannot_be_skipped_and_its_prompts_wait_for_the_gate() {
+        let mut config = all_off();
+        config.gates.ship = true;
+        config.skip.insert(Stage::Ship, true);
+        assert!(validate_config(&config)
+            .iter()
+            .any(|p| p.starts_with("Ship can't be skipped")));
+        config.events.push(event("push", "run:finish", "Push."));
+        let mut state = new_engine();
+        let (spawns, _) = drive(&mut state, &config, &|_, _| ok());
+        assert_eq!(state.gate.as_ref().unwrap().kind, "ship");
+        assert!(!names(&spawns).contains(&"push".to_string()));
+        approve_gate(&mut state, &config, None).unwrap();
+        let (spawns, _) = drive(&mut state, &config, &|_, _| ok());
+        assert_eq!(names(&spawns), ["push"]);
+        assert_eq!(state.stages[&Stage::Ship], StageState::Done);
+    }
+
+    #[test]
+    fn f2_killing_a_waiting_prompt_keeps_the_gate_and_its_continuation() {
+        let mut config = all_off();
+        config.gates.grill = true;
+        config.events.push(event("ping", "run:wait", "Ping."));
+        let mut state = new_engine();
+        turn_until(&mut state, &config, &|s| {
+            s.event_id.as_deref() == Some("ping")
+        });
+        let gate = state.gate.as_ref().unwrap().id.clone();
+        complete_step(
+            &mut state,
+            &config,
+            Outcome::Killed {
+                session_started: true,
+            },
+        );
+        assert_eq!(state.gate.as_ref().unwrap().id, gate);
+        assert_eq!(state.stages[&Stage::Grill], StageState::Waiting);
+        approve_gate(&mut state, &config, None).unwrap();
+        drive(&mut state, &config, &|_, _| ok());
+        assert_eq!(state.status, "done");
+    }
+
+    #[test]
+    fn f5_a_restart_during_a_report_prompt_after_approval_is_a_recoverable_failure() {
+        let mut config = all_off();
+        config.gates.grill = true;
+        config.events.push(event("ping", "run:wait", "Ping."));
+        let mut state = new_engine();
+        advance(&mut state, &config);
+        begin_step(&mut state, &config).unwrap();
+        complete_step(&mut state, &config, ok());
+        approve_gate(&mut state, &config, None).unwrap();
+        advance(&mut state, &config);
+        assert_eq!(
+            begin_step(&mut state, &config).unwrap().event_id.as_deref(),
+            Some("ping")
+        );
+        interrupt(&mut state, &config);
+        assert_eq!(state.status, "failed");
+        assert_eq!(state.gate.as_ref().unwrap().kind, "failure");
+        retry_stage(&mut state, &config, None).unwrap();
+        let (spawns, _) = drive(&mut state, &config, &|_, _| ok());
+        assert_eq!(names(&spawns), ["plan", "implement", "review", "validate"]);
+        assert_eq!(state.status, "done");
+    }
+
+    #[test]
+    fn f6_event_prompt_questions_and_unreadable_answers() {
+        let mut config = all_off();
+        config.events = vec![
+            event("notes", "after:implement", "Write notes."),
+            event("more", "event:notes", "More."),
+        ];
+        let asks = |s: &Spawn, _: usize| {
+            if s.event_id.as_deref() == Some("notes") && !s.prompt.contains("Short ones") {
+                Outcome::NeedsInput {
+                    answer: "NEEDS INPUT: How long?".into(),
+                    question: "How long?".into(),
+                }
+            } else {
+                ok()
+            }
+        };
+        let mut state = new_engine();
+        let (spawns, _) = drive(&mut state, &config, &asks);
+        assert_eq!(state.gate.as_ref().unwrap().kind, "question");
+        assert!(!names(&spawns).contains(&"more".to_string()));
+        answer_question(&mut state, &config, "Short ones", None).unwrap();
+        let (spawns, _) = drive(&mut state, &config, &asks);
+        assert_eq!(names(&spawns), ["notes", "more", "review", "validate"]);
+        assert!(spawns[0].prompt.contains("Write notes."));
+        let mut state = new_engine();
+        let (spawns, _) = drive(&mut state, &config, &|s, _| {
+            if s.event_id.as_deref() == Some("notes") {
+                Outcome::Ok { answer: None }
+            } else {
+                ok()
+            }
+        });
+        assert!(!names(&spawns).contains(&"more".to_string()));
+        assert_eq!(state.gate.as_ref().unwrap().kind, "failure");
+    }
+
+    #[test]
+    fn f7_a_started_turn_is_read_as_it_was_prompted_and_queued_prompts_follow_edits() {
+        let mut config = all_off();
+        config.gates.grill = true;
+        let mut state = new_engine();
+        advance(&mut state, &config);
+        assert!(begin_step(&mut state, &config)
+            .unwrap()
+            .prompt
+            .contains("Answer mode"));
+        let mut edited = config.clone();
+        edited.gates.grill = false;
+        complete_step(&mut state, &edited, ok());
+        assert_eq!(state.gate.as_ref().unwrap().kind, "grill");
+
+        let mut off = all_off();
+        off.agent_may_ask = false;
+        let mut state = new_engine();
+        advance(&mut state, &off);
+        begin_step(&mut state, &off).unwrap();
+        let mut on = off.clone();
+        on.agent_may_ask = true;
+        complete_step(
+            &mut state,
+            &on,
+            Outcome::NeedsInput {
+                answer: "NEEDS INPUT: x?".into(),
+                question: "x?".into(),
+            },
+        );
+        assert!(state.gate.is_none());
+
+        let mut config = all_off();
+        config.events = vec![
+            event("a", "after:implement", "A."),
+            event("b", "after:implement", "B."),
+        ];
+        let mut state = new_engine();
+        turn_until(&mut state, &config, &|s| s.stage == Stage::Implement);
+        complete_step(&mut state, &config, ok());
+        let mut edited = all_off();
+        edited.events = vec![
+            event("c", "after:implement", "C."),
+            event("b", "after:review", "B."),
+            event("a", "after:implement", "A."),
+        ];
+        let (spawns, _) = drive(&mut state, &edited, &|_, _| ok());
+        assert_eq!(names(&spawns), ["c", "a", "review", "b", "validate"]);
+    }
+
+    #[test]
+    fn f8_a_stale_gate_action_is_refused() {
+        let mut config = all_off();
+        config.gates.grill = true;
+        config.gates.acceptance = true;
+        let mut state = new_engine();
+        let (_, effects) = drive(&mut state, &config, &|_, _| ok());
+        let grill = state.gate.as_ref().unwrap().id.clone();
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::Notify { gate_id: Some(id), .. } if *id == grill)));
+        approve_gate(&mut state, &config, Some(&grill)).unwrap();
+        drive(&mut state, &config, &|_, _| ok());
+        assert_eq!(state.gate.as_ref().unwrap().kind, "acceptance");
+        assert_eq!(
+            approve_gate(&mut state, &config, Some(&grill)).unwrap_err(),
+            STALE_GATE
+        );
+        assert_eq!(stop_run(&mut state, Some(&grill)).unwrap_err(), STALE_GATE);
+        let current = state.gate.as_ref().unwrap().id.clone();
+        approve_gate(&mut state, &config, Some(&current)).unwrap();
+    }
+
+    #[test]
+    fn f9_session_start_needs_positive_evidence() {
+        let config = all_off();
+        let mut state = new_engine();
+        advance(&mut state, &config);
+        begin_step(&mut state, &config).unwrap();
+        complete_step(
+            &mut state,
+            &config,
+            Outcome::Failed {
+                error: "exit 1".into(),
+                no_retry: false,
+                session_started: false,
+            },
+        );
+        advance(&mut state, &config);
+        assert!(begin_step(&mut state, &config).unwrap().first);
+        complete_step(
+            &mut state,
+            &config,
+            Outcome::Killed {
+                session_started: true,
+            },
+        );
+        retry_stage(&mut state, &config, None).unwrap();
+        advance(&mut state, &config);
+        assert!(!begin_step(&mut state, &config).unwrap().first);
+    }
+
+    #[test]
+    fn f12_planning_without_a_grill_works_from_the_idea_and_checks_acceptance() {
+        let mut config = all_off();
+        config.skip.insert(Stage::Grill, true);
+        config.gates.acceptance = true;
+        let mut state = new_engine();
+        advance(&mut state, &config);
+        let spawn = begin_step(&mut state, &config).unwrap();
+        assert_eq!(spawn.stage, Stage::Plan);
+        assert!(spawn.prompt.contains("there is no grill-me.md"));
+        assert!(spawn.prompt.contains(&config.idea));
+        assert!(needs_acceptance_check(&state, &config));
+        let outcome = acceptance_guard(&state, &config, ok(), false);
+        complete_step(&mut state, &config, outcome);
+        let gate = state.gate.as_ref().unwrap();
+        assert_eq!(gate.kind, "failure");
+        assert!(gate.text.contains("acceptance.md"));
+        retry_stage(&mut state, &config, None).unwrap();
+        advance(&mut state, &config);
+        begin_step(&mut state, &config).unwrap();
+        let outcome = acceptance_guard(&state, &config, ok(), true);
+        complete_step(&mut state, &config, outcome);
+        assert_eq!(state.gate.as_ref().unwrap().kind, "acceptance");
     }
 }

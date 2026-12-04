@@ -100,6 +100,8 @@ export interface StartPeriodicRun {
 /** Fields of a schedule that can change after it is created. */
 export type PeriodicSchedulePatch = Partial<Omit<PeriodicSchedule, "id" | "tile_id" | "workstream_id" | "created_at" | "revision">>;
 
+export interface TodoCommit { hash: string; short_hash: string; message: string; author: string; date: string; body: string }
+
 export interface Backend {
   getPrInbox(): Promise<PrInboxSnapshot>;
   configurePrInbox(projectId: string, mode: PrWatchMode): Promise<void>;
@@ -341,21 +343,25 @@ export interface Backend {
   listFeatureRuns(originWorkstreamId?: string | null): Promise<FeatureRun[]>;
   getFeatureRun(id: string): Promise<FeatureRunDetail>;
   /** Approves the gate the run waits at (grill, acceptance, plan, before ship). */
-  featureRunApprove(id: string): Promise<FeatureRun>;
+  /**
+   * Gate actions take the id of the gate they were made for: refused when
+   * another gate is open now (a stale screen or a delayed reply).
+   */
+  featureRunApprove(id: string, gateId?: string | null): Promise<FeatureRun>;
   /** Re-runs the gated stage with the text, then returns to the gate. */
-  featureRunRequestChanges(id: string, text: string): Promise<FeatureRun>;
+  featureRunRequestChanges(id: string, text: string, gateId?: string | null): Promise<FeatureRun>;
   /** Answers a NEEDS INPUT question; the session resumes with it. */
-  featureRunAnswer(id: string, text: string): Promise<FeatureRun>;
+  featureRunAnswer(id: string, text: string, gateId?: string | null): Promise<FeatureRun>;
   /** Stops the run; its worktree and branch are kept. */
-  featureRunStop(id: string): Promise<FeatureRun>;
-  featureRunRetryStage(id: string): Promise<FeatureRun>;
-  featureRunResume(id: string, text: string): Promise<FeatureRun>;
+  featureRunStop(id: string, gateId?: string | null): Promise<FeatureRun>;
+  featureRunRetryStage(id: string, gateId?: string | null): Promise<FeatureRun>;
+  featureRunResume(id: string, text: string, gateId?: string | null): Promise<FeatureRun>;
   /** Changes what hasn't started yet; each change is logged. */
   featureRunUpdateConfig(id: string, config: FeatureRunConfig): Promise<FeatureRun>;
   /** Kills the running stage's process group; the run stops at a failure gate. */
   featureRunKillStage(id: string): Promise<FeatureRun>;
   /** A phone reply to a run's notification: an answer, "approve" or "stop". */
-  featureRunPhoneReply(id: string, text: string): Promise<FeatureRun>;
+  featureRunPhoneReply(id: string, text: string, gateId?: string | null): Promise<FeatureRun>;
   featureRunWorkspace(workstreamId: string): Promise<FeatureRunWorkspace>;
   /** The saved reading order for a diff and its freshness, or null (ADR 032). */
   getDiffOrder(workstreamId: string, directory: string, mode: string, baseRef?: string | null): Promise<DiffOrderView | null>;
@@ -380,6 +386,12 @@ export interface Backend {
   diagramImageCancel(id: string): Promise<void>;
   // Git log & branch
   gitLog(directory: string, limit?: number): Promise<Array<{ hash: string; short_hash: string; message: string; author: string; date: string }>>;
+  /**
+   * Commits that may name a plan's todos, with whole messages (`body`):
+   * every commit of `range` (a run's `base..HEAD`), or with no range those
+   * whose message contains one of `ids`. The caller matches whole ids.
+   */
+  gitTodoCommits(directory: string, range: string | null, ids: string[]): Promise<TodoCommit[]>;
   gitShowCommit(directory: string, hash: string): Promise<string>;
   gitCurrentBranch(directory: string): Promise<string>;
   gitListBranches(directory: string): Promise<string[]>;
@@ -719,6 +731,8 @@ export interface FeatureSummary {
   grillMePath: string | null;
   /** Absolute path to `plan.md`, or null when absent. */
   planPath: string | null;
+  /** Absolute path to `acceptance.md`, found on its own (a run may skip the grill). */
+  acceptancePath?: string | null;
   /** From `plans.id`. Null when the folder is in drafting state. */
   planId: string | null;
   /** From `plans.title`. Null when no `plans` row exists. */

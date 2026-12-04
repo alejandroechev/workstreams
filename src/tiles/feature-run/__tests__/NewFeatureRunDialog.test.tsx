@@ -34,7 +34,9 @@ describe("New feature run", () => {
     expect(sw("Before ship — I approve the result").getAttribute("aria-checked")).toBe("true");
     expect(sw("Let the agent stop and ask me").getAttribute("aria-checked")).toBe("true");
     expect(radio("Every gate, question and failure, and when it finishes").checked).toBe(true);
-    expect(screen.getAllByRole("checkbox", { name: /^Skip / })).toHaveLength(6);
+    // Ship can't be skipped (f1).
+    expect(screen.getAllByRole("checkbox", { name: /^Skip / })).toHaveLength(5);
+    expect(screen.queryByRole("checkbox", { name: "Skip Ship" })).toBeNull();
     expect(screen.queryAllByTestId("feature-run-event-row")).toHaveLength(0);
     expect(within(screen.getByRole("group", { name: "Quick add" })).getAllByRole("button").map((b) => b.textContent)).toEqual([" Event prompt", "draft-pr", "push", "ready", "deploy", "phone-summary"]);
     expect(screen.queryByText(/preset/i)).toBeNull();

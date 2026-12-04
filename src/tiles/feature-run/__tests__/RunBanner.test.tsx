@@ -5,7 +5,7 @@ import type { Gate } from "../../../domain/feature-run-engine";
 
 afterEach(cleanup);
 
-const gate = (over: Partial<Gate>): Gate => ({ kind: "grill", stage: "grill", phase: "main", title: "Grill", text: "Answer it.", continuation: [], ...over });
+const gate = (over: Partial<Gate>): Gate => ({ id: "g1", kind: "grill", stage: "grill", phase: "main", title: "Grill", text: "Answer it.", continuation: [], ...over });
 
 function setup(g: Gate) {
   const handlers = {

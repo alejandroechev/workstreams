@@ -8,7 +8,7 @@ afterEach(cleanup);
 
 const run: FeatureRun = {
   id: "r1", name: "demo", originWorkstreamId: "w1", childWorkstreamId: null, planTileId: null, where: "folder", directory: "/repo",
-  branch: null, baseBranch: null, sessionId: "S", config: { ...defaultConfig(), idea: "x", name: "demo" },
+  branch: null, baseBranch: null, baseCommit: null, sessionId: "S", config: { ...defaultConfig(), idea: "x", name: "demo" },
   engine: { ...newEngine(), stages: { ...newEngine().stages, grill: "done", plan: "done", implement: "running" } }, status: "running", createdAt: 0, updatedAt: 0,
 };
 

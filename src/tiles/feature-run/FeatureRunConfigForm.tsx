@@ -65,7 +65,8 @@ export function FeatureRunConfigForm({ config, onChange, inRun = false, stageSta
   const set = (patch: Partial<FeatureRunConfig>) => onChange({ ...config, ...patch });
   const setEvent = (index: number, patch: Partial<{ when: EventWhen; text: string }>) =>
     set({ events: config.events.map((e, i) => (i === index ? { ...e, ...patch } : e)) });
-  const runnable = STAGES.filter((s) => s.skippable);
+  // Every stage but the idea; Ship always runs (its prompts sit past the before-ship gate).
+  const runnable = STAGES.filter((s) => s.key !== "idea");
   return (
     <div data-testid="feature-run-config-form" style={{ fontSize: 12 }}>
       {children}
@@ -100,13 +101,15 @@ export function FeatureRunConfigForm({ config, onChange, inRun = false, stageSta
           const started = (stageStates[stage.key] ?? "not_started") !== "not_started";
           return (
             <StageRow key={stage.key} label={stage.label}>
-              <input
-                type="checkbox"
-                aria-label={`Skip ${stage.label}`}
-                checked={!!config.skip[stage.key]}
-                disabled={inRun && started}
-                onChange={(e) => set({ skip: { ...config.skip, [stage.key]: e.target.checked } })}
-              />
+              {stage.skippable ? (
+                <input
+                  type="checkbox"
+                  aria-label={`Skip ${stage.label}`}
+                  checked={!!config.skip[stage.key]}
+                  disabled={inRun && started}
+                  onChange={(e) => set({ skip: { ...config.skip, [stage.key]: e.target.checked } })}
+                />
+              ) : <span />}
               {stage.key === "ship" ? (
                 <span style={hintStyle}>your event prompts</span>
               ) : (

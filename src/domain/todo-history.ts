@@ -19,6 +19,8 @@ export interface GitCommit {
   message: string;
   author: string;
   date: string;
+  /** The whole message, when read (a todo id may sit in the body). */
+  body?: string;
 }
 
 /**
@@ -69,7 +71,7 @@ export function mentionsTodo(text: string, todoId: string): boolean {
 }
 
 export function commitsForTodo<C extends GitCommit>(commits: C[], todoId: string): C[] {
-  return commits.filter((commit) => mentionsTodo(commit.message, todoId));
+  return commits.filter((commit) => mentionsTodo(commit.body ?? commit.message, todoId));
 }
 
 export function findingsForTodo(findings: SessionReviewFinding[], todoId: string): SessionReviewFinding[] {
