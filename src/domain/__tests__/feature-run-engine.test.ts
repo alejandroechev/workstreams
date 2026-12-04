@@ -10,7 +10,9 @@ import {
   advance,
   answerQuestion,
   newEngine,
+  pendingAcceptanceCheck,
   requestChanges,
+  resolveAcceptanceCheck,
   resumeWithInstructions,
   retryStage,
   stopRun,
@@ -24,11 +26,18 @@ const ok = (answer = "Done."): StepOutcome => ({ status: "ok", answer });
 const crash: StepOutcome = { status: "failed", error: "The run ended with exit code 1" };
 
 /** Drives a run to its next wait, answering each spawn from `script`. */
-function drive(state: EngineState, config: FeatureRunConfig, script: (spawn: Spawn, n: number) => StepOutcome, log: Spawn[] = [], effects: Effect[] = []) {
+function drive(state: EngineState, config: FeatureRunConfig, script: (spawn: Spawn, n: number) => StepOutcome, log: Spawn[] = [], effects: Effect[] = [], acceptance = true) {
   for (let guard = 0; guard < 100; guard++) {
     const advanced = advance(state, config);
     state = advanced.state;
     effects.push(...advanced.effects);
+    // As the runners do: the Plan→Implement acceptance check, then on.
+    if (pendingAcceptanceCheck(state)) {
+      const checked = resolveAcceptanceCheck(state, config, acceptance);
+      state = checked.state;
+      effects.push(...checked.effects);
+      continue;
+    }
     const begun = beginStep(state, config);
     if (!begun) return { state, log, effects };
     state = begun.state;
@@ -41,6 +50,15 @@ function drive(state: EngineState, config: FeatureRunConfig, script: (spawn: Spa
     effects.push(...done.effects);
   }
   throw new Error("did not settle");
+}
+
+/** advance, passing the Plan→Implement acceptance check as the runners do when the file is there. */
+function settle(state: EngineState, config: FeatureRunConfig): EngineState {
+  for (;;) {
+    state = advance(state, config).state;
+    if (!pendingAcceptanceCheck(state)) return state;
+    state = resolveAcceptanceCheck(state, config, true).state;
+  }
 }
 
 const allOff = (over: Partial<FeatureRunConfig> = {}): FeatureRunConfig => ({
@@ -209,7 +227,7 @@ describe("failures", () => {
     let state = newEngine();
     let spawn: Spawn | undefined;
     for (let i = 0; i < 10; i++) {
-      state = advance(state, config).state;
+      state = settle(state, config);
       const begun = beginStep(state, config)!;
       state = begun.state;
       spawn = begun.spawn;
@@ -303,7 +321,7 @@ describe("event prompts", () => {
     const config = allOff({ gates: { grill: false, acceptance: false, plan: false, ship: true } });
     let state = newEngine();
     for (let i = 0; i < 10; i++) {
-      state = advance(state, config).state;
+      state = settle(state, config);
       const begun = beginStep(state, config)!;
       state = begun.state;
       if (begun.spawn.stage === "implement") break;
@@ -427,7 +445,7 @@ describe("review round 1", () => {
     const config = allOff({ gates: { grill: true, acceptance: false, plan: false, ship: false }, events: [event("ping", "run:wait")] });
     let state = newEngine();
     for (;;) {
-      state = advance(state, config).state;
+      state = settle(state, config);
       const begun = beginStep(state, config)!;
       state = begun.state;
       if (begun.spawn.eventId === "ping") break;
@@ -435,9 +453,12 @@ describe("review round 1", () => {
     }
     const gateId = state.gate!.id;
     state = completeStep(state, config, { status: "killed" }).state;
+    // An explicit kill is a failure gate that keeps the grill gate for recovery (round 3, f5).
+    expect(state.gate).toMatchObject({ kind: "failure", previous: { kind: "grill", id: gateId } });
+    state = retryStage(state, config, state.gate!.id).state;
     expect(state.gate).toMatchObject({ kind: "grill", id: gateId });
     expect(state.stages.grill).toBe("waiting");
-    const r = drive(approveGate(state, config).state, config, () => ok(), []);
+    const r = drive(approveGate(state, config, gateId).state, config, () => ok(), []);
     expect(r.state.status).toBe("done");
   });
 
@@ -448,7 +469,7 @@ describe("review round 1", () => {
     state = beginStep(state, config)!.state;
     state = completeStep(state, config, ok()).state; // grill gate; ping queued
     state = approveGate(state, config).state; // ping still first
-    state = advance(state, config).state;
+    state = settle(state, config);
     const begun = beginStep(state, config)!;
     expect(begun.spawn.eventId).toBe("ping");
     const recovered = interrupt(begun.state, config).state;
@@ -501,7 +522,7 @@ describe("review round 1", () => {
     const config = allOff({ events: [event("a", "after:implement"), event("b", "after:implement")] });
     let state = newEngine();
     for (;;) {
-      state = advance(state, config).state;
+      state = settle(state, config);
       const begun = beginStep(state, config)!;
       state = begun.state;
       if (begun.spawn.stage === "implement") break;
@@ -532,11 +553,11 @@ describe("review round 1", () => {
     let state = advance(newEngine(), config).state;
     state = beginStep(state, config)!.state;
     state = completeStep(state, config, { status: "failed", error: "exit 1" }).state;
-    let begun = beginStep(advance(state, config).state, config)!;
+    let begun = beginStep(settle(state, config), config)!;
     expect(begun.spawn.first).toBe(true);
     state = completeStep(begun.state, config, { status: "killed", sessionStarted: true }).state;
     state = retryStage(state, config).state;
-    begun = beginStep(advance(state, config).state, config)!;
+    begun = beginStep(settle(state, config), config)!;
     expect(begun.spawn.first).toBe(false);
   });
 
@@ -563,7 +584,7 @@ describe("review round 2", () => {
   /** Drives until `stop` says the begun spawn is the one wanted; returns the state with it running. */
   function until(config: FeatureRunConfig, stop: (s: Spawn) => boolean, state = newEngine()) {
     for (let i = 0; i < 50; i++) {
-      state = advance(state, config).state;
+      state = settle(state, config);
       const begun = beginStep(state, config)!;
       state = begun.state;
       if (stop(begun.spawn)) return { state, spawn: begun.spawn };
@@ -590,7 +611,7 @@ describe("review round 2", () => {
     expect(() => checkExecution(state, first)).not.toThrow();
     state = completeStep({ ...state, sessionStarted: true }, config, ok()).state;
     expect(() => checkExecution(state, first)).toThrow("already ended");
-    state = beginStep(advance(state, config).state, config)!.state;
+    state = beginStep(settle(state, config), config)!.state;
     expect(state.execution).toBe(first + 1);
     expect(() => checkExecution(state, first)).toThrow("already ended");
   });
@@ -600,7 +621,7 @@ describe("review round 2", () => {
     let state = beginStep(advance(newEngine(), config).state, config)!.state;
     state = completeStep(state, config, ok()).state;
     expect(state.sessionStarted).toBe(false);
-    expect(beginStep(advance(state, config).state, config)!.spawn.first).toBe(true);
+    expect(beginStep(settle(state, config), config)!.spawn.first).toBe(true);
   });
 
   it("f8: an event's NEEDS INPUT with asking off is a failure under its trigger's policy, and starts nothing", () => {
@@ -628,17 +649,22 @@ describe("review round 2", () => {
     expect(next.effects.some((e) => e.kind === "log" && e.entry.kind === "error" && e.entry.text.includes("“ping” failed"))).toBe(true);
   });
 
-  it("f8: killing a when-waiting prompt after its gate was approved only reports it", () => {
-    const config = allOff({ gates: { grill: true, acceptance: false, plan: false, ship: false }, events: [event("ping", "run:wait")] });
+  it("f8 (as amended in round 3, f5): killing a when-waiting prompt after approval stops at a failure gate without fail prompts", () => {
+    const config = allOff({ gates: { grill: true, acceptance: false, plan: false, ship: false }, events: [event("ping", "run:wait"), event("tell", "run:fail")] });
     let state = until(config, (s) => s.stage === "grill").state;
     state = completeStep({ ...state, sessionStarted: true }, config, ok()).state;
     state = approveGate(state, config, state.gate!.id).state;
-    state = advance(state, config).state;
+    state = settle(state, config);
     const begun = beginStep(state, config)!;
     expect(begun.spawn.eventId).toBe("ping");
     state = completeStep(begun.state, config, { status: "killed" }).state;
-    expect(state.gate).toBeNull();
-    expect(drive(state, config, () => ok(), []).state.status).toBe("done");
+    expect(state.gate).toMatchObject({ kind: "failure" });
+    expect(state.gate!.previous).toBeUndefined();
+    const stopped = drive(state, config, () => ok(), []);
+    expect(stopped.log).toEqual([]);
+    const r = drive(retryStage(state, config, state.gate!.id).state, config, () => ok(), []);
+    expect(r.log.map((s) => s.eventId ?? s.stage)).toEqual(["ping", "plan", "implement", "review", "validate"]);
+    expect(r.state.status).toBe("done");
   });
 
   it("f9: a started plan turn is read with every gate it was prompted with", () => {
@@ -684,8 +710,83 @@ describe("review round 2", () => {
     expect(begun.spawn.prompt).toContain("SQL");
     let state = completeStep({ ...begun.state, sessionStarted: true }, config, ok()).state;
     state = approveGate(state, config, state.gate!.id).state;
-    const rest = beginStep(advance(state, config).state, config)!;
+    const rest = beginStep(settle(state, config), config)!;
     expect(rest.spawn.prompt).not.toContain("after-grill");
     expect(rest.spawn.prompt).toContain("plan.md");
+  });
+});
+
+describe("review round 3", () => {
+  const event = (id: string, when: FeatureRunConfig["events"][number]["when"], text = "Do it.") => ({ id, when, text });
+  function until(config: FeatureRunConfig, stop: (s: Spawn) => boolean, state = newEngine()) {
+    for (let i = 0; i < 50; i++) {
+      state = settle(state, config);
+      if (pendingAcceptanceCheck(state)) { state = resolveAcceptanceCheck(state, config, true).state; continue; }
+      const begun = beginStep(state, config)!;
+      state = begun.state;
+      if (stop(begun.spawn)) return { state, spawn: begun.spawn };
+      state = completeStep({ ...state, sessionStarted: true }, config, ok()).state;
+    }
+    throw new Error("not reached");
+  }
+
+  it("f1: a revision requested at the Ship gate comes back to that gate, even if the gate was turned off meanwhile", () => {
+    const config = allOff({ gates: { grill: false, acceptance: false, plan: false, ship: true }, events: [event("push", "run:finish")] });
+    let r = drive(newEngine(), config, () => ok());
+    expect(r.state.gate?.kind).toBe("ship");
+    let state = requestChanges(r.state, config, "Tidy the README", r.state.gate!.id).state;
+    state = settle(state, config);
+    const begun = beginStep(state, config)!;
+    expect(begun.spawn.stage).toBe("ship");
+    const edited = { ...config, gates: { ...config.gates, ship: false } };
+    state = completeStep({ ...begun.state, sessionStarted: true }, edited, ok()).state;
+    expect(state.gate?.kind).toBe("ship");
+    r = drive(state, edited, () => ok(), []);
+    expect(r.log.some((s) => s.eventId === "push")).toBe(false);
+  });
+
+  it("f2: a prompt runs at most once per trigger activation, across its chain, whatever the edits", () => {
+    const config = allOff({ events: [event("a", "after:implement"), event("b", "event:a")] });
+    const { state } = until(config, (s) => s.eventId === "a");
+    const edited = allOff({ events: [event("a", "event:b"), event("b", "after:implement")] });
+    const r = drive(completeStep({ ...state, sessionStarted: true }, config, ok()).state, edited, () => ok(), []);
+    expect(r.log.map((s) => s.eventId ?? s.stage)).toEqual(["b", "review", "validate"]);
+  });
+
+  it("f5: killing a when-waiting prompt while waiting opens a failure gate that keeps the gate, without fail prompts", () => {
+    const config = allOff({ gates: { grill: true, acceptance: false, plan: false, ship: false }, events: [event("ping", "run:wait"), event("tell", "run:fail")] });
+    const { state } = until(config, (s) => s.eventId === "ping");
+    const grill = state.gate!;
+    const killed = completeStep(state, config, { status: "killed" }).state;
+    expect(killed.gate).toMatchObject({ kind: "failure", previous: { id: grill.id, kind: "grill" } });
+    expect(killed.status).toBe("failed");
+    expect(drive(killed, config, () => ok(), []).log).toEqual([]);
+    // Resume with instructions also restores the gate after the prompt.
+    const resumed = drive(resumeWithInstructions(killed, config, "Shorter", killed.gate!.id).state, config, () => ok(), []);
+    expect(resumed.log.map((s) => s.eventId)).toEqual(["ping"]);
+    expect(resumed.state.gate).toMatchObject({ id: grill.id, kind: "grill", continuation: grill.continuation });
+    expect(resumed.state.status).toBe("waiting");
+  });
+
+  it("f8: acceptance.md is checked again at the Plan→Implement transition, and on retry", () => {
+    const config = allOff({ events: [event("tidy", "after:plan")] });
+    const r = drive(newEngine(), config, () => ok(), [], [], false);
+    expect(r.state.gate).toMatchObject({ kind: "failure", stage: "plan" });
+    expect(r.state.stages.implement).toBe("not_started");
+    const failed = drive(r.state, config, () => ok(), [], [], false);
+    expect(failed.log).toEqual([]);
+    const retried = drive(retryStage(r.state, config, r.state.gate!.id).state, config, () => ok(), [], [], true);
+    expect(retried.log.map((s) => s.stage)).toEqual(["implement", "review", "validate"]);
+    expect(retried.state.status).toBe("done");
+  });
+
+  it("f1: a revision that asks still comes back to its gate", () => {
+    const config = allOff({ gates: { grill: false, acceptance: false, plan: false, ship: true } });
+    let r = drive(newEngine(), config, () => ok());
+    let state = requestChanges(r.state, config, "Tidy", r.state.gate!.id).state;
+    r = drive(state, config, () => ({ status: "needs_input", answer: "NEEDS INPUT: Which?", question: "Which?" }), []);
+    state = answerQuestion(r.state, config, "That one", r.state.gate!.id).state;
+    r = drive(state, { ...config, gates: { ...config.gates, ship: false } }, () => ok(), []);
+    expect(r.state.gate?.kind).toBe("ship");
   });
 });
