@@ -848,16 +848,19 @@ impl Runtime {
         std::thread::spawn(move || me.drive(&id));
     }
 
-    /// Kills the run's running turn by PID; false when none is running here.
+    /// Kills the run's running turn by PID; false when this runner isn't
+    /// driving the run. A turn not spawned yet is killed as it spawns.
     pub fn kill_process(&self, id: &str) -> bool {
         let mut active = self.active.lock().unwrap();
         match active.get_mut(id) {
-            Some(entry) if entry.pid.is_some() => {
+            Some(entry) => {
                 entry.killed = true;
-                periodic_runner::kill_tree(entry.pid.unwrap());
+                if let Some(pid) = entry.pid {
+                    periodic_runner::kill_tree(pid);
+                }
                 true
             }
-            _ => false,
+            None => false,
         }
     }
 
@@ -986,6 +989,9 @@ impl Runtime {
                     Progress::Spawned(pid) => {
                         if let Some(entry) = self.active.lock().unwrap().get_mut(id) {
                             entry.pid = Some(pid);
+                            if entry.killed {
+                                periodic_runner::kill_tree(pid);
+                            }
                         }
                     }
                     Progress::Changed {
