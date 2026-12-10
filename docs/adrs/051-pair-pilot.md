@@ -53,7 +53,9 @@ works in the workstream's directory or worktree.
   when its program is `copilot`, then `copilot` on the repaired PATH (ADR 017),
   then the newest `~/.copilot-cli/<version>/copilot`; otherwise a clear error.
   `COPILOT_CLI_PATH` is removed from the child's environment (it breaks the
-  in-process transport).
+  in-process transport). Each session gets **its own client** (its own CLI
+  process), so a discarded session's transport can be shut down for good
+  without touching any other; listing models uses one shared client.
 - **Tools:** only the read-only built-ins `view`, `glob`, `grep`, plus five
   custom tools: `say`, `type_code`, `replace_code`, `run_command`,
   `ask_navigator`. The permission handler approves reads and our own tools and
@@ -72,13 +74,23 @@ works in the workstream's directory or worktree.
   arrival, if that comes first) and calls run strictly in that order. A call
   never runs past a missing predecessor: if one does not arrive in time, the
   rest of its batch fails with an ordering error, and the missing call, should
-  it arrive late, never runs either.
+  it arrive late, never runs either. Ordering is scoped to the session and
+  its batch: retiring a generation closes out its announced-but-missing
+  calls, a fenced session's announcements are ignored, and a new session
+  starts with nothing left over from the old one.
 - **Mounts:** every native session belongs to one *mount* of the tile (a
   fresh id each time the tile component mounts) and has its own key. Send,
   abort, close, acknowledgements, results and events all carry the mount, and
   the engine refuses mismatches; a send from a new mount replaces (and
   resumes) the old mount's session, and an old mount's late close or abort
-  does nothing. Open, send, abort and close for a tile run one at a time.
+  does nothing. Sends for a tile run one at a time; a Stop or close fences the
+  tile at once, without waiting for a send that may be stuck opening a
+  session (that send then never starts its turn).
+- **Teardown barrier:** a discarded session is torn down in the background —
+  a bounded abort and disconnect, then its client is stopped (or its process
+  force-stopped) — and the next open for the tile waits for that teardown, so
+  a late abort or disconnect of the old session can never reach the session
+  that resumes its id.
 - **Turn generations:** every call and event carries the tile's generation.
   An `INTERRUPTED` result retires it, so queued siblings return `SKIPPED`
   without reaching the tile; a Stop retires it with `ABORTED`, aborts the SDK
@@ -86,7 +98,8 @@ works in the workstream's directory or worktree.
   5 s, and returns the new generation. If the Stop does not finish in time
   (or fails), the session is fenced off and discarded, never reused: its late
   calls and events are dropped, and the next send resumes it in a fresh
-  session. The tile stays *stopping* until then (bounded at 6 s; past it, or
+  session. The tile stays *stopping* until then (bounded at 6 s, covering the
+  native cancel of the in-flight edit and the abort; past it, or
   on failure, it takes a new mount id), queues messages sent meanwhile, and
   ignores calls and events of older generations or other mounts. An older
   send's failure never ends a newer turn.
@@ -105,7 +118,14 @@ copied and adapted (no shared package) into `src/domain/pair-pilot/`:
   edit completes, through one native **conditional commit**
   (`pair_commit_file`): it writes only if the file still has the content hash
   read at the start (or still does not exist) and the operation was not
-  cancelled, and returns `committed`, `conflict` or `cancelled`. A conflict
+  cancelled, and returns `committed`, `conflict` or `cancelled`. The new
+  content goes to a temporary file in the same folder, is synced, and is
+  swapped in atomically by rename (a new file is linked in only if the name is
+  still free); the target is re-hashed just before the swap, so a save that
+  landed meanwhile is a conflict and survives, and a failed write never
+  damages the file. Every open is non-blocking and only regular files are
+  accepted (a FIFO cannot hang it), file I/O runs off the IPC thread, and each
+  operation has its own lock, so a Stop never waits on another edit. A conflict
   leaves the newer file untouched and tells the agent to re-read it; Stop
   cancels the operation natively (`pair_cancel_op`) before the engine is
   told, so a commit either happened already or never will, and the tool
@@ -115,7 +135,9 @@ copied and adapted (no shared package) into `src/domain/pair-pilot/`:
   `PARTIAL`/`REPLACE` pair, widened until the partial text is unique in the
   file, falling back to the whole file); the file is "unfinished" until a later edit
   completes it. A replacement counts as complete only when the old text is
-  fully deleted and the new text fully typed. **Stop rolls back** the in-flight edit. Paths are confined to
+  fully deleted and the new text fully typed; a complete edit interrupted by
+  Enter during its narration is saved and reported fully applied. **Stop
+  rolls back** the in-flight edit. Paths are confined to
   the workspace, and natively every read and write is **anchored to a
   descriptor** of the workspace folder: each path component is opened
   relative to its verified parent with `O_NOFOLLOW` (`openat`, via rustix),
@@ -129,7 +151,11 @@ copied and adapted (no shared package) into `src/domain/pair-pilot/`:
   reserves its slot before it is queued to spawn, so an early Stop is kept;
   closing the tile or quitting the app closes admission and kills its
   commands. Output drains in bounded batches and only a bounded tail is kept,
-  so a chatty command cannot starve its deadline.
+  so a chatty command cannot starve its deadline; the reader threads feed a
+  bounded queue, output reaches the tile batched (at most every 50 ms, at
+  most 16 KiB per event, a flood keeping its tail), and the terminal panel
+  keeps the last 2,000 lines. Runs are identified by tile, mount and run id,
+  so a late kill from one mount never stops another mount's run.
 - **The router:** a navigator message answers `ask_navigator`, interrupts the
   running tool, is queued while the agent thinks, or starts a new turn when
   idle.
@@ -144,7 +170,10 @@ speaks through its own channel: a sentence at a time, and a tile's cancel,
 pause, resume or mute only touches its own utterances. A paused tile parks its
 sentence and gives up the synthesizer (the sentence replays from its start on
 resume), and a tile's caption and watchdog start only when its sentence
-actually starts playing, so queuing behind another tile never skips narration. Sentence by sentence,
+actually starts playing (a parked sentence's watchdog stops, and its replay
+gets a fresh one), so queuing behind another tile never skips narration. A
+cancel settles the sentence and frees the voice at once, without waiting for
+the browser's own event, so a wedged engine cannot block other tiles. Sentence by sentence,
 each awaited on `end` **or** `error`; English voices
 without the novelty ones (Zarvox, Bells, …); rate clamped to 0.7–1.6; the
 sentence being spoken as a live caption. Mute reads silently: each step waits
