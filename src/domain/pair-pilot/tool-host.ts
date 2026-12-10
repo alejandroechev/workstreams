@@ -376,13 +376,13 @@ export class ToolHost {
             const partial = live.current.slice(span.from, span.to);
             const full = live.current.slice(span.from, from) + replace + live.current.slice(end + typed, span.to);
             progress =
-              typed >= replace.length
+              deleted >= find.length && typed >= replace.length
                 ? `The edit to ${rel} was fully applied and saved.`
                 : `The edit to ${rel} was PARTLY applied and saved: ${deleted} of ${find.length} characters of the old snippet were removed and ${typed} of ${replace.length} characters of the new code were typed. That spot in the file now reads exactly:\n<<<PARTIAL\n${partial}\nPARTIAL>>>\nTo finish it, call replace_code on ${rel} with find set to exactly that text and replace set to:\n<<<REPLACE\n${full}\nREPLACE>>>`;
             run.committed = progress;
             ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
             ui.filesChanged();
-            this.setWork(null, rel, typed < replace.length);
+            this.setWork(null, rel, deleted < find.length || typed < replace.length);
             return "partly applied";
           }
           ui.broadcast({ type: "editor_rollback", path: rel, content: conflict ? now : live.rollback() });

@@ -77,8 +77,12 @@ export function uniqueSpan(content: string, from: number, to: number): { from: n
   for (;;) {
     if (b > a && findExactlyOnce(content, content.slice(a, b)).ok) return { from: a, to: b };
     if (a === 0 && b === content.length) return { from: 0, to: content.length };
-    a = a === 0 ? 0 : content.lastIndexOf("\n", a - 2) + 1;
+    const na = a === 0 ? 0 : Math.max(0, content.lastIndexOf("\n", a - 2) + 1);
     const nl = content.indexOf("\n", content[b] === "\n" ? b + 1 : b);
-    b = nl === -1 ? content.length : nl;
+    const nb = nl === -1 ? content.length : nl;
+    // Every step must widen; when neither boundary can move, take the whole file.
+    if (na === a && nb === b) return { from: 0, to: content.length };
+    a = na;
+    b = nb;
   }
 }

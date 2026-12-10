@@ -612,3 +612,19 @@ describe("ToolHost commits (f6, f7, f8)", () => {
     expect(t.io.files.get(at("a.js"))).toBe(`ab\n${replace}\n`);
   });
 });
+
+describe("ToolHost: a deletion-only edit is complete only when fully deleted (round 2 f8)", () => {
+  it("an interruption mid-deletion reports PARTLY applied, not fully applied", async () => {
+    const t = setup({ speed: 10, files: { "a.js": "keep\n" + "D".repeat(60) + "\nend\n" } });
+    const p = t.host.replaceCode({ path: "a.js", find: "D".repeat(60), replace: "", explanation: "" });
+    for (let i = 0; i < 400; i++) {
+      await settle();
+      await t.clock.advance(20);
+      if (t.ui.of("editor_delete").length >= 2) break;
+    }
+    t.router.onUtterance("wait");
+    const r = await t.run(p);
+    expect(r).toMatch(/PARTLY applied and saved/);
+    expect(r).not.toMatch(/fully applied/);
+  });
+});

@@ -56,3 +56,12 @@ describe("uniqueSpan (f8)", () => {
     expect(uniqueSpan("", 0, 0)).toBeNull();
   });
 });
+
+describe("uniqueSpan always terminates (round 2 f8)", () => {
+  it("falls back to the whole file when widening cannot move a boundary", async () => {
+    const { uniqueSpan } = await import("../edits");
+    expect(uniqueSpan("\n\n", 1, 1)).toEqual({ from: 0, to: 2 });
+    expect(uniqueSpan("\n\n\n", 1, 2)).toEqual({ from: 0, to: 3 });
+    expect(uniqueSpan("x\n\nx\n\n", 2, 2)).not.toBeNull();
+  });
+});
