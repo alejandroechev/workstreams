@@ -628,3 +628,40 @@ describe("ToolHost: a deletion-only edit is complete only when fully deleted (ro
     expect(r).not.toMatch(/fully applied/);
   });
 });
+
+describe("ToolHost: Stop during replace_code's first read (round 2 f6)", () => {
+  it("is seen: the edit never starts and the result is ABORTED", async () => {
+    const t = setup({ speed: 0, files: { "a.js": "let b = 2;\n" } });
+    const gate = deferred<void>();
+    const read = t.io.readFile.bind(t.io);
+    let reads = 0;
+    t.io.readFile = async (abs) => {
+      if (++reads === 1) await gate.promise;
+      return read(abs);
+    };
+    const p = t.host.replaceCode({ path: "a.js", find: "2", replace: "3", explanation: "" });
+    await settle();
+    t.host.cancelActive();
+    gate.resolve();
+    expect(await t.run(p)).toMatch(/^ABORTED/);
+    expect(t.ui.of("editor_open")).toEqual([]);
+    expect(t.io.files.get(at("a.js"))).toBe("let b = 2;\n");
+  });
+
+  it("an Enter during the first read means the edit was NOT applied", async () => {
+    const t = setup({ speed: 0, files: { "a.js": "let b = 2;\n" } });
+    const gate = deferred<void>();
+    const read = t.io.readFile.bind(t.io);
+    let reads = 0;
+    t.io.readFile = async (abs) => {
+      if (++reads === 1) await gate.promise;
+      return read(abs);
+    };
+    const p = t.host.replaceCode({ path: "a.js", find: "2", replace: "3", explanation: "" });
+    await settle();
+    t.router.onUtterance("wait");
+    gate.resolve();
+    expect(await t.run(p)).toMatch(/^INTERRUPTED.*NOT applied/s);
+    expect(t.io.files.get(at("a.js"))).toBe("let b = 2;\n");
+  });
+});

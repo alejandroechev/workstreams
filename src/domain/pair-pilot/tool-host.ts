@@ -308,16 +308,18 @@ export class ToolHost {
       return `ERROR: ${(e as Error).message}`;
     }
     const rel = normalizeRel(args.path);
-    const original = await this.deps.io.readFile(abs).catch(() => null);
-    if (original === null) return `ERROR: ${rel} does not exist. Use type_code to create it.`;
-    const found = findExactlyOnce(original, String(args.find ?? ""));
-    if (!found.ok) return `ERROR: ${found.error}`;
-    const find = String(args.find);
+    const find = String(args.find ?? "");
     const replace = String(args.replace ?? "");
     let progress: string | undefined;
+    // The run is registered before the first read, so a Stop or Enter during it is seen.
     return this.paced(
       (u) => (progress ? interruptedPartialEdit(u, progress) : interruptedEdit(u, rel)),
       async (run) => {
+        const original = await this.deps.io.readFile(abs).catch(() => null);
+        if (run.signal.aborted) return "not started";
+        if (original === null) return `ERROR: ${rel} does not exist. Use type_code to create it.`;
+        const found = findExactlyOnce(original, find);
+        if (!found.ok) return `ERROR: ${found.error}`;
         const { ui } = this.deps;
         const live = new LiveEdit(rel, original);
         const from = found.index;
