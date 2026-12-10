@@ -290,6 +290,11 @@ impl PairEngine {
                             self.emitter.clone(),
                         )
                         .await?;
+                    // Saved by the tile at once, so a crash mid-turn can still resume it.
+                    self.emitter.emit(
+                        AGENT_EVENT,
+                        json!({"tileId": tile_id, "kind": "session", "sessionId": session.id()}),
+                    );
                     sessions.insert(
                         tile_id.to_string(),
                         OpenSession {
@@ -1450,6 +1455,22 @@ mod tests {
         assert_eq!(runtime.opened.lock().unwrap().len(), 1);
         assert_eq!(*runtime.sent.lock().unwrap(), vec!["task", "more"]);
         assert_eq!(engine.list_models(None).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_session_id_reaches_the_tile_as_soon_as_the_session_opens() {
+        let runtime = Arc::new(FakeRuntime::default());
+        let recorder = Arc::new(Recorder::default());
+        let engine = PairEngine::new(runtime, recorder.clone());
+        let id = engine
+            .send("t1", "/w", "m1", None, "task", None)
+            .await
+            .unwrap();
+        let events = recorder.events.lock().unwrap().clone();
+        assert!(events.iter().any(|(e, p)| e == AGENT_EVENT
+            && p["kind"] == "session"
+            && p["sessionId"] == id.as_str()
+            && p["tileId"] == "t1"));
     }
 
     #[tokio::test]

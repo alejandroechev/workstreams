@@ -434,4 +434,15 @@ describe("PairController", () => {
     expect(await io.runCommand("node x.js", ac.signal, () => {}, 1000)).toEqual({ code: null, output: "", timedOut: false, killed: true });
     expect(calls).toEqual([]);
   });
+
+  it("saves the session id at once when the session opens (f9)", () => {
+    const port = new StubPort();
+    const saves: Array<{ cfg: PairTileConfig; urgent: boolean }> = [];
+    const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: voice(), onPersist: (cfg, urgent) => saves.push({ cfg, urgent: !!urgent }) });
+    c.connect();
+    c.start("x");
+    port.handlers!.onEvent({ kind: "session", sessionId: "s-early" });
+    expect(c.snapshot().sessionId).toBe("s-early");
+    expect(saves.slice(-1)[0]).toMatchObject({ cfg: { sessionId: "s-early" }, urgent: true });
+  });
 });

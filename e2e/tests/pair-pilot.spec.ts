@@ -552,6 +552,17 @@ test("a pairing keeps working while its workstream is hidden (plan risk: hidden 
   await page.getByTestId("workstream-item").filter({ hasText: "Other" }).click();
   await expect(tile(page)).toBeHidden();
   await expect.poll(() => disk(page, "fizzbuzz.js"), { timeout: 30_000 }).toBe(FIZZBUZZ);
+  // f9: the hidden tile keeps saving its config (session id and transcript).
+  const saved = () =>
+    page.evaluate(async () => {
+      type B = { listWorkstreams(): Promise<Array<{ id: string; name: string }>>; listTiles(id: string): Promise<Array<{ tile_type: string; config_json: string }>> };
+      const b = (window as unknown as { __WS_BACKEND__: B }).__WS_BACKEND__;
+      const ws = (await b.listWorkstreams()).find((w) => w.name === "Pair")!;
+      const t = (await b.listTiles(ws.id)).find((x) => x.tile_type === "pair_pilot")!;
+      return JSON.parse(t.config_json).pair ?? {};
+    });
+  await expect.poll(async () => JSON.stringify((await saved()).transcript ?? []), { timeout: 20_000 }).toContain("Should I add a little runner");
+  expect((await saved()).sessionId).toMatch(/^fake-/);
   await page.getByTestId("workstream-item").filter({ hasText: "Pair" }).first().click();
   await expect(tile(page)).toBeVisible();
   expect(await editorLength(page)).toBeGreaterThan(before);

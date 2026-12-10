@@ -52,6 +52,7 @@ import { parseKeyAction } from "./domain/keyboard";
 import {
   createTerminalConfig,
   createCopilotSessionConfig,
+  withTileConfig,
 } from "./domain/tile-config";
 import {
   defaultRootDir,
@@ -3018,20 +3019,12 @@ export default function App() {
                         }
                       : undefined
                   }
-                  onUpdateTileConfig={
-                    isActive
-                      ? async (tileId, configJson) => {
-                          await backend.updateTileConfig(tileId, configJson);
-                          setTiles((prev) =>
-                            prev.map((t) =>
-                              t.id === tileId
-                                ? { ...t, config_json: configJson }
-                                : t,
-                            ),
-                          );
-                        }
-                      : undefined
-                  }
+                  onUpdateTileConfig={async (tileId, configJson) => {
+                    // Hidden workstreams keep saving too: a Pair Pilot works on
+                    // while you look elsewhere (ADR 051).
+                    await backend.updateTileConfig(tileId, configJson);
+                    setWsStates((prev) => withTileConfig(prev, wsId, tileId, configJson));
+                  }}
                   spawnedPtyIds={spawnedPtys.current}
                   linkedSessionIds={linkedSessionIdsByWs.get(wsId) ?? []}
                 />

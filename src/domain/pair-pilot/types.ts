@@ -17,6 +17,8 @@ export interface PairToolCall {
 /** Engine events for a tile's session. */
 export type PairAgentEvent =
   | { kind: "turn_start" }
+  /** The engine opened (or resumed) the tile's session. */
+  | { kind: "session"; sessionId: string }
   | { kind: "message"; text: string }
   | { kind: "tool_note"; text: string }
   | { kind: "idle"; aborted: boolean }

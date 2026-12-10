@@ -95,6 +95,7 @@ export class MemoryPairPilot implements PairPilotPort {
     const handler = () => this.handlers.get(tileId);
     const agent = new FakePairAgent({ thinkMs: this.deps.thinkMs, memory: this.memory(), isAborted: () => state.aborted });
     void (async () => {
+      handler()?.onEvent({ kind: "session", sessionId });
       handler()?.onEvent({ kind: "turn_start" });
       try {
         await agent.runTurn(req.prompt, {

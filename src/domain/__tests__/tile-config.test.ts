@@ -256,3 +256,20 @@ describe("buildCopilotCommand", () => {
     expect(buildCopilotCommand(cfg, false)).toBe("agency copilot --yolo");
   });
 });
+
+describe("withTileConfig (ADR 051 f9)", () => {
+  it("updates a tile's config in its own workstream, visible or not", async () => {
+    const { withTileConfig } = await import("../tile-config");
+    const tile = (id: string, cfg = "{}") => ({ id, config_json: cfg });
+    const states = new Map([
+      ["w1", { tiles: [tile("t1")], other: 1 }],
+      ["w2", { tiles: [tile("t2"), tile("t3")], other: 2 }],
+    ]);
+    const next = withTileConfig(states, "w2", "t3", '{"pair":{}}');
+    expect(next.get("w2")!.tiles[1]!.config_json).toBe('{"pair":{}}');
+    expect(next.get("w2")!.other).toBe(2);
+    expect(next.get("w1")).toBe(states.get("w1"));
+    expect(withTileConfig(states, "w9", "t1", "{}")).toBe(states);
+    expect(withTileConfig(states, "w1", "nope", "{}")).toBe(states);
+  });
+});

@@ -197,3 +197,21 @@ export function detectHookLanguage(name: string, content: string): string {
   }
   return "shell";
 }
+
+/**
+ * A tile's new config in its own workstream's state, whether that
+ * workstream is on screen or not (a hidden Pair Pilot keeps saving, ADR 051).
+ * Returns the same map when nothing matches.
+ */
+export function withTileConfig<T extends { tiles: Array<{ id: string; config_json: string }> }>(
+  states: Map<string, T>,
+  workstreamId: string,
+  tileId: string,
+  configJson: string,
+): Map<string, T> {
+  const state = states.get(workstreamId);
+  if (!state || !state.tiles.some((t) => t.id === tileId)) return states;
+  const next = new Map(states);
+  next.set(workstreamId, { ...state, tiles: state.tiles.map((t) => (t.id === tileId ? { ...t, config_json: configJson } : t)) });
+  return next;
+}

@@ -100,7 +100,8 @@ export interface PairControllerDeps {
   clock?: Clock;
   rng?: Rng;
   onChange?(snapshot: PairSnapshot): void;
-  onPersist?(config: PairTileConfig): void;
+  /** `urgent`: write now (the session id), not after the usual delay. */
+  onPersist?(config: PairTileConfig, urgent?: boolean): void;
   /** Every UI event, for E2E assertions on ordering. */
   trace?(event: PairUiEvent | { type: "transcript"; role: TranscriptRole; text: string }): void;
 }
@@ -363,7 +364,7 @@ export class PairController {
       .then(({ sessionId }) => {
         if (sessionId && sessionId !== this.sessionId) {
           this.sessionId = sessionId;
-          this.persistAndChange();
+          this.persistAndChange(true);
         }
       })
       .catch((e: unknown) => {
@@ -395,6 +396,12 @@ export class PairController {
   private onAgentEvent(event: PairAgentEvent): void {
     switch (event.kind) {
       case "turn_start":
+        return;
+      case "session":
+        if (event.sessionId !== this.sessionId) {
+          this.sessionId = event.sessionId;
+          this.persistAndChange(true);
+        }
         return;
       case "message":
         if (event.text.trim()) this.addTranscript("note", event.text.trim());
@@ -501,7 +508,7 @@ export class PairController {
     this.persistAndChange();
   }
 
-  private persistAndChange(): void {
+  private persistAndChange(urgent = false): void {
     this.deps.onPersist?.({
       model: this.model,
       sessionId: this.sessionId,
@@ -509,7 +516,7 @@ export class PairController {
       transcript: this.transcript,
       speed: this.settings.speed,
       muted: this.settings.muted,
-    });
+    }, urgent);
     this.changed();
   }
 

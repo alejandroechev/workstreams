@@ -44,7 +44,7 @@ describe("MemoryPairPilot", () => {
     const { sessionId } = await port.send("t1", { cwd: "/w", model: "m", prompt: taskPrompt("Build FizzBuzz"), sessionId: null });
     expect(sessionId).toMatch(/^fake-/);
     await until(() => events.some((e) => e.kind === "idle"));
-    expect(events[0]).toEqual({ kind: "turn_start" });
+    expect(events.slice(0, 2)).toEqual([{ kind: "session", sessionId }, { kind: "turn_start" }]);
     expect(events.slice(-1)[0]).toEqual({ kind: "idle", aborted: false });
     const log = port.log.filter((l) => l.kind === "tool_result");
     expect(log.map((l) => l.name)).toEqual(["say", "type_code", "ask_navigator", "replace_code", "run_command", "say"]);

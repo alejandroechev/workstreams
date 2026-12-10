@@ -12,6 +12,7 @@ import { PauseGate, realClock, DEFAULT_SPEED } from "../domain/pair-pilot/pacing
 import { WebSpeaker, browserSpeechDeps, clampRate, DEFAULT_RATE } from "../domain/pair-pilot/speech";
 import { DEFAULT_PAIR_MODEL, type PairTileConfig } from "../domain/pair-pilot/types";
 import { isNarrow } from "../domain/pair-pilot/view";
+import { ConfigPersister } from "../domain/pair-pilot/persist";
 import { getAppSettings } from "../domain/app-settings";
 import { AskBox, FileList, PairEditor, StartScreen, TerminalPanel, TopBar, Transcript } from "./pair-pilot/PairPanels";
 import RepoExplorerTile from "./RepoExplorerTile";
@@ -77,23 +78,14 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const extras = useRef({ voice, rate });
   extras.current = { voice, rate };
 
-  const pending = useRef<{ timer: ReturnType<typeof setTimeout> | null; cfg: PairTileConfig | null }>({ timer: null, cfg: null });
-  const flush = useCallback(() => {
-    const p = pending.current;
-    if (p.timer) clearTimeout(p.timer);
-    p.timer = null;
-    if (!p.cfg) return;
-    const next = writePairConfig(latestConfig.current, { ...p.cfg, voice: extras.current.voice, rate: extras.current.rate });
-    p.cfg = null;
-    latestConfig.current = next;
-    onConfigChangeRef.current?.(next);
-  }, []);
-  const persist = useCallback(
-    (cfg: PairTileConfig) => {
-      pending.current.cfg = cfg;
-      if (!pending.current.timer) pending.current.timer = setTimeout(flush, PERSIST_MS);
-    },
-    [flush],
+  const persister = useMemo(
+    () =>
+      new ConfigPersister((cfg) => {
+        const next = writePairConfig(latestConfig.current, { ...cfg, voice: extras.current.voice, rate: extras.current.rate });
+        latestConfig.current = next;
+        onConfigChangeRef.current?.(next);
+      }, PERSIST_MS),
+    [],
   );
 
   const [snapshot, setSnapshot] = useState<PairSnapshot | null>(null);
@@ -111,7 +103,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       initial: { speed: DEFAULT_SPEED, ...initial.current },
       cliCommand: getAppSettings().copilotCommand,
       onChange: setSnapshot,
-      onPersist: persist,
+      onPersist: (cfg, urgent) => persister.save(cfg, urgent),
       trace: tracer(tileId),
     });
     return { controller, speaker };
@@ -127,11 +119,11 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       (w.__WS_PAIR_CONTROLLERS__ ??= {})[tileId] = controller;
     }
     return () => {
-      flush();
+      persister.flush();
       controller.dispose();
       speaker.cancel();
     };
-  }, [controller, speaker, tileId, flush]);
+  }, [controller, speaker, tileId, persister]);
 
   const [models, setModels] = useState<string[]>([]);
   const [modelsError, setModelsError] = useState<string | null>(null);
@@ -265,13 +257,13 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         onVoice={(v) => {
           setVoice(v);
           speaker.setVoice(v);
-          persist({ ...readPairConfig(latestConfig.current), ...controllerConfig(snapshot) });
+          persister.save({ ...readPairConfig(latestConfig.current), ...controllerConfig(snapshot) });
         }}
         onRate={(r) => {
           const c = clampRate(r);
           setRate(c);
           speaker.setRate(c);
-          persist({ ...readPairConfig(latestConfig.current), ...controllerConfig(snapshot) });
+          persister.save({ ...readPairConfig(latestConfig.current), ...controllerConfig(snapshot) });
         }}
         onModel={(m) => controller.setModel(m)}
         onOpenExplorer={() => shownPath && setExplorerPath(`${workspace.replace(/\/+$/, "")}/${shownPath}`)}
