@@ -468,16 +468,94 @@ pub fn contained_path(root: &str, path: &str) -> Result<PathBuf, String> {
     }
 }
 
+fn outside(path: &str) -> String {
+    format!("{path} is outside the workspace")
+}
+
+/// Where `path` really is, refusing anything that resolves outside `root`:
+/// the nearest existing folder above it is canonicalized (so a symlinked
+/// folder cannot lead out), and so is the target when it is a symlink.
+/// Returns the location and whether the target itself is a symlink.
+pub fn resolve_in_workspace(root: &str, path: &str) -> Result<(PathBuf, bool), String> {
+    let lexical = contained_path(root, path)?;
+    let real_root = std::fs::canonicalize(root).map_err(|e| format!("{root}: {e}"))?;
+    let rel = lexical
+        .strip_prefix(root)
+        .map_err(|_| outside(path))?
+        .to_path_buf();
+    let target = real_root.join(rel);
+    let mut probe = target.parent();
+    while let Some(dir) = probe {
+        if std::fs::symlink_metadata(dir).is_ok() {
+            let real = std::fs::canonicalize(dir).map_err(|_| outside(path))?;
+            if !real.starts_with(&real_root) {
+                return Err(outside(path));
+            }
+            break;
+        }
+        probe = dir.parent();
+    }
+    let is_link = std::fs::symlink_metadata(&target)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_link {
+        let leads_out = std::fs::canonicalize(&target)
+            .map(|real| !real.starts_with(&real_root))
+            .unwrap_or(true);
+        if leads_out {
+            return Err(format!(
+                "{path} is a symlink that leads outside the workspace"
+            ));
+        }
+    }
+    Ok((target, is_link))
+}
+
+/// Writes a file inside the workspace; never through a symlink.
 pub fn write_file(root: &str, path: &str, content: &str) -> Result<(), String> {
-    let target = contained_path(root, path)?;
+    let (target, is_link) = resolve_in_workspace(root, path)?;
+    if is_link {
+        return Err(format!(
+            "{path} is a symlink; Pair Pilot refuses to write through a symlink"
+        ));
+    }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&target, content).map_err(|e| e.to_string())
+    // Re-checked after creating folders, and opened without following a
+    // symlink, so a link swapped in meanwhile is refused rather than followed.
+    let (target, _) = resolve_in_workspace(root, path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(&target).map_err(|e| {
+        if e.raw_os_error() == Some(libc_eloop()) {
+            format!("{path} is a symlink; Pair Pilot refuses to write through a symlink")
+        } else {
+            e.to_string()
+        }
+    })?;
+    std::io::Write::write_all(&mut file, content.as_bytes()).map_err(|e| e.to_string())
 }
 
-pub fn read_file(path: &str) -> Option<String> {
-    std::fs::read_to_string(path).ok()
+#[cfg(unix)]
+fn libc_eloop() -> i32 {
+    libc::ELOOP
+}
+
+#[cfg(not(unix))]
+fn libc_eloop() -> i32 {
+    -1
+}
+
+/// Reads a file inside the workspace (a symlink only when it stays inside).
+pub fn read_file(root: &str, path: &str) -> Option<String> {
+    let (target, _) = resolve_in_workspace(root, path).ok()?;
+    std::fs::read_to_string(target).ok()
 }
 
 /// Workspace-relative files, honouring .gitignore, capped at `limit`.
@@ -1012,8 +1090,8 @@ pub async fn pair_close(state: PairState<'_>, tile_id: String) -> Result<(), Str
 }
 
 #[tauri::command]
-pub fn pair_read_file(path: String) -> Option<String> {
-    read_file(&path)
+pub fn pair_read_file(root: String, path: String) -> Option<String> {
+    read_file(&root, &path)
 }
 
 #[tauri::command]
@@ -1479,8 +1557,11 @@ mod tests {
         let root = dir.to_string_lossy().to_string();
         write_file(&root, &format!("{root}/src/a.js"), "a").unwrap();
         write_file(&root, "b.js", "b").unwrap();
-        assert_eq!(read_file(&format!("{root}/src/a.js")).as_deref(), Some("a"));
-        assert_eq!(read_file(&format!("{root}/none")), None);
+        assert_eq!(
+            read_file(&root, &format!("{root}/src/a.js")).as_deref(),
+            Some("a")
+        );
+        assert_eq!(read_file(&root, &format!("{root}/none")), None);
         assert!(write_file(&root, "../escape.js", "x").is_err());
         assert!(write_file(&root, "/etc/passwd", "x").is_err());
         assert!(write_file(&root, &root, "x").is_err());
@@ -1491,6 +1572,74 @@ mod tests {
         assert_eq!(list_files(&root, 100), vec!["b.js", "src/a.js"]);
         assert_eq!(list_files(&root, 1).len(), 1);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_folder_cannot_lead_reads_or_writes_out_of_the_workspace() {
+        let dir = scratch("link-dir");
+        let outside = scratch("outside-dir");
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("out")).unwrap();
+        let root = dir.to_string_lossy().to_string();
+        let err = write_file(&root, "out/evil.js", "x").unwrap_err();
+        assert!(err.contains("outside the workspace"), "{err}");
+        assert!(!outside.join("evil.js").exists());
+        assert!(write_file(&root, "out/new/deeper.js", "x").is_err());
+        assert!(!outside.join("new").exists());
+        assert_eq!(read_file(&root, &format!("{root}/out/secret.txt")), None);
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_file_is_never_written_through_and_read_only_when_it_stays_inside() {
+        let dir = scratch("link-file");
+        let outside = scratch("outside-file");
+        std::fs::write(outside.join("target.txt"), "theirs").unwrap();
+        std::fs::write(dir.join("inside.txt"), "mine").unwrap();
+        std::os::unix::fs::symlink(outside.join("target.txt"), dir.join("away.txt")).unwrap();
+        std::os::unix::fs::symlink(dir.join("inside.txt"), dir.join("near.txt")).unwrap();
+        let root = dir.to_string_lossy().to_string();
+        assert!(write_file(&root, "away.txt", "x")
+            .unwrap_err()
+            .contains("symlink"));
+        assert_eq!(
+            std::fs::read_to_string(outside.join("target.txt")).unwrap(),
+            "theirs"
+        );
+        assert!(write_file(&root, "near.txt", "x")
+            .unwrap_err()
+            .contains("symlink"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("inside.txt")).unwrap(),
+            "mine"
+        );
+        assert_eq!(read_file(&root, &format!("{root}/away.txt")), None);
+        assert_eq!(
+            read_file(&root, &format!("{root}/near.txt")).as_deref(),
+            Some("mine")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workspace_reached_through_a_symlink_still_works() {
+        let real = scratch("real-root");
+        let alias = std::env::temp_dir().join(format!("pp-alias-{}", uuid::Uuid::new_v4()));
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let root = alias.to_string_lossy().to_string();
+        write_file(&root, "a.js", "a").unwrap();
+        assert_eq!(
+            read_file(&root, &format!("{root}/a.js")).as_deref(),
+            Some("a")
+        );
+        assert_eq!(std::fs::read_to_string(real.join("a.js")).unwrap(), "a");
+        std::fs::remove_file(&alias).ok();
+        std::fs::remove_dir_all(&real).ok();
     }
 
     #[test]

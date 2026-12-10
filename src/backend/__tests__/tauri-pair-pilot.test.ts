@@ -42,7 +42,8 @@ describe("TauriPairPilot", () => {
       ["pair_kill_command", { tileId: "t1", runId: "r1" }],
     ]);
     invoke.mockResolvedValueOnce(null).mockResolvedValueOnce(["a.js"]);
-    expect(await port.readFile("/w/none")).toBeNull();
+    expect(await port.readFile("/w", "/w/none")).toBeNull();
+    expect(invoke).toHaveBeenLastCalledWith("pair_read_file", { root: "/w", path: "/w/none" });
     expect(await port.listFiles("/w")).toEqual(["a.js"]);
     invoke.mockResolvedValueOnce(undefined);
     expect(await port.listModels()).toEqual([]);
@@ -148,6 +149,6 @@ describe("TauriPairPilot edge cases", () => {
     invoke.mockResolvedValueOnce(undefined);
     expect(await port.listFiles("/w")).toEqual([]);
     invoke.mockResolvedValueOnce(undefined);
-    expect(await port.readFile("/w/a")).toBeNull();
+    expect(await port.readFile("/w", "/w/a")).toBeNull();
   });
 });

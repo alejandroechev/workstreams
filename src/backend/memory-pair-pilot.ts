@@ -124,7 +124,8 @@ export class MemoryPairPilot implements PairPilotPort {
     this.open.delete(tileId);
   }
 
-  async readFile(path: string): Promise<string | null> {
+  async readFile(root: string, path: string): Promise<string | null> {
+    if (relativeTo(root, path) === null) return null;
     return this.deps.readFile(path);
   }
 

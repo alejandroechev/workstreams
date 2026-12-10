@@ -86,7 +86,7 @@ class BridgePort implements PairPilotPort {
   }
   abort = (tileId: string) => this.call<void>("abort", { tileId });
   close = (tileId: string) => this.call<void>("close", { tileId });
-  readFile = (path: string) => this.call<string | null>("read_file", { path });
+  readFile = (root: string, path: string) => this.call<string | null>("read_file", { root, path });
   writeFile = (root: string, path: string, content: string) => this.call<void>("write_file", { root, path, content });
   listFiles = (root: string) => this.call<string[]>("list_files", { root });
   async runCommand(tileId: string, req: { runId: string; cwd: string; command: string; timeoutMs: number }, onOutput: (d: string) => void) {

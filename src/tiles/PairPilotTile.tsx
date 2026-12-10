@@ -189,7 +189,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       setFollow(false);
       setViewPath(rel);
       setViewContent("");
-      void port.readFile(`${workspace.replace(/\/+$/, "")}/${rel}`).then((c) => setViewContent(c ?? ""));
+      void port.readFile(workspace, `${workspace.replace(/\/+$/, "")}/${rel}`).then((c) => setViewContent(c ?? ""));
     },
     [live?.path, port, workspace],
   );

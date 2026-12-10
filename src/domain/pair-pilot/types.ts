@@ -61,8 +61,8 @@ export interface PairPilotPort {
   abort(tileId: string): Promise<void>;
   /** Drops the tile's session (keeps it on disk for resume). */
   close(tileId: string): Promise<void>;
-  /** Reads a file, or null when it does not exist. */
-  readFile(path: string): Promise<string | null>;
+  /** Reads a file inside `root`, or null when it does not exist or resolves outside it. */
+  readFile(root: string, path: string): Promise<string | null>;
   /** Writes a file inside `root`, creating parent folders. */
   writeFile(root: string, path: string, content: string): Promise<void>;
   /** Workspace-relative files, skipping ignored folders. */

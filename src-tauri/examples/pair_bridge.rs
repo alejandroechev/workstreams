@@ -90,7 +90,7 @@ fn main() {
                     engine.close(&s(&args, "tileId")).await;
                     Ok(Value::Null)
                 }
-                "read_file" => Ok(json!(read_file(&s(&args, "path")))),
+                "read_file" => Ok(json!(read_file(&s(&args, "root"), &s(&args, "path")))),
                 "write_file" => {
                     write_file(&s(&args, "root"), &s(&args, "path"), &s(&args, "content"))
                         .map(|_| Value::Null)

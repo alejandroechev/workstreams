@@ -81,8 +81,8 @@ export class TauriPairPilot implements PairPilotPort {
     await invoke("pair_close", { tileId });
   }
 
-  async readFile(path: string): Promise<string | null> {
-    return (await invoke<string | null>("pair_read_file", { path })) ?? null;
+  async readFile(root: string, path: string): Promise<string | null> {
+    return (await invoke<string | null>("pair_read_file", { root, path })) ?? null;
   }
 
   async writeFile(root: string, path: string, content: string): Promise<void> {

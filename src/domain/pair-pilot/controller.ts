@@ -478,7 +478,7 @@ export class PairController {
   private io(): WorkspaceIo {
     const { port, workspace, tileId } = this.deps;
     return {
-      readFile: (abs) => port.readFile(abs),
+      readFile: (abs) => port.readFile(workspace, abs),
       writeFile: (abs, content) => port.writeFile(workspace, abs, content),
       runCommand: (command, signal, onData, timeoutMs) => {
         const runId = `r${++this.runSeq}`;

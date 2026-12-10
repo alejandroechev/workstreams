@@ -26,7 +26,7 @@ class StubPort implements PairPilotPort {
     this.aborts++;
   }
   async close() {}
-  async readFile(p: string) {
+  async readFile(_root: string, p: string) {
     return this.files.get(p) ?? null;
   }
   async writeFile(_root: string, p: string, c: string) {

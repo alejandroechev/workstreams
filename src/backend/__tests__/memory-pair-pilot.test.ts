@@ -84,8 +84,10 @@ describe("MemoryPairPilot", () => {
     await port.writeFile("/w", "/w/src/a.js", "x");
     await expect(port.writeFile("/w", "/etc/passwd", "x")).rejects.toThrow(/outside/);
     expect(files.get("/w/src/a.js")).toBe("x");
-    expect(await port.readFile("/w/src/a.js")).toBe("x");
-    expect(await port.readFile("/w/none")).toBeNull();
+    expect(await port.readFile("/w", "/w/src/a.js")).toBe("x");
+    expect(await port.readFile("/w", "/w/none")).toBeNull();
+    files.set("/other/x", "secret");
+    expect(await port.readFile("/w", "/other/x")).toBeNull();
     files.set("/w/node_modules/x.js", "");
     files.set("/w/.dir", "");
     files.set("/other/b.js", "");
