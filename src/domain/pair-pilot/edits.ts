@@ -1,0 +1,66 @@
+/** Pure text-edit helpers behind Pair Pilot's paced editing tools (ADR 051). */
+
+export type FindResult = { ok: true; index: number } | { ok: false; error: string; count: number };
+
+/** Locates `find` in `content`, requiring exactly one occurrence (overlaps count). */
+export function findExactlyOnce(content: string, find: string): FindResult {
+  if (find.length === 0) return { ok: false, error: "`find` must not be empty.", count: 0 };
+  let count = 0;
+  let first = -1;
+  let from = 0;
+  for (;;) {
+    const idx = content.indexOf(find, from);
+    if (idx === -1) break;
+    if (first === -1) first = idx;
+    count++;
+    from = idx + 1;
+  }
+  if (count === 1) return { ok: true, index: first };
+  if (count === 0) {
+    return { ok: false, count, error: "`find` text was not found in the file. Use view to read the current content and copy the snippet exactly (including whitespace)." };
+  }
+  return { ok: false, count, error: `\`find\` text occurs ${count} times; include more surrounding lines so it matches exactly once.` };
+}
+
+export function applyReplace(content: string, find: string, replace: string): { ok: true; content: string; index: number } | { ok: false; error: string } {
+  const r = findExactlyOnce(content, find);
+  if (!r.ok) return r;
+  return { ok: true, index: r.index, content: content.slice(0, r.index) + replace + content.slice(r.index + find.length) };
+}
+
+/**
+ * Mirror of a file being edited live. Mutations are applied progressively;
+ * `rollback()` restores the original (what is on disk), and `current` is what
+ * gets saved when the edit completes.
+ */
+export class LiveEdit {
+  private text: string;
+
+  constructor(
+    readonly path: string,
+    readonly original: string,
+  ) {
+    this.text = original;
+  }
+
+  get current(): string {
+    return this.text;
+  }
+
+  setBase(base: string): void {
+    this.text = base;
+  }
+
+  insert(at: number, chunk: string): void {
+    this.text = this.text.slice(0, at) + chunk + this.text.slice(at);
+  }
+
+  delete(from: number, to: number): void {
+    this.text = this.text.slice(0, from) + this.text.slice(to);
+  }
+
+  rollback(): string {
+    this.text = this.original;
+    return this.original;
+  }
+}

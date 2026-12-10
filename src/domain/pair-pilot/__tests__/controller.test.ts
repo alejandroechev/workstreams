@@ -1,0 +1,326 @@
+import { describe, expect, it, vi } from "vitest";
+import { PairController, PairCliError, navigatorPrompt, taskPrompt, type PairVoice } from "../controller";
+import type { PairAgentHandlers, PairCliRequest, PairCommandResult, PairPilotPort, PairSendRequest, PairTileConfig } from "../types";
+import { ManualClock, flush } from "./fake-clock";
+
+/** A port the test drives by hand: it records sends and exposes the tile's handlers. */
+class StubPort implements PairPilotPort {
+  handlers: PairAgentHandlers | null = null;
+  cli: ((req: PairCliRequest) => Promise<unknown>) | null = null;
+  sends: PairSendRequest[] = [];
+  aborts = 0;
+  files = new Map<string, string>();
+  sendError: Error | null = null;
+  killed: string[] = [];
+  listModels = async () => ["claude-opus-5.5", "gpt-6.2-sol"];
+  connect(_tileId: string, h: PairAgentHandlers) {
+    this.handlers = h;
+    return () => (this.handlers = null);
+  }
+  async send(_tileId: string, req: PairSendRequest) {
+    this.sends.push(req);
+    if (this.sendError) throw this.sendError;
+    return { sessionId: req.sessionId ?? "sess-1" };
+  }
+  async abort() {
+    this.aborts++;
+  }
+  async close() {}
+  async readFile(p: string) {
+    return this.files.get(p) ?? null;
+  }
+  async writeFile(_root: string, p: string, c: string) {
+    this.files.set(p, c);
+  }
+  async listFiles() {
+    return [];
+  }
+  runCommand(_t: string, req: { runId: string }, onOutput: (d: string) => void): Promise<PairCommandResult> {
+    onOutput("FizzBuzz\n");
+    return Promise.resolve({ code: 0, output: "FizzBuzz\n", timedOut: false, killed: false });
+  }
+  async killCommand(_t: string, runId: string) {
+    this.killed.push(runId);
+  }
+  onCliRequest(_t: string, h: (req: PairCliRequest) => Promise<unknown>) {
+    this.cli = h;
+    return () => (this.cli = null);
+  }
+}
+
+function voice(): PairVoice & { spoken: string[]; paused: number; resumed: number; cancels: number; muted: boolean } {
+  return {
+    spoken: [],
+    paused: 0,
+    resumed: 0,
+    cancels: 0,
+    muted: false,
+    async speak(text) {
+      if (text.trim()) this.spoken.push(text);
+    },
+    pause() {
+      this.paused++;
+    },
+    resume() {
+      this.resumed++;
+    },
+    cancel() {
+      this.cancels++;
+    },
+    setMuted(m) {
+      this.muted = m;
+    },
+  };
+}
+
+function setup(initial?: PairTileConfig) {
+  const port = new StubPort();
+  const v = voice();
+  const clock = new ManualClock();
+  const persisted: PairTileConfig[] = [];
+  const traced: string[] = [];
+  const c = new PairController({
+    tileId: "t1",
+    workspace: "/ws",
+    port,
+    voice: v,
+    clock,
+    rng: () => 0.5,
+    initial,
+    onPersist: (cfg) => persisted.push(cfg),
+    trace: (e) => traced.push(e.type),
+  });
+  c.connect();
+  return { c, port, v, clock, persisted, traced };
+}
+
+async function runUntil(clock: ManualClock, done: () => boolean, max = 500) {
+  for (let i = 0; i < max && !done(); i++) {
+    await flush();
+    await clock.advance(50);
+  }
+}
+
+describe("PairController", () => {
+  it("starts a turn with the task prompt, the default model and the workspace", async () => {
+    const { c, port } = setup();
+    c.start("Build FizzBuzz");
+    await flush();
+    expect(port.sends[0]).toEqual({ cwd: "/ws", model: "claude-opus-5.5", prompt: taskPrompt("Build FizzBuzz"), sessionId: null });
+    const s = c.snapshot();
+    expect(s.turnActive).toBe(true);
+    expect(s.status).toBe("thinking");
+    expect(s.sessionId).toBe("sess-1");
+    expect(s.transcript.map((e) => [e.role, e.text])).toEqual([["navigator", "Build FizzBuzz"]]);
+  });
+
+  it("refuses an empty task and a second start while working", () => {
+    const { c } = setup();
+    expect(() => c.start("  ")).toThrow(PairCliError);
+    c.start("x");
+    expect(() => c.start("y")).toThrow(/already working/);
+  });
+
+  it("runs tool calls through the tool host and mirrors the live document", async () => {
+    const { c, port, clock, traced } = setup();
+    c.start("Build FizzBuzz");
+    c.setSpeed(40);
+    const p = port.handlers!.onToolCall({ callId: "1", name: "type_code", args: { path: "a.js", code: "abc", explanation: "Typing." } });
+    await runUntil(clock, () => port.files.has("/ws/a.js"));
+    expect(await p).toBe("typed 3 chars into a.js");
+    expect(port.files.get("/ws/a.js")).toBe("abc");
+    expect(c.snapshot().liveDoc).toEqual({ path: "a.js", content: "abc", caret: null, highlight: null });
+    expect(c.cliStatus().active_file).toBe("a.js");
+    expect(traced).toContain("editor_insert");
+  });
+
+  it("answers unknown tools with an error", async () => {
+    const { c, port } = setup();
+    c.start("x");
+    expect(await port.handlers!.onToolCall({ callId: "1", name: "rm_rf", args: {} })).toMatch(/^ERROR: unknown tool/);
+  });
+
+  it("idle ends the turn; a message and tool notes join the transcript", async () => {
+    const { c, port } = setup();
+    c.start("x");
+    port.handlers!.onEvent({ kind: "turn_start" });
+    port.handlers!.onEvent({ kind: "message", text: "  All done. " });
+    port.handlers!.onEvent({ kind: "tool_note", text: "view a.js" });
+    port.handlers!.onEvent({ kind: "error", message: "boom" });
+    port.handlers!.onEvent({ kind: "idle", aborted: false });
+    const s = c.snapshot();
+    expect(s.turnActive).toBe(false);
+    expect(s.status).toBe("idle");
+    expect(s.transcript.slice(1).map((e) => [e.role, e.text])).toEqual([
+      ["note", "All done."],
+      ["tool", "view a.js"],
+      ["system", "Agent error: boom"],
+    ]);
+  });
+
+  it("submit while idle starts a new turn in the same session", async () => {
+    const { c, port } = setup({ sessionId: "old", transcript: [{ id: 7, role: "agent", text: "Hi", ts: 1 }] });
+    expect(c.snapshot().started).toBe(true);
+    c.submit("what was the codeword?");
+    await flush();
+    expect(port.sends[0]).toMatchObject({ prompt: navigatorPrompt("what was the codeword?"), sessionId: "old" });
+    expect(c.snapshot().transcript.slice(-1)[0]).toMatchObject({ id: 8, role: "navigator" });
+  });
+
+  it("the first keystroke pauses, clearing resumes, Enter interrupts and resumes", async () => {
+    const { c, port, v, clock } = setup();
+    c.start("x");
+    c.setSpeed(10);
+    const p = port.handlers!.onToolCall({ callId: "1", name: "type_code", args: { path: "f.js", code: "x".repeat(200), explanation: "" } });
+    await runUntil(clock, () => (c.snapshot().liveDoc?.content.length ?? 0) > 5);
+    c.askInput("w");
+    expect(c.snapshot().paused).toBe(true);
+    expect(v.paused).toBe(1);
+    expect(c.cliStatus().state).toBe("paused");
+    const frozen = c.snapshot().liveDoc!.content.length;
+    await clock.advance(2000);
+    await flush();
+    expect(c.snapshot().liveDoc!.content.length).toBe(frozen);
+    c.askInput("");
+    expect(c.snapshot().paused).toBe(false);
+    await runUntil(clock, () => c.snapshot().liveDoc!.content.length > frozen + 3);
+    c.askInput("w");
+    c.submit("why?");
+    expect(c.snapshot().paused).toBe(false);
+    await runUntil(clock, () => port.files.has("/ws/f.js"));
+    expect(await p).toMatch(/^INTERRUPTED .*"why\?".*PARTLY applied and saved/s);
+    expect(c.snapshot().unfinished).toEqual(["f.js"]);
+  });
+
+  it("typing an answer to ask_navigator does not pause, and Enter answers", async () => {
+    const { c, port, clock } = setup();
+    c.start("x");
+    const p = port.handlers!.onToolCall({ callId: "1", name: "ask_navigator", args: { question: "Add a runner?" } });
+    await runUntil(clock, () => c.snapshot().waitingQuestion !== null);
+    expect(c.snapshot().status).toBe("waiting");
+    c.askInput("y");
+    expect(c.snapshot().paused).toBe(false);
+    c.submit("yes please");
+    expect(await p).toBe('The navigator answered: "yes please"');
+    expect(c.snapshot().waitingQuestion).toBeNull();
+  });
+
+  it("a message while the agent thinks is queued", () => {
+    const { c } = setup();
+    c.start("x");
+    c.submit("use tabs");
+    expect(c.snapshot().transcript.slice(-1)[0]!.text).toMatch(/^Queued/);
+  });
+
+  it("Stop rolls the edit back, aborts the engine and ignores the dying turn", async () => {
+    const { c, port, clock } = setup();
+    port.files.set("/ws/f.js", "BEFORE");
+    c.start("x");
+    c.setSpeed(10);
+    c.pause();
+    const p = port.handlers!.onToolCall({ callId: "1", name: "type_code", args: { path: "f.js", code: "y".repeat(100), explanation: "", mode: "append" } });
+    c.resume();
+    await runUntil(clock, () => (c.snapshot().liveDoc?.content.length ?? 0) > 8);
+    c.stop();
+    expect(await p).toMatch(/^ABORTED/);
+    await flush();
+    expect(port.aborts).toBe(1);
+    expect(port.files.get("/ws/f.js")).toBe("BEFORE");
+    expect(c.snapshot().liveDoc?.content).toBe("BEFORE");
+    expect(c.cliStatus().state).toBe("idle");
+    expect(await port.handlers!.onToolCall({ callId: "2", name: "say", args: { text: "late" } })).toMatch(/^ABORTED/);
+    port.handlers!.onEvent({ kind: "idle", aborted: true });
+    c.submit("next");
+    port.handlers!.onEvent({ kind: "idle", aborted: true });
+    expect(c.snapshot().turnActive).toBe(false);
+  });
+
+  it("stop while paused releases the pause", () => {
+    const { c, v } = setup();
+    c.start("x");
+    c.pause();
+    c.stop();
+    expect(c.snapshot().paused).toBe(false);
+    expect(v.resumed).toBe(1);
+  });
+
+  it("run_command streams into the terminal and an interruption kills it", async () => {
+    const { c, port, clock } = setup();
+    c.start("x");
+    expect(await (async () => {
+      const p = port.handlers!.onToolCall({ callId: "1", name: "run_command", args: { command: "node fizzbuzz.js", explanation: "" } });
+      await runUntil(clock, () => c.snapshot().terminal.some((r) => r.done));
+      return p;
+    })()).toMatch(/exit code 0/);
+    expect(c.snapshot().terminal[0]).toMatchObject({ command: "node fizzbuzz.js", output: "FizzBuzz\n", code: 0, done: true });
+  });
+
+  it("an interrupted command is killed by its run id", async () => {
+    const { c, port, clock } = setup();
+    port.runCommand = (_t, req) => new Promise((resolve) => {
+      port.killed.length = 0;
+      const check = setInterval(() => {
+        if (port.killed.includes(req.runId)) {
+          clearInterval(check);
+          resolve({ code: null, output: "", timedOut: false, killed: true });
+        }
+      }, 1);
+    });
+    c.start("x");
+    const p = port.handlers!.onToolCall({ callId: "1", name: "run_command", args: { command: "sleep 9", explanation: "" } });
+    await runUntil(clock, () => c.snapshot().terminal.length > 0);
+    c.submit("too slow");
+    await runUntil(clock, () => c.snapshot().terminal.some((r) => r.done));
+    expect(await p).toMatch(/was killed/);
+    expect(port.killed).toEqual(["r1"]);
+  });
+
+  it("a failed send ends the turn with a system note", async () => {
+    const { c, port } = setup();
+    port.sendError = new Error("no runtime");
+    c.start("x");
+    await flush();
+    expect(c.snapshot().turnActive).toBe(false);
+    expect(c.snapshot().transcript.slice(-1)[0]!.text).toBe("Could not reach the agent: no runtime");
+  });
+
+  it("persists model, session, transcript and settings", async () => {
+    const { c, persisted, v } = setup();
+    c.setModel("gpt-6.2-sol");
+    c.setMuted(true);
+    c.setSpeed(0);
+    expect(v.muted).toBe(true);
+    expect(persisted.slice(-1)[0]).toMatchObject({ model: "gpt-6.2-sol", muted: true, speed: 0, sessionId: null });
+  });
+
+  it("handles the pair.* CLI commands like the UI", async () => {
+    const { port } = setup();
+    expect(await port.cli!({ requestId: "r", cmd: "pair.start", params: { task: "Build FizzBuzz", model: "gpt-6.2-sol" } })).toMatchObject({ state: "running", model: "gpt-6.2-sol" });
+    expect(await port.cli!({ requestId: "r", cmd: "pair.pause", params: {} })).toMatchObject({ state: "paused" });
+    expect(await port.cli!({ requestId: "r", cmd: "pair.resume", params: {} })).toMatchObject({ state: "running" });
+    const said = (await port.cli!({ requestId: "r", cmd: "pair.say", params: { text: "why fifteen?" } })) as { transcript: Array<{ role: string; text: string }> };
+    expect(said.transcript).toContainEqual({ role: "navigator", text: "why fifteen?" });
+    await expect(port.cli!({ requestId: "r", cmd: "pair.say", params: {} })).rejects.toThrow(/empty/);
+    expect(await port.cli!({ requestId: "r", cmd: "pair.stop", params: {} })).toMatchObject({ state: "idle" });
+    expect(await port.cli!({ requestId: "r", cmd: "pair.status", params: {} })).toMatchObject({ state: "idle", session_id: "sess-1" });
+    await expect(port.cli!({ requestId: "r", cmd: "pair.dance", params: {} })).rejects.toThrow(PairCliError);
+  });
+
+  it("dispose stops a running turn and unsubscribes", () => {
+    const { c, port } = setup();
+    const onChange = vi.fn();
+    c.start("x");
+    c.dispose();
+    c.dispose();
+    expect(port.aborts).toBe(1);
+    expect(port.handlers).toBeNull();
+    expect(port.cli).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("resolves workspace-relative paths", () => {
+    const { c } = setup();
+    expect(c.relative("/ws/src/a.js")).toBe("src/a.js");
+    expect(c.relative("/elsewhere/a.js")).toBeNull();
+  });
+});

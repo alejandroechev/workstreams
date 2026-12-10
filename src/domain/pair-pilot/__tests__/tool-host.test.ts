@@ -1,0 +1,384 @@
+import { describe, expect, it } from "vitest";
+import { PauseGate, gatedSleep } from "../pacing";
+import { InterruptRouter } from "../router";
+import { ToolHost, type PairUiEvent, type SpeechPort, type UiPort, type WorkspaceIo } from "../tool-host";
+import { readingTimeMs } from "../sentences";
+import type { PairCommandResult, PairSettings, PairStatus, TranscriptRole } from "../types";
+import { ManualClock } from "./fake-clock";
+
+const ws = "/work/space";
+const at = (rel: string) => `${ws}/${rel}`;
+
+class RecordingUi implements UiPort {
+  messages: PairUiEvent[] = [];
+  statuses: PairStatus[] = [];
+  transcriptLog: Array<{ role: TranscriptRole; text: string }> = [];
+  broadcast(msg: PairUiEvent) {
+    this.messages.push(msg);
+  }
+  setStatus(s: PairStatus) {
+    this.statuses.push(s);
+  }
+  transcript(role: TranscriptRole, text: string) {
+    this.transcriptLog.push({ role, text });
+  }
+  filesChanged() {}
+  of<T extends PairUiEvent["type"]>(type: T): Extract<PairUiEvent, { type: T }>[] {
+    return this.messages.filter((m) => m.type === type) as Extract<PairUiEvent, { type: T }>[];
+  }
+}
+
+/** The workspace in memory; `sleep` commands run until killed. */
+class MemIo implements WorkspaceIo {
+  files = new Map<string, string>();
+  async readFile(abs: string) {
+    return this.files.get(abs) ?? null;
+  }
+  async writeFile(abs: string, content: string) {
+    this.files.set(abs, content);
+  }
+  runCommand(command: string, signal: AbortSignal, onData: (d: string) => void): Promise<PairCommandResult> {
+    if (command.startsWith("sleep")) {
+      return new Promise((resolve) => signal.addEventListener("abort", () => resolve({ code: null, output: "", timedOut: false, killed: true }), { once: true }));
+    }
+    const echo = /echo (\S+)/.exec(command)?.[1] ?? "";
+    const code = Number(/exit (\d+)/.exec(command)?.[1] ?? 0);
+    if (echo) onData(`${echo}\n`);
+    return Promise.resolve({ code, output: echo ? `${echo}\n` : "", timedOut: false, killed: false });
+  }
+}
+
+const settle = async () => {
+  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+};
+
+function setup(opts: { muted?: boolean; speed?: number; files?: Record<string, string> } = {}) {
+  const clock = new ManualClock();
+  const gate = new PauseGate();
+  const ui = new RecordingUi();
+  const io = new MemIo();
+  for (const [k, v] of Object.entries(opts.files ?? {})) io.files.set(at(k), v);
+  const sent: string[] = [];
+  const router = new InterruptRouter({ sendPrompt: (t) => sent.push(t) });
+  const settings: PairSettings = { speed: opts.speed ?? 10, muted: opts.muted ?? true };
+  const spoken: string[] = [];
+  const pendingSpeech: Array<() => void> = [];
+  const speech: SpeechPort = {
+    async speak(text, signal) {
+      if (!text.trim()) return;
+      if (settings.muted) return gatedSleep(clock, gate, readingTimeMs(text), signal);
+      spoken.push(text);
+      await new Promise<void>((resolve) => {
+        pendingSpeech.push(resolve);
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+    },
+  };
+  const host = new ToolHost({ workspace: ws, clock, gate, router, speech, ui, io, settings: () => settings, rng: () => 0.5 });
+  router.turnStarted();
+  /** Advance virtual time until the promise settles. */
+  async function run<T>(p: Promise<T>, stepMs = 50, max = 2000): Promise<T> {
+    let done = false;
+    let value!: T;
+    p.then((v) => {
+      done = true;
+      value = v;
+    });
+    for (let i = 0; i < max && !done; i++) {
+      await settle();
+      await clock.advance(stepMs);
+    }
+    await settle();
+    if (!done) throw new Error("tool did not finish");
+    return value;
+  }
+  return { clock, gate, ui, io, router, sent, settings, spoken, pendingSpeech, host, run };
+}
+
+describe("ToolHost.typeCode", () => {
+  it("types gradually, then writes the file", async () => {
+    const t = setup();
+    const result = await t.run(t.host.typeCode({ path: "src/a.js", code: "const a = 1;\n", explanation: "Defining a." }));
+    expect(result).toBe("typed 13 chars into src/a.js");
+    expect(t.io.files.get(at("src/a.js"))).toBe("const a = 1;\n");
+    const inserts = t.ui.of("editor_insert");
+    expect(inserts.length).toBeGreaterThan(5);
+    expect(inserts.map((m) => m.text).join("")).toBe("const a = 1;\n");
+    expect(t.ui.of("editor_saved")[0]?.content).toBe("const a = 1;\n");
+    expect(t.ui.transcriptLog).toContainEqual({ role: "agent", text: "Defining a." });
+  });
+
+  it("append mode adds to the existing content", async () => {
+        const t = setup({ speed: 0, files: { "a.js": "line1\n" } });
+    await t.run(t.host.typeCode({ path: "a.js", code: "line2\n", explanation: "", mode: "append" }));
+    expect(t.io.files.get(at("a.js"))).toBe("line1\nline2\n");
+    expect(t.ui.of("editor_insert")[0]).toMatchObject({ at: 6, text: "line2\n" });
+  });
+
+  it("interruption mid-typing stops and saves the part typed so far, telling the agent what remains", async () => {
+        const t = setup({ files: { "a.js": "ORIGINAL\n" } });
+    const code = "abcdefghij".repeat(20);
+    const p = t.host.typeCode({ path: "a.js", code, explanation: "Typing the alphabet." });
+    await settle();
+    await t.clock.advance(1000);
+    await settle();
+    expect(t.router.state).toBe("tool");
+    expect(t.ui.of("editor_insert").length).toBeGreaterThan(3);
+    expect(t.router.onUtterance("why so many letters?")).toBe("interrupted");
+    const result = await t.run(p);
+    const typed = t.ui.of("editor_insert").map((m) => m.text).join("");
+    expect(typed.length).toBeGreaterThan(0);
+    expect(typed.length).toBeLessThan(code.length);
+    expect(result).toMatch(/^INTERRUPTED by the navigator\. Their words: "why so many letters\?"\. The edit to a\.js was PARTLY applied and saved/);
+    expect(result).toContain(`${typed.length} of ${code.length} characters`);
+    expect(result).toContain(`<<<REMAINING\n${code.slice(typed.length)}\nREMAINING>>>`);
+    expect(result).toContain('mode "append"');
+    expect(t.ui.of("editor_rollback")).toEqual([]);
+    expect(t.ui.of("editor_saved").slice(-1)[0]).toMatchObject({ path: "a.js", content: typed });
+    expect(t.ui.of("speech_stop").length).toBeGreaterThan(0);
+    expect(t.io.files.get(at("a.js"))).toBe(typed);
+    expect(t.router.state).toBe("thinking");
+  });
+
+  it("finishing an interrupted edit with append yields the full code", async () => {
+    const t = setup();
+    const code = "line one\nline two\nline three\n".repeat(4);
+    const p = t.host.typeCode({ path: "a.js", code, explanation: "" });
+    await settle();
+    await t.clock.advance(800);
+    await settle();
+    t.router.onUtterance("hmm");
+    const result = await t.run(p);
+    const remaining = /<<<REMAINING\n([\s\S]*)\nREMAINING>>>/.exec(result)?.[1] ?? "";
+    await t.run(t.host.typeCode({ path: "a.js", code: remaining, explanation: "", mode: "append" }));
+    expect(t.io.files.get(at("a.js"))).toBe(code);
+  });
+
+  it("an interruption before anything was typed leaves the file untouched", async () => {
+        const t = setup({ files: { "a.js": "ORIGINAL\n" } });
+    const p = t.host.typeCode({ path: "a.js", code: "x".repeat(50), explanation: "" });
+    await settle();
+    t.router.onUtterance("wait");
+    expect(await t.run(p)).toMatch(/The edit to a\.js was NOT applied/);
+    expect(t.io.files.get(at("a.js"))).toBe("ORIGINAL\n");
+  });
+
+  it("an utterance queued while thinking cancels the tool before it starts", async () => {
+    const t = setup();
+    t.router.onUtterance("hold on");
+    const result = await t.run(t.host.typeCode({ path: "a.js", code: "abc", explanation: "x" }));
+    expect(result).toMatch(/^INTERRUPTED.*"hold on"/);
+    expect(t.ui.of("editor_insert")).toEqual([]);
+    expect(t.io.files.has(at("a.js"))).toBe(false);
+  });
+
+  it("rejects paths escaping the workspace", async () => {
+    const t = setup();
+    expect(await t.host.typeCode({ path: "../evil.js", code: "x", explanation: "" })).toMatch(/^ERROR: .*outside the workspace/);
+  });
+
+  it("Stop cancels with an ABORTED result", async () => {
+    const t = setup();
+    const p = t.host.typeCode({ path: "a.js", code: "y".repeat(100), explanation: "" });
+    await settle();
+    await t.clock.advance(500);
+    t.host.cancelActive();
+    expect(await t.run(p)).toMatch(/^ABORTED/);
+  });
+});
+
+describe("ToolHost work files", () => {
+  const work = (t: ReturnType<typeof setup>) => t.ui.of("work_files").map((m) => ({ editing: m.editing, unfinished: m.unfinished }));
+
+  it("announces the file being typed, then clears it when saved", async () => {
+    const t = setup({ speed: 40 });
+    await t.run(t.host.typeCode({ path: "new.js", code: "abc", explanation: "" }));
+    expect(work(t)).toEqual([
+      { editing: "new.js", unfinished: [] },
+      { editing: null, unfinished: [] },
+    ]);
+  });
+
+  it("marks an interrupted edit unfinished until a later edit to that file completes", async () => {
+    const t = setup();
+    const p = t.host.typeCode({ path: "a.js", code: "x".repeat(200), explanation: "" });
+    await settle();
+    await t.clock.advance(800);
+    await settle();
+    t.router.onUtterance("wait");
+    await t.run(p);
+    expect(work(t).slice(-1)[0]).toEqual({ editing: null, unfinished: ["a.js"] });
+    t.settings.speed = 0;
+    await t.run(t.host.typeCode({ path: "b.js", code: "b", explanation: "" }));
+    expect(work(t).slice(-1)[0]).toEqual({ editing: null, unfinished: ["a.js"] });
+    await t.run(t.host.typeCode({ path: "a.js", code: "rest", explanation: "", mode: "append" }));
+    expect(work(t).slice(-1)[0]).toEqual({ editing: null, unfinished: [] });
+  });
+});
+
+describe("ToolHost.replaceCode", () => {
+  it("highlights, deletes and retypes exactly one occurrence", async () => {
+        const t = setup({ speed: 40, files: { "a.js": "let a = 1;\nlet b = 2;\n" } });
+    const r = await t.run(t.host.replaceCode({ path: "a.js", find: "let b = 2;", replace: "const b = 3;", explanation: "Make b const." }));
+    expect(r).toMatch(/^replaced 10 chars with 12 chars/);
+    expect(t.io.files.get(at("a.js"))).toBe("let a = 1;\nconst b = 3;\n");
+    expect(t.ui.of("editor_highlight")[0]).toMatchObject({ from: 11, to: 21 });
+    expect(t.ui.of("editor_delete").reduce((s, m) => s + (m.to - m.from), 0)).toBe(10);
+    expect(t.ui.of("editor_insert").map((m) => m.text).join("")).toBe("const b = 3;");
+  });
+
+  it("errors when find is missing or ambiguous", async () => {
+        const t = setup({ files: { "a.js": "x\nx\n" } });
+    expect(await t.host.replaceCode({ path: "a.js", find: "y", replace: "z", explanation: "" })).toMatch(/^ERROR: .*not found/);
+    expect(await t.host.replaceCode({ path: "a.js", find: "x", replace: "z", explanation: "" })).toMatch(/^ERROR: .*2 times/);
+    expect(await t.host.replaceCode({ path: "nope.js", find: "x", replace: "z", explanation: "" })).toMatch(/does not exist/);
+  });
+
+  it("interruption saves the partly applied replacement and says how to finish it", async () => {
+        const t = setup({ speed: 10, files: { "a.js": "AAAA\nBBBB\nDDDD\n" } });
+    const replace = "CCCCCCCCCCCCCCCCCCCC";
+    const p = t.host.replaceCode({ path: "a.js", find: "BBBB", replace, explanation: "" });
+    await settle();
+    await t.clock.advance(2500);
+    await settle();
+    t.router.onUtterance("stop that");
+    const result = await t.run(p);
+    expect(result).toMatch(/^INTERRUPTED.*PARTLY applied and saved/);
+    const region = /<<<PARTIAL\n([\s\S]*)\nPARTIAL>>>/.exec(result)?.[1] ?? "";
+    const onDisk = t.io.files.get(at("a.js"));
+    expect(onDisk).toBe(`AAAA\n${region}\nDDDD\n`);
+    expect(onDisk).not.toBe("AAAA\nBBBB\nDDDD\n");
+    expect(result).toContain(`<<<REPLACE\n${replace}\nREPLACE>>>`);
+    expect(t.ui.of("editor_rollback")).toEqual([]);
+    // Following the instructions finishes the edit.
+    expect(await t.run(t.host.replaceCode({ path: "a.js", find: region, replace, explanation: "" }))).toMatch(/^replaced/);
+    expect(t.io.files.get(at("a.js"))).toBe(`AAAA\n${replace}\nDDDD\n`);
+  });
+
+  it("Stop still rolls a replacement back", async () => {
+        const t = setup({ speed: 10, files: { "a.js": "AAAA\nBBBB\n" } });
+    const p = t.host.replaceCode({ path: "a.js", find: "BBBB", replace: "C".repeat(60), explanation: "" });
+    await settle();
+    await t.clock.advance(2500);
+    await settle();
+    t.host.cancelActive();
+    expect(await t.run(p)).toMatch(/^ABORTED/);
+    expect(t.io.files.get(at("a.js"))).toBe("AAAA\nBBBB\n");
+  });
+});
+
+describe("ToolHost serialization of parallel tool calls", () => {
+  it("runs parallel calls one at a time in request order", async () => {
+    const t = setup({ speed: 40 });
+    const a = t.host.typeCode({ path: "a.js", code: "aaaaaaaaaa", explanation: "" });
+    const b = t.host.typeCode({ path: "b.js", code: "bbbbbbbbbb", explanation: "" });
+    const [ra, rb] = await t.run(Promise.all([a, b]));
+    expect(ra).toBe("typed 10 chars into a.js");
+    expect(rb).toBe("typed 10 chars into b.js");
+    const paths = t.ui.messages.filter((m) => m.type === "editor_insert" || m.type === "editor_saved").map((m) => `${m.type}:${(m as { path: string }).path}`);
+    const firstB = paths.findIndex((p) => p.endsWith("b.js"));
+    expect(paths.slice(0, firstB).every((p) => p.endsWith("a.js"))).toBe(true);
+    expect(paths[firstB - 1]).toBe("editor_saved:a.js");
+  });
+
+  it("skips calls that were requested before an interruption", async () => {
+    const t = setup({ speed: 10 });
+    const a = t.host.typeCode({ path: "a.js", code: "x".repeat(100), explanation: "" });
+    const b = t.host.say({ text: "Next I'll write the tests." });
+    await settle();
+    await t.clock.advance(600);
+    await settle();
+    t.router.onUtterance("wait");
+    const [ra, rb] = await t.run(Promise.all([a, b]));
+    expect(ra).toMatch(/^INTERRUPTED/);
+    expect(rb).toMatch(/^SKIPPED: .*"wait"/);
+    expect(t.ui.of("tool_result").map((m) => m.tool)).toEqual(["type_code", "say"]);
+    // A call made after the interruption runs normally.
+    expect(await t.run(t.host.say({ text: "Sure." }))).toBe("said");
+  });
+
+  it("Stop aborts pending parallel calls too", async () => {
+    const t = setup({ speed: 10 });
+    const a = t.host.typeCode({ path: "a.js", code: "x".repeat(100), explanation: "" });
+    const b = t.host.runCommand({ command: "echo should-not-run", explanation: "" });
+    await settle();
+    await t.clock.advance(300);
+    t.host.cancelActive();
+    const [ra, rb] = await t.run(Promise.all([a, b]));
+    expect(ra).toMatch(/^ABORTED/);
+    expect(rb).toMatch(/^ABORTED/);
+    expect(t.ui.of("term_start")).toEqual([]);
+  });
+});
+
+describe("ToolHost.say / askNavigator / runCommand", () => {
+  it("say waits for the speech to finish", async () => {
+    const t = setup({ muted: false });
+    let result: string | undefined;
+    void t.host.say({ text: "Hello navigator." }).then((r) => (result = r));
+    await settle();
+    expect(t.spoken).toEqual(["Hello navigator."]);
+    await t.clock.advance(1000);
+    expect(result).toBeUndefined();
+    t.pendingSpeech.shift()!();
+    await settle();
+    expect(result).toBe("said");
+  });
+
+  it("say interrupted by the navigator stops speech and reports their words", async () => {
+    const t = setup({ muted: false });
+    const p = t.host.say({ text: "A long explanation." });
+    await settle();
+    t.router.onUtterance("quick question");
+    expect(await t.run(p)).toMatch(/^INTERRUPTED by the navigator while you were speaking\. Their words: "quick question"/);
+    expect(t.ui.of("speech_stop").length).toBeGreaterThan(0);
+  });
+
+  it("text-only say resolves after a reading-time delay", async () => {
+    const t = setup({ muted: true });
+    expect(await t.run(t.host.say({ text: "one two three" }))).toBe("said");
+    expect(t.clock.now()).toBeGreaterThanOrEqual(400);
+  });
+
+  it("ask_navigator returns the next utterance as the answer", async () => {
+    const t = setup();
+    const p = t.host.askNavigator({ question: "Tabs or spaces?" });
+    await t.clock.advance(2000);
+    await settle();
+    expect(t.router.state).toBe("asking");
+    expect(t.ui.of("waiting_for_navigator")[0]?.question).toBe("Tabs or spaces?");
+    expect(t.router.onUtterance("spaces")).toBe("answered");
+    expect(await p).toBe('The navigator answered: "spaces"');
+  });
+
+  it("ask_navigator: barging in during the question counts as the answer", async () => {
+    const t = setup();
+    const p = t.host.askNavigator({ question: "Should I add tests for every edge case now?" });
+    await settle();
+    t.router.onUtterance("yes");
+    expect(await t.run(p)).toBe('The navigator answered: "yes"');
+  });
+
+  it("run_command returns exit code and output", async () => {
+    const t = setup({ speed: 0 });
+    const r = await t.run(t.host.runCommand({ command: "echo hi && exit 3", explanation: "" }), 50, 400);
+    expect(t.ui.of("term_start")[0]).toMatchObject({ id: "t1", command: "echo hi && exit 3" });
+    expect(t.ui.of("term_data").map((m) => m.data).join("")).toBe("hi\n");
+    expect(r).toMatch(/exit code 3/);
+    expect(r).toMatch(/hi/);
+    expect(t.ui.of("term_exit")[0]).toMatchObject({ code: 3, killed: false });
+  });
+
+  it("run_command interrupted kills the process", async () => {
+    const t = setup({ speed: 0 });
+    const p = t.host.runCommand({ command: "sleep 30", explanation: "" });
+    for (let i = 0; i < 40 && t.ui.of("term_start").length === 0; i++) {
+      await settle();
+      await t.clock.advance(50);
+    }
+    t.router.onUtterance("too slow");
+    const r = await t.run(p, 50, 400);
+    expect(r).toMatch(/^INTERRUPTED.*"too slow".*was killed/);
+    expect(t.ui.of("term_exit")[0]?.killed).toBe(true);
+  });
+});

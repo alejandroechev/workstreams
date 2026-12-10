@@ -1,0 +1,512 @@
+/**
+ * One tile's pairing (ADR 051): the interruption router, the tool host and
+ * the voice, bound to a {@link PairPilotPort}. The tile renders its
+ * snapshots; the ask box and the pair.* CLI commands drive it the same way.
+ */
+import { PauseGate, realClock, type Clock, type Rng } from "./pacing";
+import { InterruptRouter } from "./router";
+import { ABORTED_RESULT, ToolHost, type PairUiEvent, type WorkspaceIo } from "./tool-host";
+import { relativeTo } from "./paths";
+import {
+  DEFAULT_PAIR_MODEL,
+  type PairAgentEvent,
+  type PairCliRequest,
+  type PairPilotPort,
+  type PairSettings,
+  type PairStatus,
+  type PairTileConfig,
+  type PairToolCall,
+  type TranscriptEntry,
+  type TranscriptRole,
+} from "./types";
+import { DEFAULT_SPEED } from "./pacing";
+
+export const TRANSCRIPT_LIMIT = 200;
+export const COMMAND_TIMEOUT_MS = 120_000;
+
+export function navigatorPrompt(text: string): string {
+  return `The navigator says: "${text}"`;
+}
+
+export function taskPrompt(task: string): string {
+  return `New pairing session. The navigator wants to build: "${task}". The workspace is your current working directory. Greet them briefly with say, then start driving in small steps.`;
+}
+
+/** The voice, as the controller needs it. */
+export interface PairVoice {
+  speak(text: string, signal: AbortSignal): Promise<void>;
+  pause(): void;
+  resume(): void;
+  cancel(): void;
+  setMuted(muted: boolean): void;
+}
+
+export interface TermRun {
+  id: string;
+  command: string;
+  output: string;
+  code: number | null;
+  done: boolean;
+  timedOut: boolean;
+  killed: boolean;
+}
+
+export interface LiveDoc {
+  path: string;
+  content: string;
+  /** Where the agent's caret is, or null when it is not typing. */
+  caret: number | null;
+  highlight: { from: number; to: number } | null;
+}
+
+export interface PairSnapshot {
+  status: PairStatus;
+  paused: boolean;
+  turnActive: boolean;
+  started: boolean;
+  model: string;
+  sessionId: string | null;
+  task: string;
+  transcript: TranscriptEntry[];
+  editing: string | null;
+  unfinished: string[];
+  liveDoc: LiveDoc | null;
+  terminal: TermRun[];
+  waitingQuestion: string | null;
+  settings: PairSettings;
+  filesVersion: number;
+}
+
+export interface PairCliStatus {
+  state: "running" | "paused" | "idle";
+  status: PairStatus;
+  active_file: string | null;
+  model: string;
+  session_id: string | null;
+  waiting_question: string | null;
+  transcript: Array<{ role: TranscriptRole; text: string }>;
+}
+
+export interface PairControllerDeps {
+  tileId: string;
+  workspace: string;
+  port: PairPilotPort;
+  voice: PairVoice;
+  initial?: PairTileConfig;
+  clock?: Clock;
+  rng?: Rng;
+  onChange?(snapshot: PairSnapshot): void;
+  onPersist?(config: PairTileConfig): void;
+  /** Every UI event, for E2E assertions on ordering. */
+  trace?(event: PairUiEvent | { type: "transcript"; role: TranscriptRole; text: string }): void;
+}
+
+export class PairCliError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export class PairController {
+  readonly gate = new PauseGate();
+  readonly router: InterruptRouter;
+  readonly tools: ToolHost;
+  private status: PairStatus = "idle";
+  private turnActive = false;
+  private stopped = false;
+  private staleIdles = 0;
+  private askHeld = false;
+  private transcript: TranscriptEntry[];
+  private nextEntryId: number;
+  private model: string;
+  private sessionId: string | null;
+  private task: string;
+  private settings: PairSettings;
+  private editing: string | null = null;
+  private unfinished: string[] = [];
+  private liveDoc: LiveDoc | null = null;
+  private terminal: TermRun[] = [];
+  private waitingQuestion: string | null = null;
+  private filesVersion = 0;
+  private runSeq = 0;
+  private disposers: Array<() => void> = [];
+  private disposed = false;
+
+  constructor(private readonly deps: PairControllerDeps) {
+    const init = deps.initial ?? {};
+    this.transcript = [...(init.transcript ?? [])];
+    this.nextEntryId = this.transcript.reduce((m, e) => Math.max(m, e.id), 0) + 1;
+    this.model = init.model || DEFAULT_PAIR_MODEL;
+    this.sessionId = init.sessionId ?? null;
+    this.task = init.task ?? "";
+    this.settings = { speed: init.speed ?? DEFAULT_SPEED, muted: init.muted ?? false };
+    deps.voice.setMuted(this.settings.muted);
+    this.router = new InterruptRouter({ sendPrompt: (text) => this.send(navigatorPrompt(text)) });
+    this.tools = new ToolHost({
+      workspace: deps.workspace,
+      clock: deps.clock ?? realClock,
+      gate: this.gate,
+      router: this.router,
+      speech: deps.voice,
+      io: this.io(),
+      rng: deps.rng,
+      commandTimeoutMs: COMMAND_TIMEOUT_MS,
+      settings: () => this.settings,
+      ui: {
+        broadcast: (msg) => this.onUi(msg),
+        setStatus: (s) => {
+          // Status changes from a dying turn must not resurrect a stopped pairing.
+          if (!this.turnActive) return;
+          this.status = s;
+          this.changed();
+        },
+        transcript: (role, text) => this.addTranscript(role, text),
+        filesChanged: () => {
+          this.filesVersion++;
+          this.changed();
+        },
+      },
+    });
+  }
+
+  /** Subscribes to the port; call once when the tile mounts. */
+  connect(): void {
+    this.disposers.push(
+      this.deps.port.connect(this.deps.tileId, {
+        onToolCall: (call) => this.onToolCall(call),
+        onEvent: (event) => this.onAgentEvent(event),
+      }),
+      this.deps.port.onCliRequest(this.deps.tileId, (req) => this.handleCli(req)),
+    );
+  }
+
+  /** Stops a running turn and unsubscribes; the session stays resumable. */
+  dispose(): void {
+    if (this.disposed) return;
+    if (this.turnActive) this.stop();
+    this.disposed = true;
+    for (const d of this.disposers.splice(0)) d();
+  }
+
+  snapshot(): PairSnapshot {
+    return {
+      status: this.status,
+      paused: this.gate.paused,
+      turnActive: this.turnActive,
+      started: this.transcript.length > 0 || this.sessionId !== null,
+      model: this.model,
+      sessionId: this.sessionId,
+      task: this.task,
+      transcript: this.transcript,
+      editing: this.editing,
+      unfinished: this.unfinished,
+      liveDoc: this.liveDoc,
+      terminal: this.terminal,
+      waitingQuestion: this.waitingQuestion,
+      settings: { ...this.settings },
+      filesVersion: this.filesVersion,
+    };
+  }
+
+  // ---- actions (UI and CLI) ----
+
+  start(task: string, model?: string): void {
+    const t = task.trim();
+    if (!t) throw new PairCliError("BAD_PARAMS", "The task is empty.");
+    if (this.turnActive) throw new PairCliError("PAIR_BUSY", "The agent is already working; stop it first.");
+    if (model) this.model = model;
+    this.task = t;
+    this.addTranscript("navigator", t);
+    this.router.turnStarted();
+    this.send(taskPrompt(t));
+  }
+
+  /** The ask box's Enter (and pair.say): answers, interrupts, queues or starts a turn. */
+  submit(text: string): void {
+    const t = text.trim();
+    if (!t) return;
+    this.addTranscript("navigator", t);
+    const outcome = this.router.onUtterance(t);
+    if (outcome === "queued") this.addTranscript("system", "Queued: the agent hears this before its next step.");
+    if (this.askHeld) {
+      this.askHeld = false;
+      this.resume();
+    }
+  }
+
+  /** The ask box's value changed: the first keystroke pauses, clearing it resumes. */
+  askInput(value: string): void {
+    if (value.length > 0 && !this.askHeld && this.turnActive && this.router.state !== "asking" && !this.gate.paused) {
+      this.askHeld = true;
+      this.pause();
+    } else if (value.length === 0 && this.askHeld) {
+      this.askHeld = false;
+      this.resume();
+    }
+  }
+
+  pause(): void {
+    if (this.gate.paused) return;
+    this.gate.pause();
+    this.deps.voice.pause();
+    this.changed();
+  }
+
+  resume(): void {
+    this.askHeld = false;
+    if (!this.gate.paused) return;
+    this.gate.resume();
+    this.deps.voice.resume();
+    this.changed();
+  }
+
+  /** Ends the turn; the in-flight edit rolls back. */
+  stop(): void {
+    const wasActive = this.turnActive;
+    this.addTranscript("system", "Stopped by the navigator.");
+    this.stopped = true;
+    this.tools.cancelActive("stop");
+    this.router.reset();
+    this.deps.voice.cancel();
+    this.askHeld = false;
+    if (this.gate.paused) {
+      this.gate.resume();
+      this.deps.voice.resume();
+    }
+    this.turnActive = false;
+    this.waitingQuestion = null;
+    this.status = "idle";
+    this.editing = null;
+    if (wasActive) {
+      this.staleIdles++;
+      this.deps.port.abort(this.deps.tileId).catch((e: Error) => this.addTranscript("system", `Abort failed: ${e.message}`));
+    }
+    this.changed();
+  }
+
+  setSpeed(speed: number): void {
+    this.settings.speed = Math.max(0, speed);
+    this.persistAndChange();
+  }
+
+  setMuted(muted: boolean): void {
+    this.settings.muted = muted;
+    this.deps.voice.setMuted(muted);
+    this.persistAndChange();
+  }
+
+  setModel(model: string): void {
+    this.model = model;
+    this.persistAndChange();
+  }
+
+  cliStatus(): PairCliStatus {
+    return {
+      state: this.turnActive ? (this.gate.paused ? "paused" : "running") : "idle",
+      status: this.status,
+      active_file: this.liveDoc?.path ?? this.editing,
+      model: this.model,
+      session_id: this.sessionId,
+      waiting_question: this.waitingQuestion,
+      transcript: this.transcript.slice(-10).map((e) => ({ role: e.role, text: e.text })),
+    };
+  }
+
+  /** A pair.* command from the agent CLI, handled exactly like the UI action. */
+  async handleCli(req: PairCliRequest): Promise<PairCliStatus> {
+    const p = req.params ?? {};
+    switch (req.cmd) {
+      case "pair.start":
+        this.start(String(p.task ?? ""), typeof p.model === "string" && p.model ? p.model : undefined);
+        break;
+      case "pair.say": {
+        const text = String(p.text ?? "").trim();
+        if (!text) throw new PairCliError("BAD_PARAMS", "The text is empty.");
+        this.submit(text);
+        break;
+      }
+      case "pair.pause":
+        this.pause();
+        break;
+      case "pair.resume":
+        this.resume();
+        break;
+      case "pair.stop":
+        this.stop();
+        break;
+      case "pair.status":
+        break;
+      default:
+        throw new PairCliError("UNKNOWN_COMMAND", `No such command: ${req.cmd}`);
+    }
+    return this.cliStatus();
+  }
+
+  // ---- engine side ----
+
+  private send(prompt: string): void {
+    this.stopped = false;
+    this.turnActive = true;
+    this.status = "thinking";
+    this.changed();
+    this.deps.port
+      .send(this.deps.tileId, { cwd: this.deps.workspace, model: this.model, prompt, sessionId: this.sessionId })
+      .then(({ sessionId }) => {
+        if (sessionId && sessionId !== this.sessionId) {
+          this.sessionId = sessionId;
+          this.persistAndChange();
+        }
+      })
+      .catch((e: unknown) => {
+        this.addTranscript("system", `Could not reach the agent: ${e instanceof Error ? e.message : String(e)}`);
+        this.endTurn();
+      });
+  }
+
+  private async onToolCall(call: PairToolCall): Promise<string> {
+    if (this.stopped) return ABORTED_RESULT;
+    const a = call.args ?? {};
+    const s = (k: string) => String(a[k] ?? "");
+    switch (call.name) {
+      case "say":
+        return this.tools.say({ text: s("text") });
+      case "type_code":
+        return this.tools.typeCode({ path: s("path"), code: s("code"), explanation: s("explanation"), mode: a.mode === "append" ? "append" : "overwrite" });
+      case "replace_code":
+        return this.tools.replaceCode({ path: s("path"), find: s("find"), replace: s("replace"), explanation: s("explanation") });
+      case "run_command":
+        return this.tools.runCommand({ command: s("command"), explanation: s("explanation") });
+      case "ask_navigator":
+        return this.tools.askNavigator({ question: s("question") });
+      default:
+        return `ERROR: unknown tool ${call.name}.`;
+    }
+  }
+
+  private onAgentEvent(event: PairAgentEvent): void {
+    switch (event.kind) {
+      case "turn_start":
+        return;
+      case "message":
+        if (event.text.trim()) this.addTranscript("note", event.text.trim());
+        return;
+      case "tool_note":
+        this.addTranscript("tool", event.text);
+        return;
+      case "error":
+        this.addTranscript("system", `Agent error: ${event.message}`);
+        return;
+      case "idle":
+        if (event.aborted && this.staleIdles > 0) {
+          this.staleIdles--;
+          return;
+        }
+        if (this.turnActive) this.endTurn();
+        return;
+    }
+  }
+
+  private endTurn(): void {
+    this.turnActive = false;
+    this.waitingQuestion = null;
+    this.router.turnEnded();
+    // A message queued while the turn wound down starts the next one.
+    if (this.router.state === "idle") this.status = "idle";
+    this.changed();
+  }
+
+  private onUi(msg: PairUiEvent): void {
+    this.deps.trace?.(msg);
+    switch (msg.type) {
+      case "editor_open":
+        this.liveDoc = { path: msg.path, content: msg.content, caret: msg.content.length, highlight: null };
+        break;
+      case "editor_insert":
+        if (this.liveDoc?.path === msg.path) {
+          const c = this.liveDoc.content;
+          this.liveDoc = { ...this.liveDoc, content: c.slice(0, msg.at) + msg.text + c.slice(msg.at), caret: msg.at + msg.text.length, highlight: null };
+        }
+        break;
+      case "editor_delete":
+        if (this.liveDoc?.path === msg.path) {
+          const c = this.liveDoc.content;
+          this.liveDoc = { ...this.liveDoc, content: c.slice(0, msg.from) + c.slice(msg.to), caret: msg.from };
+        }
+        break;
+      case "editor_highlight":
+        if (this.liveDoc?.path === msg.path) this.liveDoc = { ...this.liveDoc, highlight: { from: msg.from, to: msg.to } };
+        break;
+      case "editor_rollback":
+      case "editor_saved":
+        this.liveDoc = { path: msg.path, content: msg.content, caret: null, highlight: null };
+        break;
+      case "work_files":
+        this.editing = msg.editing;
+        this.unfinished = msg.unfinished;
+        break;
+      case "term_start":
+        this.terminal = [...this.terminal, { id: msg.id, command: msg.command, output: "", code: null, done: false, timedOut: false, killed: false }];
+        break;
+      case "term_data":
+        this.terminal = this.terminal.map((r) => (r.id === msg.id ? { ...r, output: r.output + msg.data } : r));
+        break;
+      case "term_exit":
+        this.terminal = this.terminal.map((r) => (r.id === msg.id ? { ...r, code: msg.code, done: true, timedOut: msg.timedOut, killed: msg.killed } : r));
+        break;
+      case "waiting_for_navigator":
+        this.waitingQuestion = msg.question;
+        break;
+      case "tool_result":
+        if (msg.tool === "ask_navigator") this.waitingQuestion = null;
+        break;
+      case "speech_stop":
+        this.deps.voice.cancel();
+        break;
+    }
+    this.changed();
+  }
+
+  private io(): WorkspaceIo {
+    const { port, workspace, tileId } = this.deps;
+    return {
+      readFile: (abs) => port.readFile(abs),
+      writeFile: (abs, content) => port.writeFile(workspace, abs, content),
+      runCommand: (command, signal, onData, timeoutMs) => {
+        const runId = `r${++this.runSeq}`;
+        const kill = () => void port.killCommand(tileId, runId).catch(() => {});
+        signal.addEventListener("abort", kill, { once: true });
+        return port.runCommand(tileId, { runId, cwd: workspace, command, timeoutMs }, onData).finally(() => signal.removeEventListener("abort", kill));
+      },
+    };
+  }
+
+  /** The workspace-relative form of `abs`, or null outside the workspace. */
+  relative(abs: string): string | null {
+    return relativeTo(this.deps.workspace, abs);
+  }
+
+  private addTranscript(role: TranscriptRole, text: string): void {
+    this.deps.trace?.({ type: "transcript", role, text });
+    this.transcript = [...this.transcript, { id: this.nextEntryId++, role, text, ts: Date.now() }].slice(-TRANSCRIPT_LIMIT);
+    this.persistAndChange();
+  }
+
+  private persistAndChange(): void {
+    this.deps.onPersist?.({
+      model: this.model,
+      sessionId: this.sessionId,
+      task: this.task,
+      transcript: this.transcript,
+      speed: this.settings.speed,
+      muted: this.settings.muted,
+    });
+    this.changed();
+  }
+
+  private changed(): void {
+    if (!this.disposed) this.deps.onChange?.(this.snapshot());
+  }
+}

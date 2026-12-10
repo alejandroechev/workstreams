@@ -1,0 +1,166 @@
+/**
+ * Human-pace typing for Pair Pilot (ADR 051), adapted from the PairPilot
+ * prototype: a clock seam, a pause gate shared by typing and speech, and the
+ * paced typing / backspacing loops.
+ */
+
+/** Typing speed in characters per second; 0 means "instant". */
+export type Speed = number;
+
+export const DEFAULT_SPEED: Speed = 18;
+export const MIN_SPEED: Speed = 5;
+export const MAX_SPEED: Speed = 80;
+
+/** Shortest interval between UI updates; faster typing is batched into chunks. */
+export const MIN_TICK_MS = 30;
+
+export type Rng = () => number;
+
+/** Time abstraction so pacing logic can be tested with a fake clock. */
+export interface Clock {
+  now(): number;
+  /** Resolves after `ms`, or early (without throwing) when `signal` aborts. */
+  sleep(ms: number, signal?: AbortSignal): Promise<void>;
+}
+
+export const realClock: Clock = {
+  now: () => Date.now(),
+  sleep: (ms, signal) =>
+    new Promise<void>((resolve) => {
+      if (signal?.aborted || ms <= 0) return resolve();
+      const t = setTimeout(done, ms);
+      function done() {
+        clearTimeout(t);
+        signal?.removeEventListener("abort", done);
+        resolve();
+      }
+      signal?.addEventListener("abort", done, { once: true });
+    }),
+};
+
+/** Pause/resume gate shared by typing, speech and reading delays. */
+export class PauseGate {
+  private _paused = false;
+  private waiters: Array<() => void> = [];
+
+  get paused(): boolean {
+    return this._paused;
+  }
+
+  pause(): void {
+    this._paused = true;
+  }
+
+  resume(): void {
+    this._paused = false;
+    const w = this.waiters;
+    this.waiters = [];
+    for (const fn of w) fn();
+  }
+
+  /** Resolves immediately when not paused; otherwise when resumed or aborted. */
+  wait(signal?: AbortSignal): Promise<void> {
+    if (!this._paused || signal?.aborted) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        signal?.removeEventListener("abort", done);
+        this.waiters = this.waiters.filter((w) => w !== done);
+        resolve();
+      };
+      this.waiters.push(done);
+      signal?.addEventListener("abort", done, { once: true });
+    });
+  }
+}
+
+/** Sleep `ms` of un-paused time (pausing stretches the wait). */
+export async function gatedSleep(clock: Clock, gate: PauseGate, ms: number, signal?: AbortSignal): Promise<void> {
+  let remaining = ms;
+  while (remaining > 0 && !signal?.aborted) {
+    await gate.wait(signal);
+    const step = Math.min(remaining, 100);
+    await clock.sleep(step, signal);
+    if (!gate.paused) remaining -= step;
+  }
+}
+
+/**
+ * Delay (ms) to wait before typing the next char, given the previously typed
+ * one: natural jitter (±25%) plus pauses after newlines and punctuation.
+ */
+export function charDelay(prev: string | undefined, cps: number, rng: Rng): number {
+  const base = 1000 / cps;
+  let d = base * (0.75 + rng() * 0.5);
+  if (prev === "\n") d += base * 4;
+  else if (prev !== undefined && ".,;:)}]".includes(prev)) d += base * 1.5;
+  return d;
+}
+
+export interface TypeOutOptions {
+  /** Read on every chunk so the speed control takes effect mid-typing. 0 = instant. */
+  speed: () => Speed;
+  clock: Clock;
+  gate: PauseGate;
+  signal?: AbortSignal;
+  rng?: Rng;
+  onChunk: (chunk: string, offset: number) => void;
+}
+
+/**
+ * Emits `text` progressively at the configured pace. Resolves with the number
+ * of characters emitted (less than text.length when aborted).
+ */
+export async function typeOut(text: string, opts: TypeOutOptions): Promise<number> {
+  const rng = opts.rng ?? Math.random;
+  let i = 0;
+  while (i < text.length) {
+    if (opts.signal?.aborted) return i;
+    await opts.gate.wait(opts.signal);
+    if (opts.signal?.aborted) return i;
+    const speed = opts.speed();
+    if (speed <= 0) {
+      opts.onChunk(text.slice(i), i);
+      return text.length;
+    }
+    let delay = 0;
+    let j = i;
+    while (j < text.length && (j === i || delay < MIN_TICK_MS)) {
+      delay += charDelay(j > 0 ? text[j - 1] : undefined, speed, rng);
+      j++;
+      if (text[j - 1] === "\n") break;
+    }
+    await opts.clock.sleep(delay, opts.signal);
+    if (opts.signal?.aborted) return i;
+    if (opts.gate.paused) continue;
+    opts.onChunk(text.slice(i, j), i);
+    i = j;
+  }
+  return i;
+}
+
+/** Visibly deletes `length` chars (fast backspace), capped at about `maxMs` in total. */
+export async function backspaceOut(
+  length: number,
+  opts: Omit<TypeOutOptions, "onChunk" | "rng"> & { onDelete: (count: number) => void; maxMs?: number },
+): Promise<number> {
+  const speed = opts.speed();
+  if (speed <= 0 || length === 0) {
+    if (length > 0) opts.onDelete(length);
+    return length;
+  }
+  const maxMs = opts.maxMs ?? 1200;
+  const stepDelay = Math.max(8, Math.min(MIN_TICK_MS, 1000 / (speed * 4)));
+  const steps = Math.max(1, Math.min(length, Math.floor(maxMs / stepDelay)));
+  const perStep = Math.ceil(length / steps);
+  let deleted = 0;
+  while (deleted < length) {
+    if (opts.signal?.aborted) return deleted;
+    await opts.gate.wait(opts.signal);
+    await opts.clock.sleep(stepDelay, opts.signal);
+    if (opts.signal?.aborted) return deleted;
+    const n = Math.min(perStep, length - deleted);
+    opts.onDelete(n);
+    deleted += n;
+  }
+  return deleted;
+}

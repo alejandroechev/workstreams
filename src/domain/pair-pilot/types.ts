@@ -1,0 +1,104 @@
+// @test-skip: Type-only module; behaviour is covered by the controller, tool host and port tests.
+/**
+ * Shared Pair Pilot types (ADR 051): the port the tile talks to (the native
+ * engine in the app, the in-memory fake pair agent in E2E/dev), and the
+ * shapes the controller publishes to the UI.
+ */
+
+export const DEFAULT_PAIR_MODEL = "claude-opus-5.5";
+
+/** One custom tool call the agent made, waiting for the tile's result. */
+export interface PairToolCall {
+  callId: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+/** Engine events for a tile's session. */
+export type PairAgentEvent =
+  | { kind: "turn_start" }
+  | { kind: "message"; text: string }
+  | { kind: "tool_note"; text: string }
+  | { kind: "idle"; aborted: boolean }
+  | { kind: "error"; message: string };
+
+export interface PairAgentHandlers {
+  /** Runs one custom tool call; resolves with the text result for the agent. */
+  onToolCall(call: PairToolCall): Promise<string>;
+  onEvent(event: PairAgentEvent): void;
+}
+
+export interface PairSendRequest {
+  cwd: string;
+  model: string;
+  prompt: string;
+  /** Resume this Copilot session when the engine has none open for the tile. */
+  sessionId: string | null;
+}
+
+export interface PairCommandResult {
+  code: number | null;
+  output: string;
+  timedOut: boolean;
+  killed: boolean;
+}
+
+/** A pair.* command relayed from the agent CLI to the tile. */
+export interface PairCliRequest {
+  requestId: string;
+  cmd: string;
+  params: Record<string, unknown>;
+}
+
+export interface PairPilotPort {
+  listModels(): Promise<string[]>;
+  /** Subscribes a tile to its tool calls and events. Returns the unsubscribe. */
+  connect(tileId: string, handlers: PairAgentHandlers): () => void;
+  /** Starts a turn; resolves with the session id once the prompt is accepted. */
+  send(tileId: string, req: PairSendRequest): Promise<{ sessionId: string }>;
+  abort(tileId: string): Promise<void>;
+  /** Drops the tile's session (keeps it on disk for resume). */
+  close(tileId: string): Promise<void>;
+  /** Reads a file, or null when it does not exist. */
+  readFile(path: string): Promise<string | null>;
+  /** Writes a file inside `root`, creating parent folders. */
+  writeFile(root: string, path: string, content: string): Promise<void>;
+  /** Workspace-relative files, skipping ignored folders. */
+  listFiles(root: string): Promise<string[]>;
+  runCommand(
+    tileId: string,
+    req: { runId: string; cwd: string; command: string; timeoutMs: number },
+    onOutput: (data: string) => void,
+  ): Promise<PairCommandResult>;
+  killCommand(tileId: string, runId: string): Promise<void>;
+  /** Subscribes a tile to pair.* CLI requests; the handler's value is the reply. */
+  onCliRequest(tileId: string, handler: (req: PairCliRequest) => Promise<unknown>): () => void;
+}
+
+export type PairStatus = "idle" | "thinking" | "speaking" | "typing" | "running" | "waiting";
+
+export type TranscriptRole = "agent" | "navigator" | "tool" | "system" | "interrupt" | "note";
+
+export interface TranscriptEntry {
+  id: number;
+  role: TranscriptRole;
+  text: string;
+  ts: number;
+}
+
+export interface PairSettings {
+  speed: number;
+  muted: boolean;
+}
+
+/** What the tile persists in its config_json under `pair`. */
+export interface PairTileConfig {
+  model?: string;
+  sessionId?: string | null;
+  task?: string;
+  transcript?: TranscriptEntry[];
+  speed?: number;
+  muted?: boolean;
+  voice?: string | null;
+  rate?: number;
+}
