@@ -63,6 +63,8 @@ export interface PairSnapshot {
   status: PairStatus;
   paused: boolean;
   turnActive: boolean;
+  /** A Stop the engine has not acknowledged yet. */
+  stopping: boolean;
   started: boolean;
   model: string;
   sessionId: string | null;
@@ -78,7 +80,7 @@ export interface PairSnapshot {
 }
 
 export interface PairCliStatus {
-  state: "running" | "paused" | "idle";
+  state: "running" | "paused" | "stopping" | "idle";
   status: PairStatus;
   active_file: string | null;
   model: string;
@@ -122,7 +124,11 @@ export class PairController {
   private status: PairStatus = "idle";
   private turnActive = false;
   private stopped = false;
-  private staleIdles = 0;
+  /** Set while a Stop awaits the engine; messages sent meanwhile wait for it. */
+  private stopping: Promise<void> | null = null;
+  private afterStop: string[] = [];
+  /** Calls and events of older turn generations are stale (a Stop retired them). */
+  private minGeneration = 0;
   private askHeld = false;
   private transcript: TranscriptEntry[];
   private nextEntryId: number;
@@ -190,12 +196,16 @@ export class PairController {
     );
   }
 
-  /** Stops a running turn and unsubscribes; the session stays resumable. */
+  /**
+   * The tile (or its workstream) closed: stops a running turn, unsubscribes
+   * and closes the native session, which stays resumable by id.
+   */
   dispose(): void {
     if (this.disposed) return;
-    if (this.turnActive) this.stop();
+    if (this.turnActive) void this.stop();
     this.disposed = true;
     for (const d of this.disposers.splice(0)) d();
+    this.deps.port.close(this.deps.tileId).catch(() => {});
   }
 
   snapshot(): PairSnapshot {
@@ -203,6 +213,7 @@ export class PairController {
       status: this.status,
       paused: this.gate.paused,
       turnActive: this.turnActive,
+      stopping: this.stopping !== null,
       started: this.transcript.length > 0 || this.sessionId !== null,
       model: this.model,
       sessionId: this.sessionId,
@@ -224,6 +235,7 @@ export class PairController {
     const t = task.trim();
     if (!t) throw new PairCliError("BAD_PARAMS", "The task is empty.");
     if (this.turnActive) throw new PairCliError("PAIR_BUSY", "The agent is already working; stop it first.");
+    if (this.stopping) throw new PairCliError("PAIR_BUSY", "The agent is still stopping; try again in a moment.");
     if (model) this.model = model;
     this.task = t;
     this.addTranscript("navigator", t);
@@ -236,6 +248,11 @@ export class PairController {
     const t = text.trim();
     if (!t) return;
     this.addTranscript("navigator", t);
+    if (this.stopping) {
+      this.afterStop.push(t);
+      this.addTranscript("system", "Queued: sent once the Stop finishes.");
+      return;
+    }
     const outcome = this.router.onUtterance(t);
     if (outcome === "queued") this.addTranscript("system", "Queued: the agent hears this before its next step.");
     if (this.askHeld) {
@@ -270,8 +287,11 @@ export class PairController {
     this.changed();
   }
 
-  /** Ends the turn; the in-flight edit rolls back. */
-  stop(): void {
+  /**
+   * Ends the turn; the in-flight edit rolls back. The tile stays "stopping"
+   * until the engine acknowledges; the returned promise settles then.
+   */
+  stop(): Promise<void> {
     const wasActive = this.turnActive;
     this.addTranscript("system", "Stopped by the navigator.");
     this.stopped = true;
@@ -287,11 +307,28 @@ export class PairController {
     this.waitingQuestion = null;
     this.status = "idle";
     this.editing = null;
-    if (wasActive) {
-      this.staleIdles++;
-      this.deps.port.abort(this.deps.tileId).catch((e: Error) => this.addTranscript("system", `Abort failed: ${e.message}`));
+    if (!wasActive) {
+      this.changed();
+      return this.stopping ?? Promise.resolve();
     }
+    const done = this.deps.port
+      .abort(this.deps.tileId)
+      .then((generation) => {
+        this.minGeneration = Math.max(this.minGeneration, generation);
+      })
+      .catch((e: Error) => this.addTranscript("system", `Abort failed: ${e.message}`))
+      .finally(() => {
+        this.stopping = null;
+        const queued = this.afterStop.splice(0);
+        this.changed();
+        if (queued.length > 0 && !this.disposed) {
+          this.router.turnStarted();
+          this.send(navigatorPrompt(queued.join(" ")));
+        }
+      });
+    this.stopping = done;
     this.changed();
+    return done;
   }
 
   setSpeed(speed: number): void {
@@ -312,7 +349,7 @@ export class PairController {
 
   cliStatus(): PairCliStatus {
     return {
-      state: this.turnActive ? (this.gate.paused ? "paused" : "running") : "idle",
+      state: this.stopping ? "stopping" : this.turnActive ? (this.gate.paused ? "paused" : "running") : "idle",
       status: this.status,
       active_file: this.liveDoc?.path ?? this.editing,
       model: this.model,
@@ -342,7 +379,7 @@ export class PairController {
         this.resume();
         break;
       case "pair.stop":
-        this.stop();
+        await this.stop();
         break;
       case "pair.status":
         break;
@@ -374,7 +411,7 @@ export class PairController {
   }
 
   private async onToolCall(call: PairToolCall): Promise<string> {
-    if (this.stopped) return ABORTED_RESULT;
+    if (this.stopped || this.stopping || this.isStale(call.generation)) return ABORTED_RESULT;
     const a = call.args ?? {};
     const s = (k: string) => String(a[k] ?? "");
     switch (call.name) {
@@ -393,7 +430,12 @@ export class PairController {
     }
   }
 
+  private isStale(generation: number | undefined): boolean {
+    return generation !== undefined && generation < this.minGeneration;
+  }
+
   private onAgentEvent(event: PairAgentEvent): void {
+    if (this.isStale(event.generation)) return;
     switch (event.kind) {
       case "turn_start":
         return;
@@ -413,10 +455,6 @@ export class PairController {
         this.addTranscript("system", `Agent error: ${event.message}`);
         return;
       case "idle":
-        if (event.aborted && this.staleIdles > 0) {
-          this.staleIdles--;
-          return;
-        }
         if (this.turnActive) this.endTurn();
         return;
     }

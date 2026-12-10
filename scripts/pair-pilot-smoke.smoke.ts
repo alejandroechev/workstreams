@@ -55,8 +55,9 @@ class BridgePort implements PairPilotPort {
     }
     const payload = msg.payload ?? {};
     if (msg.event === "pair-pilot-tool" && this.handlers) {
-      const call = { callId: String(payload.callId), name: String(payload.name), args: (payload.args ?? {}) as Record<string, unknown> };
-      void this.handlers.onToolCall(call).then((result) => {
+      const call = { callId: String(payload.callId), name: String(payload.name), args: (payload.args ?? {}) as Record<string, unknown>, generation: payload.generation as number | undefined };
+      const handlers = this.handlers;
+      void this.call("tool_ack", { tileId: TILE, callId: call.callId }).then(() => handlers.onToolCall(call)).then((result) => {
         this.tools.push({ name: call.name, args: call.args, result, at: Date.now() });
         return this.call("tool_result", { tileId: TILE, callId: call.callId, result });
       });
@@ -84,7 +85,7 @@ class BridgePort implements PairPilotPort {
   async send(tileId: string, req: PairSendRequest) {
     return { sessionId: await this.call<string>("send", { tileId, ...req }) };
   }
-  abort = (tileId: string) => this.call<void>("abort", { tileId });
+  abort = (tileId: string) => this.call<number>("abort", { tileId });
   close = (tileId: string) => this.call<void>("close", { tileId });
   readFile = (root: string, path: string) => this.call<string | null>("read_file", { root, path });
   writeFile = (root: string, path: string, content: string) => this.call<void>("write_file", { root, path, content });

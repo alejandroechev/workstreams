@@ -26,7 +26,8 @@ const LABELS: Record<PairStatus, string> = {
   waiting: "Waiting for you",
 };
 
-export function statusLabel(status: PairStatus, paused: boolean): string {
+export function statusLabel(status: PairStatus, paused: boolean, stopping = false): string {
+  if (stopping) return "Stopping";
   return paused ? "Paused" : LABELS[status];
 }
 

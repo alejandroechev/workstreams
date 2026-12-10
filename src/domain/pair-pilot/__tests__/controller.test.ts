@@ -22,10 +22,18 @@ class StubPort implements PairPilotPort {
     if (this.sendError) throw this.sendError;
     return { sessionId: req.sessionId ?? "sess-1" };
   }
+  /** Resolved by the test to acknowledge a Stop; null: acknowledge at once. */
+  abortGate: Promise<void> | null = null;
+  generation = 0;
+  closes = 0;
   async abort() {
     this.aborts++;
+    if (this.abortGate) await this.abortGate;
+    return ++this.generation;
   }
-  async close() {}
+  async close() {
+    this.closes++;
+  }
   async readFile(_root: string, p: string) {
     return this.files.get(p) ?? null;
   }
@@ -444,5 +452,45 @@ describe("PairController", () => {
     port.handlers!.onEvent({ kind: "session", sessionId: "s-early" });
     expect(c.snapshot().sessionId).toBe("s-early");
     expect(saves.slice(-1)[0]).toMatchObject({ cfg: { sessionId: "s-early" }, urgent: true });
+  });
+
+  it("Stop stays 'stopping' until the engine acknowledges; a message meanwhile waits, then starts the next turn (f3)", async () => {
+    const { c, port } = setup();
+    let ack!: () => void;
+    port.abortGate = new Promise((r) => (ack = r));
+    c.start("x");
+    const stopping = c.stop();
+    expect(c.snapshot().stopping).toBe(true);
+    expect(c.cliStatus().state).toBe("stopping");
+    expect(() => c.start("y")).toThrow(/stopping/);
+    c.submit("next please");
+    expect(port.sends).toHaveLength(1);
+    ack();
+    await stopping;
+    await flush();
+    expect(c.snapshot().stopping).toBe(false);
+    expect(port.sends.map((s) => s.prompt)).toEqual([taskPrompt("x"), navigatorPrompt("next please")]);
+  });
+
+  it("calls and events of a retired generation are ignored once the Stop is acknowledged (f2, f3)", async () => {
+    const { c, port } = setup();
+    c.start("x");
+    await c.stop();
+    expect(c.cliStatus().state).toBe("idle");
+    c.submit("again");
+    await flush();
+    expect(await port.handlers!.onToolCall({ callId: "old", name: "say", args: { text: "late" }, generation: 0 })).toMatch(/^ABORTED/);
+    port.handlers!.onEvent({ kind: "idle", aborted: false, generation: 0 });
+    expect(c.snapshot().turnActive).toBe(true);
+    port.handlers!.onEvent({ kind: "message", text: "stale", generation: 0 });
+    expect(c.snapshot().transcript.some((e) => e.text === "stale")).toBe(false);
+    port.handlers!.onEvent({ kind: "idle", aborted: false, generation: 1 });
+    expect(c.snapshot().turnActive).toBe(false);
+  });
+
+  it("closing the tile closes the native session (f4)", () => {
+    const { c, port } = setup();
+    c.dispose();
+    expect(port.closes).toBe(1);
   });
 });

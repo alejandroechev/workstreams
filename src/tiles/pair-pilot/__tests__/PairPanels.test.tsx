@@ -13,6 +13,7 @@ const snapshot = (over: Partial<PairSnapshot> = {}): PairSnapshot => ({
   status: "typing",
   paused: false,
   turnActive: true,
+  stopping: false,
   started: true,
   model: "claude-opus-5.5",
   sessionId: "s",

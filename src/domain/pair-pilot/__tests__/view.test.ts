@@ -39,3 +39,10 @@ describe("fileListEntries without work", () => {
     expect(fileListEntries(["a.js"], null, [])).toEqual([{ path: "a.js", marker: null }]);
   });
 });
+
+describe("statusLabel while stopping (f3)", () => {
+  it("says Stopping until the engine acknowledges", () => {
+    expect(statusLabel("idle", false, true)).toBe("Stopping");
+    expect(statusLabel("idle", true, true)).toBe("Stopping");
+  });
+});

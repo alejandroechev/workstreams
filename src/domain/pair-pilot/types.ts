@@ -12,17 +12,22 @@ export interface PairToolCall {
   callId: string;
   name: string;
   args: Record<string, unknown>;
+  /** The turn generation it belongs to; a Stop retires older ones. */
+  generation?: number;
 }
 
 /** Engine events for a tile's session. */
-export type PairAgentEvent =
+export type PairAgentEvent = (
   | { kind: "turn_start" }
   /** The engine opened (or resumed) the tile's session. */
   | { kind: "session"; sessionId: string }
   | { kind: "message"; text: string }
   | { kind: "tool_note"; text: string }
   | { kind: "idle"; aborted: boolean }
-  | { kind: "error"; message: string };
+  | { kind: "error"; message: string }) & {
+  /** The turn generation it belongs to; a Stop retires older ones. */
+  generation?: number;
+};
 
 export interface PairAgentHandlers {
   /** Runs one custom tool call; resolves with the text result for the agent. */
@@ -60,7 +65,11 @@ export interface PairPilotPort {
   connect(tileId: string, handlers: PairAgentHandlers): () => void;
   /** Starts a turn; resolves with the session id once the prompt is accepted. */
   send(tileId: string, req: PairSendRequest): Promise<{ sessionId: string }>;
-  abort(tileId: string): Promise<void>;
+  /**
+   * Stops the tile's turn and resolves once the engine is done with it,
+   * with the new turn generation: calls and events of older ones are stale.
+   */
+  abort(tileId: string): Promise<number>;
   /** Drops the tile's session (keeps it on disk for resume). */
   close(tileId: string): Promise<void>;
   /** Reads a file inside `root`, or null when it does not exist or resolves outside it. */

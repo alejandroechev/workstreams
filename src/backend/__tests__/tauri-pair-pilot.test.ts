@@ -61,8 +61,9 @@ describe("TauriPairPilot", () => {
     emit("pair-pilot-event", { tileId: "t1", kind: "idle", aborted: false });
     emit("pair-pilot-event", { tileId: "other", kind: "idle", aborted: false });
     await flush();
+    expect(invoke).toHaveBeenCalledWith("pair_tool_ack", { tileId: "t1", callId: "c1" });
     expect(invoke).toHaveBeenCalledWith("pair_tool_result", { tileId: "t1", callId: "c1", result: "did type_code a.js" });
-    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledTimes(2);
     expect(events).toEqual([{ kind: "idle", aborted: false }]);
     off();
     await flush();
@@ -150,5 +151,35 @@ describe("TauriPairPilot edge cases", () => {
     expect(await port.listFiles("/w")).toEqual([]);
     invoke.mockResolvedValueOnce(undefined);
     expect(await port.readFile("/w", "/w/a")).toBeNull();
+  });
+});
+
+describe("TauriPairPilot acknowledgements and generations (f2, f4)", () => {
+  beforeEach(() => {
+    invoke.mockReset();
+    invoke.mockResolvedValue(undefined);
+    listeners.clear();
+  });
+
+  it("acknowledges a tool call before running it, passing its generation on, and abort returns the new generation", async () => {
+    const port = new TauriPairPilot();
+    const calls: unknown[] = [];
+    const events: unknown[] = [];
+    port.connect("t1", {
+      onToolCall: async (c) => {
+        calls.push(c);
+        expect(invoke).toHaveBeenCalledWith("pair_tool_ack", { tileId: "t1", callId: "c1" });
+        return "said";
+      },
+      onEvent: (e) => events.push(e),
+    });
+    await flush();
+    emit("pair-pilot-tool", { tileId: "t1", callId: "c1", name: "say", args: { text: "hi" }, generation: 3, seq: 0 });
+    emit("pair-pilot-event", { tileId: "t1", kind: "idle", aborted: false, generation: 3 });
+    await flush();
+    expect(calls).toEqual([{ callId: "c1", name: "say", args: { text: "hi" }, generation: 3 }]);
+    expect(events).toEqual([{ kind: "idle", aborted: false, generation: 3 }]);
+    invoke.mockResolvedValueOnce(4);
+    expect(await port.abort("t1")).toBe(4);
   });
 });

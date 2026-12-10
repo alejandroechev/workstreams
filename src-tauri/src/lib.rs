@@ -7825,6 +7825,7 @@ pub fn run() {
             pair_pilot::pair_list_models,
             pair_pilot::pair_send,
             pair_pilot::pair_tool_result,
+            pair_pilot::pair_tool_ack,
             pair_pilot::pair_abort,
             pair_pilot::pair_close,
             pair_pilot::pair_read_file,

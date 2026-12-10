@@ -6,12 +6,54 @@
 import { FakePairAgent } from "../domain/pair-pilot/fake-agent";
 import { relativeTo } from "../domain/pair-pilot/paths";
 import type {
+  PairAgentEvent,
   PairAgentHandlers,
   PairCliRequest,
   PairCommandResult,
   PairPilotPort,
   PairSendRequest,
 } from "../domain/pair-pilot/types";
+
+/** What a sibling of an interrupted call returns, as the native relay does. */
+export const SKIPPED_RESULT = "SKIPPED: the navigator interrupted an earlier step, so this call was NOT run. Answer them with say first, then redo it if still appropriate.";
+const ABORTED = "ABORTED: the navigator pressed Stop. Do not continue; wait for further instructions.";
+
+/**
+ * A tile's queue of tool calls, modelled on the native relay (ADR 051):
+ * calls run one at a time in request order, each carries its turn
+ * generation, and an interruption or a Stop retires the generation so queued
+ * siblings return SKIPPED or ABORTED without reaching the tile.
+ */
+class FakeRelay {
+  generation = 0;
+  private nextSeq = 0;
+  private nextRun = 0;
+  private readonly retired = new Map<number, string>();
+  private waiters: Array<() => void> = [];
+
+  async call(run: (generation: number) => Promise<string>): Promise<string> {
+    const seq = this.nextSeq++;
+    const generation = this.generation;
+    while (this.nextRun !== seq) await new Promise<void>((r) => this.waiters.push(r));
+    try {
+      if (generation !== this.generation) return this.retired.get(generation) ?? ABORTED;
+      const result = await run(generation);
+      if (result.startsWith("INTERRUPTED")) this.retire(generation, SKIPPED_RESULT);
+      return result;
+    } finally {
+      this.nextRun++;
+      const w = this.waiters;
+      this.waiters = [];
+      for (const fn of w) fn();
+    }
+  }
+
+  retire(generation: number, result: string): void {
+    if (generation !== this.generation) return;
+    this.retired.set(generation, result);
+    this.generation++;
+  }
+}
 
 export const DEFAULT_FAKE_MODELS = ["claude-opus-5.5", "claude-sonnet-5.5", "gpt-6.2-sol", "claude-haiku-5.5"];
 
@@ -64,7 +106,8 @@ export class MemoryPairPilot implements PairPilotPort {
   readonly log: FakePairLogEntry[] = [];
   private readonly handlers = new Map<string, PairAgentHandlers>();
   private readonly cli = new Map<string, (req: PairCliRequest) => Promise<unknown>>();
-  private readonly running = new Map<string, { aborted: boolean }>();
+  private readonly running = new Map<string, { aborted: boolean; ended: Promise<void> }>();
+  private readonly relays = new Map<string, FakeRelay>();
   private readonly open = new Map<string, string>();
   private readonly kills = new Map<string, () => void>();
   private readonly facts = new Map<string, string>();
@@ -90,34 +133,59 @@ export class MemoryPairPilot implements PairPilotPort {
     const sessionId = req.sessionId ?? `fake-${Date.now().toString(36)}-${++this.seq}`;
     this.open.set(tileId, sessionId);
     this.record({ kind: "send", tileId, sessionId, resumed, model: req.model, prompt: req.prompt });
-    const state = { aborted: false };
+    let end!: () => void;
+    const state = { aborted: false, ended: new Promise<void>((r) => (end = r)) };
     this.running.set(tileId, state);
     const handler = () => this.handlers.get(tileId);
+    const relay = this.relay(tileId);
+    const emit = (e: PairAgentEvent) => {
+      // The aborted turn's events never reach the tile, as natively.
+      if (!state.aborted) handler()?.onEvent({ ...e, generation: relay.generation });
+    };
     const agent = new FakePairAgent({ thinkMs: this.deps.thinkMs, memory: this.memory(), isAborted: () => state.aborted });
     void (async () => {
-      handler()?.onEvent({ kind: "session", sessionId });
-      handler()?.onEvent({ kind: "turn_start" });
+      emit({ kind: "session", sessionId });
+      emit({ kind: "turn_start" });
       try {
         await agent.runTurn(req.prompt, {
           call: async (name, args) => {
-            const h = handler();
-            const result = h ? await h.onToolCall({ callId: `c${++this.seq}`, name, args }) : "ABORTED: the tile closed.";
+            const result = await relay.call(async (generation) => {
+              const h = handler();
+              return h ? h.onToolCall({ callId: `c${++this.seq}`, name, args, generation }) : "ABORTED: the tile closed.";
+            });
             this.record({ kind: "tool_result", tileId, name, args, result });
             return result;
           },
-          event: (e) => handler()?.onEvent(e),
+          event: emit,
         }, sessionId);
       } finally {
         this.running.delete(tileId);
-        handler()?.onEvent({ kind: "idle", aborted: state.aborted });
+        emit({ kind: "idle", aborted: false });
+        end();
       }
     })();
     return { sessionId };
   }
 
-  async abort(tileId: string): Promise<void> {
+  /** Stops the turn; resolves (bounded) once it ended, with the new generation. */
+  async abort(tileId: string): Promise<number> {
+    const relay = this.relay(tileId);
+    relay.retire(relay.generation, ABORTED);
     const state = this.running.get(tileId);
-    if (state) state.aborted = true;
+    if (state) {
+      state.aborted = true;
+      await Promise.race([state.ended, new Promise((r) => setTimeout(r, 5000))]);
+    }
+    return relay.generation;
+  }
+
+  private relay(tileId: string): FakeRelay {
+    let relay = this.relays.get(tileId);
+    if (!relay) {
+      relay = new FakeRelay();
+      this.relays.set(tileId, relay);
+    }
+    return relay;
   }
 
   async close(tileId: string): Promise<void> {

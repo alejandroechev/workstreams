@@ -139,11 +139,13 @@ export class FakePairAgent {
   /** Three calls at once, as models sometimes do; the tile must run them in order. */
   private async parallel(host: FakeAgentHost): Promise<void> {
     if (this.opts.isAborted()) return;
-    await Promise.all([
+    const results = await Promise.all([
       host.call("type_code", { path: "a.js", code: "const a = 1;\nmodule.exports = { a };\n", explanation: "First, a dot js." }),
       host.call("type_code", { path: "b.js", code: "const b = 2;\nmodule.exports = { b };\n", explanation: "Then b dot js." }),
       host.call("say", { text: "Both files are written." }),
     ]);
+    const words = results.map(interruptionWords).find((w) => w !== undefined);
+    if (words !== undefined) await this.step(host, { name: "say", args: { text: `You said: ${words}. I stopped there; the other files were not written.` } });
   }
 
   private remember(text: string, sessionId: string): boolean {

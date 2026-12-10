@@ -85,7 +85,10 @@ fn main() {
                 "tool_result" => engine
                     .tool_result(&s(&args, "tileId"), &s(&args, "callId"), s(&args, "result"))
                     .map(|_| Value::Null),
-                "abort" => engine.abort(&s(&args, "tileId")).await.map(|_| Value::Null),
+                "abort" => engine.abort(&s(&args, "tileId")).await.map(|g| json!(g)),
+                "tool_ack" => engine
+                    .tool_ack(&s(&args, "tileId"), &s(&args, "callId"))
+                    .map(|_| Value::Null),
                 "close" => {
                     engine.close(&s(&args, "tileId")).await;
                     Ok(Value::Null)

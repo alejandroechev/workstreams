@@ -43,10 +43,11 @@ export class TauriPairPilot implements PairPilotPort {
   }
 
   connect(tileId: string, handlers: PairAgentHandlers): () => void {
-    const offTools = subscribe<Tagged<{ callId: string; name: string; args: Record<string, unknown> }>>(PAIR_TOOL_EVENT, (p) => {
+    const offTools = subscribe<Tagged<{ callId: string; name: string; args: Record<string, unknown>; generation?: number }>>(PAIR_TOOL_EVENT, (p) => {
       if (p.tileId !== tileId) return;
-      void handlers
-        .onToolCall({ callId: p.callId, name: p.name, args: p.args ?? {} })
+      // Acknowledge first: the engine fails a call no tile picks up.
+      void invoke("pair_tool_ack", { tileId, callId: p.callId })
+        .then(() => handlers.onToolCall({ callId: p.callId, name: p.name, args: p.args ?? {}, generation: p.generation }))
         .catch((e: unknown) => `ERROR: ${e instanceof Error ? e.message : String(e)}`)
         .then((result) => invoke("pair_tool_result", { tileId, callId: p.callId, result }));
     });
@@ -73,8 +74,8 @@ export class TauriPairPilot implements PairPilotPort {
     return { sessionId };
   }
 
-  async abort(tileId: string): Promise<void> {
-    await invoke("pair_abort", { tileId });
+  async abort(tileId: string): Promise<number> {
+    return (await invoke<number>("pair_abort", { tileId })) ?? 0;
   }
 
   async close(tileId: string): Promise<void> {

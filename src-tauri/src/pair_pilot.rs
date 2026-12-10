@@ -100,81 +100,311 @@ pub trait Emitter: Send + Sync {
     fn emit(&self, event: &str, payload: Value);
 }
 
+/// What a sibling of an interrupted call returns: it never reaches the tile.
+pub const SKIPPED_RESULT: &str = "SKIPPED: the navigator interrupted an earlier step, so this call was NOT run. Answer them with say first, then redo it if still appropriate.";
+
+/// What a call returns when no tile picks it up in time.
+pub const NO_TILE_RESULT: &str = "ERROR: the Pair Pilot tile is not open, so this tool call was NOT run. Use say to tell the navigator, then end your turn.";
+
+/// One tile's queue of custom tool calls.
+#[derive(Default)]
+struct TileCalls {
+    /// Bumped by an interruption or a Stop; calls of an older generation never run.
+    generation: u64,
+    /// What a call of each retired generation returns instead of running.
+    retired: HashMap<u64, &'static str>,
+    /// A Stop is in progress: the aborted turn's events are swallowed.
+    aborting: bool,
+    idle_seen: bool,
+    next_seq: u64,
+    next_run: u64,
+    /// call id → (request sequence, generation), captured when the request arrived.
+    seqs: HashMap<String, (u64, u64)>,
+    /// Sequences whose handler has been entered.
+    arrived: std::collections::HashSet<u64>,
+    /// Sequences finished (run, skipped or dropped).
+    done: std::collections::BTreeSet<u64>,
+}
+
+impl TileCalls {
+    fn assign(&mut self, call_id: &str) -> (u64, u64) {
+        let entry = (self.next_seq, self.generation);
+        self.next_seq += 1;
+        self.seqs.insert(call_id.to_string(), entry);
+        entry
+    }
+
+    fn finish(&mut self, seq: u64) {
+        self.done.insert(seq);
+        while self.done.contains(&self.next_run) {
+            self.next_run += 1;
+        }
+    }
+
+    fn retire(&mut self, generation: u64, result: &'static str) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.retired.insert(generation, result);
+        self.generation += 1;
+        true
+    }
+}
+
+struct PendingCall {
+    ack: Option<oneshot::Sender<()>>,
+    result: oneshot::Sender<String>,
+}
+
 /// Relays custom tool calls to the tile and waits for its results.
 ///
 /// The SDK runs parallel tool calls concurrently (the spike saw two blocked
-/// at once), but the navigator experiences one voice and one caret, so calls
-/// for a tile take turns on a fair (FIFO) lock, in the order they arrived.
+/// at once), but the navigator experiences one voice and one caret. Each call
+/// gets its *request* sequence when the model's message arrives (or when its
+/// handler enters, if that comes first), and calls run strictly in that order.
+/// Every call carries its turn generation: an interruption or a Stop retires
+/// the generation, so queued siblings return SKIPPED or ABORTED without
+/// reaching the tile. The tile acknowledges each call; one nobody picks up in
+/// time returns an error the agent can see.
 pub struct ToolRelay {
     emitter: Arc<dyn Emitter>,
-    pending: Mutex<HashMap<(String, String), oneshot::Sender<String>>>,
-    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    tiles: Mutex<HashMap<String, TileCalls>>,
+    pending: Mutex<HashMap<(String, String), PendingCall>>,
+    notify: tokio::sync::Notify,
+    ack_timeout: std::time::Duration,
+    order_wait: std::time::Duration,
 }
 
-/// Removes a call's pending entry however its future ends (resolved or dropped by an abort).
-struct PendingGuard<'a> {
+/// Marks a call finished however its future ends (resolved, skipped or dropped by an abort).
+struct CallGuard<'a> {
     relay: &'a ToolRelay,
-    key: (String, String),
+    tile_id: String,
+    call_id: String,
+    seq: u64,
 }
 
-impl Drop for PendingGuard<'_> {
+impl Drop for CallGuard<'_> {
     fn drop(&mut self) {
-        self.relay.pending.lock().unwrap().remove(&self.key);
+        self.relay
+            .pending
+            .lock()
+            .unwrap()
+            .remove(&(self.tile_id.clone(), self.call_id.clone()));
+        if let Some(tile) = self.relay.tiles.lock().unwrap().get_mut(&self.tile_id) {
+            tile.finish(self.seq);
+        }
+        self.relay.notify.notify_waiters();
     }
 }
 
 impl ToolRelay {
     pub fn new(emitter: Arc<dyn Emitter>) -> Self {
+        Self::with_timeouts(
+            emitter,
+            std::time::Duration::from_secs(15),
+            std::time::Duration::from_millis(500),
+        )
+    }
+
+    /// `ack_timeout`: how long a call waits for a tile to pick it up;
+    /// `order_wait`: how long it waits for its request order to be known.
+    pub fn with_timeouts(
+        emitter: Arc<dyn Emitter>,
+        ack_timeout: std::time::Duration,
+        order_wait: std::time::Duration,
+    ) -> Self {
         Self {
             emitter,
+            tiles: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
-            turns: Mutex::new(HashMap::new()),
+            notify: tokio::sync::Notify::new(),
+            ack_timeout,
+            order_wait,
         }
     }
 
-    fn turn_lock(&self, tile_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.turns
-            .lock()
-            .unwrap()
-            .entry(tile_id.to_string())
-            .or_default()
-            .clone()
+    fn with_tile<T>(&self, tile_id: &str, f: impl FnOnce(&mut TileCalls) -> T) -> T {
+        let mut tiles = self.tiles.lock().unwrap();
+        f(tiles.entry(tile_id.to_string()).or_default())
     }
 
-    /// Runs one tool call on the tile; returns its text result.
+    /// Records the request order of the model's custom tool calls, as listed
+    /// in its message, before their handlers run.
+    pub fn note_requested(&self, tile_id: &str, call_ids: &[String]) {
+        self.with_tile(tile_id, |tile| {
+            for id in call_ids {
+                if !tile.seqs.contains_key(id) {
+                    tile.assign(id);
+                }
+            }
+        });
+        self.notify.notify_waiters();
+    }
+
+    pub fn generation(&self, tile_id: &str) -> u64 {
+        self.with_tile(tile_id, |tile| tile.generation)
+    }
+
+    /// Runs one tool call on the tile, in request order; returns its text result.
     pub async fn call(&self, tile_id: &str, call_id: &str, name: &str, args: Value) -> String {
-        let lock = self.turn_lock(tile_id);
-        let _turn = lock.lock().await;
-        let (tx, rx) = oneshot::channel();
-        let key = (tile_id.to_string(), call_id.to_string());
-        self.pending.lock().unwrap().insert(key.clone(), tx);
-        let _guard = PendingGuard { relay: self, key };
+        // 1. Its request sequence and generation.
+        let deadline = tokio::time::Instant::now() + self.order_wait;
+        let (seq, generation) = loop {
+            let notified = self.notify.notified();
+            if let Some(found) = self.with_tile(tile_id, |t| t.seqs.get(call_id).copied()) {
+                break found;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break self.with_tile(tile_id, |t| t.assign(call_id));
+            }
+            let _ = tokio::time::timeout_at(deadline, notified).await;
+        };
+        self.with_tile(tile_id, |t| t.arrived.insert(seq));
+        let _guard = CallGuard {
+            relay: self,
+            tile_id: tile_id.to_string(),
+            call_id: call_id.to_string(),
+            seq,
+        };
+        // 2. Its turn. A call that was requested but never arrives is skipped.
+        loop {
+            let notified = self.notify.notified();
+            let blocker = self.with_tile(tile_id, |t| (t.next_run < seq).then_some(t.next_run));
+            let Some(blocker) = blocker else { break };
+            if tokio::time::timeout(self.order_wait, notified)
+                .await
+                .is_err()
+            {
+                self.with_tile(tile_id, |t| {
+                    if t.next_run == blocker && !t.arrived.contains(&blocker) {
+                        t.finish(blocker);
+                    }
+                });
+                self.notify.notify_waiters();
+            }
+        }
+        // 3. A call of a retired generation never reaches the tile.
+        if let Some(result) = self.with_tile(tile_id, |t| {
+            (t.generation != generation).then(|| {
+                t.retired
+                    .get(&generation)
+                    .copied()
+                    .unwrap_or(ABORTED_RESULT)
+            })
+        }) {
+            return result.to_string();
+        }
+        // 4. Relay it and wait for the tile's acknowledgement, then its result.
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(
+            (tile_id.to_string(), call_id.to_string()),
+            PendingCall {
+                ack: Some(ack_tx),
+                result: result_tx,
+            },
+        );
         self.emitter.emit(
             TOOL_EVENT,
-            json!({"tileId": tile_id, "callId": call_id, "name": name, "args": args}),
+            json!({"tileId": tile_id, "callId": call_id, "name": name, "args": args,
+                   "generation": generation, "seq": seq}),
         );
-        rx.await.unwrap_or_else(|_| ABORTED_RESULT.to_string())
+        match tokio::time::timeout(self.ack_timeout, ack_rx).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return ABORTED_RESULT.to_string(),
+            Err(_) => return NO_TILE_RESULT.to_string(),
+        }
+        let result = result_rx
+            .await
+            .unwrap_or_else(|_| ABORTED_RESULT.to_string());
+        if result.starts_with("INTERRUPTED") {
+            self.with_tile(tile_id, |t| t.retire(generation, SKIPPED_RESULT));
+            self.notify.notify_waiters();
+        }
+        result
+    }
+
+    /// The tile picked a call up.
+    pub fn ack(&self, tile_id: &str, call_id: &str) -> Result<(), String> {
+        let mut pending = self.pending.lock().unwrap();
+        let call = pending
+            .get_mut(&(tile_id.to_string(), call_id.to_string()))
+            .ok_or_else(|| format!("No pending tool call {call_id} for this tile"))?;
+        if let Some(ack) = call.ack.take() {
+            let _ = ack.send(());
+        }
+        Ok(())
     }
 
     /// Delivers the tile's result for a call.
     pub fn resolve(&self, tile_id: &str, call_id: &str, result: String) -> Result<(), String> {
-        let sender = self
+        let call = self
             .pending
             .lock()
             .unwrap()
             .remove(&(tile_id.to_string(), call_id.to_string()))
             .ok_or_else(|| format!("No pending tool call {call_id} for this tile"))?;
-        sender
+        if let Some(ack) = call.ack {
+            let _ = ack.send(());
+        }
+        call.result
             .send(result)
             .map_err(|_| "The agent stopped waiting for that tool call".to_string())
     }
 
-    /// Ends every call waiting on the tile with ABORTED.
-    pub fn cancel_tile(&self, tile_id: &str) {
+    /// A Stop: the current generation is retired (its calls end ABORTED, queued
+    /// or waiting) and the turn's events are swallowed until [`Self::end_abort`].
+    /// Returns the new generation.
+    pub fn begin_abort(&self, tile_id: &str) -> u64 {
+        let generation = self.with_tile(tile_id, |t| {
+            let current = t.generation;
+            t.retire(current, ABORTED_RESULT);
+            t.aborting = true;
+            t.idle_seen = false;
+            t.generation
+        });
         self.pending
             .lock()
             .unwrap()
             .retain(|(tile, _), _| tile != tile_id);
+        self.notify.notify_waiters();
+        generation
+    }
+
+    pub fn end_abort(&self, tile_id: &str) {
+        self.with_tile(tile_id, |t| t.aborting = false);
+    }
+
+    /// Waits (bounded) for the aborted turn's idle event.
+    pub async fn wait_aborted_idle(&self, tile_id: &str, timeout: std::time::Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.notify.notified();
+            if self.with_tile(tile_id, |t| t.idle_seen) {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Emits an engine event for the tile, tagged with its generation; while a
+    /// Stop is in progress the aborted turn's events are swallowed.
+    pub fn emit_agent(&self, tile_id: &str, mut payload: Value) {
+        let (aborting, generation) = self.with_tile(tile_id, |t| {
+            if t.aborting && payload["kind"] == "idle" {
+                t.idle_seen = true;
+            }
+            (t.aborting, t.generation)
+        });
+        if aborting {
+            self.notify.notify_waiters();
+            return;
+        }
+        payload["tileId"] = json!(tile_id);
+        payload["generation"] = json!(generation);
+        self.emitter.emit(AGENT_EVENT, payload);
     }
 
     pub fn pending_count(&self, tile_id: &str) -> usize {
@@ -231,15 +461,28 @@ pub struct PairEngine {
     emitter: Arc<dyn Emitter>,
     relay: Arc<ToolRelay>,
     sessions: tokio::sync::Mutex<HashMap<String, OpenSession>>,
+    /// How long a Stop waits for the aborted turn's idle event.
+    abort_wait: std::time::Duration,
 }
 
 impl PairEngine {
     pub fn new(runtime: Arc<dyn PairRuntime>, emitter: Arc<dyn Emitter>) -> Self {
+        let relay = Arc::new(ToolRelay::new(emitter.clone()));
+        Self::with_relay(runtime, emitter, relay, std::time::Duration::from_secs(5))
+    }
+
+    pub fn with_relay(
+        runtime: Arc<dyn PairRuntime>,
+        emitter: Arc<dyn Emitter>,
+        relay: Arc<ToolRelay>,
+        abort_wait: std::time::Duration,
+    ) -> Self {
         Self {
-            relay: Arc::new(ToolRelay::new(emitter.clone())),
+            relay,
             runtime,
             emitter,
             sessions: tokio::sync::Mutex::new(HashMap::new()),
+            abort_wait,
         }
     }
 
@@ -291,9 +534,9 @@ impl PairEngine {
                         )
                         .await?;
                     // Saved by the tile at once, so a crash mid-turn can still resume it.
-                    self.emitter.emit(
-                        AGENT_EVENT,
-                        json!({"tileId": tile_id, "kind": "session", "sessionId": session.id()}),
+                    self.relay.emit_agent(
+                        tile_id,
+                        json!({"kind": "session", "sessionId": session.id()}),
                     );
                     sessions.insert(
                         tile_id.to_string(),
@@ -315,34 +558,71 @@ impl PairEngine {
         self.relay.resolve(tile_id, call_id, result)
     }
 
-    /// Stops the tile's turn: waiting tool calls end ABORTED and the SDK aborts.
-    pub async fn abort(&self, tile_id: &str) -> Result<(), String> {
-        self.relay.cancel_tile(tile_id);
+    pub fn tool_ack(&self, tile_id: &str, call_id: &str) -> Result<(), String> {
+        self.relay.ack(tile_id, call_id)
+    }
+
+    /// Stops the tile's turn: its generation is retired (waiting and queued
+    /// calls end ABORTED), the SDK aborts, and this returns once the aborted
+    /// turn went idle (bounded), with the new generation. Nothing of the old
+    /// turn reaches the tile after that.
+    pub async fn abort(&self, tile_id: &str) -> Result<u64, String> {
+        let generation = self.relay.begin_abort(tile_id);
         let session = self
             .sessions
             .lock()
             .await
             .get(tile_id)
             .map(|open| open.session.clone());
-        match session {
-            Some(session) => session.abort().await,
-            None => Ok(()),
-        }
+        let result = match session {
+            Some(session) => match session.abort().await {
+                Ok(()) => {
+                    self.relay.wait_aborted_idle(tile_id, self.abort_wait).await;
+                    Ok(generation)
+                }
+                Err(e) => Err(e),
+            },
+            None => Ok(generation),
+        };
+        self.relay.end_abort(tile_id);
+        result
     }
 
-    /// Drops the tile's session; it stays on disk for a later resume.
+    /// Drops the tile's session (the tile or its workstream closed); the
+    /// session stays on disk for a later resume.
     pub async fn close(&self, tile_id: &str) {
-        self.relay.cancel_tile(tile_id);
+        self.relay.begin_abort(tile_id);
         let open = self.sessions.lock().await.remove(tile_id);
         if let Some(open) = open {
             let _ = open.session.abort().await;
             open.session.disconnect().await;
         }
+        self.relay.end_abort(tile_id);
     }
 
     pub fn relay(&self) -> &ToolRelay {
         &self.relay
     }
+}
+
+/// The model's custom tool calls in an `assistant.message`, in request order.
+pub fn requested_custom_calls(data: &Value) -> Vec<String> {
+    data.get("toolRequests")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|r| {
+            r.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| CUSTOM_TOOLS.contains(&n))
+        })
+        .filter_map(|r| {
+            r.get("toolCallId")
+                .or_else(|| r.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect()
 }
 
 /// Maps an SDK session event to what the tile shows, or nothing.
@@ -1047,7 +1327,7 @@ impl PairRuntime for SdkRuntime {
         &self,
         spec: SessionSpec,
         relay: Arc<ToolRelay>,
-        emitter: Arc<dyn Emitter>,
+        _emitter: Arc<dyn Emitter>,
     ) -> Result<Arc<dyn PairSession>, String> {
         let client = self.client(spec.cli_command.as_deref()).await?;
         let tools = sdk_tools(&spec.tile_id, &relay);
@@ -1093,11 +1373,15 @@ impl PairRuntime for SdkRuntime {
             loop {
                 match events.recv().await {
                     Ok(event) => {
-                        if let Some(mut payload) =
-                            agent_event(&event.event_type, &event.data, event.agent_id.is_some())
-                        {
-                            payload["tileId"] = json!(tile_id);
-                            emitter.emit(AGENT_EVENT, payload);
+                        let main = event.agent_id.is_none();
+                        if main && event.event_type == "assistant.message" {
+                            let ids = requested_custom_calls(&event.data);
+                            if !ids.is_empty() {
+                                relay.note_requested(&tile_id, &ids);
+                            }
+                        }
+                        if let Some(payload) = agent_event(&event.event_type, &event.data, !main) {
+                            relay.emit_agent(&tile_id, payload);
                         }
                     }
                     Err(e) => {
@@ -1185,8 +1469,13 @@ pub fn pair_tool_result(
 }
 
 #[tauri::command]
-pub async fn pair_abort(state: PairState<'_>, tile_id: String) -> Result<(), String> {
+pub async fn pair_abort(state: PairState<'_>, tile_id: String) -> Result<u64, String> {
     state.engine.abort(&tile_id).await
+}
+
+#[tauri::command]
+pub fn pair_tool_ack(state: PairState<'_>, tile_id: String, call_id: String) -> Result<(), String> {
+    state.engine.tool_ack(&tile_id, &call_id)
 }
 
 #[tauri::command]
@@ -1303,74 +1592,184 @@ mod tests {
         }
     }
 
+    fn relay(recorder: &Arc<Recorder>) -> Arc<ToolRelay> {
+        Arc::new(ToolRelay::with_timeouts(
+            recorder.clone(),
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_millis(50),
+        ))
+    }
+
+    /// The tile's side: pick the call up, then answer it.
+    fn answer(relay: &ToolRelay, tile: &str, call: &str, result: &str) {
+        relay.ack(tile, call).unwrap();
+        relay.resolve(tile, call, result.into()).unwrap();
+    }
+
+    fn spawn_call(
+        relay: &Arc<ToolRelay>,
+        tile: &'static str,
+        call: &'static str,
+    ) -> tokio::task::JoinHandle<String> {
+        let relay = relay.clone();
+        tokio::spawn(async move {
+            relay
+                .call(tile, call, "type_code", json!({"path": call}))
+                .await
+        })
+    }
+
     #[tokio::test]
-    async fn parallel_calls_for_a_tile_run_one_at_a_time_in_request_order() {
+    async fn calls_run_in_request_order_even_when_their_handlers_enter_out_of_order() {
         let recorder = Arc::new(Recorder::default());
-        let relay = Arc::new(ToolRelay::new(recorder.clone()));
-        let a = tokio::spawn({
-            let relay = relay.clone();
-            async move {
-                relay
-                    .call("t1", "a", "type_code", json!({"path": "a.js"}))
-                    .await
-            }
-        });
+        let relay = relay(&recorder);
+        relay.note_requested("t1", &["a".into(), "b".into()]);
+        let b = spawn_call(&relay, "t1", "b");
         settle().await;
-        let b = tokio::spawn({
-            let relay = relay.clone();
-            async move {
-                relay
-                    .call("t1", "b", "type_code", json!({"path": "b.js"}))
-                    .await
-            }
-        });
+        let a = spawn_call(&relay, "t1", "a");
         settle().await;
-        assert_eq!(recorder.tool_calls().len(), 1, "b waits for a");
-        assert_eq!(recorder.tool_calls()[0]["callId"], "a");
-        relay.resolve("t1", "a", "typed a".into()).unwrap();
+        let calls = recorder.tool_calls();
+        assert_eq!(calls.len(), 1, "b waits for a");
+        assert_eq!(calls[0]["callId"], "a");
+        assert_eq!(calls[0]["seq"], 0);
+        assert_eq!(calls[0]["generation"], 0);
+        answer(&relay, "t1", "a", "typed a");
         assert_eq!(a.await.unwrap(), "typed a");
         settle().await;
         assert_eq!(recorder.tool_calls()[1]["callId"], "b");
-        assert_eq!(recorder.tool_calls()[1]["tileId"], "t1");
-        relay.resolve("t1", "b", "typed b".into()).unwrap();
+        answer(&relay, "t1", "b", "typed b");
         assert_eq!(b.await.unwrap(), "typed b");
     }
 
     #[tokio::test]
-    async fn other_tiles_do_not_wait() {
+    async fn an_interruption_retires_the_queued_siblings_without_running_them() {
         let recorder = Arc::new(Recorder::default());
-        let relay = Arc::new(ToolRelay::new(recorder.clone()));
-        let r1 = relay.clone();
-        tokio::spawn(async move { r1.call("t1", "a", "say", json!({})).await });
-        let r2 = relay.clone();
-        tokio::spawn(async move { r2.call("t2", "b", "say", json!({})).await });
+        let relay = relay(&recorder);
+        relay.note_requested("t1", &["a".into(), "b".into(), "c".into()]);
+        let a = spawn_call(&relay, "t1", "a");
+        let b = spawn_call(&relay, "t1", "b");
+        let c = spawn_call(&relay, "t1", "c");
         settle().await;
-        assert_eq!(recorder.tool_calls().len(), 2);
+        answer(
+            &relay,
+            "t1",
+            "a",
+            "INTERRUPTED by the navigator. Their words: \"wait\".",
+        );
+        assert!(a.await.unwrap().starts_with("INTERRUPTED"));
+        assert_eq!(b.await.unwrap(), SKIPPED_RESULT);
+        assert_eq!(c.await.unwrap(), SKIPPED_RESULT);
+        assert_eq!(
+            recorder.tool_calls().len(),
+            1,
+            "the siblings never reached the tile"
+        );
+        // The agent's next request is a new generation, and runs.
+        relay.note_requested("t1", &["d".into()]);
+        let d = spawn_call(&relay, "t1", "d");
+        settle().await;
+        assert_eq!(recorder.tool_calls()[1]["generation"], 1);
+        answer(&relay, "t1", "d", "said");
+        assert_eq!(d.await.unwrap(), "said");
     }
 
     #[tokio::test]
-    async fn cancelling_a_tile_ends_its_calls_aborted_and_unknown_results_are_refused() {
+    async fn a_stop_ends_the_running_and_the_queued_calls_aborted() {
         let recorder = Arc::new(Recorder::default());
-        let relay = Arc::new(ToolRelay::new(recorder.clone()));
-        let r = relay.clone();
-        let call = tokio::spawn(async move { r.call("t1", "a", "say", json!({})).await });
+        let relay = relay(&recorder);
+        relay.note_requested("t1", &["a".into(), "b".into()]);
+        let a = spawn_call(&relay, "t1", "a");
+        let b = spawn_call(&relay, "t1", "b");
         settle().await;
         assert_eq!(relay.pending_count("t1"), 1);
-        relay.cancel_tile("t1");
-        assert_eq!(call.await.unwrap(), ABORTED_RESULT);
+        assert_eq!(relay.begin_abort("t1"), 1);
+        assert_eq!(a.await.unwrap(), ABORTED_RESULT);
+        assert_eq!(b.await.unwrap(), ABORTED_RESULT);
+        assert_eq!(recorder.tool_calls().len(), 1);
         assert!(relay.resolve("t1", "a", "late".into()).is_err());
+        assert!(relay.ack("t1", "a").is_err());
+        relay.end_abort("t1");
     }
 
     #[tokio::test]
-    async fn a_dropped_call_leaves_nothing_pending() {
+    async fn a_call_nobody_picks_up_returns_an_error_the_agent_can_see() {
         let recorder = Arc::new(Recorder::default());
-        let relay = Arc::new(ToolRelay::new(recorder.clone()));
-        let r = relay.clone();
-        let call = tokio::spawn(async move { r.call("t1", "a", "say", json!({})).await });
-        settle().await;
-        call.abort();
-        let _ = call.await;
+        let relay = relay(&recorder);
+        let result = relay.call("t1", "x", "say", json!({})).await;
+        assert_eq!(result, NO_TILE_RESULT);
         assert_eq!(relay.pending_count("t1"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_requested_call_that_never_arrives_does_not_stall_the_next() {
+        let recorder = Arc::new(Recorder::default());
+        let relay = relay(&recorder);
+        relay.note_requested("t1", &["ghost".into(), "b".into()]);
+        let b = spawn_call(&relay, "t1", "b");
+        for _ in 0..40 {
+            if !recorder.tool_calls().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(recorder.tool_calls()[0]["callId"], "b");
+        answer(&relay, "t1", "b", "ok");
+        assert_eq!(b.await.unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn other_tiles_do_not_wait_and_a_dropped_call_leaves_nothing_pending() {
+        let recorder = Arc::new(Recorder::default());
+        let relay = relay(&recorder);
+        let one = spawn_call(&relay, "t1", "a");
+        let _two = spawn_call(&relay, "t2", "b");
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert_eq!(recorder.tool_calls().len(), 2);
+        one.abort();
+        let _ = one.await;
+        assert_eq!(relay.pending_count("t1"), 0);
+    }
+
+    #[tokio::test]
+    async fn events_carry_the_generation_and_a_stopped_turn_s_events_are_swallowed() {
+        let recorder = Arc::new(Recorder::default());
+        let relay = relay(&recorder);
+        relay.emit_agent("t1", json!({"kind": "turn_start"}));
+        relay.begin_abort("t1");
+        relay.emit_agent("t1", json!({"kind": "message", "text": "late"}));
+        relay.emit_agent("t1", json!({"kind": "idle", "aborted": true}));
+        relay
+            .wait_aborted_idle("t1", std::time::Duration::from_secs(1))
+            .await;
+        relay.end_abort("t1");
+        relay.emit_agent("t1", json!({"kind": "turn_start"}));
+        let events: Vec<Value> = recorder
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(e, _)| e == AGENT_EVENT)
+            .map(|(_, p)| p.clone())
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                json!({"kind": "turn_start", "tileId": "t1", "generation": 0}),
+                json!({"kind": "turn_start", "tileId": "t1", "generation": 1}),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_request_order_comes_from_the_models_custom_tool_calls() {
+        let data = json!({"toolRequests": [
+            {"toolCallId": "1", "name": "view"},
+            {"toolCallId": "2", "name": "type_code"},
+            {"id": "3", "name": "say"},
+            {"name": "say"}
+        ]});
+        assert_eq!(requested_custom_calls(&data), vec!["2", "3"]);
+        assert!(requested_custom_calls(&json!({})).is_empty());
     }
 
     /// A runtime whose sessions record what they were asked.
@@ -1385,6 +1784,8 @@ mod tests {
 
     struct FakeSession {
         id: String,
+        tile: String,
+        relay: Arc<ToolRelay>,
         sent: Arc<Mutex<Vec<String>>>,
         aborts: Arc<AtomicUsize>,
         disconnects: Arc<AtomicUsize>,
@@ -1401,6 +1802,12 @@ mod tests {
         }
         async fn abort(&self) -> Result<(), String> {
             self.aborts.fetch_add(1, Ordering::SeqCst);
+            // Like the SDK: the aborted turn's idle arrives shortly after.
+            let (relay, tile) = (self.relay.clone(), self.tile.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                relay.emit_agent(&tile, json!({"kind": "idle", "aborted": true}));
+            });
             Ok(())
         }
         async fn disconnect(&self) {
@@ -1416,7 +1823,7 @@ mod tests {
         async fn open(
             &self,
             spec: SessionSpec,
-            _relay: Arc<ToolRelay>,
+            relay: Arc<ToolRelay>,
             _emitter: Arc<dyn Emitter>,
         ) -> Result<Arc<dyn PairSession>, String> {
             if self.fail {
@@ -1428,6 +1835,8 @@ mod tests {
                 id: spec
                     .resume_id
                     .unwrap_or_else(|| format!("s{}", opened.len())),
+                tile: spec.tile_id.clone(),
+                relay,
                 sent: self.sent.clone(),
                 aborts: self.aborts.clone(),
                 disconnects: self.disconnects.clone(),
@@ -1435,8 +1844,13 @@ mod tests {
         }
     }
 
+    fn engine_with(runtime: Arc<FakeRuntime>, recorder: Arc<Recorder>) -> PairEngine {
+        let relay = relay(&recorder);
+        PairEngine::with_relay(runtime, recorder, relay, std::time::Duration::from_secs(2))
+    }
+
     fn engine(runtime: Arc<FakeRuntime>) -> PairEngine {
-        PairEngine::new(runtime, Arc::new(Recorder::default()))
+        engine_with(runtime, Arc::new(Recorder::default()))
     }
 
     #[tokio::test]
@@ -1527,14 +1941,41 @@ mod tests {
             .unwrap();
         let e = engine.clone();
         let call = tokio::spawn(async move { e.relay().call("t1", "c1", "say", json!({})).await });
-        settle().await;
-        engine.abort("t1").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        engine.tool_ack("t1", "c1").unwrap();
+        assert_eq!(engine.abort("t1").await.unwrap(), 1);
         assert_eq!(call.await.unwrap(), ABORTED_RESULT);
         assert_eq!(runtime.aborts.load(Ordering::SeqCst), 1);
         engine.close("t1").await;
         assert_eq!(runtime.disconnects.load(Ordering::SeqCst), 1);
-        engine.abort("t1").await.unwrap();
+        assert_eq!(engine.abort("t1").await.unwrap(), 3);
         assert!(engine.tool_result("t1", "c1", "x".into()).is_err());
+        assert!(engine.tool_ack("t1", "c1").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_stop_returns_after_the_aborted_turn_went_idle_and_hides_that_idle() {
+        let runtime = Arc::new(FakeRuntime::default());
+        let recorder = Arc::new(Recorder::default());
+        let engine = engine_with(runtime, recorder.clone());
+        engine
+            .send("t1", "/w", "m1", None, "a", None)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(engine.abort("t1").await.unwrap(), 1);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "it waited for the idle, not the timeout"
+        );
+        let idles = recorder
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(e, p)| e == AGENT_EVENT && p["kind"] == "idle")
+            .count();
+        assert_eq!(idles, 0);
     }
 
     #[tokio::test]

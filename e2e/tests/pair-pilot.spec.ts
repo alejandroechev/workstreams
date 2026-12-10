@@ -568,3 +568,20 @@ test("a pairing keeps working while its workstream is hidden (plan risk: hidden 
   expect(await editorLength(page)).toBeGreaterThan(before);
   await expect(page.getByTestId("pp-status")).toHaveText("Waiting for you", { timeout: 20_000 });
 });
+
+test("an interruption retires queued parallel calls: they never run (f2)", async ({ page }) => {
+  await start(page, { tiles: [pairTile({ speed: 10 })] });
+  await startPairing(page, "Write two files in parallel");
+  await waitTyping(page, "a.js", 5);
+  await page.getByTestId("pp-ask").fill("hold on");
+  await page.getByTestId("pp-ask").press("Enter");
+  await expect.poll(() => transcriptTexts(page, "agent"), { timeout: 20_000 }).toContainEqual(expect.stringContaining("You said: hold on"));
+  const results = (await pairLog(page)).filter((l) => l.kind === "tool_result").map((l) => [l.name, (l.args as { path?: string }).path ?? null, String(l.result).split(":")[0]]);
+  expect(results.slice(0, 3)).toEqual([
+    ["type_code", "a.js", "INTERRUPTED by the navigator. Their words"],
+    ["type_code", "b.js", "SKIPPED"],
+    ["say", null, "SKIPPED"],
+  ]);
+  expect(await disk(page, "b.js")).toBeNull();
+  expect(await transcriptTexts(page, "agent")).not.toContain("Agent: Both files are written.");
+});

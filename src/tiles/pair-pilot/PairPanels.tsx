@@ -124,8 +124,8 @@ export function TopBar(p: TopBarProps) {
   const instant = s.settings.speed <= 0;
   return (
     <div data-testid="pp-top-bar" style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", padding: "4px 8px", borderBottom: "1px solid #313244", fontSize: 11, color: "#a6adc8" }}>
-      <span data-testid="pp-status" data-status={s.paused ? "paused" : s.status} style={{ color: s.paused ? "#f9e2af" : s.turnActive ? "#a6e3a1" : "#a6adc8", fontWeight: 600, minWidth: 90 }}>
-        {statusLabel(s.status, s.paused)}
+      <span data-testid="pp-status" data-status={s.stopping ? "stopping" : s.paused ? "paused" : s.status} style={{ color: s.paused ? "#f9e2af" : s.turnActive ? "#a6e3a1" : "#a6adc8", fontWeight: 600, minWidth: 90 }}>
+        {statusLabel(s.status, s.paused, s.stopping)}
       </span>
       <label style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
         Speed
