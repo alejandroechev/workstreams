@@ -420,4 +420,18 @@ describe("PairController", () => {
     expect(port.sends.map((s) => s.prompt)).toEqual([taskPrompt("x"), navigatorPrompt("one more thing")]);
     expect(c.snapshot().status).toBe("thinking");
   });
+
+  it("a command stopped before it starts is never sent to the engine (f5)", async () => {
+    const { c, port } = setup();
+    const calls: string[] = [];
+    port.runCommand = async (_t, req) => {
+      calls.push(req.command);
+      return { code: 0, output: "", timedOut: false, killed: false };
+    };
+    const ac = new AbortController();
+    ac.abort();
+    const io = (c.tools as unknown as { deps: { io: { runCommand(cmd: string, s: AbortSignal, d: (x: string) => void, t: number): Promise<unknown> } } }).deps.io;
+    expect(await io.runCommand("node x.js", ac.signal, () => {}, 1000)).toEqual({ code: null, output: "", timedOut: false, killed: true });
+    expect(calls).toEqual([]);
+  });
 });

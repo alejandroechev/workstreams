@@ -481,6 +481,7 @@ export class PairController {
       readFile: (abs) => port.readFile(workspace, abs),
       writeFile: (abs, content) => port.writeFile(workspace, abs, content),
       runCommand: (command, signal, onData, timeoutMs) => {
+        if (signal.aborted) return Promise.resolve({ code: null, output: "", timedOut: false, killed: true });
         const runId = `r${++this.runSeq}`;
         const kill = () => void port.killCommand(tileId, runId).catch(() => {});
         signal.addEventListener("abort", kill, { once: true });

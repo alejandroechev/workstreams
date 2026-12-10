@@ -589,15 +589,33 @@ pub struct CommandResult {
 
 const OUTPUT_TAIL: usize = 4096;
 
+/// One registered command: its process group (once spawned) and whether it was killed.
+struct RunningCommand {
+    pid: Option<u32>,
+    killed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// After the shell exits, how long its background children may keep the
+/// output pipes open before their process group is killed.
+const LINGER: std::time::Duration = std::time::Duration::from_millis(500);
+/// After a kill, how long to wait for the pipes to close before giving up on them.
+const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Runs `run_command`s in their own process group, killable by PID.
+///
+/// A command is registered before it is spawned, so a Stop that arrives
+/// first is not lost; the deadline keeps running while output drains, so a
+/// background child holding the pipes cannot hang the call.
 #[derive(Default)]
 pub struct CommandRunner {
-    running: Mutex<HashMap<String, (u32, Arc<std::sync::atomic::AtomicBool>)>>,
+    running: Mutex<HashMap<String, RunningCommand>>,
+    /// Keys killed before their command was registered.
+    cancelled: Mutex<std::collections::HashSet<String>>,
 }
 
 impl CommandRunner {
-    /// Runs `sh -c command` in `cwd`, streaming output; blocks until it exits,
-    /// times out, or is killed through [`Self::kill`].
+    /// Runs `sh -c command` in `cwd`, streaming output; returns when it
+    /// exits, times out, or is killed through [`Self::kill`].
     pub fn run(
         &self,
         key: &str,
@@ -608,6 +626,26 @@ impl CommandRunner {
         on_data: &(dyn Fn(String) + Send + Sync),
     ) -> CommandResult {
         use std::io::Read;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let killed = Arc::new(AtomicBool::new(false));
+        {
+            let mut running = self.running.lock().unwrap();
+            if self.cancelled.lock().unwrap().remove(key) {
+                return CommandResult {
+                    code: None,
+                    output: String::new(),
+                    timed_out: false,
+                    killed: true,
+                };
+            }
+            running.insert(
+                key.to_string(),
+                RunningCommand {
+                    pid: None,
+                    killed: killed.clone(),
+                },
+            );
+        }
         let mut cmd = std::process::Command::new("/bin/sh");
         cmd.args(["-c", command])
             .current_dir(cwd)
@@ -627,6 +665,7 @@ impl CommandRunner {
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) => {
+                self.running.lock().unwrap().remove(key);
                 let output = format!("[spawn error] {e}\n");
                 on_data(output.clone());
                 return CommandResult {
@@ -637,13 +676,19 @@ impl CommandRunner {
                 };
             }
         };
-        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.running
-            .lock()
-            .unwrap()
-            .insert(key.to_string(), (child.id(), killed.clone()));
+        let pid = child.id();
+        {
+            let mut running = self.running.lock().unwrap();
+            if let Some(entry) = running.get_mut(key) {
+                entry.pid = Some(pid);
+            }
+        }
+        if killed.load(Ordering::SeqCst) {
+            kill_group(pid);
+        }
         let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let readers: Vec<_> = [
+        let open = Arc::new(AtomicUsize::new(0));
+        for stream in [
             child
                 .stdout
                 .take()
@@ -655,8 +700,10 @@ impl CommandRunner {
         ]
         .into_iter()
         .flatten()
-        .map(|mut stream| {
-            let tx = tx.clone();
+        {
+            let (tx, open) = (tx.clone(), open.clone());
+            open.fetch_add(1, Ordering::SeqCst);
+            let mut stream = stream;
             std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = stream.read(&mut buf) {
@@ -665,37 +712,55 @@ impl CommandRunner {
                     }
                     let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
                 }
-            })
-        })
-        .collect();
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
         drop(tx);
         let started = std::time::Instant::now();
         let mut output = String::new();
         let mut timed_out = false;
-        let push = |chunk: String, output: &mut String| {
-            output.push_str(&chunk);
-            on_data(chunk);
-        };
-        let code = loop {
+        let mut exit: Option<(Option<i32>, std::time::Instant)> = None;
+        let mut group_killed_at: Option<std::time::Instant> = None;
+        loop {
             while let Ok(chunk) = rx.try_recv() {
-                push(chunk, &mut output);
+                output.push_str(&chunk);
+                on_data(chunk);
             }
-            match child.try_wait() {
-                Ok(Some(status)) => break status.code(),
-                Ok(None) => {}
-                Err(_) => break None,
+            if exit.is_none() {
+                match child.try_wait() {
+                    Ok(Some(status)) => exit = Some((status.code(), std::time::Instant::now())),
+                    Ok(None) => {}
+                    Err(_) => exit = Some((None, std::time::Instant::now())),
+                }
             }
-            if !timed_out && started.elapsed() >= timeout {
-                timed_out = true;
-                kill_group(child.id());
+            let drained = open.load(Ordering::SeqCst) == 0;
+            if exit.is_some() && drained {
+                break;
+            }
+            let now = std::time::Instant::now();
+            let over_time = now.duration_since(started) >= timeout;
+            let lingering = exit.is_some_and(|(_, at)| now.duration_since(at) >= LINGER);
+            let was_killed = killed.load(Ordering::SeqCst);
+            if group_killed_at.is_none() && (over_time || lingering || was_killed) {
+                if over_time && exit.is_none() {
+                    timed_out = true;
+                }
+                kill_group(pid);
+                group_killed_at = Some(now);
+            }
+            if group_killed_at.is_some_and(|at| now.duration_since(at) >= DRAIN_GRACE) {
+                // The pipes are still held by something the kill missed: stop waiting on them.
+                if exit.is_none() {
+                    let _ = child.kill();
+                    exit = Some((child.wait().ok().and_then(|s| s.code()), now));
+                }
+                break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
-        };
-        for reader in readers {
-            let _ = reader.join();
         }
         while let Ok(chunk) = rx.try_recv() {
-            push(chunk, &mut output);
+            output.push_str(&chunk);
+            on_data(chunk);
         }
         self.running.lock().unwrap().remove(key);
         if output.len() > OUTPUT_TAIL {
@@ -706,24 +771,60 @@ impl CommandRunner {
             output = output[cut..].to_string();
         }
         CommandResult {
-            code,
+            code: exit.and_then(|(code, _)| code),
             output,
             timed_out,
-            killed: killed.load(std::sync::atomic::Ordering::SeqCst),
+            killed: killed.load(Ordering::SeqCst),
         }
     }
 
-    /// Kills a running command's process group by its PID.
+    /// Kills a command's process group by its PID; one not yet started is
+    /// killed as soon as it is. Returns whether it was running.
     pub fn kill(&self, key: &str) -> bool {
-        let entry = self.running.lock().unwrap().get(key).cloned();
-        match entry {
-            Some((pid, killed)) => {
-                killed.store(true, std::sync::atomic::Ordering::SeqCst);
-                kill_group(pid);
+        let running = self.running.lock().unwrap();
+        match running.get(key) {
+            Some(entry) => {
+                entry
+                    .killed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(pid) = entry.pid {
+                    kill_group(pid);
+                }
                 true
             }
-            None => false,
+            None => {
+                self.cancelled.lock().unwrap().insert(key.to_string());
+                false
+            }
         }
+    }
+
+    /// Kills every command a tile is running (the tile closed).
+    pub fn kill_tile(&self, tile_id: &str) {
+        let prefix = format!("{tile_id}:");
+        let keys: Vec<String> = self
+            .running
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in keys {
+            self.kill(&key);
+        }
+    }
+
+    /// Kills every running command (the app is exiting).
+    pub fn kill_all(&self) {
+        let keys: Vec<String> = self.running.lock().unwrap().keys().cloned().collect();
+        for key in keys {
+            self.kill(&key);
+        }
+    }
+
+    pub fn running_count(&self) -> usize {
+        self.running.lock().unwrap().len()
     }
 }
 
@@ -1085,6 +1186,7 @@ pub async fn pair_abort(state: PairState<'_>, tile_id: String) -> Result<(), Str
 
 #[tauri::command]
 pub async fn pair_close(state: PairState<'_>, tile_id: String) -> Result<(), String> {
+    state.commands.kill_tile(&tile_id);
     state.engine.close(&tile_id).await;
     Ok(())
 }
@@ -1693,16 +1795,99 @@ mod tests {
             )
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !runner.kill("t1:r9") {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the command never started"
-            );
+        while runner.running_count() == 0 {
+            assert!(std::time::Instant::now() < deadline, "never started");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        assert!(runner.kill("t1:r9"));
         let result = handle.join().unwrap();
         assert!(result.killed);
         assert!(!result.timed_out);
+    }
+
+    #[test]
+    fn a_background_child_holding_the_pipes_does_not_outlive_the_deadline() {
+        let runner = CommandRunner::default();
+        let started = std::time::Instant::now();
+        let result = runner.run(
+            "t1:bg",
+            "/",
+            "(sleep 30) & echo started",
+            std::time::Duration::from_secs(20),
+            None,
+            &|_| {},
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(6),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(result.code, Some(0));
+        assert!(result.output.contains("started"));
+    }
+
+    #[test]
+    fn a_timeout_still_applies_while_the_output_drains() {
+        let runner = CommandRunner::default();
+        let started = std::time::Instant::now();
+        let result = runner.run(
+            "t1:drain",
+            "/",
+            "(sleep 30) & sleep 30",
+            std::time::Duration::from_millis(300),
+            None,
+            &|_| {},
+        );
+        assert!(result.timed_out);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_stop_that_arrives_before_the_command_starts_is_not_lost() {
+        let dir = scratch("early-kill");
+        let runner = CommandRunner::default();
+        assert!(!runner.kill("t1:r1"));
+        let result = runner.run(
+            "t1:r1",
+            &dir.to_string_lossy(),
+            "touch ran",
+            std::time::Duration::from_secs(5),
+            None,
+            &|_| {},
+        );
+        assert!(result.killed);
+        assert!(!dir.join("ran").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn closing_a_tile_or_the_app_kills_its_commands() {
+        let runner = Arc::new(CommandRunner::default());
+        let spawn = |key: &'static str| {
+            let r = runner.clone();
+            std::thread::spawn(move || {
+                r.run(
+                    key,
+                    "/",
+                    "sleep 30",
+                    std::time::Duration::from_secs(60),
+                    None,
+                    &|_| {},
+                )
+            })
+        };
+        let a = spawn("t1:a");
+        let b = spawn("t2:b");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while runner.running_count() < 2 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        runner.kill_tile("t1");
+        assert!(a.join().unwrap().killed);
+        assert_eq!(runner.running_count(), 1);
+        runner.kill_all();
+        assert!(b.join().unwrap().killed);
     }
 
     #[test]

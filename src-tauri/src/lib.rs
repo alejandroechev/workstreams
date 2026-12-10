@@ -8089,6 +8089,10 @@ pub fn run() {
                 }
                 state.pty.close_all();
                 state.periodic_runs.kill_all();
+                // Pair Pilot's run_command process groups (ADR 051).
+                if let Some(pair) = app_handle.try_state::<pair_pilot::PairPilotState>() {
+                    pair.commands.kill_all();
+                }
                 if let Some(runtime) = feature_runs::runtime() {
                     runtime.kill_all(std::time::Duration::from_secs(2));
                 }
