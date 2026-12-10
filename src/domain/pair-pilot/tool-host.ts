@@ -5,7 +5,7 @@
  * tile, so the native engine and the in-memory fake agent share it.
  */
 import { backspaceOut, typeOut, type Clock, type PauseGate, type Rng } from "./pacing";
-import { LiveEdit, findExactlyOnce } from "./edits";
+import { LiveEdit, findExactlyOnce, uniqueSpan } from "./edits";
 import { PathError, normalizeRel, resolveInWorkspace } from "./paths";
 import type { InterruptRouter, Interruptible } from "./router";
 import type { PairCommandResult, PairSettings, PairStatus, TranscriptRole } from "./types";
@@ -81,6 +81,8 @@ class ToolRun implements Interruptible {
   readonly ac = new AbortController();
   utterance: string | undefined;
   cancelReason: string | undefined;
+  /** What this run wrote to disk, so a late Stop can say so. */
+  committed: string | undefined;
 
   get signal(): AbortSignal {
     return this.ac.signal;
@@ -113,6 +115,11 @@ export function interruptedSay(utterance: string): string {
 export function skippedAfterInterruption(utterance: string): string {
   return `SKIPPED: the navigator interrupted an earlier step (their words: "${utterance}"), so this call was NOT run. Answer them with say first, then redo it if still appropriate.`;
 }
+/** A file changed under an edit: it is left as it is now. */
+export function conflictOnDisk(file: string): string {
+  return `${file} changed on disk while you were typing, so your edit was NOT saved and the file was left as it is now. Re-read it with view, then redo the edit.`;
+}
+
 export function interruptedCommand(utterance: string, command: string, started: boolean): string {
   return `INTERRUPTED by the navigator. Their words: "${utterance}". The command \`${command}\` was ${started ? "killed" : "NOT run"}. Answer them with say (briefly), then continue — re-run it if still appropriate.`;
 }
@@ -221,7 +228,8 @@ export class ToolHost {
     return this.paced(
       (u) => (progress ? interruptedPartialEdit(u, progress) : interruptedEdit(u, rel)),
       async (run) => {
-        const original = await this.readOrEmpty(abs);
+        const before = await this.deps.io.readFile(abs).catch(() => null);
+        const original = before ?? "";
         const base = mode === "append" ? original : "";
         const live = new LiveEdit(rel, original);
         live.setBase(base);
@@ -248,25 +256,42 @@ export class ToolHost {
           this.deps.ui.setStatus("speaking");
           await speaking;
         }
+        // The commit point: what is on disk now, and whether a Stop or Enter landed meanwhile.
+        const now = await this.deps.io.readFile(abs).catch(() => null);
+        const conflict = now !== before;
         if (run.signal.aborted || typed < code.length) {
           // An interruption keeps what was typed so far: it is saved and the agent finishes it.
           // Stop (cancel) and an edit with nothing typed still roll back.
           if (run.utterance !== undefined && !run.cancelReason && typed > 0) {
+            if (conflict) {
+              progress = `The edit was NOT saved: ${conflictOnDisk(rel)}`;
+              ui.broadcast({ type: "editor_rollback", path: rel, content: now ?? "" });
+              this.setWork(null);
+              return "conflict";
+            }
             await this.deps.io.writeFile(abs, live.current);
-            ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
-            ui.filesChanged();
             progress =
               typed >= code.length
                 ? `The edit to ${rel} was fully typed and saved.`
                 : `The edit to ${rel} was PARTLY applied and saved: ${typed} of ${code.length} characters were typed. The code NOT yet typed is:\n<<<REMAINING\n${code.slice(typed)}\nREMAINING>>>\nTo finish it, call type_code on ${rel} with mode "append" and that remaining code.`;
+            run.committed = progress;
+            ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
+            ui.filesChanged();
             this.setWork(null, rel, typed < code.length);
             return "partly applied";
           }
-          ui.broadcast({ type: "editor_rollback", path: rel, content: live.rollback() });
+          ui.broadcast({ type: "editor_rollback", path: rel, content: conflict ? now ?? "" : live.rollback() });
           this.setWork(null);
           return "rolled back";
         }
+        if (conflict) {
+          ui.broadcast({ type: "editor_rollback", path: rel, content: now ?? "" });
+          this.setWork(null);
+          return `ERROR: ${conflictOnDisk(rel)}`;
+        }
         await this.deps.io.writeFile(abs, live.current);
+        progress = `The edit to ${rel} was fully typed and saved.`;
+        run.committed = progress;
         ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
         this.setWork(null, rel, false);
         ui.filesChanged();
@@ -331,34 +356,47 @@ export class ToolHost {
           ui.setStatus("speaking");
           await speaking;
         }
+        // The commit point: what is on disk now, and whether a Stop or Enter landed meanwhile.
+        const now = await this.readOrEmpty(abs);
+        const conflict = now !== original;
         if (run.signal.aborted || typed < replace.length) {
           const deleted = find.length - (end - from);
-          // The edited spot now holds the typed part of `replace` followed by what is left of `find`.
-          const region = live.current.slice(from, end + typed);
-          const keep = run.utterance !== undefined && !run.cancelReason && (deleted > 0 || typed > 0) && region.length > 0;
-          if (keep && (await this.readOrEmpty(abs)) === original) {
+          const keep = run.utterance !== undefined && !run.cancelReason && (deleted > 0 || typed > 0);
+          // The edited spot holds the typed part of `replace` followed by what is left of `find`,
+          // widened until it reads uniquely, so replace_code can find it.
+          const span = keep ? uniqueSpan(live.current, from, end + typed) : null;
+          if (keep && conflict) {
+            progress = `The edit was NOT saved: ${conflictOnDisk(rel)}`;
+            ui.broadcast({ type: "editor_rollback", path: rel, content: now });
+            this.setWork(null);
+            return "conflict";
+          }
+          if (keep && span) {
             await this.deps.io.writeFile(abs, live.current);
-            ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
-            ui.filesChanged();
+            const partial = live.current.slice(span.from, span.to);
+            const full = live.current.slice(span.from, from) + replace + live.current.slice(end + typed, span.to);
             progress =
               typed >= replace.length
                 ? `The edit to ${rel} was fully applied and saved.`
-                : `The edit to ${rel} was PARTLY applied and saved: ${deleted} of ${find.length} characters of the old snippet were removed and ${typed} of ${replace.length} characters of the new code were typed. That spot in the file now reads exactly:\n<<<PARTIAL\n${region}\nPARTIAL>>>\nTo finish it, call replace_code on ${rel} with find set to exactly that text and replace set to the full new code:\n<<<REPLACE\n${replace}\nREPLACE>>>`;
+                : `The edit to ${rel} was PARTLY applied and saved: ${deleted} of ${find.length} characters of the old snippet were removed and ${typed} of ${replace.length} characters of the new code were typed. That spot in the file now reads exactly:\n<<<PARTIAL\n${partial}\nPARTIAL>>>\nTo finish it, call replace_code on ${rel} with find set to exactly that text and replace set to:\n<<<REPLACE\n${full}\nREPLACE>>>`;
+            run.committed = progress;
+            ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
+            ui.filesChanged();
             this.setWork(null, rel, typed < replace.length);
             return "partly applied";
           }
-          ui.broadcast({ type: "editor_rollback", path: rel, content: live.rollback() });
+          ui.broadcast({ type: "editor_rollback", path: rel, content: conflict ? now : live.rollback() });
           this.setWork(null);
           return "rolled back";
         }
-        // Re-check the file didn't change on disk while we were typing.
-        const now = await this.readOrEmpty(abs);
-        if (now !== original) {
+        if (conflict) {
           ui.broadcast({ type: "editor_rollback", path: rel, content: now });
           this.setWork(null);
-          return `ERROR: ${rel} changed on disk during the edit; re-read it and retry.`;
+          return `ERROR: ${conflictOnDisk(rel)}`;
         }
         await this.deps.io.writeFile(abs, live.current);
+        progress = `The edit to ${rel} was fully applied and saved.`;
+        run.committed = progress;
         ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
         this.setWork(null, rel, false);
         ui.filesChanged();
@@ -436,7 +474,7 @@ export class ToolHost {
     this.active = run;
     try {
       const result = await body(run);
-      if (run.cancelReason) return ABORTED_RESULT;
+      if (run.cancelReason) return run.committed ? `${ABORTED_RESULT} Before the Stop landed: ${run.committed}` : ABORTED_RESULT;
       if (run.utterance !== undefined) {
         this.breakEpoch("interrupt", run.utterance);
         this.deps.ui.broadcast({ type: "speech_stop" });

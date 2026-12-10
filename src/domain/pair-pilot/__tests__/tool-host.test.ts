@@ -415,7 +415,7 @@ describe("ToolHost edge cases", () => {
     const p = t.host.replaceCode({ path: "a.js", find: "let b = 2;", replace: "let b = 3;", explanation: "" });
     await settle();
     t.io.files.set(at("a.js"), "changed\n");
-    expect(await t.run(p)).toMatch(/changed on disk during the edit/);
+    expect(await t.run(p)).toMatch(/changed on disk while you were typing.*NOT saved/s);
     expect(t.ui.of("editor_rollback").slice(-1)[0]!.content).toBe("changed\n");
   });
 
@@ -486,5 +486,129 @@ describe("ToolHost edge cases", () => {
   it("type_code without a code argument types nothing and still saves", async () => {
     const t = setup({ speed: 0 });
     expect(await t.run(t.host.typeCode({ path: "a.js", explanation: "" } as never))).toBe("typed 0 chars into a.js");
+  });
+});
+
+/** A promise the test settles by hand. */
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  const promise = new Promise<T>((r) => (resolve = r));
+  return { promise, resolve };
+}
+
+describe("ToolHost commits (f6, f7, f8)", () => {
+  it("f6: Stop during the final disk read keeps the replacement unsaved and reports ABORTED", async () => {
+    const t = setup({ speed: 0, files: { "a.js": "let b = 2;\n" } });
+    const gate = deferred<void>();
+    let reads = 0;
+    const read = t.io.readFile.bind(t.io);
+    t.io.readFile = async (abs) => {
+      if (++reads === 2) await gate.promise;
+      return read(abs);
+    };
+    const p = t.host.replaceCode({ path: "a.js", find: "2", replace: "3", explanation: "" });
+    for (let i = 0; i < 20 && reads < 2; i++) {
+      await settle();
+      await t.clock.advance(10);
+    }
+    t.host.cancelActive();
+    gate.resolve();
+    expect(await t.run(p)).toMatch(/^ABORTED/);
+    expect(t.io.files.get(at("a.js"))).toBe("let b = 2;\n");
+  });
+
+  it("f6: Enter during the final disk read of a finished file reports it fully typed and saved", async () => {
+    const t = setup({ speed: 0 });
+    const gate = deferred<void>();
+    let reads = 0;
+    const read = t.io.readFile.bind(t.io);
+    t.io.readFile = async (abs) => {
+      if (++reads === 2) await gate.promise;
+      return read(abs);
+    };
+    const p = t.host.typeCode({ path: "a.js", code: "abc", explanation: "" });
+    for (let i = 0; i < 20 && reads < 2; i++) {
+      await settle();
+      await t.clock.advance(10);
+    }
+    t.router.onUtterance("wait");
+    gate.resolve();
+    expect(await t.run(p)).toMatch(/^INTERRUPTED.*fully typed and saved/s);
+    expect(t.io.files.get(at("a.js"))).toBe("abc");
+  });
+
+  it("f6: Stop while the final write is in flight reports what was saved", async () => {
+    const t = setup({ speed: 0 });
+    const gate = deferred<void>();
+    const write = t.io.writeFile.bind(t.io);
+    let writing = false;
+    t.io.writeFile = async (abs, c) => {
+      writing = true;
+      await gate.promise;
+      return write(abs, c);
+    };
+    const p = t.host.typeCode({ path: "a.js", code: "abc", explanation: "" });
+    for (let i = 0; i < 20 && !writing; i++) {
+      await settle();
+      await t.clock.advance(10);
+    }
+    t.host.cancelActive();
+    gate.resolve();
+    const r = await t.run(p);
+    expect(r).toMatch(/^ABORTED/);
+    expect(r).toContain("a.js was fully typed and saved");
+  });
+
+  it("f7: a file changed on disk while typing is left untouched, and the agent is told to re-read it", async () => {
+    const t = setup({ speed: 10, files: { "a.js": "old\n" } });
+    const p = t.host.typeCode({ path: "a.js", code: "brand new content\n", explanation: "" });
+    await settle();
+    await t.clock.advance(300);
+    t.io.files.set(at("a.js"), "someone else's edit\n");
+    const r = await t.run(p);
+    expect(r).toMatch(/^ERROR: a\.js changed on disk while you were typing.*NOT saved.*Re-read it with view/s);
+    expect(t.io.files.get(at("a.js"))).toBe("someone else's edit\n");
+    expect(t.ui.of("editor_rollback").slice(-1)[0]!.content).toBe("someone else's edit\n");
+  });
+
+  it("f7: a file created by someone else while typing a new one is not overwritten", async () => {
+    const t = setup({ speed: 10 });
+    const p = t.host.typeCode({ path: "n.js", code: "mine\n", explanation: "" });
+    await settle();
+    await t.clock.advance(150);
+    t.io.files.set(at("n.js"), "theirs\n");
+    expect(await t.run(p)).toMatch(/^ERROR: n\.js changed on disk/);
+    expect(t.io.files.get(at("n.js"))).toBe("theirs\n");
+  });
+
+  it("f7: an interruption does not save a partial edit over a newer file", async () => {
+    const t = setup({ speed: 10, files: { "a.js": "old\n" } });
+    const p = t.host.typeCode({ path: "a.js", code: "x".repeat(100), explanation: "" });
+    await settle();
+    await t.clock.advance(800);
+    t.io.files.set(at("a.js"), "newer\n");
+    t.router.onUtterance("wait");
+    const r = await t.run(p);
+    expect(r).toMatch(/^INTERRUPTED.*a\.js changed on disk while you were typing.*NOT saved/s);
+    expect(t.io.files.get(at("a.js"))).toBe("newer\n");
+  });
+
+  it("f8: a partial replacement that reads like text elsewhere is described by a unique span that finishes it", async () => {
+    const t = setup({ speed: 10, files: { "a.js": "ab\nQQ\n" } });
+    const replace = "abcdefgh";
+    const p = t.host.replaceCode({ path: "a.js", find: "QQ", replace, explanation: "" });
+    for (let i = 0; i < 400; i++) {
+      await settle();
+      await t.clock.advance(20);
+      if (t.ui.of("editor_insert").map((m) => m.text).join("").length >= 2) break;
+    }
+    t.router.onUtterance("hm");
+    const result = await t.run(p);
+    const partial = /<<<PARTIAL\n([\s\S]*)\nPARTIAL>>>/.exec(result)?.[1] ?? "";
+    const full = /<<<REPLACE\n([\s\S]*)\nREPLACE>>>/.exec(result)?.[1] ?? "";
+    const onDisk = t.io.files.get(at("a.js"))!;
+    expect(onDisk.split(partial).length - 1).toBe(1);
+    expect(await t.run(t.host.replaceCode({ path: "a.js", find: partial, replace: full, explanation: "" }))).toMatch(/^replaced/);
+    expect(t.io.files.get(at("a.js"))).toBe(`ab\n${replace}\n`);
   });
 });

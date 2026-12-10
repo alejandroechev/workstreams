@@ -64,3 +64,21 @@ export class LiveEdit {
     return this.original;
   }
 }
+
+/**
+ * The smallest span around `from..to`, widened a line at a time on both
+ * sides, whose text occurs exactly once in `content`; null for empty content.
+ * Lets an interrupted replacement name a `find` that will match.
+ */
+export function uniqueSpan(content: string, from: number, to: number): { from: number; to: number } | null {
+  if (content.length === 0) return null;
+  let a = from;
+  let b = to;
+  for (;;) {
+    if (b > a && findExactlyOnce(content, content.slice(a, b)).ok) return { from: a, to: b };
+    if (a === 0 && b === content.length) return { from: 0, to: content.length };
+    a = a === 0 ? 0 : content.lastIndexOf("\n", a - 2) + 1;
+    const nl = content.indexOf("\n", content[b] === "\n" ? b + 1 : b);
+    b = nl === -1 ? content.length : nl;
+  }
+}

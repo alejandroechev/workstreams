@@ -43,3 +43,16 @@ describe("LiveEdit", () => {
     expect(e.rollback()).toBe("old");
   });
 });
+
+describe("uniqueSpan (f8)", () => {
+  it("keeps a span that is already unique, and widens by lines until it is", async () => {
+    const { uniqueSpan } = await import("../edits");
+    expect(uniqueSpan("a\nxyz\n", 2, 5)).toEqual({ from: 2, to: 5 });
+    const content = "ab\nab\n";
+    const span = uniqueSpan(content, 3, 5)!;
+    expect(content.slice(span.from, span.to).split("").length).toBeGreaterThan(2);
+    expect(content.split(content.slice(span.from, span.to)).length - 1).toBe(1);
+    expect(uniqueSpan("aaaa", 1, 2)).toEqual({ from: 0, to: 4 });
+    expect(uniqueSpan("", 0, 0)).toBeNull();
+  });
+});

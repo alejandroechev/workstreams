@@ -35,7 +35,7 @@ class StubPort implements PairPilotPort {
   async listFiles() {
     return [];
   }
-  runCommand(_t: string, req: { runId: string }, onOutput: (d: string) => void): Promise<PairCommandResult> {
+  runCommand(_t: string, req: { runId: string; command: string }, onOutput: (d: string) => void): Promise<PairCommandResult> {
     onOutput("FizzBuzz\n");
     return Promise.resolve({ code: 0, output: "FizzBuzz\n", timedOut: false, killed: false });
   }
