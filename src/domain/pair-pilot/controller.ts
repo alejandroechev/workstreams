@@ -29,6 +29,10 @@ export const COMMAND_TIMEOUT_MS = 120_000;
  * session's late calls and events are stale and the next send replaces it.
  */
 export const STOP_TIMEOUT_MS = 6_000;
+/** The terminal panel keeps this many lines (across runs), newest first to survive. */
+export const TERMINAL_LINE_LIMIT = 2_000;
+/** And at most this many characters, for floods without newlines. */
+export const TERMINAL_CHAR_LIMIT = 200_000;
 
 export function navigatorPrompt(text: string): string {
   return `The navigator says: "${text}"`;
@@ -55,6 +59,35 @@ export interface TermRun {
   done: boolean;
   timedOut: boolean;
   killed: boolean;
+}
+
+/** Trims the terminal history to the last {@link TERMINAL_LINE_LIMIT} lines and {@link TERMINAL_CHAR_LIMIT} characters, dropping the oldest runs first. */
+export function capTerminal(runs: TermRun[]): TermRun[] {
+  let lines = 0;
+  let chars = 0;
+  const kept: TermRun[] = [];
+  for (let i = runs.length - 1; i >= 0; i--) {
+    const run = runs[i];
+    const lineRoom = TERMINAL_LINE_LIMIT - lines;
+    const charRoom = TERMINAL_CHAR_LIMIT - chars;
+    if (lineRoom <= 0 || charRoom <= 0) break;
+    let output = run.output.length > charRoom ? run.output.slice(run.output.length - charRoom) : run.output;
+    let count = 0;
+    let cut = output.length;
+    // Count newlines from the end, ignoring the trailing one, to find where the kept lines start.
+    for (let at = output.length - 2; at >= 0; at--) {
+      if (output[at] !== "\n") continue;
+      if (++count >= lineRoom) {
+        cut = at + 1;
+        break;
+      }
+    }
+    if (cut < output.length) output = output.slice(cut);
+    lines += output.split("\n").length - 1;
+    chars += output.length;
+    kept.push(output === run.output ? run : { ...run, output });
+  }
+  return kept.reverse();
 }
 
 export interface LiveDoc {
@@ -528,10 +561,10 @@ export class PairController {
         this.unfinished = msg.unfinished;
         break;
       case "term_start":
-        this.terminal = [...this.terminal, { id: msg.id, command: msg.command, output: "", code: null, done: false, timedOut: false, killed: false }];
+        this.terminal = capTerminal([...this.terminal, { id: msg.id, command: msg.command, output: "", code: null, done: false, timedOut: false, killed: false }]);
         break;
       case "term_data":
-        this.terminal = this.terminal.map((r) => (r.id === msg.id ? { ...r, output: r.output + msg.data } : r));
+        this.terminal = capTerminal(this.terminal.map((r) => (r.id === msg.id ? { ...r, output: r.output + msg.data } : r)));
         break;
       case "term_exit":
         this.terminal = this.terminal.map((r) => (r.id === msg.id ? { ...r, code: msg.code, done: true, timedOut: msg.timedOut, killed: msg.killed } : r));

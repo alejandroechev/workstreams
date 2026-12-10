@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { PairController, PairCliError, STOP_TIMEOUT_MS, navigatorPrompt, taskPrompt, type PairVoice } from "../controller";
+import { PairController, PairCliError, STOP_TIMEOUT_MS, TERMINAL_CHAR_LIMIT, TERMINAL_LINE_LIMIT, capTerminal, navigatorPrompt, taskPrompt, type PairVoice } from "../controller";
 import type { CommitOutcome, PairAgentHandlers, PairCliRequest, PairCommandResult, PairPilotPort, PairSendRequest, PairTileConfig } from "../types";
 import { ManualClock, flush } from "./fake-clock";
 
@@ -607,5 +607,35 @@ describe("PairController", () => {
     expect(order[0]).toMatch(/^cancel:t1:.+:op1$/);
     expect(order[1]).toBe("abort");
     expect(port.files.has("/ws/a.js")).toBe(false);
+  });
+});
+
+describe("PairController terminal history (round 3 f7)", () => {
+  it("keeps only the last TERMINAL_LINE_LIMIT lines across runs, newest intact", async () => {
+    const { c, port, clock } = setup();
+    let n = 0;
+    port.runCommand = (_t, _req, onOutput) => {
+      for (let chunk = 0; chunk < 30; chunk++) {
+        let data = "";
+        for (let i = 0; i < 100; i++) data += `line ${++n}\n`;
+        onOutput(data);
+      }
+      return Promise.resolve({ code: 0, output: "", timedOut: false, killed: false });
+    };
+    c.start("x");
+    for (const cmd of ["one", "two"]) {
+      const p = port.handlers!.onToolCall({ callId: cmd, name: "run_command", args: { command: cmd, explanation: "" } });
+      await runUntil(clock, () => c.snapshot().terminal.filter((r) => r.done).length >= (cmd === "one" ? 1 : 2));
+      await p;
+    }
+    const lines = c.snapshot().terminal.reduce((sum, r) => sum + r.output.split("\n").length - 1, 0);
+    expect(lines).toBeLessThanOrEqual(TERMINAL_LINE_LIMIT);
+    const last = c.snapshot().terminal.slice(-1)[0];
+    expect(last.output.endsWith(`line ${n}\n`)).toBe(true);
+    expect(last.command).toBe("two");
+  });
+
+  it("caps a single huge line by characters too", () => {
+    expect(capTerminal([{ id: "t1", command: "x", output: "y".repeat(TERMINAL_CHAR_LIMIT * 2), code: 0, done: true, timedOut: false, killed: false }])[0].output.length).toBeLessThanOrEqual(TERMINAL_CHAR_LIMIT);
   });
 });

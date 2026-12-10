@@ -1169,6 +1169,12 @@ pub struct CommandResult {
 }
 
 const OUTPUT_TAIL: usize = 4096;
+/// How often a command's output reaches the tile, batched.
+pub const TERM_FLUSH: std::time::Duration = std::time::Duration::from_millis(50);
+/// The most output one terminal event carries; a flood keeps its tail.
+pub const TERM_EVENT_MAX: usize = 16 * 1024;
+/// Chunks the reader threads may queue before they wait for the drain loop.
+const READER_QUEUE: usize = 256;
 
 /// One registered command: its process group (once spawned) and whether it was killed.
 struct RunningCommand {
@@ -1324,7 +1330,8 @@ impl CommandRunner {
         if stopped.load(Ordering::SeqCst) {
             kill_group(pid);
         }
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        // Bounded: a flood blocks the readers (and so the command) instead of growing memory.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(READER_QUEUE);
         let open = Arc::new(AtomicUsize::new(0));
         for stream in [
             child
@@ -1364,21 +1371,54 @@ impl CommandRunner {
         let mut timed_out = false;
         let mut exit: Option<(Option<i32>, std::time::Instant)> = None;
         let mut group_stopped_at: Option<std::time::Instant> = None;
-        let take = |output: &mut String, chunk: String| {
-            output.push_str(&chunk);
-            on_data(chunk);
-            if output.len() > OUTPUT_TAIL * 2 {
-                keep_tail(output);
+        // Output reaches the tile batched, at most once per TERM_FLUSH, and
+        // bounded: a flood shows its tail with a note of what was skipped.
+        let mut pending = String::new();
+        let mut skipped = 0usize;
+        let mut last_flush = std::time::Instant::now();
+        let flush = |pending: &mut String, skipped: &mut usize| {
+            if pending.is_empty() && *skipped == 0 {
+                return;
             }
+            let mut data = std::mem::take(pending);
+            if *skipped > 0 {
+                data.insert_str(
+                    0,
+                    &format!("\n[… {} bytes of output skipped …]\n", *skipped),
+                );
+                *skipped = 0;
+            }
+            on_data(data);
         };
+        let take =
+            |output: &mut String, pending: &mut String, skipped: &mut usize, chunk: String| {
+                output.push_str(&chunk);
+                pending.push_str(&chunk);
+                if pending.len() > TERM_EVENT_MAX {
+                    let before = pending.len();
+                    let mut cut = before - TERM_EVENT_MAX;
+                    while !pending.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    pending.drain(..cut);
+                    *skipped += before - pending.len();
+                }
+                if output.len() > OUTPUT_TAIL * 2 {
+                    keep_tail(output);
+                }
+            };
         loop {
             let mut drained_all = true;
             for _ in 0..DRAIN_BATCH {
                 match rx.try_recv() {
-                    Ok(chunk) => take(&mut output, chunk),
+                    Ok(chunk) => take(&mut output, &mut pending, &mut skipped, chunk),
                     Err(_) => break,
                 }
                 drained_all = false;
+            }
+            if last_flush.elapsed() >= TERM_FLUSH {
+                flush(&mut pending, &mut skipped);
+                last_flush = std::time::Instant::now();
             }
             if exit.is_none() {
                 match child.try_wait() {
@@ -1415,10 +1455,11 @@ impl CommandRunner {
         }
         for _ in 0..DRAIN_BATCH {
             match rx.try_recv() {
-                Ok(chunk) => take(&mut output, chunk),
+                Ok(chunk) => take(&mut output, &mut pending, &mut skipped, chunk),
                 Err(_) => break,
             }
         }
+        flush(&mut pending, &mut skipped);
         drop(rx);
         self.registry.lock().unwrap().running.remove(key);
         keep_tail(&mut output);
@@ -3118,6 +3159,51 @@ mod tests {
             started.elapsed()
         );
         assert!(result.output.len() <= OUTPUT_TAIL);
+    }
+
+    #[test]
+    fn a_flood_reaches_the_tile_in_few_bounded_batches() {
+        let runner = CommandRunner::default();
+        let events = Mutex::new(Vec::<usize>::new());
+        let started = std::time::Instant::now();
+        let result = runner.run(
+            "t1:m:flood",
+            "/",
+            "yes pair-pilot",
+            std::time::Duration::from_millis(600),
+            None,
+            &|chunk| events.lock().unwrap().push(chunk.len()),
+        );
+        assert!(result.timed_out);
+        let elapsed = started.elapsed().as_millis() as usize;
+        let events = events.into_inner().unwrap();
+        // At most one event per flush interval (plus the final flush), each bounded.
+        assert!(
+            events.len() <= elapsed / TERM_FLUSH.as_millis() as usize + 3,
+            "{} events in {elapsed} ms",
+            events.len()
+        );
+        assert!(
+            events.iter().all(|&n| n <= TERM_EVENT_MAX + 64),
+            "{events:?}"
+        );
+        assert!(!events.is_empty());
+    }
+
+    #[test]
+    fn small_output_still_arrives_whole_and_in_order() {
+        let runner = CommandRunner::default();
+        let seen = Mutex::new(String::new());
+        let result = runner.run(
+            "t1:m:small",
+            "/",
+            "printf 'a\\n'; sleep 0.2; printf 'b\\n'",
+            std::time::Duration::from_secs(5),
+            None,
+            &|chunk| seen.lock().unwrap().push_str(&chunk),
+        );
+        assert_eq!(result.code, Some(0));
+        assert_eq!(seen.into_inner().unwrap(), "a\nb\n");
     }
 
     #[test]
