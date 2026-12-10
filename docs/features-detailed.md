@@ -706,6 +706,59 @@ CLI parity: `workstreams agent call feature_run.start idea=@- [name=…] [where=
 [config=<json>]`, then `feature_run.list|get|approve|request_changes|answer|stop|
 kill_stage|retry_stage|resume|update_config` (see the `feature-run` skill).
 
+## Pair Pilot tile
+
+Pair with a Copilot agent that **drives** while you **navigate** (ADR 051): it
+types code into a shared editor at human pace and explains each step aloud,
+and you interrupt it whenever you want. Add one from **+ Add tile → Pair
+Pilot**, or use **New pairing workstream** (the people icon next to `+` in the
+sidebar): the usual new-workstream form, folder or new worktree, creating a
+workstream whose only tile is Pair Pilot. It can sit next to a Copilot session
+tile; it works in the workstream's folder or worktree.
+
+- **Start.** Type the task, pick a model (the list your Copilot account
+  reports; `claude-opus-5.5` by default, remembered per tile) and press
+  **Start** (or `Cmd+Enter`).
+- **How it drives.** The agent can only change things through five paced
+  tools: `say`, `type_code` (create, overwrite or append), `replace_code` (an
+  exact snippet, found once), `run_command` and `ask_navigator`; its built-in
+  tools are read-only (view, glob, grep). Code types character by character at
+  the top bar's speed (or **Instant**), lines about to be replaced are
+  highlighted first, and each edit's explanation is spoken while it types and
+  shown in the transcript. A file is saved when its edit completes. Parallel
+  tool calls run one at a time, in order.
+- **The voice.** The WebView's own voice, sentence by sentence, with a live
+  caption. Pick an English voice (novelty voices such as Zarvox are hidden),
+  set the rate (0.7–1.6), or **Mute**: the text stays in the transcript and
+  each step waits a reading-time delay instead.
+- **Interrupting.** The ask box keeps focus while the tile is focused, so a
+  dictation tool types straight into it. The first keystroke pauses typing and
+  speech; clearing the box resumes. **Enter** interrupts the current step:
+  what it typed so far is kept and saved, the file is marked *unfinished*, the
+  agent answers your words, then finishes the file from where it stopped. When
+  the agent asks you something, Enter sends your answer; when it is idle,
+  Enter starts a new turn.
+- **Files mid-work.** The file list marks the file being typed (even before it
+  exists on disk) and files an interruption left unfinished. Click another
+  file to read it; click the agent's file to return to its live content.
+  **Follow agent** makes the editor follow whatever file it works on.
+- **Pause, Resume, Stop.** Pause freezes typing and speech mid-step; Resume
+  continues from the same place. Stop ends the turn and rolls the in-flight
+  edit back.
+- **Layout.** Top bar, file list, a read-only Monaco editor with the agent's
+  caret, the transcript (a **Transcript** drawer when the tile is narrow), and
+  a terminal panel showing each command, its output and exit code. **Open in
+  Repo Explorer** opens the current file there.
+- **After a restart** the tile shows the transcript, and the next thing you
+  send continues the same Copilot session.
+- **Agents** drive it with `pair.start`, `pair.say`, `pair.pause`,
+  `pair.resume`, `pair.stop` and `pair.status` (the `pair-pilot` skill).
+
+The engine is the Rust Copilot SDK driving your installed Copilot CLI with
+your login; the first message takes about 10 s while it loads. macOS only, and
+no voice input (dictate with an external tool). `npm run smoke:pair` runs a
+real pairing headless ([transcript](pair-pilot/smoke-run.md)).
+
 ## Diagram tile
 
 A whiteboard for thinking next to your sessions and code, built on Excalidraw

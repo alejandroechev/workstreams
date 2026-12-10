@@ -1,0 +1,173 @@
+---
+id: "051"
+status: Accepted
+date: 2026-12-10
+---
+
+# ADR 051: Pair Pilot — an agent that drives at human pace, inside a tile
+
+## Status
+
+Accepted (2026-12-10). Implements `files/features/pair-pilot-in-workstreams/`
+(spec US-1…US-10, acceptance AT-1…AT-16, grill decisions A1–E3, R2-A1…A7),
+after two spikes: the Rust Copilot SDK (`spikes/pairpilot-rust-sdk`) and
+WebView text-to-speech (`spikes/tts-webview`).
+
+## Context
+
+The PairPilot prototype proved a flow: a Copilot agent *drives* — it types
+code into a shared editor at human pace and explains each step aloud — while
+a human *navigates* and interrupts. It ran outside Workstreams, in Chrome, on a
+Node server with the Node SDK. The user wants it as part of how they already
+work: a tile in any workstream, a native engine, the macOS WebView's voice,
+and text (or dictation from an external tool) instead of browser speech
+recognition.
+
+Two things were unknown. Whether a Rust SDK could block a custom tool until the
+app releases it, complete it early with "INTERRUPTED …", abort, resume and
+restrict built-ins (the spike: `copilot-sdk` 2.0.11 can, but only with the
+user's installed Copilot CLI as the runtime — the SDK's own runtime can't read
+the CLI's keychain login and falls back to a free `gh` account with no
+models). And whether the WebView's `speechSynthesis` works in Tauri (the
+spike: it does, but `cancel()` fires `error`, not `end`).
+
+## Decision
+
+### A tile type, and a workstream that starts with one
+
+`pair_pilot` is a tile type in Add tile. **New pairing workstream** in the
+sidebar opens the usual new-workstream form (folder or new worktree, no session
+choice) and creates a workstream whose only tile is Pair Pilot
+(`createWorkstreamFlow` with `firstTile: "pair_pilot"`). A Pair Pilot tile can
+sit next to any other tile, including a Copilot session, with no warning. It
+works in the workstream's directory or worktree.
+
+### The engine: the Rust SDK over the installed CLI
+
+`src-tauri/src/pair_pilot.rs` holds one SDK session per tile:
+
+- **Runtime:** `copilot-sdk` 2.0.11, `ClientMode::CodingAgent`, with the user's
+  Copilot CLI spawned over stdio (`RuntimeConnection::SpawnedStdio`,
+  `CliProgram::Path`). The CLI is found from the configured Copilot command
+  when its program is `copilot`, then `copilot` on the repaired PATH (ADR 017),
+  then the newest `~/.copilot-cli/<version>/copilot`; otherwise a clear error.
+  `COPILOT_CLI_PATH` is removed from the child's environment (it breaks the
+  in-process transport).
+- **Tools:** only the read-only built-ins `view`, `glob`, `grep`, plus five
+  custom tools: `say`, `type_code`, `replace_code`, `run_command`,
+  `ask_navigator`. The permission handler approves reads and our own tools and
+  nothing else.
+- **Model:** always explicit; the tile's picker lists the SDK's models and
+  defaults to `claude-opus-5.5`. Changing the model resumes the same session
+  with the new one.
+- **Resume:** the tile keeps the session id; after a restart the engine
+  resumes it, re-supplying the system prompt (otherwise the prompt cache
+  breaks).
+- **Relay:** a custom tool's handler emits `pair-pilot-tool` to the tile and
+  awaits `pair_tool_result`. Models do issue parallel calls and the SDK runs
+  them concurrently, so a tile's calls take turns on a fair (FIFO) lock, in
+  request order; the tile's tool host serializes again. Abort cancels every
+  waiting call (`ABORTED`) and aborts the SDK turn.
+- **Events:** turn start, final messages, read-only tool notes, idle (with
+  `aborted`) and errors reach the tile as `pair-pilot-event`.
+- **Seam:** `PairRuntime`/`PairSession` traits; Rust tests use a fake runtime.
+
+### The tools live in the tile, in TypeScript
+
+The prototype's pacing, partial edits, interruption router and prompts are
+copied and adapted (no shared package) into `src/domain/pair-pilot/`:
+
+- **Pacing:** characters per second with jitter and punctuation pauses,
+  Instant, and a pause gate shared by typing and speech.
+- **`type_code` / `replace_code`:** typed into a live document; saved when the
+  edit completes. An interruption **keeps and saves** what was typed and tells
+  the agent exactly how to finish (`<<<REMAINING … REMAINING>>>`, or the
+  `PARTIAL`/`REPLACE` pair); the file is "unfinished" until a later edit
+  completes it. **Stop rolls back** the in-flight edit. Paths are confined to
+  the workspace (and the native writer re-checks).
+- **`run_command`:** `sh -c` in its own process group through
+  `pair_run_command`, output streamed to the tile's terminal, a 120 s timeout,
+  killed by PID (never by name).
+- **The router:** a navigator message answers `ask_navigator`, interrupts the
+  running tool, is queued while the agent thinks, or starts a new turn when
+  idle.
+
+Keeping the tool host in the tile means the native engine and the fake agent
+share it, and the typing animation needs no round trip per character.
+
+### The voice: the WebView's speechSynthesis
+
+Sentence by sentence, each awaited on `end` **or** `error`; English voices
+without the novelty ones (Zarvox, Bells, …); rate clamped to 0.7–1.6; the
+sentence being spoken as a live caption. Mute reads silently: each step waits
+a reading-time delay. Pause pauses the synthesizer and the gate together.
+
+### The ask box drives the agent
+
+The ask box keeps focus while the tile is focused, so an external dictation
+tool types into it. The first keystroke pauses typing and speech; clearing the
+box resumes; Enter interrupts, answers, or starts a turn (the router above).
+
+### The tile
+
+Top bar (status, speed + Instant, Pause/Resume, Stop, mute, voice, rate,
+model, Open in Repo Explorer), file list with "typing" and "unfinished"
+markers (Heroicons, per the iconography rule) and Follow agent, a read-only
+Monaco editor showing the agent's caret and the lines it is about to replace,
+the transcript (a drawer below 760 px), and a terminal panel. Open in Repo
+Explorer opens the current file in an embedded Repo Explorer, as the Plan
+tile's Changes view does. The tile config keeps the session id, model, task,
+transcript (last 200), speed, mute, voice and rate.
+
+A hidden workstream keeps its tiles mounted, so a pairing goes on while you
+look elsewhere; unmounting the tile (closing the workstream) stops its turn.
+
+### CLI parity
+
+`pair.start`, `pair.say` (exactly the ask box's Enter), `pair.pause`,
+`pair.resume`, `pair.stop` and `pair.status` act on the oldest Pair Pilot tile
+of the caller's workstream. The pairing's state lives in the tile, so the
+registry only resolves which tile, under the database lock; the request is then
+relayed to the tile (`pair-pilot-cli` → `pair_cli_reply`) **after** the lock is
+released, because the tile may need the database to answer.
+
+### Offline: the fake pair agent
+
+`MemoryPairPilot` is the in-memory port: a scripted FizzBuzz driver that uses
+every tool, can issue parallel calls, follows `REMAINING`/`PARTIAL` after an
+interruption, remembers per-session facts (so a "resumed" session remembers),
+simulates `node file.js`, and relays `pair.*` calls. Playwright covers AT-1 to
+AT-15 with it and a mocked `speechSynthesis`.
+
+### A real smoke run
+
+`npm run smoke:pair` runs AT-16 headless: `examples/pair_bridge.rs` exposes
+the real engine over JSON lines, and the real TypeScript controller and tool
+host drive it (voice simulated). Its transcript is in
+[`docs/pair-pilot/smoke-run.md`](../pair-pilot/smoke-run.md).
+
+## Consequences
+
+- Pairing works with the user's login and models, and a hidden workstream's
+  pairing goes on; but a pending tool call needs the tile mounted. Closing the
+  workstream stops the turn.
+- The first message takes about 10 s while the CLI loads the user's MCP
+  servers and skills (`ClientMode::CodingAgent`). The spike's minimal mode
+  (about 3 s) needs an isolated `COPILOT_HOME` and a token: a later
+  optimisation.
+- macOS only for v1; no voice input. Text-to-speech was proven in a debug
+  build; the signed release app needs one smoke check.
+- Whether "the first keystroke pauses" suits a dictation tool that types in
+  bursts or pastes a phrase is only known in real use.
+
+## Alternatives considered
+
+- **A Node sidecar running the prototype's server** — not needed once the Rust
+  spike passed every check; it would ship Node and a second process.
+- **The SDK's in-process runtime** — falls back to a free `gh` account with no
+  models (keychain), so the installed CLI is spawned instead.
+- **Tool host in Rust** — the typing animation and the editor live in the
+  WebView; a Rust host would need an event per character and a second copy of
+  the logic for the fake agent.
+- **`AVSpeechSynthesizer` through a Rust bridge, or `say`** — the WebView's
+  voice passed the spike, so neither was built.

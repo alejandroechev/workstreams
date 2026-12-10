@@ -19,6 +19,7 @@ graph TB
             GrillAnswer["GrillAnswerView (ADR 034)<br/>domain/grill: parse + one-slot writers<br/>CAS write + 2s poll; sandboxed srcdoc prototypes<br/>assets only from grill-assets/"]
             CodeReview["CodeReviewTile — hidden by default (ADR 035)<br/>diff-first PR-style review (ADR 014)<br/>inline comments + in-place edit<br/>reviewer↔agent via session.db, no MCP<br/>manual Sync (no poll)"]
             DiagramTile["DiagramTile (ADR 043)<br/>Excalidraw boards, lazy-loaded<br/>Mermaid import + software palette<br/>Save to file / export / copy<br/>draws queued agent additions<br/>Prompt image: dialog, placeholders, swap-in (ADR 048)"]
+            PairPilotTile["PairPilotTile (ADR 051)<br/>start screen + model picker, top bar, file list (typing / unfinished)<br/>read-only Monaco with the agent's caret, transcript + live caption,<br/>terminal, Open in Repo Explorer; ask box: 1st key pauses, Enter interrupts<br/>src/domain/pair-pilot: controller, tool host (pacing, partial edits,<br/>rollback on Stop), router, WebSpeaker (speechSynthesis)"]
             LoopControl["LoopControlTile (ADR 021/022/023) — hidden by default (ADR 035)<br/>Definitions: shared YAML editor<br/>Run: catalog + controls/evidence<br/>human Approve/Revise/Reject"]
             InlineComments["Inline File Comments (ADR 009)<br/>view zones in FileEditorView + comments-toggle<br/>reviewer↔agent via session.db, no MCP<br/>requires a linked session"]
             TaskBoard["TaskBoard (ADR 020, sunset by ADR 028)<br/>hidden behind the tasks flag; code + data kept<br/>global board, not a tile<br/>7 columns + label swimlanes<br/>subtasks / labels / event feed"]
@@ -51,6 +52,7 @@ graph TB
             SchedulesRS["periodic_schedules.rs (ADR 044/046)<br/>periodic_schedules: one per Periodic session tile + its session id<br/>validates presets (at least 5 min); archive pauses; one-time migration"]
             ImageRS["diagram_image.rs (ADR 048)<br/>Prompt image: headless copilot -p via periodic_runner<br/>temp folder, 3-min timeout, ≤3 per tile, cancel by PID<br/>ok / not_available / blocked / timed_out / error<br/>PNG ≤ 1024 (image crate)"]
             FeatureRunsRS["feature_runs.rs + feature_run_engine.rs (ADR 049)<br/>one headless session per run, a turn per stage (no time limit)<br/>gates, NEEDS INPUT, retry once → failure gate, Kill stage by PID<br/>event prompts + chains; worktree + child workstream<br/>Inbox needs-you always, phone per run; restart → failure gate<br/>todo status history: session todos re-read per tool call (ADR 050)"]
+            PairPilotRS["pair_pilot.rs (ADR 051)<br/>copilot-sdk 2.0.11, installed Copilot CLI over stdio<br/>one session per tile, explicit model, resume by id<br/>view/glob/grep + 5 custom tools relayed to the tile,<br/>serialized per tile (FIFO); run_command by process group + PID kill<br/>pair.* CLI relay to the tile after the DB lock"]
             RunnerRS["periodic_runner.rs + periodic_runs.rs (ADR 046)<br/>headless copilot -p child process, JSONL parser<br/>ok / failed / timed_out (60 min, kill process group) / needs_input<br/>run log: newest 50 per tile + events files"]
             DiffOrderRS["diff_order.rs (ADR 032)<br/>exact-file-set check<br/>file-set + content fingerprints<br/>freshness: current / content / files"]
             WorkLanesRS["work_lanes + lane_id<br/>named folders for related workstreams<br/>unique names, ON DELETE SET NULL"]
@@ -109,6 +111,7 @@ graph TB
         RemoteProv["RemoteRepoProvider trait<br/>GhCli / InMemory impls"]
         DiffRunner["DiffCommandRunner trait<br/>Real (git/gh) / Fake impls"]
         AdoAPI["ADO REST API<br/>authenticated identity + active PR pages<br/>JsonTransport: HTTPS / in-memory test responses"]
+        PairPort["PairPilotPort (ADR 051)<br/>TauriPairPilot (Rust engine + SDK) /<br/>MemoryPairPilot (fake pair agent, E2E + dev)"]
     end
 
     App --> Sidebar
@@ -167,6 +170,11 @@ graph TB
     TileGrid --> CodeReview
     TileGrid --> LoopControl
     TileGrid --> DiagramTile
+    TileGrid --> PairPilotTile
+    PairPilotTile -- "Tauri: pair_send / pair_tool_result / pair_abort / pair_run_command / pair_cli_reply<br/>events: pair-pilot-tool / -event / -term / -cli" --> PairPilotRS
+    PairPilotRS -- "SDK over stdio (user's login)" --> CopilotCLI
+    AgentRegistryRS -- "pair.start/say/pause/resume/stop/status<br/>resolved under the lock, relayed after" --> PairPilotRS
+    PairPilotTile -- "config: session id, model, transcript" --> AppDB
     RepoExplorer -- ".excalidraw files as a canvas" --> DiagramTile
     DiagramTile -- "diagram_list/save_scene/additions" --> AppDB
     AgentRegistryRS -- "diagram.list/get/add (queue Mermaid)<br/>diagram.prompt_image / add_image" --> AppDB

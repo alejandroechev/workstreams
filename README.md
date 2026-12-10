@@ -171,6 +171,17 @@ instead of buried behind tabs.
   Log, Changes and Config; gates reach the Inbox always and your phone as you
   choose, and a phone reply answers or approves. Agents drive runs with
   `feature_run.*` ([ADR 049](docs/adrs/049-feature-runs.md)).
+- **Pair Pilot** — pair with a Copilot agent that *drives*: it types code into
+  a shared editor at human pace and explains each step aloud (the WebView's
+  voice), while you *navigate*. Add tile → Pair Pilot, or **New pairing
+  workstream** for a workstream that starts with one. Typing (or dictating)
+  into the ask box pauses it; Enter interrupts — what it typed so far is kept,
+  it answers, then finishes from where it stopped. Pause, Resume, Stop, typing
+  speed, voice, rate and model are in the top bar; the file list marks files
+  being typed or left unfinished; the transcript, terminal and Open in Repo
+  Explorer sit beside the editor. The agent can only change things through its
+  paced tools, and a pairing resumes after a restart. Agents drive it with
+  `pair.*` ([ADR 051](docs/adrs/051-pair-pilot.md)).
 - **Live plan graph** — the Plan tile's Graph tab draws a plan's todos as an
   interactive graph (pan, zoom, fit) that updates as a run's agent works
   through them, with a one-minute refresh for interactive sessions. Click a

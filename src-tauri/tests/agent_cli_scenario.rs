@@ -2048,3 +2048,28 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
     drop(server);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The Pair Pilot skill (ADR 051) must teach every pair.* command it exists
+/// for, so a rename breaks here rather than in an agent's terminal.
+#[test]
+fn the_pair_pilot_skill_documents_its_commands() {
+    let body = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../skills/pair-pilot/SKILL.md"),
+    )
+    .expect("skills/pair-pilot/SKILL.md");
+    for command in [
+        "pair.start",
+        "pair.say",
+        "pair.pause",
+        "pair.resume",
+        "pair.stop",
+        "pair.status",
+    ] {
+        assert!(
+            body.contains(&format!("workstreams agent call {command}")),
+            "the pair-pilot skill must show `{command}`"
+        );
+        assert!(workstreams_lib::agent_registry::find(command).is_some());
+    }
+    assert!(body.contains("$WORKSTREAMS_SOCKET"));
+}
