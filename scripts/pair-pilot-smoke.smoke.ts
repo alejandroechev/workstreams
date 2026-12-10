@@ -55,11 +55,11 @@ class BridgePort implements PairPilotPort {
     }
     const payload = msg.payload ?? {};
     if (msg.event === "pair-pilot-tool" && this.handlers) {
-      const call = { callId: String(payload.callId), name: String(payload.name), args: (payload.args ?? {}) as Record<string, unknown>, generation: payload.generation as number | undefined };
+      const call = { callId: String(payload.callId), name: String(payload.name), args: (payload.args ?? {}) as Record<string, unknown>, generation: payload.generation as number | undefined, mountId: payload.mountId as string | undefined };
       const handlers = this.handlers;
-      void this.call("tool_ack", { tileId: TILE, callId: call.callId }).then(() => handlers.onToolCall(call)).then((result) => {
+      void this.call("tool_ack", { tileId: TILE, mountId: call.mountId ?? "", callId: call.callId }).then(() => handlers.onToolCall(call)).then((result) => {
         this.tools.push({ name: call.name, args: call.args, result, at: Date.now() });
-        return this.call("tool_result", { tileId: TILE, callId: call.callId, result });
+        return this.call("tool_result", { tileId: TILE, mountId: call.mountId ?? "", callId: call.callId, result });
       });
     } else if (msg.event === "pair-pilot-event" && this.handlers) {
       const { tileId: _t, ...event } = payload;
@@ -85,8 +85,8 @@ class BridgePort implements PairPilotPort {
   async send(tileId: string, req: PairSendRequest) {
     return { sessionId: await this.call<string>("send", { tileId, ...req }) };
   }
-  abort = (tileId: string) => this.call<number>("abort", { tileId });
-  close = (tileId: string) => this.call<void>("close", { tileId });
+  abort = (tileId: string, mountId: string) => this.call<number>("abort", { tileId, mountId });
+  close = (tileId: string, mountId: string) => this.call<void>("close", { tileId, mountId });
   readFile = (root: string, path: string) => this.call<PairFile | null>("read_file", { root, path });
   commitFile = (root: string, path: string, content: string, expectedHash: string | null, opId: string) =>
     this.call<CommitOutcome>("commit_file", { root, path, content, expectedHash, opId });
@@ -252,7 +252,7 @@ test("AT-16: a real pairing types, takes an interruption, finishes the file and 
     expect(verify.status).toBe(0);
   } finally {
     controller.dispose();
-    await port.close(TILE).catch(() => {});
+    await new Promise((r) => setTimeout(r, 200));
     child.stdin.end();
     child.kill();
     if (stderr.length) console.log(stderr.join("").slice(-2000));

@@ -14,6 +14,8 @@ export interface PairToolCall {
   args: Record<string, unknown>;
   /** The turn generation it belongs to; a Stop retires older ones. */
   generation?: number;
+  /** The tile mount whose session made it; another mount's calls are stale. */
+  mountId?: string;
 }
 
 /** Engine events for a tile's session. */
@@ -27,6 +29,8 @@ export type PairAgentEvent = (
   | { kind: "error"; message: string }) & {
   /** The turn generation it belongs to; a Stop retires older ones. */
   generation?: number;
+  /** The tile mount whose session sent it; another mount's events are stale. */
+  mountId?: string;
 };
 
 export interface PairAgentHandlers {
@@ -36,6 +40,11 @@ export interface PairAgentHandlers {
 }
 
 export interface PairSendRequest {
+  /**
+   * The tile mount sending: a different mount than the session's replaces
+   * (and resumes) it, and only this mount's abort/close reach it.
+   */
+  mountId: string;
   cwd: string;
   model: string;
   prompt: string;
@@ -78,9 +87,9 @@ export interface PairPilotPort {
    * Stops the tile's turn and resolves once the engine is done with it,
    * with the new turn generation: calls and events of older ones are stale.
    */
-  abort(tileId: string): Promise<number>;
-  /** Drops the tile's session (keeps it on disk for resume). */
-  close(tileId: string): Promise<void>;
+  abort(tileId: string, mountId: string): Promise<number>;
+  /** Drops the tile's session (keeps it on disk for resume); another mount's close does nothing. */
+  close(tileId: string, mountId: string): Promise<void>;
   /** Reads a file inside `root`: null when missing; throws when unreadable, not text, or outside. */
   readFile(root: string, path: string): Promise<PairFile | null>;
   /**

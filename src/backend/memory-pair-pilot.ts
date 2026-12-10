@@ -32,6 +32,8 @@ class FakeRelay {
   private nextRun = 0;
   private readonly retired = new Map<number, string>();
   private waiters: Array<() => void> = [];
+  /** The running call's early end, when a Stop drops it as natively. */
+  private dropRunning: ((result: string) => void) | null = null;
 
   async call(run: (generation: number) => Promise<string>): Promise<string> {
     const seq = this.nextSeq++;
@@ -39,7 +41,9 @@ class FakeRelay {
     while (this.nextRun !== seq) await new Promise<void>((r) => this.waiters.push(r));
     try {
       if (generation !== this.generation) return this.retired.get(generation) ?? ABORTED;
-      const result = await run(generation);
+      const dropped = new Promise<string>((r) => (this.dropRunning = r));
+      const result = await Promise.race([run(generation), dropped]);
+      this.dropRunning = null;
       if (result.startsWith("INTERRUPTED")) this.retire(generation, SKIPPED_RESULT);
       return result;
     } finally {
@@ -54,6 +58,12 @@ class FakeRelay {
     if (generation !== this.generation) return;
     this.retired.set(generation, result);
     this.generation++;
+  }
+
+  /** A Stop: the current generation is retired and its running call ends ABORTED at once. */
+  abort(): void {
+    this.retire(this.generation, ABORTED);
+    this.dropRunning?.(ABORTED);
   }
 }
 
@@ -122,6 +132,8 @@ export class MemoryPairPilot implements PairPilotPort {
   private readonly relays = new Map<string, FakeRelay>();
   private readonly cancelledOps = new Set<string>();
   private readonly open = new Map<string, string>();
+  /** The tile mount that owns each tile's session, as natively. */
+  private readonly mounts = new Map<string, string>();
   private readonly kills = new Map<string, () => void>();
   private readonly facts = new Map<string, string>();
   private seq = 0;
@@ -141,6 +153,14 @@ export class MemoryPairPilot implements PairPilotPort {
 
   async send(tileId: string, req: PairSendRequest): Promise<{ sessionId: string }> {
     if (!this.handlers.has(tileId)) throw new Error("The Pair Pilot tile is not connected.");
+    const owner = this.mounts.get(tileId);
+    if (owner !== undefined && owner !== req.mountId) {
+      // A new mount replaces the old mount's session, ending its turn.
+      await this.abort(tileId, owner);
+      this.open.delete(tileId);
+    }
+    this.mounts.set(tileId, req.mountId);
+    const mountId = req.mountId;
     if (this.running.has(tileId)) throw new Error("A turn is already running for this tile.");
     const resumed = req.sessionId !== null && this.open.get(tileId) !== req.sessionId;
     const sessionId = req.sessionId ?? `fake-${Date.now().toString(36)}-${++this.seq}`;
@@ -153,7 +173,7 @@ export class MemoryPairPilot implements PairPilotPort {
     const relay = this.relay(tileId);
     const emit = (e: PairAgentEvent) => {
       // The aborted turn's events never reach the tile, as natively.
-      if (!state.aborted) handler()?.onEvent({ ...e, generation: relay.generation });
+      if (!state.aborted) handler()?.onEvent({ ...e, generation: relay.generation, mountId });
     };
     const agent = new FakePairAgent({ thinkMs: this.deps.thinkMs, memory: this.memory(), isAborted: () => state.aborted });
     void (async () => {
@@ -164,7 +184,7 @@ export class MemoryPairPilot implements PairPilotPort {
           call: async (name, args) => {
             const result = await relay.call(async (generation) => {
               const h = handler();
-              return h ? h.onToolCall({ callId: `c${++this.seq}`, name, args, generation }) : "ABORTED: the tile closed.";
+              return h && !state.aborted ? h.onToolCall({ callId: `c${++this.seq}`, name, args, generation, mountId }) : "ABORTED: the tile closed.";
             });
             this.record({ kind: "tool_result", tileId, name, args, result });
             return result;
@@ -181,9 +201,11 @@ export class MemoryPairPilot implements PairPilotPort {
   }
 
   /** Stops the turn; resolves (bounded) once it ended, with the new generation. */
-  async abort(tileId: string): Promise<number> {
+  async abort(tileId: string, mountId: string): Promise<number> {
     const relay = this.relay(tileId);
-    relay.retire(relay.generation, ABORTED);
+    const owner = this.mounts.get(tileId);
+    if (owner !== undefined && owner !== mountId) return relay.generation;
+    relay.abort();
     const state = this.running.get(tileId);
     if (state) {
       state.aborted = true;
@@ -201,8 +223,10 @@ export class MemoryPairPilot implements PairPilotPort {
     return relay;
   }
 
-  async close(tileId: string): Promise<void> {
-    await this.abort(tileId);
+  async close(tileId: string, mountId: string): Promise<void> {
+    const owner = this.mounts.get(tileId);
+    if (owner !== undefined && owner !== mountId) return;
+    await this.abort(tileId, mountId);
     this.open.delete(tileId);
   }
 

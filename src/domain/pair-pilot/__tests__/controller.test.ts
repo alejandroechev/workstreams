@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { PairController, PairCliError, navigatorPrompt, taskPrompt, type PairVoice } from "../controller";
+import { PairController, PairCliError, STOP_TIMEOUT_MS, navigatorPrompt, taskPrompt, type PairVoice } from "../controller";
 import type { CommitOutcome, PairAgentHandlers, PairCliRequest, PairCommandResult, PairPilotPort, PairSendRequest, PairTileConfig } from "../types";
 import { ManualClock, flush } from "./fake-clock";
 
@@ -26,13 +26,20 @@ class StubPort implements PairPilotPort {
   abortGate: Promise<void> | null = null;
   generation = 0;
   closes = 0;
-  async abort() {
+  abortMounts: string[] = [];
+  closeMounts: string[] = [];
+  /** Set by the test: the abort rejects. */
+  abortError: Error | null = null;
+  async abort(_tileId: string, mountId: string) {
     this.aborts++;
+    this.abortMounts.push(mountId);
     if (this.abortGate) await this.abortGate;
+    if (this.abortError) throw this.abortError;
     return ++this.generation;
   }
-  async close() {
+  async close(_tileId: string, mountId: string) {
     this.closes++;
+    this.closeMounts.push(mountId);
   }
   cancelledOps: string[] = [];
   async readFile(_root: string, p: string) {
@@ -123,7 +130,7 @@ describe("PairController", () => {
     const { c, port } = setup();
     c.start("Build FizzBuzz");
     await flush();
-    expect(port.sends[0]).toEqual({ cwd: "/ws", model: "claude-opus-5.5", prompt: taskPrompt("Build FizzBuzz"), sessionId: null, cliCommand: null });
+    expect(port.sends[0]).toEqual({ mountId: expect.any(String), cwd: "/ws", model: "claude-opus-5.5", prompt: taskPrompt("Build FizzBuzz"), sessionId: null, cliCommand: null });
     const s = c.snapshot();
     expect(s.turnActive).toBe(true);
     expect(s.status).toBe("thinking");
@@ -323,12 +330,13 @@ describe("PairController", () => {
     await expect(port.cli!({ requestId: "r", cmd: "pair.dance", params: {} })).rejects.toThrow(PairCliError);
   });
 
-  it("dispose stops a running turn and unsubscribes", () => {
+  it("dispose stops a running turn and unsubscribes", async () => {
     const { c, port } = setup();
     const onChange = vi.fn();
     c.start("x");
     c.dispose();
     c.dispose();
+    await flush();
     expect(port.aborts).toBe(1);
     expect(port.handlers).toBeNull();
     expect(port.cli).toBeNull();
@@ -501,5 +509,102 @@ describe("PairController", () => {
     const { c, port } = setup();
     c.dispose();
     expect(port.closes).toBe(1);
+  });
+
+  it("every native op carries this mount's id; another mount's calls and events are stale (round 2 f3)", async () => {
+    const { c, port } = setup();
+    c.start("x");
+    const mount = port.sends[0].mountId;
+    expect(mount).toBeTruthy();
+    expect(await port.handlers!.onToolCall({ callId: "o", name: "say", args: { text: "ghost" }, mountId: "other" })).toMatch(/^ABORTED/);
+    port.handlers!.onEvent({ kind: "message", text: "ghost", mountId: "other" });
+    port.handlers!.onEvent({ kind: "idle", aborted: false, mountId: "other" });
+    expect(c.snapshot().turnActive).toBe(true);
+    expect(c.snapshot().transcript.some((e) => e.text === "ghost")).toBe(false);
+    await c.stop();
+    expect(port.abortMounts).toEqual([mount]);
+    c.dispose();
+    expect(port.closeMounts).toEqual([mount]);
+  });
+
+  it("a Stop the engine never acknowledges is bounded: the mount rotates and queued messages go out (round 2 f4)", async () => {
+    const { c, port, clock } = setup();
+    port.abortGate = new Promise(() => {});
+    c.start("x");
+    const first = port.sends[0].mountId;
+    const stopping = c.stop();
+    c.submit("next please");
+    await clock.advance(STOP_TIMEOUT_MS);
+    await stopping;
+    await flush();
+    expect(c.snapshot().stopping).toBe(false);
+    expect(port.sends).toHaveLength(2);
+    expect(port.sends[1].prompt).toBe(navigatorPrompt("next please"));
+    expect(port.sends[1].mountId).not.toBe(first);
+    // The old mount's late calls and events are fenced off.
+    expect(await port.handlers!.onToolCall({ callId: "late", name: "say", args: { text: "late" }, mountId: first })).toMatch(/^ABORTED/);
+    port.handlers!.onEvent({ kind: "idle", aborted: true, mountId: first });
+    expect(c.snapshot().turnActive).toBe(true);
+  });
+
+  it("a failed abort rotates the mount too", async () => {
+    const { c, port } = setup();
+    port.abortError = new Error("rpc broke");
+    c.start("x");
+    const first = port.sends[0].mountId;
+    await c.stop();
+    c.submit("again");
+    await flush();
+    expect(port.sends[1].mountId).not.toBe(first);
+  });
+
+  it("an older send's failure never ends a newer turn (round 2 f3)", async () => {
+    const { c, port } = setup();
+    let fail!: (e: Error) => void;
+    const slow = new Promise<{ sessionId: string }>((_, rej) => (fail = rej));
+    const send = port.send.bind(port);
+    let calls = 0;
+    port.send = (t, req) => (++calls === 1 ? (port.sends.push(req), slow) : send(t, req));
+    c.start("x");
+    await c.stop();
+    c.submit("again");
+    await flush();
+    expect(c.snapshot().turnActive).toBe(true);
+    fail(new Error("old turn died"));
+    await flush();
+    expect(c.snapshot().turnActive).toBe(true);
+    expect(c.snapshot().transcript.some((e) => e.text.includes("old turn died"))).toBe(false);
+  });
+
+  it("an idle with no turn running changes nothing", () => {
+    const { c, port } = setup();
+    const before = c.snapshot();
+    port.handlers!.onEvent({ kind: "idle", aborted: false });
+    expect(c.snapshot().status).toBe(before.status);
+    expect(c.snapshot().turnActive).toBe(false);
+  });
+
+  it("Stop cancels the active op natively before aborting the engine (round 2 f7)", async () => {
+    const { c, port, clock } = setup();
+    c.start("x");
+    const typing = port.handlers!.onToolCall({ callId: "a", name: "type_code", args: { path: "a.js", code: "const a = 1;\n".repeat(20) } });
+    await clock.advance(200);
+    const order: string[] = [];
+    const cancel = port.cancelOp.bind(port);
+    port.cancelOp = async (id) => {
+      order.push(`cancel:${id}`);
+      await cancel(id);
+    };
+    const abort = port.abort.bind(port);
+    port.abort = async (t, m) => {
+      order.push("abort");
+      return abort(t, m);
+    };
+    await c.stop();
+    await clock.advance(50);
+    expect(await typing).toMatch(/^ABORTED/);
+    expect(order[0]).toMatch(/^cancel:t1:.+:op1$/);
+    expect(order[1]).toBe("abort");
+    expect(port.files.has("/ws/a.js")).toBe(false);
   });
 });

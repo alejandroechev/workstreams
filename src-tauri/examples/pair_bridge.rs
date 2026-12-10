@@ -72,6 +72,7 @@ fn main() {
                 "send" => engine
                     .send(
                         &s(&args, "tileId"),
+                        &s(&args, "mountId"),
                         &s(&args, "cwd"),
                         &s(&args, "model"),
                         args.get("sessionId")
@@ -85,16 +86,29 @@ fn main() {
                     .await
                     .map(|id| json!(id)),
                 "tool_result" => engine
-                    .tool_result(&s(&args, "tileId"), &s(&args, "callId"), s(&args, "result"))
+                    .tool_result(
+                        &s(&args, "tileId"),
+                        &s(&args, "mountId"),
+                        &s(&args, "callId"),
+                        s(&args, "result"),
+                    )
                     .map(|_| Value::Null),
-                "abort" => engine.abort(&s(&args, "tileId")).await.map(|g| json!(g)),
+                "abort" => engine
+                    .abort(&s(&args, "tileId"), &s(&args, "mountId"))
+                    .await
+                    .map(|g| json!(g)),
                 "tool_ack" => engine
-                    .tool_ack(&s(&args, "tileId"), &s(&args, "callId"))
+                    .tool_ack(
+                        &s(&args, "tileId"),
+                        &s(&args, "mountId"),
+                        &s(&args, "callId"),
+                    )
                     .map(|_| Value::Null),
-                "close" => {
-                    engine.close(&s(&args, "tileId")).await;
-                    Ok(Value::Null)
-                }
+                "close" => Ok(json!(
+                    engine
+                        .close(&s(&args, "tileId"), &s(&args, "mountId"))
+                        .await
+                )),
                 "read_file" => read_file(&s(&args, "root"), &s(&args, "path")).map(|r| json!(r)),
                 "commit_file" => commit_file(
                     &s(&args, "root"),

@@ -23,6 +23,12 @@ import { DEFAULT_SPEED } from "./pacing";
 
 export const TRANSCRIPT_LIMIT = 200;
 export const COMMAND_TIMEOUT_MS = 120_000;
+/**
+ * How long a Stop waits for the engine (whose own bound is 5 s). Past it the
+ * tile gives up on that mount: it takes a fresh mount id, so the old
+ * session's late calls and events are stale and the next send replaces it.
+ */
+export const STOP_TIMEOUT_MS = 6_000;
 
 export function navigatorPrompt(text: string): string {
   return `The navigator says: "${text}"`;
@@ -150,6 +156,8 @@ export class PairController {
   private disposers: Array<() => void> = [];
   /** This mount's identity: native ops, calls and events carry it. */
   private mountId = newMountId();
+  /** Bumped by every send, so an older send's outcome never touches a newer turn. */
+  private turnSeq = 0;
   private disposed = false;
 
   constructor(private readonly deps: PairControllerDeps) {
@@ -211,7 +219,7 @@ export class PairController {
     if (this.turnActive) void this.stop();
     this.disposed = true;
     for (const d of this.disposers.splice(0)) d();
-    this.deps.port.close(this.deps.tileId).catch(() => {});
+    this.deps.port.close(this.deps.tileId, this.mountId).catch(() => {});
   }
 
   snapshot(): PairSnapshot {
@@ -301,7 +309,8 @@ export class PairController {
     const wasActive = this.turnActive;
     this.addTranscript("system", "Stopped by the navigator.");
     this.stopped = true;
-    this.tools.cancelActive("stop");
+    // The in-flight edit's commit is cancelled natively before the engine is told.
+    const cancelled = this.tools.cancelActive("stop");
     this.router.reset();
     this.deps.voice.cancel();
     this.askHeld = false;
@@ -317,13 +326,24 @@ export class PairController {
       this.changed();
       return this.stopping ?? Promise.resolve();
     }
-    const done = this.deps.port
-      .abort(this.deps.tileId)
+    const mount = this.mountId;
+    const clock = this.deps.clock ?? realClock;
+    const timer = new AbortController();
+    const timedOut = clock.sleep(STOP_TIMEOUT_MS, timer.signal).then(() => {
+      if (!timer.signal.aborted) throw new Error("the engine did not acknowledge in time");
+    });
+    const done = cancelled
+      .then(() => Promise.race([this.deps.port.abort(this.deps.tileId, mount), timedOut]))
       .then((generation) => {
-        this.minGeneration = Math.max(this.minGeneration, generation);
+        if (typeof generation === "number") this.minGeneration = Math.max(this.minGeneration, generation);
       })
-      .catch((e: Error) => this.addTranscript("system", `Abort failed: ${e.message}`))
+      .catch((e: Error) => {
+        this.addTranscript("system", `Abort failed: ${e.message}`);
+        // Give up on that session: its late calls and events are fenced off, and the next send replaces it.
+        if (this.mountId === mount) this.mountId = newMountId();
+      })
       .finally(() => {
+        timer.abort();
         this.stopping = null;
         const queued = this.afterStop.splice(0);
         this.changed();
@@ -398,12 +418,13 @@ export class PairController {
   // ---- engine side ----
 
   private send(prompt: string): void {
+    const seq = ++this.turnSeq;
     this.stopped = false;
     this.turnActive = true;
     this.status = "thinking";
     this.changed();
     this.deps.port
-      .send(this.deps.tileId, { cwd: this.deps.workspace, model: this.model, prompt, sessionId: this.sessionId, cliCommand: this.deps.cliCommand ?? null })
+      .send(this.deps.tileId, { mountId: this.mountId, cwd: this.deps.workspace, model: this.model, prompt, sessionId: this.sessionId, cliCommand: this.deps.cliCommand ?? null })
       .then(({ sessionId }) => {
         if (sessionId && sessionId !== this.sessionId) {
           this.sessionId = sessionId;
@@ -411,13 +432,14 @@ export class PairController {
         }
       })
       .catch((e: unknown) => {
+        if (seq !== this.turnSeq || !this.turnActive) return;
         this.addTranscript("system", `Could not reach the agent: ${e instanceof Error ? e.message : String(e)}`);
         this.endTurn();
       });
   }
 
   private async onToolCall(call: PairToolCall): Promise<string> {
-    if (this.stopped || this.stopping || this.isStale(call.generation)) return ABORTED_RESULT;
+    if (this.stopped || this.stopping || this.isStale(call.generation, call.mountId)) return ABORTED_RESULT;
     const a = call.args ?? {};
     const s = (k: string) => String(a[k] ?? "");
     switch (call.name) {
@@ -436,12 +458,13 @@ export class PairController {
     }
   }
 
-  private isStale(generation: number | undefined): boolean {
+  private isStale(generation: number | undefined, mountId: string | undefined): boolean {
+    if (mountId !== undefined && mountId !== this.mountId) return true;
     return generation !== undefined && generation < this.minGeneration;
   }
 
   private onAgentEvent(event: PairAgentEvent): void {
-    if (this.isStale(event.generation)) return;
+    if (this.isStale(event.generation, event.mountId)) return;
     switch (event.kind) {
       case "turn_start":
         return;

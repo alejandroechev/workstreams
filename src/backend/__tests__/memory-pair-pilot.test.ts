@@ -41,11 +41,11 @@ describe("MemoryPairPilot", () => {
       onToolCall: async (c) => (c.name === "ask_navigator" ? 'The navigator answered: "yes"' : `ok ${c.name}`),
       onEvent: (e) => events.push(e),
     });
-    const { sessionId } = await port.send("t1", { cwd: "/w", model: "m", prompt: taskPrompt("Build FizzBuzz"), sessionId: null });
+    const { sessionId } = await port.send("t1", { mountId: "m", cwd: "/w", model: "m", prompt: taskPrompt("Build FizzBuzz"), sessionId: null });
     expect(sessionId).toMatch(/^fake-/);
     await until(() => events.some((e) => e.kind === "idle"));
-    expect(events.slice(0, 2)).toEqual([{ kind: "session", sessionId, generation: 0 }, { kind: "turn_start", generation: 0 }]);
-    expect(events.slice(-1)[0]).toEqual({ kind: "idle", aborted: false, generation: 0 });
+    expect(events.slice(0, 2)).toEqual([{ kind: "session", sessionId, generation: 0, mountId: "m" }, { kind: "turn_start", generation: 0, mountId: "m" }]);
+    expect(events.slice(-1)[0]).toEqual({ kind: "idle", aborted: false, generation: 0, mountId: "m" });
     const log = port.log.filter((l) => l.kind === "tool_result");
     expect(log.map((l) => l.name)).toEqual(["say", "type_code", "ask_navigator", "replace_code", "run_command", "say"]);
     expect(port.log[0]).toMatchObject({ kind: "send", sessionId, resumed: false, model: "m" });
@@ -55,14 +55,40 @@ describe("MemoryPairPilot", () => {
   it("resumes a given session id and refuses a second turn at once", async () => {
     const { port } = setup();
     port.connect("t1", { onToolCall: () => new Promise(() => {}), onEvent: () => {} });
-    await port.send("t1", { cwd: "/w", model: "m", prompt: navigatorPrompt("hi"), sessionId: "fake-old" });
+    await port.send("t1", { mountId: "m", cwd: "/w", model: "m", prompt: navigatorPrompt("hi"), sessionId: "fake-old" });
     expect(port.log[0]).toMatchObject({ sessionId: "fake-old", resumed: true });
-    await expect(port.send("t1", { cwd: "/w", model: "m", prompt: "x", sessionId: "fake-old" })).rejects.toThrow(/already/);
+    await expect(port.send("t1", { mountId: "m", cwd: "/w", model: "m", prompt: "x", sessionId: "fake-old" })).rejects.toThrow(/already/);
+  });
+
+  it("tags calls with the mount; another mount's abort and close do nothing; a new mount's send replaces the old turn (round 2 f3)", async () => {
+    const { port } = setup();
+    const calls: Array<string | undefined> = [];
+    const events: PairAgentEvent[] = [];
+    port.connect("t1", {
+      onToolCall: (c) => {
+        calls.push(c.mountId);
+        return new Promise(() => {});
+      },
+      onEvent: (e) => events.push(e),
+    });
+    await port.send("t1", { mountId: "old", cwd: "/w", model: "m", prompt: taskPrompt("Build FizzBuzz"), sessionId: null });
+    await until(() => calls.length > 0);
+    expect(calls).toEqual(["old"]);
+    expect(await port.abort("t1", "stranger")).toBe(0);
+    await port.close("t1", "stranger");
+    expect(events.some((e) => e.kind === "idle")).toBe(false);
+    // A remount sends: the old mount's turn ends and its events stop.
+    await port.send("t1", { mountId: "new", cwd: "/w", model: "m", prompt: navigatorPrompt("hi"), sessionId: null });
+    await until(() => calls.length > 1);
+    expect(calls).toEqual(["old", "new"]);
+    expect(events.filter((e) => e.mountId === "old" && e.kind === "idle")).toEqual([]);
+    expect(await port.abort("t1", "old")).toBe(1);
+    expect(await port.abort("t1", "new")).toBe(2);
   });
 
   it("fails a turn for a tile with no connection", async () => {
     const { port } = setup();
-    await expect(port.send("nobody", { cwd: "/w", model: "m", prompt: "x", sessionId: null })).rejects.toThrow(/not connected/);
+    await expect(port.send("nobody", { mountId: "m", cwd: "/w", model: "m", prompt: "x", sessionId: null })).rejects.toThrow(/not connected/);
   });
 
   it("abort ends the turn as aborted", async () => {
@@ -70,13 +96,13 @@ describe("MemoryPairPilot", () => {
     const events: PairAgentEvent[] = [];
     let release!: (v: string) => void;
     port.connect("t1", { onToolCall: () => new Promise((r) => (release = r)), onEvent: (e) => events.push(e) });
-    await port.send("t1", { cwd: "/w", model: "m", prompt: taskPrompt("Build FizzBuzz"), sessionId: null });
+    await port.send("t1", { mountId: "m", cwd: "/w", model: "m", prompt: taskPrompt("Build FizzBuzz"), sessionId: null });
     await until(() => release !== undefined);
-    const aborting = port.abort("t1");
+    const aborting = port.abort("t1", "m");
     release("ABORTED: stop");
     expect(await aborting).toBe(1);
     expect(events.some((e) => e.kind === "idle")).toBe(false);
-    await port.close("t1");
+    await port.close("t1", "m");
   });
 
   it("reads, writes and lists workspace files", async () => {
@@ -138,12 +164,12 @@ describe("MemoryPairPilot", () => {
     const a = mk();
     let idle = false;
     a.connect("t1", { onToolCall: async (c) => (said.push(String(c.args.text)), "said"), onEvent: (e) => (idle = e.kind === "idle") });
-    await a.send("t1", { cwd: "/w", model: "m", prompt: navigatorPrompt("the codeword is PELICAN"), sessionId: "fake-9" });
+    await a.send("t1", { mountId: "m", cwd: "/w", model: "m", prompt: navigatorPrompt("the codeword is PELICAN"), sessionId: "fake-9" });
     await until(() => idle);
     idle = false;
     const b = mk();
     b.connect("t1", { onToolCall: async (c) => (said.push(String(c.args.text)), "said"), onEvent: (e) => (idle = e.kind === "idle") });
-    await b.send("t1", { cwd: "/w", model: "m", prompt: navigatorPrompt("what was the codeword?"), sessionId: "fake-9" });
+    await b.send("t1", { mountId: "m", cwd: "/w", model: "m", prompt: navigatorPrompt("what was the codeword?"), sessionId: "fake-9" });
     await until(() => idle);
     expect(said.slice(-1)[0]).toBe("The codeword was PELICAN.");
   });
@@ -165,7 +191,7 @@ describe("MemoryPairPilot edge cases", () => {
     port.onCliRequest("t1", async () => 2);
     offCli1();
     expect(await port.cliCall("w1", "pair.status", {})).toBe(2);
-    await port.send("t1", { cwd: "/w", model: "m", prompt: navigatorPrompt("hi"), sessionId: null });
+    await port.send("t1", { mountId: "m", cwd: "/w", model: "m", prompt: navigatorPrompt("hi"), sessionId: null });
     expect(events).toContain("turn_start");
     const timed = await port.runCommand("t1", { runId: "s", cwd: "/w", command: "sleep 1", timeoutMs: 5 }, () => {});
     expect(timed).toMatchObject({ timedOut: true, killed: false });
@@ -181,7 +207,7 @@ describe("MemoryPairPilot edge cases", () => {
       },
       onEvent: (e) => (idle = e.kind === "idle"),
     });
-    await port.send("t1", { cwd: "/w", model: "m", prompt: taskPrompt("Build FizzBuzz"), sessionId: null });
+    await port.send("t1", { mountId: "m", cwd: "/w", model: "m", prompt: taskPrompt("Build FizzBuzz"), sessionId: null });
     await until(() => port.log.some((l) => l.kind === "tool_result" && l.result.startsWith("ABORTED")));
     expect(idle).toBe(false);
   });
@@ -200,7 +226,7 @@ describe("MemoryPairPilot relay: request order and generations (f2, f3)", () => 
       },
       onEvent: (e) => (idle = idle || e.kind === "idle"),
     });
-    await port.send("t1", { cwd: "/w", model: "m", prompt: taskPrompt("Write two files in parallel"), sessionId: null });
+    await port.send("t1", { mountId: "m", cwd: "/w", model: "m", prompt: taskPrompt("Write two files in parallel"), sessionId: null });
     await until(() => idle);
     expect(seen[0]).toEqual({ name: "type_code", path: "a.js", generation: 0 });
     expect(seen.some((s) => s.path === "b.js")).toBe(false);
@@ -214,7 +240,7 @@ describe("MemoryPairPilot relay: request order and generations (f2, f3)", () => 
     expect(seen[1]).toMatchObject({ name: "say", generation: 1 });
   });
 
-  it("abort retires the generation, waits for the turn to end, hides its idle and returns the new generation", async () => {
+  it("abort retires the generation, drops the running call as natively, hides the idle and returns the new generation", async () => {
     const { port } = setup();
     const events: string[] = [];
     let release!: (v: string) => void;
@@ -222,16 +248,11 @@ describe("MemoryPairPilot relay: request order and generations (f2, f3)", () => 
       onToolCall: (c) => (c.name === "say" ? Promise.resolve("said") : new Promise((r) => (release = r))),
       onEvent: (e) => events.push(`${e.kind}@${e.generation}`),
     });
-    await port.send("t1", { cwd: "/w", model: "m", prompt: taskPrompt("Build FizzBuzz"), sessionId: null });
+    await port.send("t1", { mountId: "m", cwd: "/w", model: "m", prompt: taskPrompt("Build FizzBuzz"), sessionId: null });
     await until(() => release !== undefined);
-    const aborting = port.abort("t1");
-    let done = false;
-    void aborting.then(() => (done = true));
-    await new Promise((r) => setTimeout(r, 5));
-    expect(done).toBe(false);
-    release("ABORTED: stop");
-    expect(await aborting).toBe(1);
+    // The tile never answers: the Stop does not wait for it.
+    expect(await port.abort("t1", "m")).toBe(1);
     expect(events).toEqual(["session@0", "turn_start@0"]);
-    expect(await port.abort("t1")).toBe(2);
+    expect(await port.abort("t1", "m")).toBe(2);
   });
 });

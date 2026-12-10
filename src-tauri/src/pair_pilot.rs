@@ -127,6 +127,10 @@ struct TileCalls {
     arrived: std::collections::HashSet<u64>,
     /// Sequences finished (run, skipped or dropped).
     done: std::collections::BTreeSet<u64>,
+    /// The open session allowed to reach the tile; any other one is fenced off.
+    session_key: Option<u64>,
+    /// The tile mount that owns that session.
+    mount: Option<String>,
 }
 
 impl TileCalls {
@@ -155,6 +159,7 @@ impl TileCalls {
 }
 
 struct PendingCall {
+    mount: String,
     ack: Option<oneshot::Sender<()>>,
     result: oneshot::Sender<String>,
 }
@@ -248,8 +253,41 @@ impl ToolRelay {
         self.with_tile(tile_id, |tile| tile.generation)
     }
 
+    /// The session `key` (owned by `mount`) is now the only one that reaches the tile.
+    pub fn bind(&self, tile_id: &str, key: u64, mount: &str) {
+        self.with_tile(tile_id, |t| {
+            t.session_key = Some(key);
+            t.mount = Some(mount.to_string());
+        });
+    }
+
+    /// No session reaches the tile until the next [`Self::bind`].
+    pub fn fence(&self, tile_id: &str) {
+        self.with_tile(tile_id, |t| t.session_key = None);
+        self.notify.notify_waiters();
+    }
+
+    pub fn mount(&self, tile_id: &str) -> Option<String> {
+        self.with_tile(tile_id, |t| t.mount.clone())
+    }
+
+    fn is_current(&self, tile_id: &str, key: u64) -> bool {
+        self.with_tile(tile_id, |t| t.session_key == Some(key))
+    }
+
     /// Runs one tool call on the tile, in request order; returns its text result.
-    pub async fn call(&self, tile_id: &str, call_id: &str, name: &str, args: Value) -> String {
+    pub async fn call(
+        &self,
+        tile_id: &str,
+        key: u64,
+        call_id: &str,
+        name: &str,
+        args: Value,
+    ) -> String {
+        // A fenced (discarded or replaced) session never reaches the tile.
+        if !self.is_current(tile_id, key) {
+            return ABORTED_RESULT.to_string();
+        }
         // 1. Its request sequence and generation.
         let deadline = tokio::time::Instant::now() + self.order_wait;
         let (seq, generation) = loop {
@@ -302,11 +340,17 @@ impl ToolRelay {
             return result.to_string();
         }
         // 4. Relay it and wait for the tile's acknowledgement, then its result.
+        let Some(mount) = self.with_tile(tile_id, |t| {
+            (t.session_key == Some(key)).then(|| t.mount.clone().unwrap_or_default())
+        }) else {
+            return ABORTED_RESULT.to_string();
+        };
         let (ack_tx, ack_rx) = oneshot::channel();
         let (result_tx, result_rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(
             (tile_id.to_string(), call_id.to_string()),
             PendingCall {
+                mount: mount.clone(),
                 ack: Some(ack_tx),
                 result: result_tx,
             },
@@ -314,7 +358,7 @@ impl ToolRelay {
         self.emitter.emit(
             TOOL_EVENT,
             json!({"tileId": tile_id, "callId": call_id, "name": name, "args": args,
-                   "generation": generation, "seq": seq}),
+                   "generation": generation, "seq": seq, "mountId": mount}),
         );
         match tokio::time::timeout(self.ack_timeout, ack_rx).await {
             Ok(Ok(())) => {}
@@ -332,11 +376,12 @@ impl ToolRelay {
     }
 
     /// The tile picked a call up.
-    pub fn ack(&self, tile_id: &str, call_id: &str) -> Result<(), String> {
+    pub fn ack(&self, tile_id: &str, mount: &str, call_id: &str) -> Result<(), String> {
         let mut pending = self.pending.lock().unwrap();
         let call = pending
             .get_mut(&(tile_id.to_string(), call_id.to_string()))
-            .ok_or_else(|| format!("No pending tool call {call_id} for this tile"))?;
+            .filter(|call| call.mount == mount)
+            .ok_or_else(|| format!("No pending tool call {call_id} for this mount"))?;
         if let Some(ack) = call.ack.take() {
             let _ = ack.send(());
         }
@@ -344,13 +389,21 @@ impl ToolRelay {
     }
 
     /// Delivers the tile's result for a call.
-    pub fn resolve(&self, tile_id: &str, call_id: &str, result: String) -> Result<(), String> {
-        let call = self
-            .pending
-            .lock()
-            .unwrap()
-            .remove(&(tile_id.to_string(), call_id.to_string()))
-            .ok_or_else(|| format!("No pending tool call {call_id} for this tile"))?;
+    pub fn resolve(
+        &self,
+        tile_id: &str,
+        mount: &str,
+        call_id: &str,
+        result: String,
+    ) -> Result<(), String> {
+        let key = (tile_id.to_string(), call_id.to_string());
+        let call = {
+            let mut pending = self.pending.lock().unwrap();
+            if pending.get(&key).is_none_or(|call| call.mount != mount) {
+                return Err(format!("No pending tool call {call_id} for this mount"));
+            }
+            pending.remove(&key).unwrap()
+        };
         if let Some(ack) = call.ack {
             let _ = ack.send(());
         }
@@ -398,19 +451,27 @@ impl ToolRelay {
 
     /// Emits an engine event for the tile, tagged with its generation; while a
     /// Stop is in progress the aborted turn's events are swallowed.
-    pub fn emit_agent(&self, tile_id: &str, mut payload: Value) {
-        let (aborting, generation) = self.with_tile(tile_id, |t| {
+    pub fn emit_agent(&self, tile_id: &str, key: u64, mut payload: Value) {
+        let state = self.with_tile(tile_id, |t| {
+            if t.session_key != Some(key) {
+                return None;
+            }
             if t.aborting && payload["kind"] == "idle" {
                 t.idle_seen = true;
             }
-            (t.aborting, t.generation)
+            Some((t.aborting, t.generation, t.mount.clone()))
         });
+        // Events of a fenced session never reach the tile.
+        let Some((aborting, generation, mount)) = state else {
+            return;
+        };
         if aborting {
             self.notify.notify_waiters();
             return;
         }
         payload["tileId"] = json!(tile_id);
         payload["generation"] = json!(generation);
+        payload["mountId"] = json!(mount);
         self.emitter.emit(AGENT_EVENT, payload);
     }
 
@@ -433,6 +494,9 @@ pub struct SessionSpec {
     pub resume_id: Option<String>,
     /// The workspace's configured Copilot command, to find the CLI.
     pub cli_command: Option<String>,
+    /// This open session's identity: its tool calls and events carry it, and
+    /// once it is fenced they never reach the tile.
+    pub key: u64,
 }
 
 /// One open Copilot session.
@@ -460,15 +524,26 @@ struct OpenSession {
     session: Arc<dyn PairSession>,
     model: String,
     cwd: String,
+    key: u64,
+    mount: String,
 }
 
 /// The per-tile sessions.
+///
+/// Every operation on a tile (open, send, abort, close) runs under that
+/// tile's own lock, and carries the identity of the tile *mount* that issued
+/// it: a send from a new mount replaces the old mount's session, and an old
+/// mount's abort or close never touches a newer one. Each opened session has
+/// its own key; once it is fenced (replaced, or discarded after a Stop that
+/// did not finish in time) its tool calls and events never reach the tile.
 pub struct PairEngine {
     runtime: Arc<dyn PairRuntime>,
     emitter: Arc<dyn Emitter>,
     relay: Arc<ToolRelay>,
-    sessions: tokio::sync::Mutex<HashMap<String, OpenSession>>,
-    /// How long a Stop waits for the aborted turn's idle event.
+    sessions: Mutex<HashMap<String, OpenSession>>,
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    next_key: std::sync::atomic::AtomicU64,
+    /// The bound on a whole Stop: the abort call and the aborted turn's idle.
     abort_wait: std::time::Duration,
 }
 
@@ -488,127 +563,197 @@ impl PairEngine {
             relay,
             runtime,
             emitter,
-            sessions: tokio::sync::Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            locks: Mutex::new(HashMap::new()),
+            next_key: std::sync::atomic::AtomicU64::new(1),
             abort_wait,
         }
+    }
+
+    fn tile_lock(&self, tile_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.locks
+            .lock()
+            .unwrap()
+            .entry(tile_id.to_string())
+            .or_default()
+            .clone()
     }
 
     pub async fn list_models(&self, cli_command: Option<&str>) -> Result<Vec<String>, String> {
         self.runtime.list_models(cli_command).await
     }
 
+    /// Drops the tile's session from the engine and fences it off, then lets
+    /// it wind down in the background (bounded); it stays on disk for resume.
+    fn discard(&self, tile_id: &str) -> Option<String> {
+        let open = self.sessions.lock().unwrap().remove(tile_id)?;
+        self.relay.fence(tile_id);
+        let id = open.session.id();
+        let wait = self.abort_wait;
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(wait, async {
+                let _ = open.session.abort().await;
+                open.session.disconnect().await;
+            })
+            .await;
+        });
+        Some(id)
+    }
+
     /// Starts a turn for the tile, opening (or resuming) its session first
-    /// when it has none, or when the model or folder changed. Returns the
-    /// session id, which the tile keeps for resume.
+    /// when it has none, when the model or folder changed, or when a new
+    /// mount of the tile is sending. Returns the session id for resume.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send(
         &self,
         tile_id: &str,
+        mount: &str,
         cwd: &str,
         model: &str,
         session_id: Option<String>,
         prompt: &str,
         cli_command: Option<String>,
     ) -> Result<String, String> {
-        let session = {
-            let mut sessions = self.sessions.lock().await;
-            let reusable = sessions
-                .get(tile_id)
-                .filter(|open| open.model == model && open.cwd == cwd)
-                .map(|open| open.session.clone());
-            match reusable {
-                Some(session) => session,
-                None => {
-                    let previous = sessions.remove(tile_id);
-                    let resume_id = previous
-                        .as_ref()
-                        .map(|open| open.session.id())
-                        .or(session_id);
-                    if let Some(previous) = previous {
-                        previous.session.disconnect().await;
-                    }
-                    let session = self
-                        .runtime
-                        .open(
-                            SessionSpec {
-                                tile_id: tile_id.to_string(),
-                                cwd: cwd.to_string(),
-                                model: model.to_string(),
-                                resume_id,
-                                cli_command,
-                            },
-                            self.relay.clone(),
-                            self.emitter.clone(),
-                        )
-                        .await?;
-                    // Saved by the tile at once, so a crash mid-turn can still resume it.
-                    self.relay.emit_agent(
-                        tile_id,
-                        json!({"kind": "session", "sessionId": session.id()}),
-                    );
-                    sessions.insert(
-                        tile_id.to_string(),
-                        OpenSession {
-                            session: session.clone(),
-                            model: model.to_string(),
+        let lock = self.tile_lock(tile_id);
+        let _op = lock.lock().await;
+        let reusable = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(tile_id)
+            .filter(|open| open.model == model && open.cwd == cwd && open.mount == mount)
+            .map(|open| open.session.clone());
+        let session = match reusable {
+            Some(session) => session,
+            None => {
+                let resume_id = self.discard(tile_id).or(session_id);
+                let key = self
+                    .next_key
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.relay.bind(tile_id, key, mount);
+                let session = self
+                    .runtime
+                    .open(
+                        SessionSpec {
+                            tile_id: tile_id.to_string(),
                             cwd: cwd.to_string(),
+                            model: model.to_string(),
+                            resume_id,
+                            cli_command,
+                            key,
                         },
-                    );
-                    session
-                }
+                        self.relay.clone(),
+                        self.emitter.clone(),
+                    )
+                    .await
+                    .inspect_err(|_| self.relay.fence(tile_id))?;
+                // Saved by the tile at once, so a crash mid-turn can still resume it.
+                self.relay.emit_agent(
+                    tile_id,
+                    key,
+                    json!({"kind": "session", "sessionId": session.id()}),
+                );
+                self.sessions.lock().unwrap().insert(
+                    tile_id.to_string(),
+                    OpenSession {
+                        session: session.clone(),
+                        model: model.to_string(),
+                        cwd: cwd.to_string(),
+                        key,
+                        mount: mount.to_string(),
+                    },
+                );
+                session
             }
         };
         session.send(prompt).await?;
         Ok(session.id())
     }
 
-    pub fn tool_result(&self, tile_id: &str, call_id: &str, result: String) -> Result<(), String> {
-        self.relay.resolve(tile_id, call_id, result)
+    pub fn tool_result(
+        &self,
+        tile_id: &str,
+        mount: &str,
+        call_id: &str,
+        result: String,
+    ) -> Result<(), String> {
+        self.relay.resolve(tile_id, mount, call_id, result)
     }
 
-    pub fn tool_ack(&self, tile_id: &str, call_id: &str) -> Result<(), String> {
-        self.relay.ack(tile_id, call_id)
+    pub fn tool_ack(&self, tile_id: &str, mount: &str, call_id: &str) -> Result<(), String> {
+        self.relay.ack(tile_id, mount, call_id)
     }
 
     /// Stops the tile's turn: its generation is retired (waiting and queued
-    /// calls end ABORTED), the SDK aborts, and this returns once the aborted
-    /// turn went idle (bounded), with the new generation. Nothing of the old
-    /// turn reaches the tile after that.
-    pub async fn abort(&self, tile_id: &str) -> Result<u64, String> {
+    /// calls end ABORTED), and the SDK abort plus the aborted turn's idle are
+    /// awaited together, bounded. If that does not finish in time (or fails),
+    /// the session is discarded instead of reused: fenced off, and resumed
+    /// fresh on the next send. Returns the new generation. An abort from a
+    /// mount that no longer owns the tile does nothing.
+    pub async fn abort(&self, tile_id: &str, mount: &str) -> Result<u64, String> {
+        let lock = self.tile_lock(tile_id);
+        let _op = lock.lock().await;
+        if self
+            .relay
+            .mount(tile_id)
+            .is_some_and(|owner| owner != mount)
+        {
+            return Ok(self.relay.generation(tile_id));
+        }
         let generation = self.relay.begin_abort(tile_id);
         let session = self
             .sessions
             .lock()
-            .await
+            .unwrap()
             .get(tile_id)
             .map(|open| open.session.clone());
-        let result = match session {
-            Some(session) => match session.abort().await {
-                Ok(()) => {
-                    self.relay.wait_aborted_idle(tile_id, self.abort_wait).await;
-                    Ok(generation)
-                }
-                Err(e) => Err(e),
-            },
-            None => Ok(generation),
-        };
-        self.relay.end_abort(tile_id);
-        result
-    }
-
-    /// Drops the tile's session (the tile or its workstream closed); the
-    /// session stays on disk for a later resume.
-    pub async fn close(&self, tile_id: &str) {
-        self.relay.begin_abort(tile_id);
-        let open = self.sessions.lock().await.remove(tile_id);
-        if let Some(open) = open {
-            let _ = open.session.abort().await;
-            open.session.disconnect().await;
+        if let Some(session) = session {
+            let relay = self.relay.clone();
+            let wait = self.abort_wait;
+            let finished = tokio::time::timeout(wait, async {
+                session.abort().await?;
+                relay.wait_aborted_idle(tile_id, wait).await;
+                Ok::<(), String>(())
+            })
+            .await;
+            if !matches!(finished, Ok(Ok(()))) {
+                self.discard(tile_id);
+            }
         }
         self.relay.end_abort(tile_id);
+        Ok(generation)
+    }
+
+    /// The tile (or its workstream) closed: its session is discarded. A close
+    /// from a mount that no longer owns the tile does nothing. Returns whether
+    /// it acted.
+    pub async fn close(&self, tile_id: &str, mount: &str) -> bool {
+        let lock = self.tile_lock(tile_id);
+        let _op = lock.lock().await;
+        if self
+            .relay
+            .mount(tile_id)
+            .is_some_and(|owner| owner != mount)
+        {
+            return false;
+        }
+        self.relay.begin_abort(tile_id);
+        self.discard(tile_id);
+        self.relay.end_abort(tile_id);
+        true
     }
 
     pub fn relay(&self) -> &ToolRelay {
         &self.relay
+    }
+
+    /// The open session's key (tests).
+    pub fn session_key(&self, tile_id: &str) -> Option<u64> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(tile_id)
+            .map(|open| open.key)
     }
 }
 
@@ -1471,6 +1616,7 @@ impl SdkRuntime {
 
 struct RelayTool {
     tile_id: String,
+    key: u64,
     relay: Arc<ToolRelay>,
 }
 
@@ -1484,6 +1630,7 @@ impl copilot_sdk::tool::ToolHandler for RelayTool {
             .relay
             .call(
                 &self.tile_id,
+                self.key,
                 &invocation.tool_call_id,
                 &invocation.tool_name,
                 invocation.arguments,
@@ -1493,7 +1640,7 @@ impl copilot_sdk::tool::ToolHandler for RelayTool {
     }
 }
 
-fn sdk_tools(tile_id: &str, relay: &Arc<ToolRelay>) -> Vec<copilot_sdk::Tool> {
+fn sdk_tools(tile_id: &str, key: u64, relay: &Arc<ToolRelay>) -> Vec<copilot_sdk::Tool> {
     tool_specs()
         .into_iter()
         .map(|spec| {
@@ -1502,6 +1649,7 @@ fn sdk_tools(tile_id: &str, relay: &Arc<ToolRelay>) -> Vec<copilot_sdk::Tool> {
                 .with_parameters(spec.parameters)
                 .with_handler(Arc::new(RelayTool {
                     tile_id: tile_id.to_string(),
+                    key,
                     relay: relay.clone(),
                 }))
         })
@@ -1563,7 +1711,7 @@ impl PairRuntime for SdkRuntime {
         _emitter: Arc<dyn Emitter>,
     ) -> Result<Arc<dyn PairSession>, String> {
         let client = self.client(spec.cli_command.as_deref()).await?;
-        let tools = sdk_tools(&spec.tile_id, &relay);
+        let tools = sdk_tools(&spec.tile_id, spec.key, &relay);
         let allowed = available_tools()?;
         let system = copilot_sdk::SystemMessageConfig::new()
             .with_mode("append")
@@ -1602,6 +1750,7 @@ impl PairRuntime for SdkRuntime {
         };
         let mut events = session.subscribe();
         let tile_id = spec.tile_id.clone();
+        let key = spec.key;
         tokio::spawn(async move {
             loop {
                 match events.recv().await {
@@ -1614,7 +1763,7 @@ impl PairRuntime for SdkRuntime {
                             }
                         }
                         if let Some(payload) = agent_event(&event.event_type, &event.data, !main) {
-                            relay.emit_agent(&tile_id, payload);
+                            relay.emit_agent(&tile_id, key, payload);
                         }
                     }
                     Err(e) => {
@@ -1681,6 +1830,7 @@ pub async fn pair_list_models(
 pub async fn pair_send(
     state: PairState<'_>,
     tile_id: String,
+    mount_id: String,
     cwd: String,
     model: String,
     session_id: Option<String>,
@@ -1689,7 +1839,15 @@ pub async fn pair_send(
 ) -> Result<String, String> {
     state
         .engine
-        .send(&tile_id, &cwd, &model, session_id, &prompt, cli_command)
+        .send(
+            &tile_id,
+            &mount_id,
+            &cwd,
+            &model,
+            session_id,
+            &prompt,
+            cli_command,
+        )
         .await
 }
 
@@ -1697,26 +1855,44 @@ pub async fn pair_send(
 pub fn pair_tool_result(
     state: PairState<'_>,
     tile_id: String,
+    mount_id: String,
     call_id: String,
     result: String,
 ) -> Result<(), String> {
-    state.engine.tool_result(&tile_id, &call_id, result)
+    state
+        .engine
+        .tool_result(&tile_id, &mount_id, &call_id, result)
 }
 
 #[tauri::command]
-pub async fn pair_abort(state: PairState<'_>, tile_id: String) -> Result<u64, String> {
-    state.engine.abort(&tile_id).await
+pub async fn pair_abort(
+    state: PairState<'_>,
+    tile_id: String,
+    mount_id: String,
+) -> Result<u64, String> {
+    state.engine.abort(&tile_id, &mount_id).await
 }
 
 #[tauri::command]
-pub fn pair_tool_ack(state: PairState<'_>, tile_id: String, call_id: String) -> Result<(), String> {
-    state.engine.tool_ack(&tile_id, &call_id)
+pub fn pair_tool_ack(
+    state: PairState<'_>,
+    tile_id: String,
+    mount_id: String,
+    call_id: String,
+) -> Result<(), String> {
+    state.engine.tool_ack(&tile_id, &mount_id, &call_id)
 }
 
 #[tauri::command]
-pub async fn pair_close(state: PairState<'_>, tile_id: String) -> Result<(), String> {
-    state.commands.kill_tile(&tile_id);
-    state.engine.close(&tile_id).await;
+pub async fn pair_close(
+    state: PairState<'_>,
+    tile_id: String,
+    mount_id: String,
+) -> Result<(), String> {
+    // An old mount's close never touches a newer mount of the same tile.
+    if state.engine.close(&tile_id, &mount_id).await {
+        state.commands.kill_tile(&tile_id);
+    }
     Ok(())
 }
 
@@ -1850,17 +2026,22 @@ mod tests {
     }
 
     fn relay(recorder: &Arc<Recorder>) -> Arc<ToolRelay> {
-        Arc::new(ToolRelay::with_timeouts(
+        let relay = Arc::new(ToolRelay::with_timeouts(
             recorder.clone(),
             std::time::Duration::from_millis(300),
             std::time::Duration::from_millis(50),
-        ))
+        ));
+        relay.bind("t1", KEY, "m");
+        relay.bind("t2", KEY, "m");
+        relay
     }
+
+    const KEY: u64 = 1_000;
 
     /// The tile's side: pick the call up, then answer it.
     fn answer(relay: &ToolRelay, tile: &str, call: &str, result: &str) {
-        relay.ack(tile, call).unwrap();
-        relay.resolve(tile, call, result.into()).unwrap();
+        relay.ack(tile, "m", call).unwrap();
+        relay.resolve(tile, "m", call, result.into()).unwrap();
     }
 
     fn spawn_call(
@@ -1871,7 +2052,7 @@ mod tests {
         let relay = relay.clone();
         tokio::spawn(async move {
             relay
-                .call(tile, call, "type_code", json!({"path": call}))
+                .call(tile, KEY, call, "type_code", json!({"path": call}))
                 .await
         })
     }
@@ -1943,8 +2124,8 @@ mod tests {
         assert_eq!(a.await.unwrap(), ABORTED_RESULT);
         assert_eq!(b.await.unwrap(), ABORTED_RESULT);
         assert_eq!(recorder.tool_calls().len(), 1);
-        assert!(relay.resolve("t1", "a", "late".into()).is_err());
-        assert!(relay.ack("t1", "a").is_err());
+        assert!(relay.resolve("t1", "m", "a", "late".into()).is_err());
+        assert!(relay.ack("t1", "m", "a").is_err());
         relay.end_abort("t1");
     }
 
@@ -1952,7 +2133,7 @@ mod tests {
     async fn a_call_nobody_picks_up_returns_an_error_the_agent_can_see() {
         let recorder = Arc::new(Recorder::default());
         let relay = relay(&recorder);
-        let result = relay.call("t1", "x", "say", json!({})).await;
+        let result = relay.call("t1", KEY, "x", "say", json!({})).await;
         assert_eq!(result, NO_TILE_RESULT);
         assert_eq!(relay.pending_count("t1"), 0);
     }
@@ -1999,15 +2180,15 @@ mod tests {
     async fn events_carry_the_generation_and_a_stopped_turn_s_events_are_swallowed() {
         let recorder = Arc::new(Recorder::default());
         let relay = relay(&recorder);
-        relay.emit_agent("t1", json!({"kind": "turn_start"}));
+        relay.emit_agent("t1", KEY, json!({"kind": "turn_start"}));
         relay.begin_abort("t1");
-        relay.emit_agent("t1", json!({"kind": "message", "text": "late"}));
-        relay.emit_agent("t1", json!({"kind": "idle", "aborted": true}));
+        relay.emit_agent("t1", KEY, json!({"kind": "message", "text": "late"}));
+        relay.emit_agent("t1", KEY, json!({"kind": "idle", "aborted": true}));
         relay
             .wait_aborted_idle("t1", std::time::Duration::from_secs(1))
             .await;
         relay.end_abort("t1");
-        relay.emit_agent("t1", json!({"kind": "turn_start"}));
+        relay.emit_agent("t1", KEY, json!({"kind": "turn_start"}));
         let events: Vec<Value> = recorder
             .events
             .lock()
@@ -2019,8 +2200,8 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                json!({"kind": "turn_start", "tileId": "t1", "generation": 0}),
-                json!({"kind": "turn_start", "tileId": "t1", "generation": 1}),
+                json!({"kind": "turn_start", "tileId": "t1", "generation": 0, "mountId": "m"}),
+                json!({"kind": "turn_start", "tileId": "t1", "generation": 1, "mountId": "m"}),
             ]
         );
     }
@@ -2045,11 +2226,14 @@ mod tests {
         aborts: Arc<AtomicUsize>,
         disconnects: Arc<AtomicUsize>,
         fail: bool,
+        hang_abort: bool,
     }
 
     struct FakeSession {
         id: String,
         tile: String,
+        key: u64,
+        hang_abort: bool,
         relay: Arc<ToolRelay>,
         sent: Arc<Mutex<Vec<String>>>,
         aborts: Arc<AtomicUsize>,
@@ -2067,11 +2251,14 @@ mod tests {
         }
         async fn abort(&self) -> Result<(), String> {
             self.aborts.fetch_add(1, Ordering::SeqCst);
+            if self.hang_abort {
+                std::future::pending::<()>().await;
+            }
             // Like the SDK: the aborted turn's idle arrives shortly after.
-            let (relay, tile) = (self.relay.clone(), self.tile.clone());
+            let (relay, tile, key) = (self.relay.clone(), self.tile.clone(), self.key);
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                relay.emit_agent(&tile, json!({"kind": "idle", "aborted": true}));
+                relay.emit_agent(&tile, key, json!({"kind": "idle", "aborted": true}));
             });
             Ok(())
         }
@@ -2101,6 +2288,8 @@ mod tests {
                     .resume_id
                     .unwrap_or_else(|| format!("s{}", opened.len())),
                 tile: spec.tile_id.clone(),
+                key: spec.key,
+                hang_abort: self.hang_abort,
                 relay,
                 sent: self.sent.clone(),
                 aborts: self.aborts.clone(),
@@ -2123,11 +2312,11 @@ mod tests {
         let runtime = Arc::new(FakeRuntime::default());
         let engine = engine(runtime.clone());
         let id = engine
-            .send("t1", "/w", "m1", None, "task", None)
+            .send("t1", "m", "/w", "m1", None, "task", None)
             .await
             .unwrap();
         let again = engine
-            .send("t1", "/w", "m1", Some(id.clone()), "more", None)
+            .send("t1", "m", "/w", "m1", Some(id.clone()), "more", None)
             .await
             .unwrap();
         assert_eq!(id, again);
@@ -2142,7 +2331,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let engine = PairEngine::new(runtime, recorder.clone());
         let id = engine
-            .send("t1", "/w", "m1", None, "task", None)
+            .send("t1", "m", "/w", "m1", None, "task", None)
             .await
             .unwrap();
         let events = recorder.events.lock().unwrap().clone();
@@ -2159,6 +2348,7 @@ mod tests {
         let id = engine
             .send(
                 "t1",
+                "m",
                 "/w",
                 "m1",
                 Some("saved".into()),
@@ -2183,14 +2373,15 @@ mod tests {
         let runtime = Arc::new(FakeRuntime::default());
         let engine = engine(runtime.clone());
         let id = engine
-            .send("t1", "/w", "m1", None, "a", None)
+            .send("t1", "m", "/w", "m1", None, "a", None)
             .await
             .unwrap();
         let id2 = engine
-            .send("t1", "/w", "m2", Some(id.clone()), "b", None)
+            .send("t1", "m", "/w", "m2", Some(id.clone()), "b", None)
             .await
             .unwrap();
         assert_eq!(id, id2);
+        settle().await;
         let opened = runtime.opened.lock().unwrap();
         assert_eq!(opened[1], ("m2".to_string(), "/w".to_string(), Some(id)));
         assert_eq!(runtime.disconnects.load(Ordering::SeqCst), 1);
@@ -2201,21 +2392,24 @@ mod tests {
         let runtime = Arc::new(FakeRuntime::default());
         let engine = Arc::new(engine(runtime.clone()));
         engine
-            .send("t1", "/w", "m1", None, "a", None)
+            .send("t1", "m", "/w", "m1", None, "a", None)
             .await
             .unwrap();
         let e = engine.clone();
-        let call = tokio::spawn(async move { e.relay().call("t1", "c1", "say", json!({})).await });
+        let key = engine.session_key("t1").unwrap();
+        let call =
+            tokio::spawn(async move { e.relay().call("t1", key, "c1", "say", json!({})).await });
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        engine.tool_ack("t1", "c1").unwrap();
-        assert_eq!(engine.abort("t1").await.unwrap(), 1);
+        engine.tool_ack("t1", "m", "c1").unwrap();
+        assert_eq!(engine.abort("t1", "m").await.unwrap(), 1);
         assert_eq!(call.await.unwrap(), ABORTED_RESULT);
         assert_eq!(runtime.aborts.load(Ordering::SeqCst), 1);
-        engine.close("t1").await;
+        assert!(engine.close("t1", "m").await);
+        settle().await;
         assert_eq!(runtime.disconnects.load(Ordering::SeqCst), 1);
-        assert_eq!(engine.abort("t1").await.unwrap(), 3);
-        assert!(engine.tool_result("t1", "c1", "x".into()).is_err());
-        assert!(engine.tool_ack("t1", "c1").is_err());
+        assert_eq!(engine.abort("t1", "m").await.unwrap(), 3);
+        assert!(engine.tool_result("t1", "m", "c1", "x".into()).is_err());
+        assert!(engine.tool_ack("t1", "m", "c1").is_err());
     }
 
     #[tokio::test]
@@ -2224,11 +2418,11 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let engine = engine_with(runtime, recorder.clone());
         engine
-            .send("t1", "/w", "m1", None, "a", None)
+            .send("t1", "m", "/w", "m1", None, "a", None)
             .await
             .unwrap();
         let started = std::time::Instant::now();
-        assert_eq!(engine.abort("t1").await.unwrap(), 1);
+        assert_eq!(engine.abort("t1", "m").await.unwrap(), 1);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(1),
             "it waited for the idle, not the timeout"
@@ -2244,6 +2438,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_old_mounts_abort_or_close_never_touches_the_new_mounts_session() {
+        let runtime = Arc::new(FakeRuntime::default());
+        let engine = engine(runtime.clone());
+        let id = engine
+            .send("t1", "old", "/w", "m1", None, "a", None)
+            .await
+            .unwrap();
+        // A remount of the tile sends: the old mount's session is replaced and resumed.
+        let id2 = engine
+            .send("t1", "new", "/w", "m1", Some(id.clone()), "b", None)
+            .await
+            .unwrap();
+        assert_eq!(id, id2);
+        settle().await;
+        assert_eq!(runtime.opened.lock().unwrap().len(), 2);
+        assert_eq!(runtime.opened.lock().unwrap()[1].2, Some(id));
+        assert_eq!(runtime.disconnects.load(Ordering::SeqCst), 1);
+        let generation = engine.relay().generation("t1");
+        // The old mount unmounts late.
+        assert!(!engine.close("t1", "old").await);
+        assert_eq!(engine.abort("t1", "old").await.unwrap(), generation);
+        settle().await;
+        assert_eq!(runtime.disconnects.load(Ordering::SeqCst), 1);
+        assert!(engine.session_key("t1").is_some());
+        // Its replies are refused too.
+        let e_key = engine.session_key("t1").unwrap();
+        let relay = engine.relay.clone();
+        let call =
+            tokio::spawn(async move { relay.call("t1", e_key, "c", "say", json!({})).await });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(engine.tool_ack("t1", "old", "c").is_err());
+        assert!(engine.tool_result("t1", "old", "c", "x".into()).is_err());
+        engine.tool_ack("t1", "new", "c").unwrap();
+        engine.tool_result("t1", "new", "c", "said".into()).unwrap();
+        assert_eq!(call.await.unwrap(), "said");
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_hangs_is_bounded_and_discards_the_session() {
+        let runtime = Arc::new(FakeRuntime {
+            hang_abort: true,
+            ..Default::default()
+        });
+        let recorder = Arc::new(Recorder::default());
+        let relay = relay(&recorder);
+        let engine = PairEngine::with_relay(
+            runtime.clone(),
+            recorder.clone(),
+            relay,
+            std::time::Duration::from_millis(100),
+        );
+        let id = engine
+            .send("t1", "m", "/w", "m1", None, "a", None)
+            .await
+            .unwrap();
+        let old_key = engine.session_key("t1").unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(engine.abort("t1", "m").await.unwrap(), 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(
+            engine.session_key("t1").is_none(),
+            "the session was discarded"
+        );
+        // The old session's late events and calls never reach the tile.
+        engine
+            .relay()
+            .emit_agent("t1", old_key, json!({"kind": "message", "text": "late"}));
+        assert_eq!(
+            engine
+                .relay()
+                .call("t1", old_key, "late", "say", json!({}))
+                .await,
+            ABORTED_RESULT
+        );
+        assert!(recorder.tool_calls().is_empty());
+        assert!(!recorder
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(e, p)| e == AGENT_EVENT && p["text"] == "late"));
+        // The next send resumes it in a fresh session.
+        engine
+            .send("t1", "m", "/w", "m1", Some(id.clone()), "again", None)
+            .await
+            .unwrap();
+        assert_ne!(engine.session_key("t1"), Some(old_key));
+        assert_eq!(runtime.opened.lock().unwrap()[1].2, Some(id));
+    }
+
+    #[tokio::test]
     async fn a_runtime_failure_is_reported() {
         let runtime = Arc::new(FakeRuntime {
             fail: true,
@@ -2252,7 +2537,7 @@ mod tests {
         let engine = engine(runtime);
         assert_eq!(
             engine
-                .send("t1", "/w", "m", None, "a", None)
+                .send("t1", "m", "/w", "m", None, "a", None)
                 .await
                 .unwrap_err(),
             "no CLI"

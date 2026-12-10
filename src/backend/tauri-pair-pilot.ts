@@ -45,13 +45,15 @@ export class TauriPairPilot implements PairPilotPort {
   }
 
   connect(tileId: string, handlers: PairAgentHandlers): () => void {
-    const offTools = subscribe<Tagged<{ callId: string; name: string; args: Record<string, unknown>; generation?: number }>>(PAIR_TOOL_EVENT, (p) => {
+    const offTools = subscribe<Tagged<{ callId: string; name: string; args: Record<string, unknown>; generation?: number; mountId?: string }>>(PAIR_TOOL_EVENT, (p) => {
       if (p.tileId !== tileId) return;
-      // Acknowledge first: the engine fails a call no tile picks up.
-      void invoke("pair_tool_ack", { tileId, callId: p.callId })
-        .then(() => handlers.onToolCall({ callId: p.callId, name: p.name, args: p.args ?? {}, generation: p.generation }))
+      // Acknowledge first: the engine fails a call no tile picks up. Replies
+      // carry the mount the engine relayed it for; it refuses any other.
+      const mountId = p.mountId ?? "";
+      void invoke("pair_tool_ack", { tileId, mountId, callId: p.callId })
+        .then(() => handlers.onToolCall({ callId: p.callId, name: p.name, args: p.args ?? {}, generation: p.generation, mountId: p.mountId }))
         .catch((e: unknown) => `ERROR: ${e instanceof Error ? e.message : String(e)}`)
-        .then((result) => invoke("pair_tool_result", { tileId, callId: p.callId, result }));
+        .then((result) => invoke("pair_tool_result", { tileId, mountId, callId: p.callId, result }));
     });
     const offEvents = subscribe<Tagged<PairAgentEvent>>(PAIR_AGENT_EVENT, (p) => {
       if (p.tileId !== tileId) return;
@@ -67,6 +69,7 @@ export class TauriPairPilot implements PairPilotPort {
   async send(tileId: string, req: PairSendRequest): Promise<{ sessionId: string }> {
     const sessionId = await invoke<string>("pair_send", {
       tileId,
+      mountId: req.mountId,
       cwd: req.cwd,
       model: req.model,
       prompt: req.prompt,
@@ -76,12 +79,12 @@ export class TauriPairPilot implements PairPilotPort {
     return { sessionId };
   }
 
-  async abort(tileId: string): Promise<number> {
-    return (await invoke<number>("pair_abort", { tileId })) ?? 0;
+  async abort(tileId: string, mountId: string): Promise<number> {
+    return (await invoke<number>("pair_abort", { tileId, mountId })) ?? 0;
   }
 
-  async close(tileId: string): Promise<void> {
-    await invoke("pair_close", { tileId });
+  async close(tileId: string, mountId: string): Promise<void> {
+    await invoke("pair_close", { tileId, mountId });
   }
 
   async readFile(root: string, path: string): Promise<PairFile | null> {
