@@ -92,7 +92,11 @@ export interface PairControllerDeps {
   workspace: string;
   port: PairPilotPort;
   voice: PairVoice;
+  /** The workspace's configured Copilot command, to find the CLI. */
+  cliCommand?: string | null;
   initial?: PairTileConfig;
+  /** Shared with the voice, so a pause holds both. */
+  gate?: PauseGate;
   clock?: Clock;
   rng?: Rng;
   onChange?(snapshot: PairSnapshot): void;
@@ -111,7 +115,7 @@ export class PairCliError extends Error {
 }
 
 export class PairController {
-  readonly gate = new PauseGate();
+  readonly gate: PauseGate;
   readonly router: InterruptRouter;
   readonly tools: ToolHost;
   private status: PairStatus = "idle";
@@ -136,6 +140,7 @@ export class PairController {
   private disposed = false;
 
   constructor(private readonly deps: PairControllerDeps) {
+    this.gate = deps.gate ?? new PauseGate();
     const init = deps.initial ?? {};
     this.transcript = [...(init.transcript ?? [])];
     this.nextEntryId = this.transcript.reduce((m, e) => Math.max(m, e.id), 0) + 1;
@@ -353,7 +358,7 @@ export class PairController {
     this.status = "thinking";
     this.changed();
     this.deps.port
-      .send(this.deps.tileId, { cwd: this.deps.workspace, model: this.model, prompt, sessionId: this.sessionId })
+      .send(this.deps.tileId, { cwd: this.deps.workspace, model: this.model, prompt, sessionId: this.sessionId, cliCommand: this.deps.cliCommand ?? null })
       .then(({ sessionId }) => {
         if (sessionId && sessionId !== this.sessionId) {
           this.sessionId = sessionId;

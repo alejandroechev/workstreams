@@ -128,6 +128,7 @@ import { isGeneratedByUs } from "../domain/devlog-render";
 import { parseTraceFile, type TraceFile } from "../domain/trace-format";
 import { rewriteTileCwd } from "../domain/worktree-change";
 import { MemoryFeatureRuns, type FakeCopilotRule, type FeatureRunSpawn } from "./memory-feature-runs";
+import { MemoryPairPilot } from "./memory-pair-pilot";
 import type { FeatureRun, FeatureRunDetail, FeatureRunWorkspace } from "../domain/feature-run-engine";
 import type { FeatureRunConfig } from "../domain/feature-runs";
 import { projectOwningPath } from "../domain/worktree-path";
@@ -3054,6 +3055,24 @@ export class MemoryBackend implements Backend {
     this.diagramBoards.delete(id);
     if (tileId) this.emitDiagram(tileId, "board_deleted");
     this.diagramAdditionList = this.diagramAdditionList.filter((a) => a.board_id !== id);
+  }
+
+  private pair: MemoryPairPilot | null = null;
+
+  /** The fake pair agent over this backend's files (ADR 051). */
+  pairPilot(): MemoryPairPilot {
+    if (!this.pair) {
+      const w = typeof window === "undefined" ? undefined : (window as unknown as { __WS_PAIR_FAKE_THINK_MS__?: number });
+      this.pair = new MemoryPairPilot({
+        readFile: (p) => this.files.get(p) ?? null,
+        writeFile: (p, c) => void this.files.set(p, c),
+        listPaths: () => [...this.files.keys()],
+        findPairTile: (ws) => [...this.tiles.values()].find((t) => t.workstream_id === ws && t.tile_type === "pair_pilot")?.id ?? null,
+        thinkMs: w?.__WS_PAIR_FAKE_THINK_MS__ ?? 150,
+        storage: typeof localStorage === "undefined" ? null : localStorage,
+      });
+    }
+    return this.pair;
   }
 
   async diagramListBoards(tileId: string): Promise<DiagramBoard[]> {

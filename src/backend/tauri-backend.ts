@@ -3,6 +3,8 @@ import { bumpTileGeneration } from "../domain/tile-activity";
 import type { PeriodicRun, PeriodicRunKind, PeriodicSchedule } from "../domain/periodic-schedules";
 import type { DiagramAddition, DiagramBoard, PromptImageQuality, PromptImageShape } from "../diagram/types";
 import { invoke } from "@tauri-apps/api/core";
+import { TauriPairPilot } from "./tauri-pair-pilot";
+import type { PairPilotPort } from "../domain/pair-pilot/types";
 import type { WorkLane } from "../domain/work-lanes";
 import type { FeatureRun, FeatureRunDetail, FeatureRunWorkspace } from "../domain/feature-run-engine";
 import type { FeatureRunConfig } from "../domain/feature-runs";
@@ -645,6 +647,12 @@ export class TauriBackend implements Backend {
 
   async postAppInboxMessage(workstreamId: string, tileId: string, level: string, title: string, body: string): Promise<void> {
     await invoke("inbox_post_app_message", { workstreamId, tileId, level, title, body });
+  }
+
+  private pair: TauriPairPilot | null = null;
+
+  pairPilot(): PairPilotPort {
+    return (this.pair ??= new TauriPairPilot());
   }
 
   async diagramListBoards(tileId: string): Promise<DiagramBoard[]> {

@@ -301,6 +301,7 @@ function createBackend(): Backend {
     featureRunKillStage: vi.fn(),
     featureRunPhoneReply: vi.fn(),
     featureRunWorkspace: vi.fn(),
+    pairPilot: vi.fn(),
     diagramListBoards: vi.fn(async () => []),
     diagramCreateBoard: vi.fn(),
     diagramRenameBoard: vi.fn(),

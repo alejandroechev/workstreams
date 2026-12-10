@@ -5,6 +5,7 @@ import type { DiagramAddition, DiagramBoard, PromptImageQuality, PromptImageShap
 import type { WorkLane } from "../domain/work-lanes";
 import type { FeatureRun, FeatureRunDetail, FeatureRunWorkspace } from "../domain/feature-run-engine";
 import type { FeatureRunConfig } from "../domain/feature-runs";
+import type { PairPilotPort } from "../domain/pair-pilot/types";
 import type { PrInboxMute, PrInboxSnapshot, PrWatchMode } from "../domain/pr-inbox";
 import type { BranchScope, PipelineMode, PipelineStatus } from "../domain/pipeline-inbox";
 import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem, SyncThresholds } from "../domain/sync-monitor";
@@ -369,6 +370,8 @@ export interface Backend {
   featureRunWorkspace(workstreamId: string): Promise<FeatureRunWorkspace>;
   /** The saved reading order for a diff and its freshness, or null (ADR 032). */
   getDiffOrder(workstreamId: string, directory: string, mode: string, baseRef?: string | null): Promise<DiffOrderView | null>;
+  /** Pair Pilot's engine, files and commands (ADR 051): native, or the fake pair agent in memory. */
+  pairPilot(): PairPilotPort;
   // Diagram tile boards (ADR 043)
   diagramListBoards(tileId: string): Promise<DiagramBoard[]>;
   diagramCreateBoard(tileId: string, name: string): Promise<DiagramBoard>;

@@ -106,7 +106,7 @@ describe("PairController", () => {
     const { c, port } = setup();
     c.start("Build FizzBuzz");
     await flush();
-    expect(port.sends[0]).toEqual({ cwd: "/ws", model: "claude-opus-5.5", prompt: taskPrompt("Build FizzBuzz"), sessionId: null });
+    expect(port.sends[0]).toEqual({ cwd: "/ws", model: "claude-opus-5.5", prompt: taskPrompt("Build FizzBuzz"), sessionId: null, cliCommand: null });
     const s = c.snapshot();
     expect(s.turnActive).toBe(true);
     expect(s.status).toBe("thinking");

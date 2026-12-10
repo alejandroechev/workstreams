@@ -1,0 +1,111 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { TauriPairPilot } from "../tauri-pair-pilot";
+
+const invoke = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
+const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (name: string, fn: (e: { payload: unknown }) => void) => {
+    if (!listeners.has(name)) listeners.set(name, new Set());
+    listeners.get(name)!.add(fn);
+    return () => listeners.get(name)!.delete(fn);
+  },
+}));
+const emit = (name: string, payload: unknown) => listeners.get(name)?.forEach((fn) => fn({ payload }));
+const flush = async () => {
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+};
+
+describe("TauriPairPilot", () => {
+  let port: TauriPairPilot;
+  beforeEach(() => {
+    invoke.mockReset();
+    invoke.mockResolvedValue(undefined);
+    listeners.clear();
+    port = new TauriPairPilot();
+  });
+
+  it("maps models, sends, abort, close and the file helpers to commands", async () => {
+    invoke.mockResolvedValueOnce(["claude-opus-5.5"]).mockResolvedValueOnce("sess-1");
+    expect(await port.listModels("copilot --yolo")).toEqual(["claude-opus-5.5"]);
+    expect(await port.send("t1", { cwd: "/w", model: "m", prompt: "p", sessionId: null, cliCommand: "copilot" })).toEqual({ sessionId: "sess-1" });
+    await port.abort("t1");
+    await port.close("t1");
+    await port.writeFile("/w", "/w/a.js", "x");
+    await port.killCommand("t1", "r1");
+    expect(invoke.mock.calls).toEqual([
+      ["pair_list_models", { cliCommand: "copilot --yolo" }],
+      ["pair_send", { tileId: "t1", cwd: "/w", model: "m", prompt: "p", sessionId: null, cliCommand: "copilot" }],
+      ["pair_abort", { tileId: "t1" }],
+      ["pair_close", { tileId: "t1" }],
+      ["pair_write_file", { root: "/w", path: "/w/a.js", content: "x" }],
+      ["pair_kill_command", { tileId: "t1", runId: "r1" }],
+    ]);
+    invoke.mockResolvedValueOnce(null).mockResolvedValueOnce(["a.js"]);
+    expect(await port.readFile("/w/none")).toBeNull();
+    expect(await port.listFiles("/w")).toEqual(["a.js"]);
+    invoke.mockResolvedValueOnce(undefined);
+    expect(await port.listModels()).toEqual([]);
+  });
+
+  it("relays the tile's tool calls and events, answering with the tool result", async () => {
+    const events: unknown[] = [];
+    const off = port.connect("t1", {
+      onToolCall: async (c) => `did ${c.name} ${String(c.args.path)}`,
+      onEvent: (e) => events.push(e),
+    });
+    await flush();
+    emit("pair-pilot-tool", { tileId: "other", callId: "x", name: "say", args: {} });
+    emit("pair-pilot-tool", { tileId: "t1", callId: "c1", name: "type_code", args: { path: "a.js" } });
+    emit("pair-pilot-event", { tileId: "t1", kind: "idle", aborted: false });
+    emit("pair-pilot-event", { tileId: "other", kind: "idle", aborted: false });
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("pair_tool_result", { tileId: "t1", callId: "c1", result: "did type_code a.js" });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([{ kind: "idle", aborted: false }]);
+    off();
+    await flush();
+    emit("pair-pilot-event", { tileId: "t1", kind: "idle", aborted: false });
+    expect(events).toHaveLength(1);
+  });
+
+  it("a tool call that throws answers with an error", async () => {
+    port.connect("t1", { onToolCall: async () => { throw new Error("bad"); }, onEvent: () => {} });
+    await flush();
+    emit("pair-pilot-tool", { tileId: "t1", callId: "c1", name: "say", args: {} });
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("pair_tool_result", { tileId: "t1", callId: "c1", result: "ERROR: bad" });
+  });
+
+  it("streams a command's output for its run only", async () => {
+    let finish!: (v: unknown) => void;
+    invoke.mockImplementationOnce(() => new Promise((r) => (finish = r)));
+    const out: string[] = [];
+    const p = port.runCommand("t1", { runId: "r1", cwd: "/w", command: "ls", timeoutMs: 1000 }, (d) => out.push(d));
+    await flush();
+    emit("pair-pilot-term", { tileId: "t1", runId: "r1", data: "a.js\n" });
+    emit("pair-pilot-term", { tileId: "t1", runId: "r2", data: "nope" });
+    finish({ code: 0, output: "a.js\n", timedOut: false, killed: false });
+    expect(await p).toEqual({ code: 0, output: "a.js\n", timedOut: false, killed: false });
+    expect(out).toEqual(["a.js\n"]);
+    expect(invoke).toHaveBeenCalledWith("pair_run_command", { tileId: "t1", runId: "r1", cwd: "/w", command: "ls", timeoutMs: 1000 });
+    emit("pair-pilot-term", { tileId: "t1", runId: "r1", data: "late" });
+    expect(out).toEqual(["a.js\n"]);
+  });
+
+  it("answers pair.* CLI requests for the tile, including refusals", async () => {
+    const off = port.onCliRequest("t1", async (req) => {
+      if (req.cmd === "pair.start") throw Object.assign(new Error("busy"), { code: "PAIR_BUSY" });
+      return { state: "idle" };
+    });
+    await flush();
+    emit("pair-pilot-cli", { requestId: "q1", tileId: "t1", cmd: "pair.status", params: {} });
+    emit("pair-pilot-cli", { requestId: "q2", tileId: "t1", cmd: "pair.start", params: {} });
+    emit("pair-pilot-cli", { requestId: "q3", tileId: "t2", cmd: "pair.status", params: {} });
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q1", ok: true, data: { state: "idle" }, error: null });
+    expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q2", ok: false, data: null, error: "PAIR_BUSY: busy" });
+    expect(invoke).toHaveBeenCalledTimes(2);
+    off();
+  });
+});

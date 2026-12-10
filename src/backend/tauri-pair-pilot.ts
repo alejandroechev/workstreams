@@ -1,0 +1,128 @@
+/**
+ * The native Pair Pilot port (ADR 051): the Rust engine's commands, and its
+ * per-tile events (tool calls, agent events, command output, pair.* CLI
+ * requests) filtered to the tile that subscribed.
+ */
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  PairAgentEvent,
+  PairAgentHandlers,
+  PairCliRequest,
+  PairCommandResult,
+  PairPilotPort,
+  PairSendRequest,
+} from "../domain/pair-pilot/types";
+
+export const PAIR_TOOL_EVENT = "pair-pilot-tool";
+export const PAIR_AGENT_EVENT = "pair-pilot-event";
+export const PAIR_TERM_EVENT = "pair-pilot-term";
+export const PAIR_CLI_EVENT = "pair-pilot-cli";
+
+type Tagged<T> = T & { tileId: string };
+
+/** Subscribes now and returns a synchronous unsubscribe, even before `listen` resolves. */
+function subscribe<T>(event: string, handler: (payload: T) => void): () => void {
+  let off: UnlistenFn | null = null;
+  let cancelled = false;
+  void listen<T>(event, (e) => {
+    if (!cancelled) handler(e.payload);
+  }).then((fn) => {
+    if (cancelled) fn();
+    else off = fn;
+  });
+  return () => {
+    cancelled = true;
+    off?.();
+  };
+}
+
+export class TauriPairPilot implements PairPilotPort {
+  async listModels(cliCommand?: string | null): Promise<string[]> {
+    return (await invoke<string[]>("pair_list_models", { cliCommand: cliCommand ?? null })) ?? [];
+  }
+
+  connect(tileId: string, handlers: PairAgentHandlers): () => void {
+    const offTools = subscribe<Tagged<{ callId: string; name: string; args: Record<string, unknown> }>>(PAIR_TOOL_EVENT, (p) => {
+      if (p.tileId !== tileId) return;
+      void handlers
+        .onToolCall({ callId: p.callId, name: p.name, args: p.args ?? {} })
+        .catch((e: unknown) => `ERROR: ${e instanceof Error ? e.message : String(e)}`)
+        .then((result) => invoke("pair_tool_result", { tileId, callId: p.callId, result }));
+    });
+    const offEvents = subscribe<Tagged<PairAgentEvent>>(PAIR_AGENT_EVENT, (p) => {
+      if (p.tileId !== tileId) return;
+      const { tileId: _tile, ...event } = p;
+      handlers.onEvent(event as PairAgentEvent);
+    });
+    return () => {
+      offTools();
+      offEvents();
+    };
+  }
+
+  async send(tileId: string, req: PairSendRequest): Promise<{ sessionId: string }> {
+    const sessionId = await invoke<string>("pair_send", {
+      tileId,
+      cwd: req.cwd,
+      model: req.model,
+      prompt: req.prompt,
+      sessionId: req.sessionId,
+      cliCommand: req.cliCommand ?? null,
+    });
+    return { sessionId };
+  }
+
+  async abort(tileId: string): Promise<void> {
+    await invoke("pair_abort", { tileId });
+  }
+
+  async close(tileId: string): Promise<void> {
+    await invoke("pair_close", { tileId });
+  }
+
+  async readFile(path: string): Promise<string | null> {
+    return (await invoke<string | null>("pair_read_file", { path })) ?? null;
+  }
+
+  async writeFile(root: string, path: string, content: string): Promise<void> {
+    await invoke("pair_write_file", { root, path, content });
+  }
+
+  async listFiles(root: string): Promise<string[]> {
+    return (await invoke<string[]>("pair_list_files", { root })) ?? [];
+  }
+
+  async runCommand(
+    tileId: string,
+    req: { runId: string; cwd: string; command: string; timeoutMs: number },
+    onOutput: (data: string) => void,
+  ): Promise<PairCommandResult> {
+    const off = subscribe<Tagged<{ runId: string; data: string }>>(PAIR_TERM_EVENT, (p) => {
+      if (p.tileId === tileId && p.runId === req.runId) onOutput(p.data);
+    });
+    try {
+      return await invoke<PairCommandResult>("pair_run_command", { tileId, runId: req.runId, cwd: req.cwd, command: req.command, timeoutMs: req.timeoutMs });
+    } finally {
+      off();
+    }
+  }
+
+  async killCommand(tileId: string, runId: string): Promise<void> {
+    await invoke("pair_kill_command", { tileId, runId });
+  }
+
+  onCliRequest(tileId: string, handler: (req: PairCliRequest) => Promise<unknown>): () => void {
+    return subscribe<Tagged<PairCliRequest>>(PAIR_CLI_EVENT, (p) => {
+      if (p.tileId !== tileId) return;
+      void handler({ requestId: p.requestId, cmd: p.cmd, params: p.params ?? {} }).then(
+        (data) => invoke("pair_cli_reply", { requestId: p.requestId, ok: true, data, error: null }),
+        (e: unknown) => {
+          const code = (e as { code?: string })?.code;
+          const message = e instanceof Error ? e.message : String(e);
+          return invoke("pair_cli_reply", { requestId: p.requestId, ok: false, data: null, error: code ? `${code}: ${message}` : message });
+        },
+      );
+    });
+  }
+}

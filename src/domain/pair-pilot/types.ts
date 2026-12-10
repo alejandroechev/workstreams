@@ -34,6 +34,8 @@ export interface PairSendRequest {
   prompt: string;
   /** Resume this Copilot session when the engine has none open for the tile. */
   sessionId: string | null;
+  /** The workspace's configured Copilot command, used to find the CLI. */
+  cliCommand?: string | null;
 }
 
 export interface PairCommandResult {
@@ -51,7 +53,7 @@ export interface PairCliRequest {
 }
 
 export interface PairPilotPort {
-  listModels(): Promise<string[]>;
+  listModels(cliCommand?: string | null): Promise<string[]>;
   /** Subscribes a tile to its tool calls and events. Returns the unsubscribe. */
   connect(tileId: string, handlers: PairAgentHandlers): () => void;
   /** Starts a turn; resolves with the session id once the prompt is accepted. */
