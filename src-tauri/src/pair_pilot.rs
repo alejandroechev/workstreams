@@ -141,6 +141,16 @@ impl TileCalls {
         entry
     }
 
+    /// Ordering is per session: when one ends, every sequence it announced is
+    /// closed out, so nothing it left behind holds up the next session.
+    fn close_out_session(&mut self) {
+        let open: Vec<u64> = self.seqs.values().map(|(seq, _)| *seq).collect();
+        for seq in open {
+            self.finish(seq);
+        }
+        self.seqs.clear();
+    }
+
     fn finish(&mut self, seq: u64) {
         self.done.insert(seq);
         while self.done.contains(&self.next_run) {
@@ -154,12 +164,26 @@ impl TileCalls {
         }
         self.retired.insert(generation, result);
         self.generation += 1;
+        // Its batch's calls that were announced but never arrived are closed
+        // out, so they never hold up a later turn (one arriving late finds its
+        // generation retired and never runs).
+        let missing: Vec<u64> = self
+            .seqs
+            .values()
+            .filter(|(seq, g)| *g == generation && !self.arrived.contains(seq))
+            .map(|(seq, _)| *seq)
+            .collect();
+        for seq in missing {
+            self.finish(seq);
+        }
         true
     }
 }
 
 struct PendingCall {
     mount: String,
+    /// The session that relayed it.
+    key: u64,
     ack: Option<oneshot::Sender<()>>,
     result: oneshot::Sender<String>,
 }
@@ -237,9 +261,13 @@ impl ToolRelay {
     }
 
     /// Records the request order of the model's custom tool calls, as listed
-    /// in its message, before their handlers run.
-    pub fn note_requested(&self, tile_id: &str, call_ids: &[String]) {
+    /// in its message, before their handlers run. A fenced session's
+    /// announcements are ignored.
+    pub fn note_requested(&self, tile_id: &str, key: u64, call_ids: &[String]) {
         self.with_tile(tile_id, |tile| {
+            if tile.session_key != Some(key) {
+                return;
+            }
             for id in call_ids {
                 if !tile.seqs.contains_key(id) {
                     tile.assign(id);
@@ -256,14 +284,30 @@ impl ToolRelay {
     /// The session `key` (owned by `mount`) is now the only one that reaches the tile.
     pub fn bind(&self, tile_id: &str, key: u64, mount: &str) {
         self.with_tile(tile_id, |t| {
+            if t.session_key != Some(key) {
+                t.close_out_session();
+            }
             t.session_key = Some(key);
             t.mount = Some(mount.to_string());
         });
+        self.drop_other_sessions(tile_id, Some(key));
     }
 
-    /// No session reaches the tile until the next [`Self::bind`].
+    /// No session reaches the tile until the next [`Self::bind`]; the old
+    /// session's ordering is closed out and its relayed calls end ABORTED.
     pub fn fence(&self, tile_id: &str) {
-        self.with_tile(tile_id, |t| t.session_key = None);
+        self.with_tile(tile_id, |t| {
+            t.session_key = None;
+            t.close_out_session();
+        });
+        self.drop_other_sessions(tile_id, None);
+    }
+
+    fn drop_other_sessions(&self, tile_id: &str, keep: Option<u64>) {
+        self.pending
+            .lock()
+            .unwrap()
+            .retain(|(tile, _), call| tile != tile_id || Some(call.key) == keep);
         self.notify.notify_waiters();
     }
 
@@ -351,6 +395,7 @@ impl ToolRelay {
             (tile_id.to_string(), call_id.to_string()),
             PendingCall {
                 mount: mount.clone(),
+                key,
                 ack: Some(ack_tx),
                 result: result_tx,
             },
@@ -1950,7 +1995,7 @@ impl PairRuntime for SdkRuntime {
                         if main && event.event_type == "assistant.message" {
                             let ids = requested_custom_calls(&event.data);
                             if !ids.is_empty() {
-                                relay.note_requested(&tile_id, &ids);
+                                relay.note_requested(&tile_id, key, &ids);
                             }
                         }
                         if let Some(payload) = agent_event(&event.event_type, &event.data, !main) {
@@ -2272,7 +2317,7 @@ mod tests {
     async fn calls_run_in_request_order_even_when_their_handlers_enter_out_of_order() {
         let recorder = Arc::new(Recorder::default());
         let relay = relay(&recorder);
-        relay.note_requested("t1", &["a".into(), "b".into()]);
+        relay.note_requested("t1", KEY, &["a".into(), "b".into()]);
         let b = spawn_call(&relay, "t1", "b");
         settle().await;
         let a = spawn_call(&relay, "t1", "a");
@@ -2294,7 +2339,7 @@ mod tests {
     async fn an_interruption_retires_the_queued_siblings_without_running_them() {
         let recorder = Arc::new(Recorder::default());
         let relay = relay(&recorder);
-        relay.note_requested("t1", &["a".into(), "b".into(), "c".into()]);
+        relay.note_requested("t1", KEY, &["a".into(), "b".into(), "c".into()]);
         let a = spawn_call(&relay, "t1", "a");
         let b = spawn_call(&relay, "t1", "b");
         let c = spawn_call(&relay, "t1", "c");
@@ -2314,7 +2359,7 @@ mod tests {
             "the siblings never reached the tile"
         );
         // The agent's next request is a new generation, and runs.
-        relay.note_requested("t1", &["d".into()]);
+        relay.note_requested("t1", KEY, &["d".into()]);
         let d = spawn_call(&relay, "t1", "d");
         settle().await;
         assert_eq!(recorder.tool_calls()[1]["generation"], 1);
@@ -2326,7 +2371,7 @@ mod tests {
     async fn a_stop_ends_the_running_and_the_queued_calls_aborted() {
         let recorder = Arc::new(Recorder::default());
         let relay = relay(&recorder);
-        relay.note_requested("t1", &["a".into(), "b".into()]);
+        relay.note_requested("t1", KEY, &["a".into(), "b".into()]);
         let a = spawn_call(&relay, "t1", "a");
         let b = spawn_call(&relay, "t1", "b");
         settle().await;
@@ -2353,7 +2398,7 @@ mod tests {
     async fn a_missing_predecessor_fails_the_rest_of_the_batch_and_a_late_one_never_runs() {
         let recorder = Arc::new(Recorder::default());
         let relay = relay(&recorder);
-        relay.note_requested("t1", &["ghost".into(), "b".into(), "c".into()]);
+        relay.note_requested("t1", KEY, &["ghost".into(), "b".into(), "c".into()]);
         let b = spawn_call(&relay, "t1", "b");
         let c = spawn_call(&relay, "t1", "c");
         assert_eq!(b.await.unwrap(), ORDER_RESULT);
@@ -2362,7 +2407,7 @@ mod tests {
         assert_eq!(late.await.unwrap(), ORDER_RESULT);
         assert!(recorder.tool_calls().is_empty(), "nothing ran out of order");
         // The agent's next request runs normally.
-        relay.note_requested("t1", &["d".into()]);
+        relay.note_requested("t1", KEY, &["d".into()]);
         let d = spawn_call(&relay, "t1", "d");
         for _ in 0..40 {
             if !recorder.tool_calls().is_empty() {
@@ -2372,6 +2417,72 @@ mod tests {
         }
         answer(&relay, "t1", "d", "ok");
         assert_eq!(d.await.unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn after_a_stop_an_announced_call_that_never_came_does_not_block_the_next_turn() {
+        let recorder = Arc::new(Recorder::default());
+        let relay = relay(&recorder);
+        relay.note_requested("t1", KEY, &["a".into(), "never".into()]);
+        let a = spawn_call(&relay, "t1", "a");
+        settle().await;
+        relay.begin_abort("t1");
+        assert_eq!(a.await.unwrap(), ABORTED_RESULT);
+        relay.end_abort("t1");
+        // The next turn's first call runs at once: no ordering wait, not skipped.
+        relay.note_requested("t1", KEY, &["b".into()]);
+        let b = spawn_call(&relay, "t1", "b");
+        settle().await;
+        assert_eq!(recorder.tool_calls().last().unwrap()["callId"], "b");
+        answer(&relay, "t1", "b", "ok");
+        assert_eq!(b.await.unwrap(), "ok");
+        // The missing one, arriving late, never runs.
+        assert_eq!(
+            spawn_call(&relay, "t1", "never").await.unwrap(),
+            ABORTED_RESULT
+        );
+    }
+
+    #[tokio::test]
+    async fn an_interruption_closes_out_its_batchs_missing_calls() {
+        let recorder = Arc::new(Recorder::default());
+        let relay = relay(&recorder);
+        relay.note_requested("t1", KEY, &["a".into(), "never".into()]);
+        let a = spawn_call(&relay, "t1", "a");
+        settle().await;
+        answer(&relay, "t1", "a", "INTERRUPTED by the navigator.");
+        a.await.unwrap();
+        relay.note_requested("t1", KEY, &["b".into()]);
+        let b = spawn_call(&relay, "t1", "b");
+        settle().await;
+        assert_eq!(recorder.tool_calls().last().unwrap()["callId"], "b");
+        answer(&relay, "t1", "b", "ok");
+        assert_eq!(b.await.unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn a_stale_sessions_announcement_is_ignored_and_a_new_session_starts_clean() {
+        let recorder = Arc::new(Recorder::default());
+        let relay = relay(&recorder);
+        relay.note_requested("t1", KEY + 1, &["ghost".into()]);
+        relay.note_requested("t1", KEY, &["a".into(), "lost".into()]);
+        let a = spawn_call(&relay, "t1", "a");
+        settle().await;
+        assert_eq!(
+            recorder.tool_calls().len(),
+            1,
+            "the stale ghost blocks nothing"
+        );
+        // The session is replaced while "lost" never arrived and "a" still waits.
+        relay.bind("t1", KEY + 2, "m");
+        assert_eq!(a.await.unwrap(), ABORTED_RESULT);
+        let fresh = relay.clone();
+        fresh.note_requested("t1", KEY + 2, &["c".into()]);
+        let c = tokio::spawn(async move { fresh.call("t1", KEY + 2, "c", "say", json!({})).await });
+        settle().await;
+        assert_eq!(recorder.tool_calls().last().unwrap()["callId"], "c");
+        answer(&relay, "t1", "c", "said");
+        assert_eq!(c.await.unwrap(), "said");
     }
 
     #[tokio::test]
