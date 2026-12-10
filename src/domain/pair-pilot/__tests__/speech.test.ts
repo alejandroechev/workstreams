@@ -170,21 +170,24 @@ describe("WebSpeaker", () => {
     expect(t.synth.spoken.map((s) => s.text)).toEqual(["First one."]);
   });
 
-  it("pause and resume forward to the synth, and a paused gate holds the next sentence", async () => {
+  it("pause parks the sentence and resume replays it from its start, then goes on", async () => {
     const t = setup();
-    void t.speaker.speak("First one. Second one.", new AbortController().signal);
+    let done = false;
+    void t.speaker.speak("First one. Second one.", new AbortController().signal).then(() => (done = true));
     await flush();
     t.gate.pause();
     t.speaker.pause();
-    expect(t.synth.paused).toBe(true);
-    t.synth.finishCurrent();
+    expect(t.synth.cancels).toBe(1);
+    expect(t.synth.queue).toEqual([]);
     await flush();
-    expect(t.synth.spoken).toHaveLength(1);
+    expect(done).toBe(false);
     t.gate.resume();
     t.speaker.resume();
     await flush();
-    expect(t.synth.paused).toBe(false);
-    expect(t.synth.spoken).toHaveLength(2);
+    expect(t.synth.spoken.map((u) => u.text)).toEqual(["First one.", "First one."]);
+    t.synth.finishCurrent();
+    await flush();
+    expect(t.synth.spoken.map((u) => u.text)).toEqual(["First one.", "First one.", "Second one."]);
   });
 
   it("a sentence whose end never fires is given up after a watchdog delay", async () => {
@@ -286,9 +289,9 @@ describe("SharedSpeech: one voice, owned per tile (f10)", () => {
     expect(z.log).toEqual(["error:canceled"]);
     expect(x.log).toEqual([]);
     a.pause();
-    expect(real.paused).toBe(true);
+    expect(x.log).toEqual([]);
     a.resume();
-    expect(real.paused).toBe(false);
+    expect(real.queue.map((u) => u.text)).toEqual(["from a"]);
     a.cancel();
     expect(x.log).toEqual(["error:canceled"]);
     expect(real.getVoices()).toEqual(a.getVoices());
@@ -343,5 +346,55 @@ describe("SharedSpeech: one voice, owned per tile (f10)", () => {
     expect(real.queue.map((u) => u.text)).toEqual(["a"]);
     delete (window as unknown as Record<string, unknown>).speechSynthesis;
     delete (window as unknown as Record<string, unknown>).SpeechSynthesisUtterance;
+  });
+});
+
+describe("SharedSpeech playback slots (round 2 f9)", () => {
+  it("a paused owner releases the slot: the next tile speaks, and the parked sentence replays on resume", async () => {
+    const { SharedSpeech } = await import("../speech");
+    const real = new FakeSynth();
+    const s = new SharedSpeech(real);
+    const a = s.channel("a");
+    const b = s.channel("b");
+    const played: string[] = [];
+    const mk = (text: string) => ({ text, rate: 1, voice: null, lang: "en-US", onplay: () => played.push(text), onend: () => played.push(`end:${text}`) }) as UtteranceLike;
+    a.speak(mk("a one"));
+    b.speak(mk("b one"));
+    a.pause();
+    expect(real.queue.map((u) => u.text)).toEqual(["b one"]);
+    a.resume();
+    expect(real.queue.map((u) => u.text)).toEqual(["b one"]);
+    real.finishCurrent();
+    expect(real.queue.map((u) => u.text)).toEqual(["a one"]);
+    real.finishCurrent();
+    expect(played).toEqual(["a one", "b one", "end:b one", "a one", "end:a one"]);
+  });
+
+  it("a queued tile's watchdog and caption only start when its sentence plays", async () => {
+    const { SharedSpeech } = await import("../speech");
+    const real = new FakeSynth();
+    const s = new SharedSpeech(real);
+    const clock = new ManualClock();
+    const captions: Array<string | null> = [];
+    const mk = (tile: string, onCaption: (c: string | null) => void) =>
+      new WebSpeaker({ synth: s.channel(tile), makeUtterance: (text) => ({ text, rate: 1, voice: null, lang: "en-US" }), clock, gate: new PauseGate(), onCaption });
+    const one = mk("one", () => {});
+    const two = mk("two", (c) => captions.push(c));
+    void one.speak("A long first sentence.", new AbortController().signal);
+    let done = false;
+    void two.speak("Second tile speaking.", new AbortController().signal).then(() => (done = true));
+    await flush();
+    expect(captions.filter((c) => c !== null)).toEqual([]);
+    // Longer than the second tile's watchdog (5.2 s), shorter than the first's (5.6 s).
+    await clock.advance(5400);
+    await flush();
+    expect(done).toBe(false);
+    real.finishCurrent();
+    await flush();
+    expect(real.queue.map((u) => u.text)).toEqual(["Second tile speaking."]);
+    expect(captions.slice(-1)[0]).toBe("Second tile speaking.");
+    real.finishCurrent();
+    await flush();
+    expect(done).toBe(true);
   });
 });
