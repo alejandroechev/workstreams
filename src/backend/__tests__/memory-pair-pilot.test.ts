@@ -130,16 +130,16 @@ describe("MemoryPairPilot", () => {
     const { port, files } = setup();
     files.set("/w/f.js", 'if (require.main === module) { console.log("FizzBuzz"); }');
     const out: string[] = [];
-    expect(await port.runCommand("t1", { runId: "r1", cwd: "/w", command: "node f.js", timeoutMs: 1000 }, (d) => out.push(d))).toEqual({
+    expect(await port.runCommand("t1", { mountId: "m", runId: "r1", cwd: "/w", command: "node f.js", timeoutMs: 1000 }, (d) => out.push(d))).toEqual({
       code: 0, output: "FizzBuzz\n", timedOut: false, killed: false,
     });
     expect(out.join("")).toBe("FizzBuzz\n");
-    expect((await port.runCommand("t1", { runId: "r2", cwd: "/w", command: "node missing.js", timeoutMs: 1000 }, () => {})).code).toBe(1);
-    expect((await port.runCommand("t1", { runId: "r3", cwd: "/w", command: "ls", timeoutMs: 1000 }, () => {})).code).toBe(0);
-    const sleeping = port.runCommand("t1", { runId: "r4", cwd: "/w", command: "sleep 30", timeoutMs: 60_000 }, () => {});
-    await port.killCommand("t1", "r4");
+    expect((await port.runCommand("t1", { mountId: "m", runId: "r2", cwd: "/w", command: "node missing.js", timeoutMs: 1000 }, () => {})).code).toBe(1);
+    expect((await port.runCommand("t1", { mountId: "m", runId: "r3", cwd: "/w", command: "ls", timeoutMs: 1000 }, () => {})).code).toBe(0);
+    const sleeping = port.runCommand("t1", { mountId: "m", runId: "r4", cwd: "/w", command: "sleep 30", timeoutMs: 60_000 }, () => {});
+    await port.killCommand("t1", "m", "r4");
     expect((await sleeping).killed).toBe(true);
-    await port.killCommand("t1", "none");
+    await port.killCommand("t1", "m", "none");
   });
 
   it("simulateNode reports thrown errors as exit 1", () => {
@@ -181,7 +181,7 @@ describe("MemoryPairPilot edge cases", () => {
     const { port, files } = setup();
     files.set("/w/quiet.js", "");
     const out: string[] = [];
-    await port.runCommand("t1", { runId: "r", cwd: "/w/", command: "node quiet.js", timeoutMs: 10 }, (d) => out.push(d));
+    await port.runCommand("t1", { mountId: "m", runId: "r", cwd: "/w/", command: "node quiet.js", timeoutMs: 10 }, (d) => out.push(d));
     expect(out).toEqual([]);
     const off1 = port.connect("t1", { onToolCall: async () => "ok", onEvent: () => {} });
     const events: string[] = [];
@@ -193,7 +193,7 @@ describe("MemoryPairPilot edge cases", () => {
     expect(await port.cliCall("w1", "pair.status", {})).toBe(2);
     await port.send("t1", { mountId: "m", cwd: "/w", model: "m", prompt: navigatorPrompt("hi"), sessionId: null });
     expect(events).toContain("turn_start");
-    const timed = await port.runCommand("t1", { runId: "s", cwd: "/w", command: "sleep 1", timeoutMs: 5 }, () => {});
+    const timed = await port.runCommand("t1", { mountId: "m", runId: "s", cwd: "/w", command: "sleep 1", timeoutMs: 5 }, () => {});
     expect(timed).toMatchObject({ timedOut: true, killed: false });
   });
 

@@ -559,9 +559,11 @@ export class PairController {
       runCommand: (command, signal, onData, timeoutMs) => {
         if (signal.aborted) return Promise.resolve({ code: null, output: "", timedOut: false, killed: true });
         const runId = `r${++this.runSeq}`;
-        const kill = () => void port.killCommand(tileId, runId).catch(() => {});
+        // The run keeps the mount it started under, even if a failed Stop rotates it later.
+        const mountId = this.mountId;
+        const kill = () => void port.killCommand(tileId, mountId, runId).catch(() => {});
         signal.addEventListener("abort", kill, { once: true });
-        return port.runCommand(tileId, { runId, cwd: workspace, command, timeoutMs }, onData).finally(() => signal.removeEventListener("abort", kill));
+        return port.runCommand(tileId, { mountId, runId, cwd: workspace, command, timeoutMs }, onData).finally(() => signal.removeEventListener("abort", kill));
       },
     };
   }

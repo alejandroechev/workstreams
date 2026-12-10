@@ -33,7 +33,7 @@ describe("TauriPairPilot", () => {
     await port.close("t1", "m1");
     await port.commitFile("/w", "/w/a.js", "x", "h1", "op1");
     await port.cancelOp("op2");
-    await port.killCommand("t1", "r1");
+    await port.killCommand("t1", "m1", "r1");
     expect(invoke.mock.calls).toEqual([
       ["pair_list_models", { cliCommand: "copilot --yolo" }],
       ["pair_send", { tileId: "t1", mountId: "m1", cwd: "/w", model: "m", prompt: "p", sessionId: null, cliCommand: "copilot" }],
@@ -41,7 +41,7 @@ describe("TauriPairPilot", () => {
       ["pair_close", { tileId: "t1", mountId: "m1" }],
       ["pair_commit_file", { root: "/w", path: "/w/a.js", content: "x", expectedHash: "h1", opId: "op1" }],
       ["pair_cancel_op", { opId: "op2" }],
-      ["pair_kill_command", { tileId: "t1", runId: "r1" }],
+      ["pair_kill_command", { tileId: "t1", mountId: "m1", runId: "r1" }],
     ]);
     invoke.mockResolvedValueOnce(null).mockResolvedValueOnce(["a.js"]);
     expect(await port.readFile("/w", "/w/none")).toBeNull();
@@ -85,15 +85,16 @@ describe("TauriPairPilot", () => {
     let finish!: (v: unknown) => void;
     invoke.mockImplementationOnce(() => new Promise((r) => (finish = r)));
     const out: string[] = [];
-    const p = port.runCommand("t1", { runId: "r1", cwd: "/w", command: "ls", timeoutMs: 1000 }, (d) => out.push(d));
+    const p = port.runCommand("t1", { mountId: "m1", runId: "r1", cwd: "/w", command: "ls", timeoutMs: 1000 }, (d) => out.push(d));
     await flush();
-    emit("pair-pilot-term", { tileId: "t1", runId: "r1", data: "a.js\n" });
-    emit("pair-pilot-term", { tileId: "t1", runId: "r2", data: "nope" });
+    emit("pair-pilot-term", { tileId: "t1", mountId: "m1", runId: "r1", data: "a.js\n" });
+    emit("pair-pilot-term", { tileId: "t1", mountId: "m1", runId: "r2", data: "nope" });
+    emit("pair-pilot-term", { tileId: "t1", mountId: "old", runId: "r1", data: "another mount's r1" });
     finish({ code: 0, output: "a.js\n", timedOut: false, killed: false });
     expect(await p).toEqual({ code: 0, output: "a.js\n", timedOut: false, killed: false });
     expect(out).toEqual(["a.js\n"]);
-    expect(invoke).toHaveBeenCalledWith("pair_run_command", { tileId: "t1", runId: "r1", cwd: "/w", command: "ls", timeoutMs: 1000 });
-    emit("pair-pilot-term", { tileId: "t1", runId: "r1", data: "late" });
+    expect(invoke).toHaveBeenCalledWith("pair_run_command", { tileId: "t1", mountId: "m1", runId: "r1", cwd: "/w", command: "ls", timeoutMs: 1000 });
+    emit("pair-pilot-term", { tileId: "t1", mountId: "m1", runId: "r1", data: "late" });
     expect(out).toEqual(["a.js\n"]);
   });
 

@@ -105,21 +105,21 @@ export class TauriPairPilot implements PairPilotPort {
 
   async runCommand(
     tileId: string,
-    req: { runId: string; cwd: string; command: string; timeoutMs: number },
+    req: { mountId: string; runId: string; cwd: string; command: string; timeoutMs: number },
     onOutput: (data: string) => void,
   ): Promise<PairCommandResult> {
-    const off = subscribe<Tagged<{ runId: string; data: string }>>(PAIR_TERM_EVENT, (p) => {
-      if (p.tileId === tileId && p.runId === req.runId) onOutput(p.data);
+    const off = subscribe<Tagged<{ mountId?: string; runId: string; data: string }>>(PAIR_TERM_EVENT, (p) => {
+      if (p.tileId === tileId && p.mountId === req.mountId && p.runId === req.runId) onOutput(p.data);
     });
     try {
-      return await invoke<PairCommandResult>("pair_run_command", { tileId, runId: req.runId, cwd: req.cwd, command: req.command, timeoutMs: req.timeoutMs });
+      return await invoke<PairCommandResult>("pair_run_command", { tileId, mountId: req.mountId, runId: req.runId, cwd: req.cwd, command: req.command, timeoutMs: req.timeoutMs });
     } finally {
       off();
     }
   }
 
-  async killCommand(tileId: string, runId: string): Promise<void> {
-    await invoke("pair_kill_command", { tileId, runId });
+  async killCommand(tileId: string, mountId: string, runId: string): Promise<void> {
+    await invoke("pair_kill_command", { tileId, mountId, runId });
   }
 
   onCliRequest(tileId: string, handler: (req: PairCliRequest) => Promise<unknown>): () => void {

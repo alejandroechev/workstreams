@@ -1196,6 +1196,12 @@ struct Registry {
 /// the deadline again, so a flood of output cannot starve it.
 const DRAIN_BATCH: usize = 64;
 
+/// A command's identity: its tile, the tile mount that ran it, and that
+/// mount's run id, so a late kill from one mount never reaches another's run.
+pub fn command_key(tile_id: &str, mount_id: &str, run_id: &str) -> String {
+    format!("{tile_id}:{mount_id}:{run_id}")
+}
+
 /// Runs `run_command`s in their own process group, stoppable by PID.
 ///
 /// A command is *reserved* before it is queued for a thread, under the same
@@ -1446,21 +1452,27 @@ impl CommandRunner {
         }
     }
 
-    /// Stops every command a tile has reserved or running (the tile closed).
-    pub fn kill_tile(&self, tile_id: &str) {
-        let prefix = format!("{tile_id}:");
-        let keys: Vec<String> = self
-            .registry
-            .lock()
-            .unwrap()
-            .running
-            .keys()
-            .filter(|k| k.starts_with(&prefix))
-            .cloned()
-            .collect();
+    /// Stops every command a tile mount has reserved or running (it closed),
+    /// and forgets its pending kill markers.
+    pub fn kill_mount(&self, tile_id: &str, mount_id: &str) {
+        let prefix = command_key(tile_id, mount_id, "");
+        let keys: Vec<String> = {
+            let mut registry = self.registry.lock().unwrap();
+            registry.cancelled.retain(|k| !k.starts_with(&prefix));
+            registry
+                .running
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect()
+        };
         for key in keys {
             self.kill(&key);
         }
+    }
+
+    pub fn cancelled_count(&self) -> usize {
+        self.registry.lock().unwrap().cancelled.len()
     }
 
     /// Closes admission and stops every command (the app is exiting).
@@ -1891,7 +1903,7 @@ pub async fn pair_close(
 ) -> Result<(), String> {
     // An old mount's close never touches a newer mount of the same tile.
     if state.engine.close(&tile_id, &mount_id).await {
-        state.commands.kill_tile(&tile_id);
+        state.commands.kill_mount(&tile_id, &mount_id);
     }
     Ok(())
 }
@@ -1937,6 +1949,7 @@ pub async fn pair_list_files(root: String) -> Result<Vec<String>, String> {
 pub async fn pair_run_command(
     state: PairState<'_>,
     tile_id: String,
+    mount_id: String,
     run_id: String,
     cwd: String,
     command: String,
@@ -1945,7 +1958,7 @@ pub async fn pair_run_command(
     let runner = state.commands.clone();
     let emitter = state.emitter.clone();
     let path_env = state.path_env.clone();
-    let key = format!("{tile_id}:{run_id}");
+    let key = command_key(&tile_id, &mount_id, &run_id);
     // Reserved before it waits for a thread, so a Stop or close never misses it.
     runner.reserve(&key)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -1958,7 +1971,7 @@ pub async fn pair_run_command(
             &|data| {
                 emitter.emit(
                     TERM_EVENT,
-                    json!({"tileId": tile_id, "runId": run_id, "data": data}),
+                    json!({"tileId": tile_id, "mountId": mount_id, "runId": run_id, "data": data}),
                 )
             },
         )
@@ -1968,8 +1981,15 @@ pub async fn pair_run_command(
 }
 
 #[tauri::command]
-pub fn pair_kill_command(state: PairState<'_>, tile_id: String, run_id: String) -> bool {
-    state.commands.kill(&format!("{tile_id}:{run_id}"))
+pub fn pair_kill_command(
+    state: PairState<'_>,
+    tile_id: String,
+    mount_id: String,
+    run_id: String,
+) -> bool {
+    state
+        .commands
+        .kill(&command_key(&tile_id, &mount_id, &run_id))
 }
 
 #[tauri::command]
@@ -2990,14 +3010,14 @@ mod tests {
                 )
             })
         };
-        let a = spawn("t1:a");
-        let b = spawn("t2:b");
+        let a = spawn("t1:m:a");
+        let b = spawn("t2:m:b");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while runner.running_count() < 2 {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        runner.kill_tile("t1");
+        runner.kill_mount("t1", "m");
         assert!(a.join().unwrap().killed);
         assert_eq!(runner.running_count(), 1);
         runner.kill_all();
@@ -3028,10 +3048,10 @@ mod tests {
     fn closing_a_tile_kills_its_queued_commands_too() {
         let dir = scratch("queued");
         let runner = CommandRunner::default();
-        runner.reserve("t1:r1").unwrap();
-        runner.kill_tile("t1");
+        runner.reserve("t1:m:r1").unwrap();
+        runner.kill_mount("t1", "m");
         let result = runner.run_reserved(
-            "t1:r1",
+            "t1:m:r1",
             &dir.to_string_lossy(),
             "touch ran",
             std::time::Duration::from_secs(5),
@@ -3040,6 +3060,42 @@ mod tests {
         );
         assert!(result.killed);
         assert!(!dir.join("ran").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_late_kill_from_an_old_mount_never_stops_a_new_mounts_command() {
+        let dir = scratch("mounts");
+        let runner = CommandRunner::default();
+        // The old mount's Stop lands after its run already finished.
+        runner.kill(&command_key("t1", "old", "r1"));
+        let new_key = command_key("t1", "new", "r1");
+        let result = runner.run(
+            &new_key,
+            &dir.to_string_lossy(),
+            "touch ran",
+            std::time::Duration::from_secs(5),
+            None,
+            &|_| {},
+        );
+        assert!(!result.killed);
+        assert!(dir.join("ran").exists());
+        // The old mount closing kills only its own commands, and drops its stale markers.
+        runner.reserve(&command_key("t1", "new", "r2")).unwrap();
+        runner.kill_mount("t1", "old");
+        assert_eq!(runner.running_count(), 1);
+        assert_eq!(runner.cancelled_count(), 0);
+        runner.kill_mount("t1", "new");
+        let result = runner.run_reserved(
+            &command_key("t1", "new", "r2"),
+            &dir.to_string_lossy(),
+            "touch ran2",
+            std::time::Duration::from_secs(5),
+            None,
+            &|_| {},
+        );
+        assert!(result.killed);
+        assert!(!dir.join("ran2").exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 

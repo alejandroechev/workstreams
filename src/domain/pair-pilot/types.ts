@@ -103,10 +103,11 @@ export interface PairPilotPort {
   listFiles(root: string): Promise<string[]>;
   runCommand(
     tileId: string,
-    req: { runId: string; cwd: string; command: string; timeoutMs: number },
+    req: { mountId: string; runId: string; cwd: string; command: string; timeoutMs: number },
     onOutput: (data: string) => void,
   ): Promise<PairCommandResult>;
-  killCommand(tileId: string, runId: string): Promise<void>;
+  /** Stops a run, identified by the mount that started it and its run id. */
+  killCommand(tileId: string, mountId: string, runId: string): Promise<void>;
   /** Subscribes a tile to pair.* CLI requests; the handler's value is the reply. */
   onCliRequest(tileId: string, handler: (req: PairCliRequest) => Promise<unknown>): () => void;
 }

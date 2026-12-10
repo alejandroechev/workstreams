@@ -261,10 +261,10 @@ export class MemoryPairPilot implements PairPilotPort {
 
   runCommand(
     tileId: string,
-    req: { runId: string; cwd: string; command: string; timeoutMs: number },
+    req: { mountId: string; runId: string; cwd: string; command: string; timeoutMs: number },
     onOutput: (data: string) => void,
   ): Promise<PairCommandResult> {
-    const key = `${tileId}:${req.runId}`;
+    const key = `${tileId}:${req.mountId}:${req.runId}`;
     if (/^sleep\b/.test(req.command)) {
       return new Promise((resolve) => {
         const timer = setTimeout(() => finish(false), req.timeoutMs);
@@ -288,8 +288,8 @@ export class MemoryPairPilot implements PairPilotPort {
     return Promise.resolve({ code: result.code, output: result.output, timedOut: false, killed: false });
   }
 
-  async killCommand(tileId: string, runId: string): Promise<void> {
-    this.kills.get(`${tileId}:${runId}`)?.();
+  async killCommand(tileId: string, mountId: string, runId: string): Promise<void> {
+    this.kills.get(`${tileId}:${mountId}:${runId}`)?.();
   }
 
   onCliRequest(tileId: string, handler: (req: PairCliRequest) => Promise<unknown>): () => void {

@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 use workstreams_lib::pair_pilot::{
-    commit_file, list_files, read_file, CommandRunner, Emitter, PairEngine, SdkRuntime, TERM_EVENT,
+    command_key, commit_file, list_files, read_file, CommandRunner, Emitter, PairEngine,
+    SdkRuntime, TERM_EVENT,
 };
 
 struct Stdout(Mutex<std::io::Stdout>);
@@ -126,11 +127,13 @@ fn main() {
                 "list_files" => Ok(json!(list_files(&s(&args, "root"), 2000))),
                 "run_command" => {
                     let (tile, run) = (s(&args, "tileId"), s(&args, "runId"));
+                    let mount = s(&args, "mountId");
+                    let key = command_key(&tile, &mount, &run);
                     let timeout = args["timeoutMs"].as_u64().unwrap_or(120_000);
                     let emit = out.clone();
                     tokio::task::spawn_blocking(move || {
                         runner.run(
-                            &format!("{tile}:{run}"),
+                            &key,
                             &s(&args, "cwd"),
                             &s(&args, "command"),
                             std::time::Duration::from_millis(timeout),
@@ -138,7 +141,7 @@ fn main() {
                             &|data| {
                                 emit.emit(
                                     TERM_EVENT,
-                                    json!({"tileId": tile, "runId": run, "data": data}),
+                                    json!({"tileId": tile, "mountId": mount, "runId": run, "data": data}),
                                 )
                             },
                         )
@@ -147,10 +150,10 @@ fn main() {
                     .map(|r| json!(r))
                     .map_err(|e| e.to_string())
                 }
-                "kill_command" => Ok(json!(runner.kill(&format!(
-                    "{}:{}",
-                    s(&args, "tileId"),
-                    s(&args, "runId")
+                "kill_command" => Ok(json!(runner.kill(&command_key(
+                    &s(&args, "tileId"),
+                    &s(&args, "mountId"),
+                    &s(&args, "runId")
                 )))),
                 other => Err(format!("unknown command {other}")),
             };

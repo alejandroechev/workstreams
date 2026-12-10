@@ -92,7 +92,7 @@ class BridgePort implements PairPilotPort {
     this.call<CommitOutcome>("commit_file", { root, path, content, expectedHash, opId });
   cancelOp = (opId: string) => this.call<void>("cancel_op", { opId });
   listFiles = (root: string) => this.call<string[]>("list_files", { root });
-  async runCommand(tileId: string, req: { runId: string; cwd: string; command: string; timeoutMs: number }, onOutput: (d: string) => void) {
+  async runCommand(tileId: string, req: { mountId: string; runId: string; cwd: string; command: string; timeoutMs: number }, onOutput: (d: string) => void) {
     this.term.set(req.runId, onOutput);
     try {
       return await this.call<PairCommandResult>("run_command", { tileId, ...req });
@@ -100,7 +100,7 @@ class BridgePort implements PairPilotPort {
       this.term.delete(req.runId);
     }
   }
-  killCommand = (tileId: string, runId: string) => this.call<void>("kill_command", { tileId, runId });
+  killCommand = (tileId: string, mountId: string, runId: string) => this.call<void>("kill_command", { tileId, mountId, runId });
   onCliRequest(_t: string, _h: (req: PairCliRequest) => Promise<unknown>) {
     return () => {};
   }

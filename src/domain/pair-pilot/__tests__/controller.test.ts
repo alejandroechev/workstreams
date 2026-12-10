@@ -59,12 +59,12 @@ class StubPort implements PairPilotPort {
   async listFiles() {
     return [];
   }
-  runCommand(_t: string, req: { runId: string; command: string }, onOutput: (d: string) => void): Promise<PairCommandResult> {
+  runCommand(_t: string, req: { mountId: string; runId: string; command: string }, onOutput: (d: string) => void): Promise<PairCommandResult> {
     onOutput("FizzBuzz\n");
     return Promise.resolve({ code: 0, output: "FizzBuzz\n", timedOut: false, killed: false });
   }
-  async killCommand(_t: string, runId: string) {
-    this.killed.push(runId);
+  async killCommand(_t: string, mountId: string, runId: string) {
+    this.killed.push(`${mountId}/${runId}`);
   }
   onCliRequest(_t: string, h: (req: PairCliRequest) => Promise<unknown>) {
     this.cli = h;
@@ -284,7 +284,7 @@ describe("PairController", () => {
     port.runCommand = (_t, req) => new Promise((resolve) => {
       port.killed.length = 0;
       const check = setInterval(() => {
-        if (port.killed.includes(req.runId)) {
+        if (port.killed.includes(`${req.mountId}/${req.runId}`)) {
           clearInterval(check);
           resolve({ code: null, output: "", timedOut: false, killed: true });
         }
@@ -296,7 +296,8 @@ describe("PairController", () => {
     c.submit("too slow");
     await runUntil(clock, () => c.snapshot().terminal.some((r) => r.done));
     expect(await p).toMatch(/was killed/);
-    expect(port.killed).toEqual(["r1"]);
+    // The run is identified by this mount and its run id (round 3 f6).
+    expect(port.killed).toEqual([`${port.sends[0].mountId}/r1`]);
   });
 
   it("a failed send ends the turn with a system note", async () => {
