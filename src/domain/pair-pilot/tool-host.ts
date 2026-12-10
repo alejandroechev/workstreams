@@ -278,8 +278,8 @@ export class ToolHost {
         }
         const interrupted = run.signal.aborted || typed < code.length;
         // An interruption keeps what was typed so far: it is saved and the agent finishes it.
-        // Stop (cancel) and an edit with nothing typed roll back without writing.
-        if (interrupted && !(run.utterance !== undefined && !run.cancelReason && typed > 0)) {
+        // Stop (cancel) and an unfinished edit with nothing typed roll back without writing.
+        if (interrupted && (run.cancelReason !== undefined || (typed < code.length && !(run.utterance !== undefined && typed > 0)))) {
           ui.broadcast({ type: "editor_rollback", path: rel, content: live.rollback() });
           this.setWork(null);
           return "rolled back";
@@ -363,7 +363,13 @@ export class ToolHost {
         const complete = deleted >= find.length && typed >= replace.length;
         const interrupted = run.signal.aborted || !complete;
         let span: { from: number; to: number } | null = null;
-        if (interrupted) {
+        // Stop rolls back even a complete edit; Enter after it completed (during narration) keeps it.
+        if (complete && run.cancelReason) {
+          ui.broadcast({ type: "editor_rollback", path: rel, content: live.rollback() });
+          this.setWork(null);
+          return "rolled back";
+        }
+        if (!complete) {
           const keep = run.utterance !== undefined && !run.cancelReason && (deleted > 0 || typed > 0);
           // The edited spot holds the typed part of `replace` followed by what is left of `find`,
           // widened until it reads uniquely, so replace_code can find it.

@@ -692,3 +692,42 @@ describe("ToolHost: Stop during replace_code's first read (round 2 f6)", () => {
     expect(t.io.files.get(at("a.js"))).toBe("let b = 2;\n");
   });
 });
+
+describe("ToolHost: Enter during the narration of a complete edit (round 3 f9)", () => {
+  it("a complete deletion (even of the whole file) is committed and reported fully applied", async () => {
+    const t = setup({ speed: 0, muted: false, files: { "a.js": "DROP\n" } });
+    const p = t.host.replaceCode({ path: "a.js", find: "DROP\n", replace: "", explanation: "Removing the dead line." });
+    for (let i = 0; i < 50 && t.ui.of("editor_delete").length === 0; i++) {
+      await settle();
+      await t.clock.advance(20);
+    }
+    t.router.onUtterance("why?");
+    const r = await t.run(p);
+    expect(r).toMatch(/^INTERRUPTED/);
+    expect(r).toMatch(/fully applied and saved/);
+    expect(t.io.files.get(at("a.js"))).toBe("");
+    expect(t.ui.of("editor_rollback")).toEqual([]);
+  });
+
+  it("a complete replacement is committed too, but Stop still rolls it back", async () => {
+    const t = setup({ speed: 0, muted: false, files: { "a.js": "let b = 2;\n" } });
+    const p = t.host.replaceCode({ path: "a.js", find: "2", replace: "3", explanation: "Bumping b." });
+    for (let i = 0; i < 50 && t.ui.of("editor_insert").length === 0; i++) {
+      await settle();
+      await t.clock.advance(20);
+    }
+    t.router.onUtterance("ok");
+    expect(await t.run(p)).toMatch(/fully applied and saved/);
+    expect(t.io.files.get(at("a.js"))).toBe("let b = 3;\n");
+
+    const s = setup({ speed: 0, muted: false, files: { "a.js": "let b = 2;\n" } });
+    const q = s.host.replaceCode({ path: "a.js", find: "2", replace: "3", explanation: "Bumping b." });
+    for (let i = 0; i < 50 && s.ui.of("editor_insert").length === 0; i++) {
+      await settle();
+      await s.clock.advance(20);
+    }
+    void s.host.cancelActive();
+    expect(await s.run(q)).toMatch(/^ABORTED/);
+    expect(s.io.files.get(at("a.js"))).toBe("let b = 2;\n");
+  });
+});
