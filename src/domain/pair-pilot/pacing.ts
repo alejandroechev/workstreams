@@ -143,9 +143,12 @@ export async function backspaceOut(
   length: number,
   opts: Omit<TypeOutOptions, "onChunk" | "rng"> & { onDelete: (count: number) => void; maxMs?: number },
 ): Promise<number> {
+  if (length === 0) return 0;
   const speed = opts.speed();
-  if (speed <= 0 || length === 0) {
-    if (length > 0) opts.onDelete(length);
+  if (speed <= 0) {
+    await opts.gate.wait(opts.signal);
+    if (opts.signal?.aborted) return 0;
+    opts.onDelete(length);
     return length;
   }
   const maxMs = opts.maxMs ?? 1200;
@@ -158,6 +161,8 @@ export async function backspaceOut(
     await opts.gate.wait(opts.signal);
     await opts.clock.sleep(stepDelay, opts.signal);
     if (opts.signal?.aborted) return deleted;
+    // Checked right before deleting: a pause during the sleep holds this step.
+    if (opts.gate.paused) continue;
     const n = Math.min(perStep, length - deleted);
     opts.onDelete(n);
     deleted += n;

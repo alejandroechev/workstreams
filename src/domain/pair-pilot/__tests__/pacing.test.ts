@@ -182,3 +182,37 @@ describe("realClock and aborts", () => {
     expect(deletions).toEqual([]);
   });
 });
+
+describe("backspaceOut honours the pause gate (f11)", () => {
+  it("Instant mode waits for Resume before deleting, and stops if aborted meanwhile", async () => {
+    const gate = new PauseGate();
+    gate.pause();
+    const deletions: number[] = [];
+    const p = backspaceOut(5, { speed: () => 0, clock: new InstantClock(), gate, onDelete: (k) => deletions.push(k) });
+    await flush();
+    expect(deletions).toEqual([]);
+    gate.resume();
+    expect(await p).toBe(5);
+    expect(deletions).toEqual([5]);
+    gate.pause();
+    const ac = new AbortController();
+    const q = backspaceOut(5, { speed: () => 0, clock: new InstantClock(), gate, signal: ac.signal, onDelete: (k) => deletions.push(k) });
+    ac.abort();
+    expect(await q).toBe(0);
+    expect(deletions).toEqual([5]);
+  });
+
+  it("a pause that lands during a step's sleep holds that step's delete", async () => {
+    const clock = new ManualClock();
+    const gate = new PauseGate();
+    const deletions: number[] = [];
+    const p = backspaceOut(4, { speed: () => 10, clock, gate, onDelete: (k) => deletions.push(k), maxMs: 1000 });
+    await flush();
+    gate.pause();
+    await clock.advance(500);
+    expect(deletions).toEqual([]);
+    gate.resume();
+    await clock.runAll();
+    expect(await p).toBe(4);
+  });
+});
