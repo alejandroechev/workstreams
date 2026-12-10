@@ -6,6 +6,8 @@
 import { FakePairAgent } from "../domain/pair-pilot/fake-agent";
 import { relativeTo } from "../domain/pair-pilot/paths";
 import type {
+  CommitOutcome,
+  PairFile,
   PairAgentEvent,
   PairAgentHandlers,
   PairCliRequest,
@@ -53,6 +55,16 @@ class FakeRelay {
     this.retired.set(generation, result);
     this.generation++;
   }
+}
+
+/** A file's version, as the native side's SHA-256 would be (FNV-1a here). */
+export function fakeHash(content: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < content.length; i++) {
+    h ^= content.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `${h.toString(16)}:${content.length}`;
 }
 
 export const DEFAULT_FAKE_MODELS = ["claude-opus-5.5", "claude-sonnet-5.5", "gpt-6.2-sol", "claude-haiku-5.5"];
@@ -108,6 +120,7 @@ export class MemoryPairPilot implements PairPilotPort {
   private readonly cli = new Map<string, (req: PairCliRequest) => Promise<unknown>>();
   private readonly running = new Map<string, { aborted: boolean; ended: Promise<void> }>();
   private readonly relays = new Map<string, FakeRelay>();
+  private readonly cancelledOps = new Set<string>();
   private readonly open = new Map<string, string>();
   private readonly kills = new Map<string, () => void>();
   private readonly facts = new Map<string, string>();
@@ -193,14 +206,25 @@ export class MemoryPairPilot implements PairPilotPort {
     this.open.delete(tileId);
   }
 
-  async readFile(root: string, path: string): Promise<string | null> {
-    if (relativeTo(root, path) === null) return null;
-    return this.deps.readFile(path);
+  async readFile(root: string, path: string): Promise<PairFile | null> {
+    if (relativeTo(root, path) === null) throw new Error(`${path} is outside the workspace.`);
+    const content = this.deps.readFile(path);
+    return content === null ? null : { content, hash: fakeHash(content) };
   }
 
-  async writeFile(root: string, path: string, content: string): Promise<void> {
+  /** The native conditional commit, in memory. */
+  async commitFile(root: string, path: string, content: string, expectedHash: string | null, opId: string): Promise<CommitOutcome> {
     if (relativeTo(root, path) === null) throw new Error(`${path} is outside the workspace.`);
+    if (this.cancelledOps.has(opId)) return "cancelled";
+    const now = this.deps.readFile(path);
+    const matches = expectedHash === null ? now === null : now !== null && fakeHash(now) === expectedHash;
+    if (!matches) return "conflict";
     this.deps.writeFile(path, content);
+    return "committed";
+  }
+
+  async cancelOp(opId: string): Promise<void> {
+    this.cancelledOps.add(opId);
   }
 
   async listFiles(root: string): Promise<string[]> {

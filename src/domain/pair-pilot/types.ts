@@ -45,6 +45,15 @@ export interface PairSendRequest {
   cliCommand?: string | null;
 }
 
+/** A workspace file's text and the version hash a conditional commit compares. */
+export interface PairFile {
+  content: string;
+  hash: string;
+}
+
+/** What a conditional commit did. */
+export type CommitOutcome = "committed" | "conflict" | "cancelled";
+
 export interface PairCommandResult {
   code: number | null;
   output: string;
@@ -72,10 +81,15 @@ export interface PairPilotPort {
   abort(tileId: string): Promise<number>;
   /** Drops the tile's session (keeps it on disk for resume). */
   close(tileId: string): Promise<void>;
-  /** Reads a file inside `root`, or null when it does not exist or resolves outside it. */
-  readFile(root: string, path: string): Promise<string | null>;
-  /** Writes a file inside `root`, creating parent folders. */
-  writeFile(root: string, path: string, content: string): Promise<void>;
+  /** Reads a file inside `root`: null when missing; throws when unreadable, not text, or outside. */
+  readFile(root: string, path: string): Promise<PairFile | null>;
+  /**
+   * Writes a file inside `root` only if it still has `expectedHash` (or does
+   * not exist, when null) and the operation `opId` was not cancelled.
+   */
+  commitFile(root: string, path: string, content: string, expectedHash: string | null, opId: string): Promise<CommitOutcome>;
+  /** Cancels an operation's commit; once resolved, it has happened or never will. */
+  cancelOp(opId: string): Promise<void>;
   /** Workspace-relative files, skipping ignored folders. */
   listFiles(root: string): Promise<string[]>;
   runCommand(

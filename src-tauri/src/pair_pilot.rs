@@ -764,90 +764,234 @@ fn outside(path: &str) -> String {
     format!("{path} is outside the workspace")
 }
 
-/// Where `path` really is, refusing anything that resolves outside `root`:
-/// the nearest existing folder above it is canonicalized (so a symlinked
-/// folder cannot lead out), and so is the target when it is a symlink.
-/// Returns the location and whether the target itself is a symlink.
-pub fn resolve_in_workspace(root: &str, path: &str) -> Result<(PathBuf, bool), String> {
-    let lexical = contained_path(root, path)?;
-    let real_root = std::fs::canonicalize(root).map_err(|e| format!("{root}: {e}"))?;
-    let rel = lexical
-        .strip_prefix(root)
-        .map_err(|_| outside(path))?
-        .to_path_buf();
-    let target = real_root.join(rel);
-    let mut probe = target.parent();
-    while let Some(dir) = probe {
-        if std::fs::symlink_metadata(dir).is_ok() {
-            let real = std::fs::canonicalize(dir).map_err(|_| outside(path))?;
-            if !real.starts_with(&real_root) {
-                return Err(outside(path));
-            }
-            break;
-        }
-        probe = dir.parent();
-    }
-    let is_link = std::fs::symlink_metadata(&target)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false);
-    if is_link {
-        let leads_out = std::fs::canonicalize(&target)
-            .map(|real| !real.starts_with(&real_root))
-            .unwrap_or(true);
-        if leads_out {
-            return Err(format!(
-                "{path} is a symlink that leads outside the workspace"
-            ));
-        }
-    }
-    Ok((target, is_link))
+/// A file read from the workspace: its text and the SHA-256 of its bytes,
+/// which a later conditional commit compares against.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct FileRead {
+    pub content: String,
+    pub hash: String,
 }
 
-/// Writes a file inside the workspace; never through a symlink.
-pub fn write_file(root: &str, path: &str, content: &str) -> Result<(), String> {
-    let (target, is_link) = resolve_in_workspace(root, path)?;
-    if is_link {
-        return Err(format!(
-            "{path} is a symlink; Pair Pilot refuses to write through a symlink"
-        ));
+/// What a conditional commit did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommitOutcome {
+    /// The file now holds the new content.
+    Committed,
+    /// The file is not what the edit started from; it was left untouched.
+    Conflict,
+    /// The edit's operation was stopped first; nothing was written.
+    Cancelled,
+}
+
+pub fn content_hash(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Edits the tile has stopped: a commit for one of them never writes.
+///
+/// A commit holds this lock from its check to its last byte, and a Stop takes
+/// it to mark the operation, so once [`OpRegistry::cancel`] returns, the edit
+/// has either been written already (and says so) or never will be.
+#[derive(Default)]
+pub struct OpRegistry {
+    cancelled: Mutex<std::collections::HashSet<String>>,
+}
+
+impl OpRegistry {
+    pub fn cancel(&self, op_id: &str) {
+        self.cancelled.lock().unwrap().insert(op_id.to_string());
     }
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+}
+
+/// The workspace-relative components of `path`, refusing anything outside.
+fn components(root: &str, path: &str) -> Result<Vec<String>, String> {
+    let lexical = contained_path(root, path)?;
+    let rel = lexical.strip_prefix(root).map_err(|_| outside(path))?;
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| match c {
+            std::path::Component::Normal(name) => Ok(name.to_string_lossy().to_string()),
+            _ => Err(outside(path)),
+        })
+        .collect::<Result<_, _>>()?;
+    if parts.is_empty() {
+        return Err(outside(path));
     }
-    // Re-checked after creating folders, and opened without following a
-    // symlink, so a link swapped in meanwhile is refused rather than followed.
-    let (target, _) = resolve_in_workspace(root, path)?;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(&target).map_err(|e| {
-        if e.raw_os_error() == Some(libc_eloop()) {
-            format!("{path} is a symlink; Pair Pilot refuses to write through a symlink")
-        } else {
-            e.to_string()
-        }
-    })?;
-    std::io::Write::write_all(&mut file, content.as_bytes()).map_err(|e| e.to_string())
+    Ok(parts)
 }
 
 #[cfg(unix)]
-fn libc_eloop() -> i32 {
-    libc::ELOOP
+mod anchored {
+    //! Every workspace file operation starts from one open descriptor of the
+    //! workspace root and walks each component with `openat` and
+    //! `O_NOFOLLOW | O_DIRECTORY`, creating missing folders with `mkdirat` in
+    //! the folder just verified, and opens the file itself with `O_NOFOLLOW`.
+    //! Nothing is resolved by path after the root, so a folder swapped for a
+    //! symlink at any moment cannot lead the operation out of the workspace.
+    use rustix::fs::{mkdirat, openat, Mode, OFlags, CWD};
+    use rustix::io::Errno;
+    use std::os::fd::OwnedFd;
+
+    pub enum Walk {
+        Found(OwnedFd),
+        Missing,
+    }
+
+    fn refused(path: &str, e: Errno) -> String {
+        if e == Errno::LOOP || e == Errno::NOTDIR || e == Errno::MLINK {
+            format!("{path} goes through a symlink; Pair Pilot never follows one")
+        } else {
+            format!("{path}: {e}")
+        }
+    }
+
+    /// The folder holding the last component, or `Missing` when a folder on
+    /// the way does not exist and `create` is false.
+    pub fn parent(root: &str, path: &str, parts: &[String], create: bool) -> Result<Walk, String> {
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let mut dir =
+            openat(CWD, root, dir_flags, Mode::empty()).map_err(|e| format!("{root}: {e}"))?;
+        for part in &parts[..parts.len() - 1] {
+            let flags = dir_flags | OFlags::NOFOLLOW;
+            dir = match openat(&dir, part.as_str(), flags, Mode::empty()) {
+                Ok(next) => next,
+                Err(Errno::NOENT) if create => {
+                    match mkdirat(&dir, part.as_str(), Mode::from_raw_mode(0o755)) {
+                        Ok(()) | Err(Errno::EXIST) => {}
+                        Err(e) => return Err(refused(path, e)),
+                    }
+                    openat(&dir, part.as_str(), flags, Mode::empty())
+                        .map_err(|e| refused(path, e))?
+                }
+                Err(Errno::NOENT) => return Ok(Walk::Missing),
+                Err(e) => return Err(refused(path, e)),
+            };
+        }
+        Ok(Walk::Found(dir))
+    }
+
+    pub fn open(
+        dir: &OwnedFd,
+        name: &str,
+        path: &str,
+        flags: OFlags,
+        mode: u32,
+    ) -> Result<Option<std::fs::File>, String> {
+        match openat(
+            dir,
+            name,
+            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(mode as rustix::fs::RawMode),
+        ) {
+            Ok(fd) => Ok(Some(std::fs::File::from(fd))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(Errno::EXIST) => Err("exists".to_string()),
+            Err(e) => Err(refused(path, e)),
+        }
+    }
+
+    pub use rustix::fs::OFlags as Flags;
+}
+
+fn read_text(file: &mut std::fs::File, path: &str) -> Result<FileRead, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("{path} could not be read: {e}"))?;
+    let hash = content_hash(&bytes);
+    let content = String::from_utf8(bytes)
+        .map_err(|_| format!("{path} is not UTF-8 text; Pair Pilot only edits text files"))?;
+    Ok(FileRead { content, hash })
+}
+
+/// Reads a workspace file through the anchored walk: `None` when it does not
+/// exist; an error when it is unreadable, not text, or behind a symlink.
+#[cfg(unix)]
+pub fn read_file(root: &str, path: &str) -> Result<Option<FileRead>, String> {
+    let parts = components(root, path)?;
+    let anchored::Walk::Found(dir) = anchored::parent(root, path, &parts, false)? else {
+        return Ok(None);
+    };
+    let name = parts.last().unwrap();
+    match anchored::open(&dir, name, path, anchored::Flags::RDONLY, 0)? {
+        Some(mut file) => read_text(&mut file, path).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Writes `content` only if the file is still what the edit started from —
+/// `expected_hash`, or absent when `None` — and the operation was not stopped.
+#[cfg(unix)]
+pub fn commit_file(
+    root: &str,
+    path: &str,
+    content: &str,
+    expected_hash: Option<&str>,
+    ops: &OpRegistry,
+    op_id: Option<&str>,
+) -> Result<CommitOutcome, String> {
+    use std::io::{Seek, Write};
+    let parts = components(root, path)?;
+    let cancelled = ops.cancelled.lock().unwrap();
+    if op_id.is_some_and(|id| cancelled.contains(id)) {
+        return Ok(CommitOutcome::Cancelled);
+    }
+    let anchored::Walk::Found(dir) = anchored::parent(root, path, &parts, true)? else {
+        return Err(outside(path));
+    };
+    let name = parts.last().unwrap();
+    let mut file = match expected_hash {
+        // "Must not exist": created exclusively, so a file someone else made meanwhile is a conflict.
+        None => match anchored::open(
+            &dir,
+            name,
+            path,
+            anchored::Flags::WRONLY | anchored::Flags::CREATE | anchored::Flags::EXCL,
+            0o644,
+        ) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Err(format!("{path} could not be created")),
+            Err(e) if e == "exists" => return Ok(CommitOutcome::Conflict),
+            Err(e) => return Err(e),
+        },
+        Some(expected) => {
+            let Some(mut file) = anchored::open(&dir, name, path, anchored::Flags::RDWR, 0)? else {
+                return Ok(CommitOutcome::Conflict);
+            };
+            let current = read_text(&mut file, path);
+            match current {
+                Ok(read) if read.hash == expected => file,
+                Ok(_) => return Ok(CommitOutcome::Conflict),
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    file.set_len(0).map_err(|e| e.to_string())?;
+    file.rewind().map_err(|e| e.to_string())?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| e.to_string())?;
+    drop(cancelled);
+    Ok(CommitOutcome::Committed)
 }
 
 #[cfg(not(unix))]
-fn libc_eloop() -> i32 {
-    -1
+pub fn read_file(_root: &str, _path: &str) -> Result<Option<FileRead>, String> {
+    Err("Pair Pilot is macOS only".to_string())
 }
 
-/// Reads a file inside the workspace (a symlink only when it stays inside).
-pub fn read_file(root: &str, path: &str) -> Option<String> {
-    let (target, _) = resolve_in_workspace(root, path).ok()?;
-    std::fs::read_to_string(target).ok()
+#[cfg(not(unix))]
+pub fn commit_file(
+    _root: &str,
+    _path: &str,
+    _content: &str,
+    _expected_hash: Option<&str>,
+    _ops: &OpRegistry,
+    _op_id: Option<&str>,
+) -> Result<CommitOutcome, String> {
+    Err("Pair Pilot is macOS only".to_string())
 }
 
 /// Workspace-relative files, honouring .gitignore, capped at `limit`.
@@ -1499,6 +1643,7 @@ impl Emitter for AppEmitter {
 pub struct PairPilotState {
     pub engine: Arc<PairEngine>,
     pub commands: Arc<CommandRunner>,
+    pub ops: Arc<OpRegistry>,
     pub cli: Arc<CliRelay>,
     emitter: Arc<dyn Emitter>,
     path_env: Option<String>,
@@ -1513,6 +1658,7 @@ impl PairPilotState {
                 emitter.clone(),
             )),
             commands: Arc::new(CommandRunner::default()),
+            ops: Arc::new(OpRegistry::default()),
             cli: Arc::new(CliRelay::new(emitter.clone())),
             emitter,
             path_env,
@@ -1575,13 +1721,33 @@ pub async fn pair_close(state: PairState<'_>, tile_id: String) -> Result<(), Str
 }
 
 #[tauri::command]
-pub fn pair_read_file(root: String, path: String) -> Option<String> {
+pub fn pair_read_file(root: String, path: String) -> Result<Option<FileRead>, String> {
     read_file(&root, &path)
 }
 
 #[tauri::command]
-pub fn pair_write_file(root: String, path: String, content: String) -> Result<(), String> {
-    write_file(&root, &path, &content)
+pub fn pair_commit_file(
+    state: PairState<'_>,
+    root: String,
+    path: String,
+    content: String,
+    expected_hash: Option<String>,
+    op_id: Option<String>,
+) -> Result<CommitOutcome, String> {
+    commit_file(
+        &root,
+        &path,
+        &content,
+        expected_hash.as_deref(),
+        &state.ops,
+        op_id.as_deref(),
+    )
+}
+
+/// A Stop for an edit: once this returns, its commit has happened or never will.
+#[tauri::command]
+pub fn pair_cancel_op(state: PairState<'_>, op_id: String) {
+    state.ops.cancel(&op_id);
 }
 
 #[tauri::command]
@@ -2214,26 +2380,100 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    fn commit(
+        root: &str,
+        path: &str,
+        content: &str,
+        expected: Option<&str>,
+    ) -> Result<CommitOutcome, String> {
+        commit_file(root, path, content, expected, &OpRegistry::default(), None)
+    }
+
     #[test]
-    fn files_are_written_only_inside_the_workspace() {
+    fn files_are_committed_only_as_expected_and_only_inside_the_workspace() {
         let dir = scratch("files");
         let root = dir.to_string_lossy().to_string();
-        write_file(&root, &format!("{root}/src/a.js"), "a").unwrap();
-        write_file(&root, "b.js", "b").unwrap();
         assert_eq!(
-            read_file(&root, &format!("{root}/src/a.js")).as_deref(),
-            Some("a")
+            commit(&root, &format!("{root}/src/a.js"), "a", None),
+            Ok(CommitOutcome::Committed)
         );
-        assert_eq!(read_file(&root, &format!("{root}/none")), None);
-        assert!(write_file(&root, "../escape.js", "x").is_err());
-        assert!(write_file(&root, "/etc/passwd", "x").is_err());
-        assert!(write_file(&root, &root, "x").is_err());
+        let read = read_file(&root, &format!("{root}/src/a.js"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            read,
+            FileRead {
+                content: "a".into(),
+                hash: content_hash(b"a")
+            }
+        );
+        assert_eq!(read_file(&root, &format!("{root}/none")), Ok(None));
+        assert_eq!(
+            read_file(&root, &format!("{root}/no/such/dir.js")),
+            Ok(None)
+        );
+        // "Must not exist" fails once it exists; the expected version must match.
+        assert_eq!(
+            commit(&root, "src/a.js", "x", None),
+            Ok(CommitOutcome::Conflict)
+        );
+        assert_eq!(
+            commit(&root, "src/a.js", "b", Some(&read.hash)),
+            Ok(CommitOutcome::Committed)
+        );
+        assert_eq!(
+            commit(&root, "src/a.js", "c", Some(&read.hash)),
+            Ok(CommitOutcome::Conflict)
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("src/a.js")).unwrap(), "b");
+        assert_eq!(
+            commit(&root, "gone.js", "c", Some("abc")),
+            Ok(CommitOutcome::Conflict)
+        );
+        assert!(commit(&root, "../escape.js", "x", None).is_err());
+        assert!(commit(&root, "/etc/passwd", "x", None).is_err());
+        assert!(commit(&root, &root, "x", None).is_err());
         std::fs::create_dir_all(dir.join("node_modules")).unwrap();
         std::fs::write(dir.join(".gitignore"), "node_modules\n").unwrap();
         std::fs::write(dir.join("node_modules/x.js"), "").unwrap();
         std::fs::create_dir_all(dir.join(".git")).unwrap();
-        assert_eq!(list_files(&root, 100), vec!["b.js", "src/a.js"]);
-        assert_eq!(list_files(&root, 1).len(), 1);
+        assert_eq!(list_files(&root, 100), vec!["src/a.js"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_stopped_operation_never_writes() {
+        let dir = scratch("cancel");
+        let root = dir.to_string_lossy().to_string();
+        let ops = OpRegistry::default();
+        ops.cancel("t1:op1");
+        assert_eq!(
+            commit_file(&root, "a.js", "x", None, &ops, Some("t1:op1")),
+            Ok(CommitOutcome::Cancelled)
+        );
+        assert!(!dir.join("a.js").exists());
+        assert_eq!(
+            commit_file(&root, "a.js", "x", None, &ops, Some("t1:op2")),
+            Ok(CommitOutcome::Committed)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_unreadable_or_non_text_file_is_an_error_never_missing() {
+        let dir = scratch("binary");
+        let root = dir.to_string_lossy().to_string();
+        std::fs::write(dir.join("blob.bin"), [0xff, 0xfe, 0x00]).unwrap();
+        let err = read_file(&root, "blob.bin").unwrap_err();
+        assert!(err.contains("not UTF-8"), "{err}");
+        assert!(commit(
+            &root,
+            "blob.bin",
+            "x",
+            Some(&content_hash(&[0xff, 0xfe, 0x00]))
+        )
+        .is_err());
+        assert!(commit(&root, "blob.bin", "x", None).is_ok_and(|o| o == CommitOutcome::Conflict));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2245,19 +2485,37 @@ mod tests {
         std::fs::write(outside.join("secret.txt"), "secret").unwrap();
         std::os::unix::fs::symlink(&outside, dir.join("out")).unwrap();
         let root = dir.to_string_lossy().to_string();
-        let err = write_file(&root, "out/evil.js", "x").unwrap_err();
-        assert!(err.contains("outside the workspace"), "{err}");
+        let err = commit(&root, "out/evil.js", "x", None).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
         assert!(!outside.join("evil.js").exists());
-        assert!(write_file(&root, "out/new/deeper.js", "x").is_err());
+        assert!(commit(&root, "out/new/deeper.js", "x", None).is_err());
         assert!(!outside.join("new").exists());
-        assert_eq!(read_file(&root, &format!("{root}/out/secret.txt")), None);
+        assert!(read_file(&root, &format!("{root}/out/secret.txt")).is_err());
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&outside).ok();
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_symlinked_file_is_never_written_through_and_read_only_when_it_stays_inside() {
+    fn a_folder_swapped_for_a_symlink_after_an_earlier_write_is_refused() {
+        let dir = scratch("swap");
+        let outside = scratch("swap-out");
+        let root = dir.to_string_lossy().to_string();
+        assert_eq!(
+            commit(&root, "src/a.js", "a", None),
+            Ok(CommitOutcome::Committed)
+        );
+        std::fs::remove_dir_all(dir.join("src")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("src")).unwrap();
+        assert!(commit(&root, "src/a.js", "b", None).is_err());
+        assert!(!outside.join("a.js").exists());
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_file_is_never_read_or_written() {
         let dir = scratch("link-file");
         let outside = scratch("outside-file");
         std::fs::write(outside.join("target.txt"), "theirs").unwrap();
@@ -2265,25 +2523,29 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("target.txt"), dir.join("away.txt")).unwrap();
         std::os::unix::fs::symlink(dir.join("inside.txt"), dir.join("near.txt")).unwrap();
         let root = dir.to_string_lossy().to_string();
-        assert!(write_file(&root, "away.txt", "x")
+        let mine = content_hash(b"mine");
+        assert!(
+            commit(&root, "away.txt", "x", Some(&content_hash(b"theirs")))
+                .unwrap_err()
+                .contains("symlink")
+        );
+        assert!(commit(&root, "near.txt", "x", Some(&mine))
             .unwrap_err()
             .contains("symlink"));
+        assert!(
+            commit(&root, "near.txt", "x", None).is_err()
+                || commit(&root, "near.txt", "x", None) == Ok(CommitOutcome::Conflict)
+        );
         assert_eq!(
             std::fs::read_to_string(outside.join("target.txt")).unwrap(),
             "theirs"
         );
-        assert!(write_file(&root, "near.txt", "x")
-            .unwrap_err()
-            .contains("symlink"));
         assert_eq!(
             std::fs::read_to_string(dir.join("inside.txt")).unwrap(),
             "mine"
         );
-        assert_eq!(read_file(&root, &format!("{root}/away.txt")), None);
-        assert_eq!(
-            read_file(&root, &format!("{root}/near.txt")).as_deref(),
-            Some("mine")
-        );
+        assert!(read_file(&root, "away.txt").is_err());
+        assert!(read_file(&root, "near.txt").is_err());
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&outside).ok();
     }
@@ -2295,10 +2557,16 @@ mod tests {
         let alias = std::env::temp_dir().join(format!("pp-alias-{}", uuid::Uuid::new_v4()));
         std::os::unix::fs::symlink(&real, &alias).unwrap();
         let root = alias.to_string_lossy().to_string();
-        write_file(&root, "a.js", "a").unwrap();
         assert_eq!(
-            read_file(&root, &format!("{root}/a.js")).as_deref(),
-            Some("a")
+            commit(&root, "a.js", "a", None),
+            Ok(CommitOutcome::Committed)
+        );
+        assert_eq!(
+            read_file(&root, &format!("{root}/a.js"))
+                .unwrap()
+                .unwrap()
+                .content,
+            "a"
         );
         assert_eq!(std::fs::read_to_string(real.join("a.js")).unwrap(), "a");
         std::fs::remove_file(&alias).ok();

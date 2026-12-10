@@ -6,6 +6,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  CommitOutcome,
+  PairFile,
   PairAgentEvent,
   PairAgentHandlers,
   PairCliRequest,
@@ -82,12 +84,16 @@ export class TauriPairPilot implements PairPilotPort {
     await invoke("pair_close", { tileId });
   }
 
-  async readFile(root: string, path: string): Promise<string | null> {
-    return (await invoke<string | null>("pair_read_file", { root, path })) ?? null;
+  async readFile(root: string, path: string): Promise<PairFile | null> {
+    return (await invoke<PairFile | null>("pair_read_file", { root, path })) ?? null;
   }
 
-  async writeFile(root: string, path: string, content: string): Promise<void> {
-    await invoke("pair_write_file", { root, path, content });
+  async commitFile(root: string, path: string, content: string, expectedHash: string | null, opId: string): Promise<CommitOutcome> {
+    return invoke<CommitOutcome>("pair_commit_file", { root, path, content, expectedHash, opId });
+  }
+
+  async cancelOp(opId: string): Promise<void> {
+    await invoke("pair_cancel_op", { opId });
   }
 
   async listFiles(root: string): Promise<string[]> {

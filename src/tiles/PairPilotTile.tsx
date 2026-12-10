@@ -181,7 +181,10 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       setFollow(false);
       setViewPath(rel);
       setViewContent("");
-      void port.readFile(workspace, `${workspace.replace(/\/+$/, "")}/${rel}`).then((c) => setViewContent(c ?? ""));
+      port
+        .readFile(workspace, `${workspace.replace(/\/+$/, "")}/${rel}`)
+        .then((f) => setViewContent(f?.content ?? ""))
+        .catch((e: unknown) => setViewContent(`Could not open ${rel}: ${e instanceof Error ? e.message : String(e)}`));
     },
     [live?.path, port, workspace],
   );

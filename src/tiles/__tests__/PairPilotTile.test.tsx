@@ -16,7 +16,7 @@ const W = "/work/demo";
 
 function setup(configJson = "{}", workstreamDir: string | null = W, files: Record<string, string> = {}) {
   const backend = new MemoryBackend();
-  for (const [p, c] of Object.entries(files)) void backend.pairPilot().writeFile(W, `${W}/${p}`, c);
+  for (const [p, c] of Object.entries(files)) void backend.pairPilot().commitFile(W, `${W}/${p}`, c, null, `seed:${p}`);
   const changes: string[] = [];
   let cfg = configJson;
   const utils = render(

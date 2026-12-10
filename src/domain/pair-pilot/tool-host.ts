@@ -8,7 +8,7 @@ import { backspaceOut, typeOut, type Clock, type PauseGate, type Rng } from "./p
 import { LiveEdit, findExactlyOnce, uniqueSpan } from "./edits";
 import { PathError, normalizeRel, resolveInWorkspace } from "./paths";
 import type { InterruptRouter, Interruptible } from "./router";
-import type { PairCommandResult, PairSettings, PairStatus, TranscriptRole } from "./types";
+import type { CommitOutcome, PairCommandResult, PairFile, PairSettings, PairStatus, TranscriptRole } from "./types";
 
 /** What the tool host shows: editor, files mid-work, terminal and results. */
 export type PairUiEvent =
@@ -40,8 +40,12 @@ export interface SpeechPort {
 
 /** The workspace, as the tool host sees it: absolute paths in, exact text out. */
 export interface WorkspaceIo {
-  readFile(abs: string): Promise<string | null>;
-  writeFile(abs: string, content: string): Promise<void>;
+  /** The file and its version hash; null when missing; throws when unreadable or not text. */
+  readFile(abs: string): Promise<PairFile | null>;
+  /** Writes only if the file still has `expectedHash` (or is absent when null) and `opId` was not cancelled. */
+  commit(abs: string, content: string, expectedHash: string | null, opId: string): Promise<CommitOutcome>;
+  /** A Stop: once this resolves, the op's commit has happened or never will. */
+  cancel(opId: string): Promise<void>;
   /** Runs `command` in the workspace; aborting `signal` kills it. */
   runCommand(command: string, signal: AbortSignal, onData: (data: string) => void, timeoutMs: number): Promise<PairCommandResult>;
 }
@@ -79,6 +83,9 @@ export interface RunCommandArgs {
 /** One in-flight paced tool call. Interrupting or cancelling aborts its signal. */
 class ToolRun implements Interruptible {
   readonly ac = new AbortController();
+
+  constructor(readonly opId: string) {}
+
   utterance: string | undefined;
   cancelReason: string | undefined;
   /** What this run wrote to disk, so a late Stop can say so. */
@@ -136,6 +143,7 @@ export class ToolHost {
   private editing: string | null = null;
   private readonly unfinished = new Set<string>();
   private termSeq = 0;
+  private opSeq = 0;
 
   constructor(private readonly deps: ToolHostDeps) {}
 
@@ -197,10 +205,20 @@ export class ToolHost {
     this.lastBreak = { kind, words };
   }
 
-  /** Stop button: cancel whatever tool is running. */
-  cancelActive(reason = "stopped"): void {
+  /**
+   * Stop button: cancel whatever tool is running. Resolves once its edit's
+   * native commit is cancelled (or had already happened).
+   */
+  cancelActive(reason = "stopped"): Promise<void> {
     this.breakEpoch("abort");
-    this.active?.cancel(reason);
+    const run = this.active;
+    if (!run) return Promise.resolve();
+    run.cancel(reason);
+    return this.deps.io.cancel(run.opId).catch(() => {});
+  }
+
+  private newRun(): ToolRun {
+    return new ToolRun(`op${++this.opSeq}`);
   }
 
   private async sayImpl(args: { text: string }): Promise<string> {
@@ -228,8 +246,10 @@ export class ToolHost {
     return this.paced(
       (u) => (progress ? interruptedPartialEdit(u, progress) : interruptedEdit(u, rel)),
       async (run) => {
-        const before = await this.deps.io.readFile(abs).catch(() => null);
-        const original = before ?? "";
+        // Unreadable or non-text files throw: an ERROR, never "missing".
+        const before = await this.deps.io.readFile(abs);
+        if (run.signal.aborted) return "not started";
+        const original = before?.content ?? "";
         const base = mode === "append" ? original : "";
         const live = new LiveEdit(rel, original);
         live.setBase(base);
@@ -256,46 +276,26 @@ export class ToolHost {
           this.deps.ui.setStatus("speaking");
           await speaking;
         }
-        // The commit point: what is on disk now, and whether a Stop or Enter landed meanwhile.
-        const now = await this.deps.io.readFile(abs).catch(() => null);
-        const conflict = now !== before;
-        if (run.signal.aborted || typed < code.length) {
-          // An interruption keeps what was typed so far: it is saved and the agent finishes it.
-          // Stop (cancel) and an edit with nothing typed still roll back.
-          if (run.utterance !== undefined && !run.cancelReason && typed > 0) {
-            if (conflict) {
-              progress = `The edit was NOT saved: ${conflictOnDisk(rel)}`;
-              ui.broadcast({ type: "editor_rollback", path: rel, content: now ?? "" });
-              this.setWork(null);
-              return "conflict";
-            }
-            await this.deps.io.writeFile(abs, live.current);
-            progress =
-              typed >= code.length
-                ? `The edit to ${rel} was fully typed and saved.`
-                : `The edit to ${rel} was PARTLY applied and saved: ${typed} of ${code.length} characters were typed. The code NOT yet typed is:\n<<<REMAINING\n${code.slice(typed)}\nREMAINING>>>\nTo finish it, call type_code on ${rel} with mode "append" and that remaining code.`;
-            run.committed = progress;
-            ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
-            ui.filesChanged();
-            this.setWork(null, rel, typed < code.length);
-            return "partly applied";
-          }
-          ui.broadcast({ type: "editor_rollback", path: rel, content: conflict ? now ?? "" : live.rollback() });
+        const interrupted = run.signal.aborted || typed < code.length;
+        // An interruption keeps what was typed so far: it is saved and the agent finishes it.
+        // Stop (cancel) and an edit with nothing typed roll back without writing.
+        if (interrupted && !(run.utterance !== undefined && !run.cancelReason && typed > 0)) {
+          ui.broadcast({ type: "editor_rollback", path: rel, content: live.rollback() });
           this.setWork(null);
           return "rolled back";
         }
-        if (conflict) {
-          ui.broadcast({ type: "editor_rollback", path: rel, content: now ?? "" });
-          this.setWork(null);
-          return `ERROR: ${conflictOnDisk(rel)}`;
+        const outcome = await this.commit(run, abs, rel, live, before);
+        if (outcome !== "committed") {
+          if (outcome === "conflict" && interrupted) progress = `The edit was NOT saved: ${conflictOnDisk(rel)}`;
+          return outcome === "conflict" && !interrupted ? `ERROR: ${conflictOnDisk(rel)}` : "not saved";
         }
-        await this.deps.io.writeFile(abs, live.current);
-        progress = `The edit to ${rel} was fully typed and saved.`;
+        progress =
+          typed >= code.length
+            ? `The edit to ${rel} was fully typed and saved.`
+            : `The edit to ${rel} was PARTLY applied and saved: ${typed} of ${code.length} characters were typed. The code NOT yet typed is:\n<<<REMAINING\n${code.slice(typed)}\nREMAINING>>>\nTo finish it, call type_code on ${rel} with mode "append" and that remaining code.`;
         run.committed = progress;
-        ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
-        this.setWork(null, rel, false);
-        ui.filesChanged();
-        return `typed ${code.length} chars into ${rel}`;
+        this.setWork(null, rel, typed < code.length);
+        return typed >= code.length ? `typed ${code.length} chars into ${rel}` : "partly applied";
       },
     );
   }
@@ -315,9 +315,10 @@ export class ToolHost {
     return this.paced(
       (u) => (progress ? interruptedPartialEdit(u, progress) : interruptedEdit(u, rel)),
       async (run) => {
-        const original = await this.deps.io.readFile(abs).catch(() => null);
+        const before = await this.deps.io.readFile(abs);
         if (run.signal.aborted) return "not started";
-        if (original === null) return `ERROR: ${rel} does not exist. Use type_code to create it.`;
+        if (before === null) return `ERROR: ${rel} does not exist. Use type_code to create it.`;
+        const original = before.content;
         const found = findExactlyOnce(original, find);
         if (!found.ok) return `ERROR: ${found.error}`;
         const { ui } = this.deps;
@@ -358,53 +359,60 @@ export class ToolHost {
           ui.setStatus("speaking");
           await speaking;
         }
-        // The commit point: what is on disk now, and whether a Stop or Enter landed meanwhile.
-        const now = await this.readOrEmpty(abs);
-        const conflict = now !== original;
-        if (run.signal.aborted || typed < replace.length) {
-          const deleted = find.length - (end - from);
+        const deleted = find.length - (end - from);
+        const complete = deleted >= find.length && typed >= replace.length;
+        const interrupted = run.signal.aborted || !complete;
+        let span: { from: number; to: number } | null = null;
+        if (interrupted) {
           const keep = run.utterance !== undefined && !run.cancelReason && (deleted > 0 || typed > 0);
           // The edited spot holds the typed part of `replace` followed by what is left of `find`,
           // widened until it reads uniquely, so replace_code can find it.
-          const span = keep ? uniqueSpan(live.current, from, end + typed) : null;
-          if (keep && conflict) {
-            progress = `The edit was NOT saved: ${conflictOnDisk(rel)}`;
-            ui.broadcast({ type: "editor_rollback", path: rel, content: now });
+          span = keep ? uniqueSpan(live.current, from, end + typed) : null;
+          if (!span) {
+            ui.broadcast({ type: "editor_rollback", path: rel, content: live.rollback() });
             this.setWork(null);
-            return "conflict";
+            return "rolled back";
           }
-          if (keep && span) {
-            await this.deps.io.writeFile(abs, live.current);
-            const partial = live.current.slice(span.from, span.to);
-            const full = live.current.slice(span.from, from) + replace + live.current.slice(end + typed, span.to);
-            progress =
-              deleted >= find.length && typed >= replace.length
-                ? `The edit to ${rel} was fully applied and saved.`
-                : `The edit to ${rel} was PARTLY applied and saved: ${deleted} of ${find.length} characters of the old snippet were removed and ${typed} of ${replace.length} characters of the new code were typed. That spot in the file now reads exactly:\n<<<PARTIAL\n${partial}\nPARTIAL>>>\nTo finish it, call replace_code on ${rel} with find set to exactly that text and replace set to:\n<<<REPLACE\n${full}\nREPLACE>>>`;
-            run.committed = progress;
-            ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
-            ui.filesChanged();
-            this.setWork(null, rel, deleted < find.length || typed < replace.length);
-            return "partly applied";
-          }
-          ui.broadcast({ type: "editor_rollback", path: rel, content: conflict ? now : live.rollback() });
-          this.setWork(null);
-          return "rolled back";
         }
-        if (conflict) {
-          ui.broadcast({ type: "editor_rollback", path: rel, content: now });
-          this.setWork(null);
-          return `ERROR: ${conflictOnDisk(rel)}`;
+        const outcome = await this.commit(run, abs, rel, live, before);
+        if (outcome !== "committed") {
+          if (outcome === "conflict" && interrupted) progress = `The edit was NOT saved: ${conflictOnDisk(rel)}`;
+          return outcome === "conflict" && !interrupted ? `ERROR: ${conflictOnDisk(rel)}` : "not saved";
         }
-        await this.deps.io.writeFile(abs, live.current);
-        progress = `The edit to ${rel} was fully applied and saved.`;
+        if (span && !complete) {
+          const partial = live.current.slice(span.from, span.to);
+          const full = live.current.slice(span.from, from) + replace + live.current.slice(end + typed, span.to);
+          progress = `The edit to ${rel} was PARTLY applied and saved: ${deleted} of ${find.length} characters of the old snippet were removed and ${typed} of ${replace.length} characters of the new code were typed. That spot in the file now reads exactly:\n<<<PARTIAL\n${partial}\nPARTIAL>>>\nTo finish it, call replace_code on ${rel} with find set to exactly that text and replace set to:\n<<<REPLACE\n${full}\nREPLACE>>>`;
+        } else {
+          progress = `The edit to ${rel} was fully applied and saved.`;
+        }
         run.committed = progress;
-        ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
-        this.setWork(null, rel, false);
-        ui.filesChanged();
-        return `replaced ${find.length} chars with ${replace.length} chars in ${rel}`;
+        this.setWork(null, rel, !complete);
+        return complete ? `replaced ${find.length} chars with ${replace.length} chars in ${rel}` : "partly applied";
       },
     );
+  }
+
+  /**
+   * The single native conditional commit: written only if the file is still
+   * what the edit started from and the run was not stopped. The editor shows
+   * what is on disk afterwards, whatever happened.
+   */
+  private async commit(run: ToolRun, abs: string, rel: string, live: LiveEdit, before: PairFile | null): Promise<CommitOutcome> {
+    const { ui } = this.deps;
+    const outcome = await this.deps.io.commit(abs, live.current, before?.hash ?? null, run.opId);
+    if (outcome === "committed") {
+      ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
+      ui.filesChanged();
+    } else if (outcome === "cancelled") {
+      ui.broadcast({ type: "editor_rollback", path: rel, content: live.rollback() });
+      this.setWork(null);
+    } else {
+      const now = await this.deps.io.readFile(abs).catch(() => null);
+      ui.broadcast({ type: "editor_rollback", path: rel, content: now?.content ?? "" });
+      this.setWork(null);
+    }
+    return outcome;
   }
 
   private async runCommandImpl(args: RunCommandArgs): Promise<string> {
@@ -438,7 +446,7 @@ export class ToolHost {
   private async askNavigatorImpl(args: { question: string }): Promise<string> {
     const question = String(args.question ?? "").trim();
     if (!question) return "ERROR: question is empty.";
-    const run = new ToolRun();
+    const run = this.newRun();
     const queued = this.deps.router.beginTool(run);
     if (queued !== undefined) return answered(queued);
     this.active = run;
@@ -461,12 +469,8 @@ export class ToolHost {
     return answered(answer);
   }
 
-  private async readOrEmpty(abs: string): Promise<string> {
-    return (await this.deps.io.readFile(abs).catch(() => null)) ?? "";
-  }
-
   private async paced(onInterrupt: (utterance: string) => string, body: (run: ToolRun) => Promise<string>): Promise<string> {
-    const run = new ToolRun();
+    const run = this.newRun();
     const queued = this.deps.router.beginTool(run);
     if (queued !== undefined) {
       this.breakEpoch("interrupt", queued);

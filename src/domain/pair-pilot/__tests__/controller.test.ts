@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { PairController, PairCliError, navigatorPrompt, taskPrompt, type PairVoice } from "../controller";
-import type { PairAgentHandlers, PairCliRequest, PairCommandResult, PairPilotPort, PairSendRequest, PairTileConfig } from "../types";
+import type { CommitOutcome, PairAgentHandlers, PairCliRequest, PairCommandResult, PairPilotPort, PairSendRequest, PairTileConfig } from "../types";
 import { ManualClock, flush } from "./fake-clock";
 
 /** A port the test drives by hand: it records sends and exposes the tile's handlers. */
@@ -34,11 +34,20 @@ class StubPort implements PairPilotPort {
   async close() {
     this.closes++;
   }
+  cancelledOps: string[] = [];
   async readFile(_root: string, p: string) {
-    return this.files.get(p) ?? null;
+    const content = this.files.get(p);
+    return content === undefined ? null : { content, hash: `h:${content}` };
   }
-  async writeFile(_root: string, p: string, c: string) {
+  async commitFile(_root: string, p: string, c: string, expectedHash: string | null, opId: string): Promise<CommitOutcome> {
+    if (this.cancelledOps.includes(opId)) return "cancelled";
+    const now = this.files.get(p);
+    if (expectedHash === null ? now !== undefined : `h:${now}` !== expectedHash) return "conflict";
     this.files.set(p, c);
+    return "committed";
+  }
+  async cancelOp(opId: string) {
+    this.cancelledOps.push(opId);
   }
   async listFiles() {
     return [];

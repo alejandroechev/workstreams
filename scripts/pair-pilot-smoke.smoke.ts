@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect, test } from "vitest";
 import { PairController, type PairSnapshot, type PairVoice } from "../src/domain/pair-pilot/controller";
-import type { PairAgentHandlers, PairCliRequest, PairCommandResult, PairPilotPort, PairSendRequest } from "../src/domain/pair-pilot/types";
+import type { CommitOutcome, PairFile, PairAgentHandlers, PairCliRequest, PairCommandResult, PairPilotPort, PairSendRequest } from "../src/domain/pair-pilot/types";
 
 const ROOT = resolve(__dirname, "..");
 const BRIDGE = join(ROOT, "src-tauri/target/debug/examples/pair_bridge");
@@ -87,8 +87,10 @@ class BridgePort implements PairPilotPort {
   }
   abort = (tileId: string) => this.call<number>("abort", { tileId });
   close = (tileId: string) => this.call<void>("close", { tileId });
-  readFile = (root: string, path: string) => this.call<string | null>("read_file", { root, path });
-  writeFile = (root: string, path: string, content: string) => this.call<void>("write_file", { root, path, content });
+  readFile = (root: string, path: string) => this.call<PairFile | null>("read_file", { root, path });
+  commitFile = (root: string, path: string, content: string, expectedHash: string | null, opId: string) =>
+    this.call<CommitOutcome>("commit_file", { root, path, content, expectedHash, opId });
+  cancelOp = (opId: string) => this.call<void>("cancel_op", { opId });
   listFiles = (root: string) => this.call<string[]>("list_files", { root });
   async runCommand(tileId: string, req: { runId: string; cwd: string; command: string; timeoutMs: number }, onOutput: (d: string) => void) {
     this.term.set(req.runId, onOutput);

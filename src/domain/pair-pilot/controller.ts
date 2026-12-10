@@ -108,6 +108,10 @@ export interface PairControllerDeps {
   trace?(event: PairUiEvent | { type: "transcript"; role: TranscriptRole; text: string }): void;
 }
 
+function newMountId(): string {
+  return `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export class PairCliError extends Error {
   constructor(
     readonly code: string,
@@ -144,6 +148,8 @@ export class PairController {
   private filesVersion = 0;
   private runSeq = 0;
   private disposers: Array<() => void> = [];
+  /** This mount's identity: native ops, calls and events carry it. */
+  private mountId = newMountId();
   private disposed = false;
 
   constructor(private readonly deps: PairControllerDeps) {
@@ -524,7 +530,9 @@ export class PairController {
     const { port, workspace, tileId } = this.deps;
     return {
       readFile: (abs) => port.readFile(workspace, abs),
-      writeFile: (abs, content) => port.writeFile(workspace, abs, content),
+      // Op ids are unique per mount, so a remount never reuses a cancelled one.
+      commit: (abs, content, expectedHash, opId) => port.commitFile(workspace, abs, content, expectedHash, `${tileId}:${this.mountId}:${opId}`),
+      cancel: (opId) => port.cancelOp(`${tileId}:${this.mountId}:${opId}`),
       runCommand: (command, signal, onData, timeoutMs) => {
         if (signal.aborted) return Promise.resolve({ code: null, output: "", timedOut: false, killed: true });
         const runId = `r${++this.runSeq}`;

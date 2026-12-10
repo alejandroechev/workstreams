@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { MemoryPairPilot, DEFAULT_FAKE_MODELS, simulateNode } from "../memory-pair-pilot";
+import { MemoryPairPilot, DEFAULT_FAKE_MODELS, fakeHash, simulateNode } from "../memory-pair-pilot";
 import { taskPrompt, navigatorPrompt } from "../../domain/pair-pilot/controller";
 import type { PairAgentEvent } from "../../domain/pair-pilot/types";
 
@@ -81,13 +81,19 @@ describe("MemoryPairPilot", () => {
 
   it("reads, writes and lists workspace files", async () => {
     const { port, files } = setup();
-    await port.writeFile("/w", "/w/src/a.js", "x");
-    await expect(port.writeFile("/w", "/etc/passwd", "x")).rejects.toThrow(/outside/);
+    expect(await port.commitFile("/w", "/w/src/a.js", "x", null, "op1")).toBe("committed");
+    await expect(port.commitFile("/w", "/etc/passwd", "x", null, "op2")).rejects.toThrow(/outside/);
     expect(files.get("/w/src/a.js")).toBe("x");
-    expect(await port.readFile("/w", "/w/src/a.js")).toBe("x");
+    const read = (await port.readFile("/w", "/w/src/a.js"))!;
+    expect(read).toEqual({ content: "x", hash: fakeHash("x") });
+    expect(await port.commitFile("/w", "/w/src/a.js", "y", null, "op3")).toBe("conflict");
+    expect(await port.commitFile("/w", "/w/src/a.js", "y", "stale", "op4")).toBe("conflict");
+    await port.cancelOp("op5");
+    expect(await port.commitFile("/w", "/w/src/a.js", "y", read.hash, "op5")).toBe("cancelled");
+    expect(await port.commitFile("/w", "/w/src/a.js", "y", read.hash, "op6")).toBe("committed");
     expect(await port.readFile("/w", "/w/none")).toBeNull();
     files.set("/other/x", "secret");
-    expect(await port.readFile("/w", "/other/x")).toBeNull();
+    await expect(port.readFile("/w", "/other/x")).rejects.toThrow(/outside/);
     files.set("/w/node_modules/x.js", "");
     files.set("/w/.dir", "");
     files.set("/other/b.js", "");

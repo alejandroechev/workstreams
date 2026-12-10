@@ -3,7 +3,7 @@ import { PauseGate, gatedSleep } from "../pacing";
 import { InterruptRouter } from "../router";
 import { ToolHost, type PairUiEvent, type SpeechPort, type UiPort, type WorkspaceIo } from "../tool-host";
 import { readingTimeMs } from "../sentences";
-import type { PairCommandResult, PairSettings, PairStatus, TranscriptRole } from "../types";
+import type { CommitOutcome, PairCommandResult, PairFile, PairSettings, PairStatus, TranscriptRole } from "../types";
 import { ManualClock } from "./fake-clock";
 
 const ws = "/work/space";
@@ -29,13 +29,25 @@ class RecordingUi implements UiPort {
 }
 
 /** The workspace in memory; `sleep` commands run until killed. */
+/** A content "hash" good enough for the in-memory workspace. */
+const hashOf = (c: string) => `h${c.length}:${c}`;
+
 class MemIo implements WorkspaceIo {
   files = new Map<string, string>();
-  async readFile(abs: string) {
-    return this.files.get(abs) ?? null;
+  cancelled = new Set<string>();
+  async readFile(abs: string): Promise<PairFile | null> {
+    const content = this.files.get(abs);
+    return content === undefined ? null : { content, hash: hashOf(content) };
   }
-  async writeFile(abs: string, content: string) {
+  async commit(abs: string, content: string, expectedHash: string | null, opId: string): Promise<CommitOutcome> {
+    if (this.cancelled.has(opId)) return "cancelled";
+    const now = this.files.get(abs);
+    if (expectedHash === null ? now !== undefined : now === undefined || hashOf(now) !== expectedHash) return "conflict";
     this.files.set(abs, content);
+    return "committed";
+  }
+  async cancel(opId: string) {
+    this.cancelled.add(opId);
   }
   runCommand(command: string, signal: AbortSignal, onData: (d: string) => void): Promise<PairCommandResult> {
     if (command.startsWith("sleep")) {
@@ -474,7 +486,7 @@ describe("ToolHost edge cases", () => {
 
   it("calls after Stop are ABORTED, and an unexpected I/O error becomes an ERROR result", async () => {
     const t = setup({ speed: 0 });
-    t.io.writeFile = async () => {
+    t.io.commit = async () => {
       throw new Error("disk full");
     };
     expect(await t.run(t.host.typeCode({ path: "a.js", code: "x", explanation: "" }))).toBe("ERROR: disk full");
@@ -497,37 +509,41 @@ function deferred<T>() {
 }
 
 describe("ToolHost commits (f6, f7, f8)", () => {
-  it("f6: Stop during the final disk read keeps the replacement unsaved and reports ABORTED", async () => {
+  it("f6/f7: Stop while the commit is pending: it is cancelled natively, nothing is written, ABORTED", async () => {
     const t = setup({ speed: 0, files: { "a.js": "let b = 2;\n" } });
     const gate = deferred<void>();
-    let reads = 0;
-    const read = t.io.readFile.bind(t.io);
-    t.io.readFile = async (abs) => {
-      if (++reads === 2) await gate.promise;
-      return read(abs);
+    const commit = t.io.commit.bind(t.io);
+    let committing = false;
+    t.io.commit = async (...args) => {
+      committing = true;
+      await gate.promise;
+      return commit(...args);
     };
     const p = t.host.replaceCode({ path: "a.js", find: "2", replace: "3", explanation: "" });
-    for (let i = 0; i < 20 && reads < 2; i++) {
+    for (let i = 0; i < 20 && !committing; i++) {
       await settle();
       await t.clock.advance(10);
     }
-    t.host.cancelActive();
+    await t.host.cancelActive();
+    expect(t.io.cancelled.size).toBe(1);
     gate.resolve();
     expect(await t.run(p)).toMatch(/^ABORTED/);
     expect(t.io.files.get(at("a.js"))).toBe("let b = 2;\n");
+    expect(t.ui.of("editor_rollback").slice(-1)[0]!.content).toBe("let b = 2;\n");
   });
 
-  it("f6: Enter during the final disk read of a finished file reports it fully typed and saved", async () => {
+  it("f6: Enter while a finished file is being committed reports it fully typed and saved", async () => {
     const t = setup({ speed: 0 });
     const gate = deferred<void>();
-    let reads = 0;
-    const read = t.io.readFile.bind(t.io);
-    t.io.readFile = async (abs) => {
-      if (++reads === 2) await gate.promise;
-      return read(abs);
+    const commit = t.io.commit.bind(t.io);
+    let committing = false;
+    t.io.commit = async (...args) => {
+      committing = true;
+      await gate.promise;
+      return commit(...args);
     };
     const p = t.host.typeCode({ path: "a.js", code: "abc", explanation: "" });
-    for (let i = 0; i < 20 && reads < 2; i++) {
+    for (let i = 0; i < 20 && !committing; i++) {
       await settle();
       await t.clock.advance(10);
     }
@@ -537,26 +553,37 @@ describe("ToolHost commits (f6, f7, f8)", () => {
     expect(t.io.files.get(at("a.js"))).toBe("abc");
   });
 
-  it("f6: Stop while the final write is in flight reports what was saved", async () => {
+  it("f6: a Stop that lands after the native commit reports what was saved", async () => {
     const t = setup({ speed: 0 });
     const gate = deferred<void>();
-    const write = t.io.writeFile.bind(t.io);
-    let writing = false;
-    t.io.writeFile = async (abs, c) => {
-      writing = true;
+    const commit = t.io.commit.bind(t.io);
+    let committed = false;
+    t.io.commit = async (...args) => {
+      const outcome = await commit(...args);
+      committed = true;
       await gate.promise;
-      return write(abs, c);
+      return outcome;
     };
     const p = t.host.typeCode({ path: "a.js", code: "abc", explanation: "" });
-    for (let i = 0; i < 20 && !writing; i++) {
+    for (let i = 0; i < 20 && !committed; i++) {
       await settle();
       await t.clock.advance(10);
     }
-    t.host.cancelActive();
+    await t.host.cancelActive();
     gate.resolve();
     const r = await t.run(p);
     expect(r).toMatch(/^ABORTED/);
     expect(r).toContain("a.js was fully typed and saved");
+  });
+
+  it("f7: an unreadable file is an error, never treated as missing", async () => {
+    const t = setup({ speed: 0, files: { "a.js": "x" } });
+    t.io.readFile = async () => {
+      throw new Error("a.js is not UTF-8 text");
+    };
+    expect(await t.run(t.host.typeCode({ path: "a.js", code: "new", explanation: "" }))).toBe("ERROR: a.js is not UTF-8 text");
+    expect(await t.run(t.host.replaceCode({ path: "a.js", find: "x", replace: "y", explanation: "" }))).toBe("ERROR: a.js is not UTF-8 text");
+    expect(t.io.files.get(at("a.js"))).toBe("x");
   });
 
   it("f7: a file changed on disk while typing is left untouched, and the agent is told to re-read it", async () => {

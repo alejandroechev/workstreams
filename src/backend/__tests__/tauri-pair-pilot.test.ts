@@ -31,14 +31,16 @@ describe("TauriPairPilot", () => {
     expect(await port.send("t1", { cwd: "/w", model: "m", prompt: "p", sessionId: null, cliCommand: "copilot" })).toEqual({ sessionId: "sess-1" });
     await port.abort("t1");
     await port.close("t1");
-    await port.writeFile("/w", "/w/a.js", "x");
+    await port.commitFile("/w", "/w/a.js", "x", "h1", "op1");
+    await port.cancelOp("op2");
     await port.killCommand("t1", "r1");
     expect(invoke.mock.calls).toEqual([
       ["pair_list_models", { cliCommand: "copilot --yolo" }],
       ["pair_send", { tileId: "t1", cwd: "/w", model: "m", prompt: "p", sessionId: null, cliCommand: "copilot" }],
       ["pair_abort", { tileId: "t1" }],
       ["pair_close", { tileId: "t1" }],
-      ["pair_write_file", { root: "/w", path: "/w/a.js", content: "x" }],
+      ["pair_commit_file", { root: "/w", path: "/w/a.js", content: "x", expectedHash: "h1", opId: "op1" }],
+      ["pair_cancel_op", { opId: "op2" }],
       ["pair_kill_command", { tileId: "t1", runId: "r1" }],
     ]);
     invoke.mockResolvedValueOnce(null).mockResolvedValueOnce(["a.js"]);

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 use workstreams_lib::pair_pilot::{
-    list_files, read_file, write_file, CommandRunner, Emitter, PairEngine, SdkRuntime, TERM_EVENT,
+    commit_file, list_files, read_file, CommandRunner, Emitter, PairEngine, SdkRuntime, TERM_EVENT,
 };
 
 struct Stdout(Mutex<std::io::Stdout>);
@@ -42,6 +42,7 @@ fn main() {
         out.clone(),
     ));
     let runner = Arc::new(CommandRunner::default());
+    let ops = Arc::new(workstreams_lib::pair_pilot::OpRegistry::default());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -55,11 +56,12 @@ fn main() {
         let id = request["id"].clone();
         let cmd = s(&request, "cmd");
         let args = request["args"].clone();
-        let (engine, runner, out, path_env) = (
+        let (engine, runner, out, path_env, ops) = (
             engine.clone(),
             runner.clone(),
             out.clone(),
             path_env.clone(),
+            ops.clone(),
         );
         runtime.spawn(async move {
             let result: Result<Value, String> = match cmd.as_str() {
@@ -93,10 +95,19 @@ fn main() {
                     engine.close(&s(&args, "tileId")).await;
                     Ok(Value::Null)
                 }
-                "read_file" => Ok(json!(read_file(&s(&args, "root"), &s(&args, "path")))),
-                "write_file" => {
-                    write_file(&s(&args, "root"), &s(&args, "path"), &s(&args, "content"))
-                        .map(|_| Value::Null)
+                "read_file" => read_file(&s(&args, "root"), &s(&args, "path")).map(|r| json!(r)),
+                "commit_file" => commit_file(
+                    &s(&args, "root"),
+                    &s(&args, "path"),
+                    &s(&args, "content"),
+                    args.get("expectedHash").and_then(Value::as_str),
+                    &ops,
+                    args.get("opId").and_then(Value::as_str),
+                )
+                .map(|o| json!(o)),
+                "cancel_op" => {
+                    ops.cancel(&s(&args, "opId"));
+                    Ok(Value::Null)
                 }
                 "list_files" => Ok(json!(list_files(&s(&args, "root"), 2000))),
                 "run_command" => {

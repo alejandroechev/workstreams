@@ -53,6 +53,8 @@ windows-sys = { version = "0.59", features = ["Win32_System_Threading", "Win32_F
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Descriptor-anchored workspace file I/O for Pair Pilot (ADR 051).
+rustix = { version = "1.1.4", features = ["fs"] }
 
 [profile.release]
  panic = "abort"
