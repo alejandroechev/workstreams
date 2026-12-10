@@ -177,10 +177,15 @@ repo's default branch notify**; each pipeline can be switched to **All
 branches** in the Pipelines manager (or `inbox.pipeline_branches
 branches=default|all`).
 
-- The default branch comes from the pipeline definition's
-  `repository.defaultBranch`, read when the pipeline is added. Pipelines added
-  before this read their definition once on the next check, whatever comes
-  back. If ADO never says, `main` and `master` count as the default branch.
+- The default branch is the **repository's** default branch (Azure Repos
+  `_apis/git/repositories/{id}`), read when the pipeline is added. The
+  definition's `repository.defaultBranch` is only the fallback (GitHub repos,
+  or a repository that can't be read): it is the pipeline's branch for manual
+  and scheduled runs, often the branch the YAML was created from (for example
+  `users/<alias>/feature`), so using it hid every failure on `main` (fixed
+  2026-12-10). Pipelines added before read their default branch once more on
+  the next check (`default_branch_version`). If ADO never says, `main` and
+  `master` count as the default branch.
 - Switching scope, like switching mode, restarts the quiet period: runs that
   already finished are never replayed.
 - The last result shown for a pipeline is still its newest run on any branch.

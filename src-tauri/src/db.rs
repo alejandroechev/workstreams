@@ -796,6 +796,10 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         "ALTER TABLE pipeline_watches ADD COLUMN branches TEXT NOT NULL DEFAULT 'default'",
         "ALTER TABLE pipeline_watches ADD COLUMN default_branch TEXT",
         "ALTER TABLE pipeline_watches ADD COLUMN default_branch_checked INTEGER NOT NULL DEFAULT 0",
+        // How the default branch was read (pipeline_inbox::DEFAULT_BRANCH_VERSION):
+        // 0 = from the pipeline definition, so each such watch is read again once,
+        // from its repository.
+        "ALTER TABLE pipeline_watches ADD COLUMN default_branch_version INTEGER NOT NULL DEFAULT 0",
         // Daily digest (ADR 045): when the pipeline's current digest window
         // started (its last digest, or entering Daily failures), and whether a
         // digest also starts an investigation.

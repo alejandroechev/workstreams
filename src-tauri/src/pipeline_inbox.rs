@@ -477,6 +477,38 @@ pub(crate) fn api_get(
     })
 }
 
+/// How default branches are read; watches saved by an older way are read again once.
+/// 1: the definition's `repository.defaultBranch`. 2: the repository's own default branch.
+pub(crate) const DEFAULT_BRANCH_VERSION: i64 = 2;
+
+/// A pipeline's default branch: its Azure Repos repository's default branch.
+/// The definition's `repository.defaultBranch` is only the pipeline's branch for
+/// manual and scheduled runs (often the branch it was created from), so it is the
+/// fallback when the repository isn't Azure Repos or can't be read.
+pub(crate) fn default_branch_of(
+    http: &dyn JsonTransport,
+    organization: &str,
+    project: &str,
+    definition: &serde_json::Value,
+) -> Option<String> {
+    let repo = &definition["repository"];
+    let from_repo = repo["id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && repo["type"].as_str() == Some("TfsGit"))
+        .and_then(|id| {
+            api_get(
+                http,
+                ado_url(organization, project, &["_apis", "git", "repositories", id]),
+            )
+            .ok()
+        })
+        .and_then(|r| r["defaultBranch"].as_str().map(str::to_owned));
+    from_repo
+        .or_else(|| repo["defaultBranch"].as_str().map(str::to_owned))
+        .filter(|b| !b.is_empty())
+        .map(|b| short_branch(&b))
+}
+
 /// Turns a link into the pipeline it belongs to: a run link costs one extra
 /// request to learn its pipeline.
 pub(crate) fn resolve(
@@ -522,7 +554,7 @@ pub(crate) fn resolve(
             org,
             &text(&definition["project"]["name"]).unwrap_or_else(|| project.clone()),
         ),
-        default_branch: text(&definition["repository"]["defaultBranch"]).map(|b| short_branch(&b)),
+        default_branch: default_branch_of(http, org, project, &definition),
     })
 }
 
@@ -656,9 +688,9 @@ pub fn add(
     let id = uuid::Uuid::new_v4().to_string();
     db.execute(
         &format!(
-            "INSERT INTO pipeline_watches(id,organization,project_id,project_name,definition_id,name,mode,created_at,notify_after,ado_repo,default_branch,digest_since,report_schedule)
+            "INSERT INTO pipeline_watches(id,organization,project_id,project_name,definition_id,name,mode,created_at,notify_after,ado_repo,default_branch,digest_since,report_schedule,default_branch_version)
             VALUES (?1,?2,?3,?4,?5,?6,?7,{NOW},{NOW},?8,?9,CASE WHEN ?7='failure_report' THEN {NOW} END,
-            CASE WHEN ?7='failure_report' THEN ?10 END)"
+            CASE WHEN ?7='failure_report' THEN ?10 END,{DEFAULT_BRANCH_VERSION})"
         ),
         params![
             id,
@@ -1030,13 +1062,13 @@ pub fn targets(db: &Connection) -> Result<Vec<PipelineTarget>, String> {
         .prepare(
             "SELECT id,organization,project_id,definition_id,revision,project_name,
             ado_repo IS NULL AND repo_backfilled = 0,
-            default_branch IS NULL AND default_branch_checked = 0,
+            (default_branch IS NULL AND default_branch_checked = 0) OR default_branch_version < ?1,
             CASE WHEN mode='failure_report' THEN digest_since END, covered_back_to, last_checked
             FROM pipeline_watches ORDER BY id",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([], |r| {
+        .query_map([DEFAULT_BRANCH_VERSION], |r| {
             Ok(PipelineTarget {
                 id: r.get(0)?,
                 organization: r.get(1)?,
@@ -1413,6 +1445,13 @@ pub(crate) fn check_all_on(
             }
             _ => None,
         };
+        // Read before taking the DB lock: it may cost one more request.
+        let branch = match (&definition, http) {
+            (Some(Some(found)), Ok(http)) if target.needs_default_branch => {
+                default_branch_of(http, &target.organization, &target.project_id, found)
+            }
+            _ => None,
+        };
         if let Some(found) = &definition {
             let saved = db.lock().map_err(|e| e.to_string()).and_then(|db| {
                 if wants_repo {
@@ -1429,15 +1468,10 @@ pub(crate) fn check_all_on(
                     .map_err(|e| e.to_string())?;
                 }
                 if target.needs_default_branch {
-                    let branch = found
-                        .as_ref()
-                        .and_then(|d| d["repository"]["defaultBranch"].as_str())
-                        .filter(|b| !b.is_empty())
-                        .map(short_branch);
                     // Not tied to the revision: the default branch doesn't depend on settings.
                     db.execute(
-                        "UPDATE pipeline_watches SET default_branch = COALESCE(?2, default_branch), default_branch_checked = 1 WHERE id = ?1",
-                        params![target.id, branch],
+                        "UPDATE pipeline_watches SET default_branch = COALESCE(?2, default_branch), default_branch_checked = 1, default_branch_version = ?3 WHERE id = ?1",
+                        params![target.id, branch, DEFAULT_BRANCH_VERSION],
                     )
                     .map_err(|e| e.to_string())?;
                 }
@@ -2289,6 +2323,81 @@ mod tests {
         assert_eq!(
             list(&db).unwrap()[0].default_branch.as_deref(),
             Some("trunk")
+        );
+        assert!(!targets(&db).unwrap().remove(0).needs_definition());
+    }
+
+    #[test]
+    fn the_default_branch_is_the_repositorys_not_the_pipelines() {
+        // ADO's definition.repository.defaultBranch is the pipeline's branch for
+        // manual and scheduled runs (often the branch it was created from); the
+        // repository's own default branch is what "Default branch" means here.
+        let mut def = definition(35166, "engAIne - IcM Investigation Telemetry");
+        def["repository"] = json!({"id": "engaine-guid", "type": "TfsGit", "name": "engaine",
+            "defaultBranch": "refs/heads/users/alejandroe/icm-run-telemetry-mvp"});
+        let stub = Stub::new(vec![
+            ("/_apis/build/definitions/35166", Ok(def.clone())),
+            (
+                "/_apis/git/repositories/engaine-guid",
+                Ok(
+                    json!({"id": "engaine-guid", "name": "engaine", "defaultBranch": "refs/heads/main"}),
+                ),
+            ),
+        ]);
+        let link = parse_link("https://dev.azure.com/skype/SCC/_build?definitionId=35166").unwrap();
+        assert_eq!(
+            resolve(&stub, &link).unwrap().default_branch.as_deref(),
+            Some("main")
+        );
+
+        // Without the repository (not Azure Repos, or not readable) the pipeline's own branch is kept.
+        let stub = Stub::new(vec![("/_apis/build/definitions/35166", Ok(def))]);
+        assert_eq!(
+            resolve(&stub, &link).unwrap().default_branch.as_deref(),
+            Some("users/alejandroe/icm-run-telemetry-mvp")
+        );
+    }
+
+    #[test]
+    fn older_watches_reread_their_default_branch_from_the_repository_once() {
+        let db = db();
+        let mut p = resolved(1, "p");
+        p.repository = Some(AdoRepoRef {
+            id: "r".into(),
+            kind: "azure".into(),
+            organization: "skype".into(),
+            project: "SCC".into(),
+            name: "repo".into(),
+        });
+        p.default_branch = Some("users/me/feature".into());
+        add(&db, &p, None).unwrap();
+        // As saved before the default branch came from the repository.
+        db.execute(
+            "UPDATE pipeline_watches SET default_branch_checked = 1, default_branch_version = 0",
+            [],
+        )
+        .unwrap();
+        let target = targets(&db).unwrap().remove(0);
+        assert!(target.needs_definition());
+        let http = Stub::new(vec![
+            ("/_apis/build/builds", Ok(json!({"value": []}))),
+            (
+                "/_apis/build/definitions/1",
+                Ok(
+                    json!({"repository": {"id": "r", "type": "TfsGit", "name": "repo", "defaultBranch": "refs/heads/users/me/feature"}}),
+                ),
+            ),
+            (
+                "/_apis/git/repositories/r",
+                Ok(json!({"defaultBranch": "refs/heads/master"})),
+            ),
+        ]);
+        let mutex = std::sync::Mutex::new(db);
+        check_all(&mutex, Ok(&http), &[target]);
+        let db = mutex.into_inner().unwrap();
+        assert_eq!(
+            list(&db).unwrap()[0].default_branch.as_deref(),
+            Some("master")
         );
         assert!(!targets(&db).unwrap().remove(0).needs_definition());
     }
