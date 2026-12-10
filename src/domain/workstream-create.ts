@@ -39,6 +39,11 @@ export interface CreateWorkstreamInput {
    * `"active"`. Defaults to `"active"`.
    */
   initialStatus?: WorkstreamStatus;
+  /**
+   * The workstream's first tile: a Copilot session (default), or a Pair
+   * Pilot tile for "New pairing workstream" (ADR 051).
+   */
+  firstTile?: "copilot_session" | "pair_pilot";
 }
 
 export interface CreateWorkstreamResult {
@@ -69,6 +74,12 @@ export async function createWorkstreamFlow(
   if (input.initialStatus && input.initialStatus !== "active") {
     await backend.updateWorkstream(workstream.id, { status: input.initialStatus });
     workstream.status = input.initialStatus;
+  }
+
+  if (input.firstTile === "pair_pilot") {
+    const pinnedTile = await backend.createTile(workstream.id, "pair_pilot", "Pair Pilot", "{}");
+    await backend.updateLayout(workstream.id, { tile_order_json: JSON.stringify([pinnedTile.id]) });
+    return { workstream, pinnedTile, effectiveDirectory };
   }
 
   const config = JSON.stringify({

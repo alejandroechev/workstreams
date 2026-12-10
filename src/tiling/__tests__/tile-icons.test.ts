@@ -19,6 +19,7 @@ describe("tile-icons", () => {
     ["code_viewer", "code"],
     ["session_meta", "info"],
     ["workbench", "beaker"],
+    ["pair_pilot", "pair"],
   ])("defaultIconForType(%s) = %s", (type, expected) => {
     expect(defaultIconForType(type)).toBe(expected);
   });

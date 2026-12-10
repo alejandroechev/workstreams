@@ -44,6 +44,8 @@ interface Props {
   standaloneRoot?: string;
   /** Work lanes the new workstream can be filed in. */
   lanes?: WorkLane[];
+  /** "New pairing workstream" (ADR 051): its only tile is Pair Pilot, so there is no session to choose. */
+  pairing?: boolean;
 }
 
 const NEW_LANE = "__new__";
@@ -52,7 +54,7 @@ function slugify(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
 }
 
-export default function WorkstreamCreateForm({ project: initialProject, projects, onSubmit, onCancel, standaloneRoot = "~/Workstreams", lanes = [] }: Props) {
+export default function WorkstreamCreateForm({ project: initialProject, projects, onSubmit, onCancel, standaloneRoot = "~/Workstreams", lanes = [], pairing = false }: Props) {
   const [laneChoice, setLaneChoice] = useState<string>("");
   const [newLaneName, setNewLaneName] = useState("");
   const lane = laneChoice === NEW_LANE
@@ -197,8 +199,8 @@ export default function WorkstreamCreateForm({ project: initialProject, projects
         }}
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
-          <div style={{ color: "#cdd6f4", fontWeight: 600, fontSize: 14 }}>
-            New Workstream
+          <div data-testid="ws-create-title" style={{ color: "#cdd6f4", fontWeight: 600, fontSize: 14 }}>
+            {pairing ? "New pairing workstream" : "New Workstream"}
           </div>
           <button
             onClick={onCancel}
@@ -482,7 +484,8 @@ export default function WorkstreamCreateForm({ project: initialProject, projects
           </div>
         )}
 
-        {/* Session choice */}
+        {/* Session choice (a pairing workstream starts with Pair Pilot instead) */}
+        {!pairing && (<>
         <label style={{ fontSize: 11, color: "#a6adc8", display: "block", marginBottom: 6 }}>Session</label>
         <div style={{ display: "flex", flexDirection: "column", gap: 4, marginBottom: 14 }}>
           {sessionOptions.map((opt) => {
@@ -518,6 +521,8 @@ export default function WorkstreamCreateForm({ project: initialProject, projects
             );
           })}
         </div>
+
+        </>)}
 
         {/* Actions */}
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>

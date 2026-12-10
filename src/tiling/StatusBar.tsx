@@ -34,6 +34,8 @@ interface Props {
   onAddWalkthrough?: () => void;
   onAddLoop?: () => void;
   onAddDiagram?: () => void;
+  /** A Pair Pilot tile (ADR 051). */
+  onAddPairPilot?: () => void;
   onToggleFullscreen?: () => void;
   onToggleSideBySide?: () => void;
   /** The stacked (horizontal) side-by-side button, next to the vertical one. */
@@ -86,6 +88,7 @@ export default function StatusBar({
   onAddWalkthrough,
   onAddLoop,
   onAddDiagram,
+  onAddPairPilot,
   onToggleFullscreen,
   onToggleSideBySide,
   onToggleSideBySideHorizontal,
@@ -146,6 +149,7 @@ export default function StatusBar({
     { key: "walkthrough", label: "Code Walkthrough", icon: "code", shortcut: shortcutForMenuKey("walkthrough"), onSelect: onAddWalkthrough, gated: !isTileTypeEnabled("debug_walkthrough") },
     { key: "loop", label: "Goal Loop", icon: "loop", shortcut: shortcutForMenuKey("loop"), onSelect: onAddLoop, gated: !isTileTypeEnabled("loop_control") },
     { key: "diagram", label: "Diagram", icon: "diagram", shortcut: shortcutForMenuKey("diagram"), onSelect: onAddDiagram },
+    { key: "pair-pilot", label: "Pair Pilot", icon: "pair", onSelect: onAddPairPilot },
   ];
   const menuItems = rawItems
     .filter((it) => typeof it.onSelect === "function" && !it.gated)

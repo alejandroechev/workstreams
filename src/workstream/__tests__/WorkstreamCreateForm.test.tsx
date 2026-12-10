@@ -142,4 +142,14 @@ describe("WorkstreamCreateForm", () => {
       expect(onSubmit.mock.calls[0][2]).toMatchObject({ laneId: null, newLaneName: "Investigations" });
     });
   });
+
+  it("a pairing workstream has no session choice and says what it creates (ADR 051)", () => {
+    const onSubmit = vi.fn();
+    render(<WorkstreamCreateForm projects={projects} pairing onSubmit={onSubmit} onCancel={vi.fn()} />);
+    expect(screen.getByTestId("ws-create-title")).toHaveTextContent("New pairing workstream");
+    expect(screen.queryByTestId("ws-create-session-new")).toBeNull();
+    fireEvent.change(screen.getByTestId("ws-create-name"), { target: { value: "Pairing" } });
+    fireEvent.click(screen.getByTestId("ws-create-submit"));
+    expect(onSubmit.mock.calls[0][2]).toMatchObject({ sessionChoice: "new" });
+  });
 });

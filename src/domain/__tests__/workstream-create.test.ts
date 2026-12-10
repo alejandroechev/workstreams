@@ -96,3 +96,23 @@ describe("createWorkstreamFlow", () => {
     ).rejects.toThrow(/worktreeBranch is required/);
   });
 });
+
+describe("createWorkstreamFlow for a pairing workstream (ADR 051)", () => {
+  it.each(["base_repo", "worktree"] as const)("creates a %s workstream whose only tile is a Pair Pilot tile", async (repoType) => {
+    const backend = new MemoryBackend();
+    const result = await createWorkstreamFlow(backend, {
+      ...baseInput,
+      workstreamType: repoType,
+      worktreeBranch: repoType === "worktree" ? "feat/pair" : undefined,
+      effectiveDirectory: repoType === "worktree" ? "C:\\repo-wt\\feat-pair" : undefined,
+      sessionChoice: "new",
+      firstTile: "pair_pilot",
+    });
+    const tiles = await backend.listTiles(result.workstream.id);
+    expect(tiles.map((t) => t.tile_type)).toEqual(["pair_pilot"]);
+    expect(result.pinnedTile.title).toBe("Pair Pilot");
+    expect(result.workstream.directory).toBe(result.effectiveDirectory);
+    const layout = await backend.getLayout(result.workstream.id);
+    expect(JSON.parse(layout.tile_order_json)).toEqual([result.pinnedTile.id]);
+  });
+});

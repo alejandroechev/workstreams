@@ -430,6 +430,8 @@ export default function App() {
   const [showWsCreate, setShowWsCreate] = useState<{
     show: boolean;
     projectId?: string;
+    /** "New pairing workstream" (ADR 051): its only tile is Pair Pilot. */
+    pairing?: boolean;
   }>({ show: false });
   useEffect(() => {
     if (!showWsCreate.show) return;
@@ -1125,6 +1127,8 @@ export default function App() {
     /** The work lane to file it in, or a new lane's name. */
     laneId?: string | null;
     newLaneName?: string;
+    /** A pairing workstream starts with a Pair Pilot tile instead of a session. */
+    firstTile?: "copilot_session" | "pair_pilot";
   };
   const [pendingCreate, setPendingCreate] = useState<PendingCreate | null>(
     null,
@@ -1343,6 +1347,7 @@ export default function App() {
           pullBaseFirst: payload.pullBaseFirst,
           effectiveDirectory,
           initialStatus: needsWorktree ? "creating" : "active",
+          firstTile: payload.firstTile,
         });
       } catch (e) {
         const msg =
@@ -1478,6 +1483,7 @@ export default function App() {
         parentFolder?: string;
         laneId?: string | null;
         newLaneName?: string;
+        pairing?: boolean;
       },
     ) => {
       // No repo: the workstream gets a new empty folder of its own, like one
@@ -1510,9 +1516,10 @@ export default function App() {
         pullBaseFirst: opts.pullBaseFirst,
         laneId: opts.laneId,
         newLaneName: opts.newLaneName,
+        firstTile: opts.pairing ? "pair_pilot" : undefined,
       };
 
-      if (opts.sessionChoice === "existing") {
+      if (opts.sessionChoice === "existing" && !opts.pairing) {
         // Defer WS creation until the user actually picks a session. This
         // avoids registering a no-session tile with the poller and prevents
         // the wrong-link race.
@@ -1528,6 +1535,8 @@ export default function App() {
       // A pending worktree provisions in the background and is not selected; its
       // session spawns when the user opens the ready workstream. Skip immediate spawn.
       if (created.pendingProvision) return;
+      // A pairing workstream's Pair Pilot tile needs no process.
+      if (opts.pairing) return;
 
       // New session — spawn agency.exe and register PID correlation with the poller.
       spawnedPtys.current.add(created.tile.id);
@@ -1913,6 +1922,7 @@ export default function App() {
         loop_control: "Goal Loop",
         diagram: "Diagram",
         periodic_session: "Periodic",
+        pair_pilot: "Pair Pilot",
       };
       // Count by sub-shell (PowerShell vs WSL) so each gets its own
       // numbered sequence.
@@ -2794,6 +2804,7 @@ export default function App() {
         onCreateWorkstream={(projectId) =>
           setShowWsCreate({ show: true, projectId })
         }
+        onCreatePairingWorkstream={() => setShowWsCreate({ show: true, pairing: true })}
         onArchiveWorkstream={handleArchiveWorkstream}
         onCloseWorkstream={handleCloseWorkstream}
         onRenameWorkstream={handleRenameWorkstream}
@@ -3061,6 +3072,7 @@ export default function App() {
           onAddWalkthrough={() => addTile("debug_walkthrough")}
           onAddLoop={() => addTile("loop_control")}
           onAddDiagram={() => addTile("diagram")}
+          onAddPairPilot={() => addTile("pair_pilot")}
           onOpenSettings={() => setShowSettings(true)}
           onToggleFullscreen={() => {
             if (orderedTiles.length > 0 && orderedTiles[focusedIndex]) {
@@ -3271,7 +3283,8 @@ export default function App() {
           projects={projects}
           standaloneRoot={standaloneRoot}
           lanes={workLanes}
-          onSubmit={handleCreateWorkstream}
+          pairing={showWsCreate.pairing}
+          onSubmit={(name, directory, opts) => handleCreateWorkstream(name, directory, { ...opts, pairing: showWsCreate.pairing })}
           onCancel={() => setShowWsCreate({ show: false })}
         />
       )}

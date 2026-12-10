@@ -12,6 +12,7 @@ import DebugWalkthroughTile from "../tiles/DebugWalkthroughTile";
 import LoopControlTile from "../tiles/LoopControlTile";
 import DiagramTile from "../tiles/DiagramTile";
 import PeriodicSessionTile from "../tiles/PeriodicSessionTile";
+import PairPilotTile from "../tiles/PairPilotTile";
 import { featureDescriptor, isTileTypeEnabled, tileTypeFeature } from "../domain/feature-flags";
 import { shortcutLabel, defaultRootDir } from "../domain/platform";
 
@@ -371,6 +372,18 @@ function TileWrapperImpl({
       content = workstreamId
         ? <PeriodicSessionTile tileId={tile.id} workstreamId={workstreamId} />
         : <div style={{ padding: 16, color: "#f38ba8" }}>Periodic session tile requires a workstream.</div>;
+      break;
+    case "pair_pilot":
+      content = (
+        <PairPilotTile
+          tileId={tile.id}
+          workstreamDir={workstreamDir ?? null}
+          isFocused={isFocused}
+          workstreamVisible={workstreamVisible}
+          configJson={tile.config_json}
+          onConfigChange={(c) => onUpdateTileConfig?.(tile.id, c)}
+        />
+      );
       break;
     default:
       content = <div>Unknown tile type: {tile.tile_type}</div>;
