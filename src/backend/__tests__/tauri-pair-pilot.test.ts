@@ -186,3 +186,14 @@ describe("TauriPairPilot acknowledgements and generations (f2, f4)", () => {
     expect(await port.abort("t1", "m2")).toBe(4);
   });
 });
+
+describe("TauriPairPilot.snapshot (AT-5)", () => {
+  it("asks the engine for the workspace's file hashes", async () => {
+    invoke.mockReset();
+    invoke.mockResolvedValueOnce({ "a.js": "h1" }).mockResolvedValueOnce(undefined);
+    const port = new TauriPairPilot();
+    expect(await port.snapshot("/w")).toEqual({ "a.js": "h1" });
+    expect(invoke).toHaveBeenCalledWith("pair_snapshot", { root: "/w" });
+    expect(await port.snapshot("/w")).toEqual({});
+  });
+});

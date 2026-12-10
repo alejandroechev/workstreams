@@ -92,6 +92,7 @@ class BridgePort implements PairPilotPort {
     this.call<CommitOutcome>("commit_file", { root, path, content, expectedHash, opId });
   cancelOp = (opId: string) => this.call<void>("cancel_op", { opId });
   listFiles = (root: string) => this.call<string[]>("list_files", { root });
+  snapshot = (root: string) => this.call<Record<string, string>>("snapshot", { root });
   async runCommand(tileId: string, req: { mountId: string; runId: string; cwd: string; command: string; timeoutMs: number }, onOutput: (d: string) => void) {
     this.term.set(req.runId, onOutput);
     try {

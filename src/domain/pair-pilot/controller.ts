@@ -589,6 +589,7 @@ export class PairController {
       // Op ids are unique per mount, so a remount never reuses a cancelled one.
       commit: (abs, content, expectedHash, opId) => port.commitFile(workspace, abs, content, expectedHash, `${tileId}:${this.mountId}:${opId}`),
       cancel: (opId) => port.cancelOp(`${tileId}:${this.mountId}:${opId}`),
+      snapshot: () => port.snapshot(workspace),
       runCommand: (command, signal, onData, timeoutMs) => {
         if (signal.aborted) return Promise.resolve({ code: null, output: "", timedOut: false, killed: true });
         const runId = `r${++this.runSeq}`;

@@ -59,6 +59,11 @@ class StubPort implements PairPilotPort {
   async listFiles() {
     return [];
   }
+  snapshots = 0;
+  async snapshot() {
+    this.snapshots++;
+    return Object.fromEntries([...this.files].map(([p, c]) => [p, `h:${c}`]));
+  }
   runCommand(_t: string, req: { mountId: string; runId: string; command: string }, onOutput: (d: string) => void): Promise<PairCommandResult> {
     onOutput("FizzBuzz\n");
     return Promise.resolve({ code: 0, output: "FizzBuzz\n", timedOut: false, killed: false });
@@ -657,5 +662,19 @@ describe("PairController Stop deadline (round 3 f3)", () => {
     expect(port.sends[1].mountId).not.toBe(first);
     expect(port.sends[1].prompt).toBe(navigatorPrompt("next"));
     void typing;
+  });
+});
+
+describe("PairController run_command guard (AT-5)", () => {
+  it("snapshots the workspace around a command and refuses one that writes files", async () => {
+    const { c, port, clock } = setup();
+    c.start("x");
+    const ok = port.handlers!.onToolCall({ callId: "1", name: "run_command", args: { command: "node --test", explanation: "" } });
+    await runUntil(clock, () => c.snapshot().terminal.some((r) => r.done));
+    await ok;
+    expect(port.snapshots).toBe(2);
+    const refused = await port.handlers!.onToolCall({ callId: "2", name: "run_command", args: { command: "touch notes.txt", explanation: "" } });
+    expect(refused).toMatch(/^REFUSED/);
+    expect(c.snapshot().transcript.slice(-1)[0]).toMatchObject({ role: "warning" });
   });
 });

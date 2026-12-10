@@ -49,7 +49,20 @@ class MemIo implements WorkspaceIo {
   async cancel(opId: string) {
     this.cancelled.add(opId);
   }
+  ran: string[] = [];
+  async snapshot(): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    for (const [abs, content] of this.files) out[abs.slice(ws.length + 1)] = hashOf(content);
+    return out;
+  }
   runCommand(command: string, signal: AbortSignal, onData: (d: string) => void): Promise<PairCommandResult> {
+    this.ran.push(command);
+    // A test runner that writes a snapshot file as a side effect.
+    if (command === "npm run gen") {
+      this.files.set(at("gen/out.json"), "{}");
+      this.files.set(at("a.js"), "changed");
+      this.files.delete(at("old.txt"));
+    }
     if (command.startsWith("sleep")) {
       return new Promise((resolve) => signal.addEventListener("abort", () => resolve({ code: null, output: "", timedOut: false, killed: true }), { once: true }));
     }
@@ -729,5 +742,42 @@ describe("ToolHost: Enter during the narration of a complete edit (round 3 f9)",
     void s.host.cancelActive();
     expect(await s.run(q)).toMatch(/^ABORTED/);
     expect(s.io.files.get(at("a.js"))).toBe("let b = 2;\n");
+  });
+});
+
+describe("ToolHost.runCommand never writes files (AT-5)", () => {
+  it("refuses a command that plainly writes files, without running it, and tells the agent which tools to use", async () => {
+    const t = setup({ speed: 0 });
+    const r = await t.run(t.host.runCommand({ command: "touch notes.txt && ls -l notes.txt", explanation: "Creating notes." }));
+    expect(r).toMatch(/^REFUSED: `touch notes.txt && ls -l notes.txt` was NOT run because it uses touch/);
+    expect(r).toMatch(/type_code or replace_code/);
+    expect(t.io.ran).toEqual([]);
+    expect(t.ui.of("term_start")).toEqual([]);
+    expect(t.ui.transcriptLog.filter((e) => e.role === "warning").map((e) => e.text)).toEqual([
+      "Refused: touch notes.txt && ls -l notes.txt — it uses touch, which creates, changes, moves or deletes files",
+    ]);
+  });
+
+  it("files a command changed anyway are named in a warning chip and in the result", async () => {
+    const t = setup({ speed: 0, files: { "a.js": "x", "old.txt": "y" } });
+    const r = await t.run(t.host.runCommand({ command: "npm run gen", explanation: "" }));
+    expect(r).toMatch(/exit code 0/);
+    expect(r).toMatch(/WARNING: this command changed files in the workspace: a\.js \(modified\), gen\/out\.json \(added\), old\.txt \(deleted\)/);
+    expect(t.ui.transcriptLog.filter((e) => e.role === "warning").map((e) => e.text)).toEqual(["The command changed files: a.js, gen/out.json, old.txt"]);
+  });
+
+  it("a command that changes nothing gets no warning", async () => {
+    const t = setup({ speed: 0, files: { "a.js": "x" } });
+    const r = await t.run(t.host.runCommand({ command: "echo ok", explanation: "" }));
+    expect(r).not.toMatch(/WARNING/);
+    expect(t.ui.transcriptLog.some((e) => e.role === "warning")).toBe(false);
+  });
+
+  it("without a snapshot (or when it fails) the command still runs and reports normally", async () => {
+    const t = setup({ speed: 0 });
+    t.io.snapshot = async () => {
+      throw new Error("too big");
+    };
+    expect(await t.run(t.host.runCommand({ command: "echo ok", explanation: "" }))).toMatch(/exit code 0/);
   });
 });

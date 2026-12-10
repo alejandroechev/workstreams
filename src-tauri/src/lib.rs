@@ -7832,6 +7832,7 @@ pub fn run() {
             pair_pilot::pair_commit_file,
             pair_pilot::pair_cancel_op,
             pair_pilot::pair_list_files,
+            pair_pilot::pair_snapshot,
             pair_pilot::pair_run_command,
             pair_pilot::pair_kill_command,
             pair_pilot::pair_cli_reply,

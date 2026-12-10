@@ -726,7 +726,10 @@ tile; it works in the workstream's folder or worktree.
   the top bar's speed (or **Instant**), lines about to be replaced are
   highlighted first, and each edit's explanation is spoken while it types and
   shown in the transcript. A file is saved when its edit completes. Parallel
-  tool calls run one at a time, in order.
+  tool calls run one at a time, in order. `run_command` is only for running,
+  testing and inspecting: a command that writes files (`touch`, `rm`, `>`,
+  `sed -i`, …) is refused with a warning chip, and if a command changes files
+  anyway (a test runner updating snapshots) a warning chip names them.
 - **The voice.** The WebView's own voice, sentence by sentence, with a live
   caption. Pick an English voice (novelty voices such as Zarvox are hidden),
   set the rate (0.7–1.6), or **Mute**: the text stays in the transcript and

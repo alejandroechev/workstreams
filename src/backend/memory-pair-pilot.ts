@@ -3,7 +3,7 @@
  * the Copilot SDK, the memory backend's files as the workspace, simulated
  * commands, and a pair.* CLI relay — so dev and E2E run fully offline.
  */
-import { FakePairAgent } from "../domain/pair-pilot/fake-agent";
+import { FAKE_SNAPSHOT_COMMAND, FakePairAgent } from "../domain/pair-pilot/fake-agent";
 import { relativeTo } from "../domain/pair-pilot/paths";
 import type {
   CommitOutcome,
@@ -102,6 +102,7 @@ export interface MemoryPairPilotDeps {
 type Win = { __WS_PAIR_MODELS__?: string[]; __WS_PAIR_LOG__?: FakePairLogEntry[] };
 
 const IGNORED = /(^|\/)(node_modules|\.git|target|dist)(\/|$)/;
+const SNAPSHOT_SKIP = /(^|\/)(node_modules|\.git|target|dist|build)(\/|$)/;
 
 /** Runs a CommonJS script the way `node file.js` would, capturing its console. */
 export function simulateNode(code: string): { code: number; output: string } {
@@ -259,6 +260,18 @@ export class MemoryPairPilot implements PairPilotPort {
       .sort();
   }
 
+  /** Path → hash of the workspace's files, skipping dependencies, VCS and build output. */
+  async snapshot(root: string): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    for (const path of this.deps.listPaths()) {
+      const rel = relativeTo(root, path);
+      if (rel === null || SNAPSHOT_SKIP.test(rel) || rel.endsWith(".dir")) continue;
+      const content = this.deps.readFile(path);
+      if (content !== null) out[rel] = fakeHash(content);
+    }
+    return out;
+  }
+
   runCommand(
     tileId: string,
     req: { mountId: string; runId: string; cwd: string; command: string; timeoutMs: number },
@@ -275,6 +288,13 @@ export class MemoryPairPilot implements PairPilotPort {
         };
         this.kills.set(key, () => finish(true));
       });
+    }
+    if (req.command.trim() === FAKE_SNAPSHOT_COMMAND) {
+      // Like a real test runner updating its snapshots: a file changes without being typed.
+      this.deps.writeFile(`${req.cwd.replace(/\/+$/, "")}/fizzbuzz.test.js.snapshot`, "exports[`fizzbuzz 1`] = `\"1\"`;\n");
+      const output = "# pass 1\n# snapshots updated\n";
+      onOutput(output);
+      return Promise.resolve({ code: 0, output, timedOut: false, killed: false });
     }
     const node = /^node\s+(\S+)$/.exec(req.command.trim());
     let result: { code: number; output: string };

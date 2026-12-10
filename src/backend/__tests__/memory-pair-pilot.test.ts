@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { MemoryPairPilot, DEFAULT_FAKE_MODELS, fakeHash, simulateNode } from "../memory-pair-pilot";
 import { taskPrompt, navigatorPrompt } from "../../domain/pair-pilot/controller";
+import { FAKE_SNAPSHOT_COMMAND } from "../../domain/pair-pilot/fake-agent";
 import type { PairAgentEvent } from "../../domain/pair-pilot/types";
 
 function setup() {
@@ -254,5 +255,29 @@ describe("MemoryPairPilot relay: request order and generations (f2, f3)", () => 
     expect(await port.abort("t1", "m")).toBe(1);
     expect(events).toEqual(["session@0", "turn_start@0"]);
     expect(await port.abort("t1", "m")).toBe(2);
+  });
+});
+
+describe("MemoryPairPilot.snapshot (AT-5)", () => {
+  it("hashes the workspace's files, skipping dependencies, VCS and build output", async () => {
+    const { files, port } = setup();
+    files.set("/w/a.js", "a");
+    files.set("/w/src/b.js", "b");
+    files.set("/w/node_modules/x/i.js", "x");
+    files.set("/w/.git/HEAD", "x");
+    files.set("/w/dist/out.js", "x");
+    files.set("/other/c.js", "c");
+    const snap = await port.snapshot("/w");
+    expect(Object.keys(snap).sort()).toEqual(["a.js", "src/b.js"]);
+    expect(snap["a.js"]).toBe(fakeHash("a"));
+  });
+});
+
+describe("MemoryPairPilot: a test run that updates a snapshot (AT-5)", () => {
+  it("writes the snapshot file as a side effect, like a real test runner would", async () => {
+    const { files, port } = setup();
+    const r = await port.runCommand("t1", { mountId: "m", runId: "r1", cwd: "/w", command: FAKE_SNAPSHOT_COMMAND, timeoutMs: 1000 }, () => {});
+    expect(r.code).toBe(0);
+    expect(files.get("/w/fizzbuzz.test.js.snapshot")).toBe("exports[`fizzbuzz 1`] = `\"1\"`;\n");
   });
 });

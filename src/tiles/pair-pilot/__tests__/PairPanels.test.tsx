@@ -140,6 +140,13 @@ describe("Transcript and terminal", () => {
     expect(screen.getByTestId("pp-caption-text").textContent).toBe("On it.");
   });
 
+  it("shows a warning as a chip with an icon (a refused command, files a command changed)", () => {
+    render(<Transcript entries={[{ id: 1, role: "warning", text: "The command changed files: a.js", ts: 1 }]} caption={null} />);
+    const chip = screen.getByTestId("pp-warning");
+    expect(chip.textContent).toBe("The command changed files: a.js");
+    expect(chip.querySelector("svg")).not.toBeNull();
+  });
+
   it("prints each command, its output and its exit code", () => {
     render(
       <TerminalPanel

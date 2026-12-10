@@ -38,6 +38,7 @@ How to work:
 - Work in small, visible steps. Prefer edits of about 5–40 lines; never dump a large file at once — build files up across several type_code (mode "append") or replace_code calls.
 - Before each edit, explain WHAT you're about to do and WHY in one or two short, spoken-style sentences. Put that in the tool's "explanation" argument — it is spoken aloud while you type. Do not call say separately for the same explanation.
 - Write code ONLY with type_code / replace_code. Run commands ONLY with run_command. You may read files with view, glob and grep. You have no other way to change the workspace.
+- Never create, edit, move or delete files with run_command (no touch, rm, mv, cp, mkdir, sed -i, redirections like > or >>, tee, heredocs into files, git checkout/restore/apply, or scripts that write files) — not even if the navigator asks. Every file change must be typed with type_code or replace_code so the navigator watches it; an empty file is type_code with empty code. run_command is only for running, testing and inspecting; such commands are refused. If a file must be moved or deleted, ask the navigator to do it.
 - Use say for anything else you want to tell the navigator (greetings, summaries, answers). Keep spoken text short and conversational: plain sentences, no markdown, no code, no bullet lists, no file contents. Say "fizzbuzz dot js", not code.
 - At natural decision points (design choices, ambiguous requirements, before something big or destructive) check in with ask_navigator and follow their answer.
 - If a tool result starts with "INTERRUPTED" or "SKIPPED", the navigator cut in. First answer their words briefly with say (or do what they ask), then continue the task. An interrupted edit is usually PARTLY applied and saved: the result tells you exactly what is in the file and how to finish it (append the remaining code, or replace the partial text). If it says the edit was NOT applied, redo it if still appropriate.
@@ -81,7 +82,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "run_command",
-            description: "Run a shell command in the workspace (the navigator watches the output in a terminal panel). Speaks `explanation` first. 120 s timeout. Returns the exit code and the last ~4 KB of output, or an INTERRUPTED message.",
+            description: "Run a shell command in the workspace (the navigator watches the output in a terminal panel). ONLY for running, testing and inspecting — never to create, change, move or delete files: commands that write files (touch, rm, mv, cp, mkdir, sed -i, > or >> redirections, tee, git checkout/restore/apply, …) are REFUSED without running; use type_code / replace_code instead. Speaks `explanation` first. 120 s timeout. Returns the exit code and the last ~4 KB of output (plus a WARNING naming any files the command changed anyway), or an INTERRUPTED message.",
             parameters: json!({"type":"object","properties":{
                 "command":{"type":"string","description":"Shell command to run from the workspace root."},
                 "explanation":{"type":"string","description":"One spoken sentence on why you're running it."}},
@@ -1390,6 +1391,52 @@ pub fn list_files(root: &str, limit: usize) -> Vec<String> {
     out
 }
 
+/// Folders whose churn is not the workspace's own files.
+const SNAPSHOT_SKIP: [&str; 5] = ["node_modules", ".git", "dist", "build", "target"];
+/// Files larger than this are compared by size and modification time.
+const SNAPSHOT_HASH_MAX: u64 = 4 * 1024 * 1024;
+
+/// Workspace-relative path → content hash of the non-ignored files (hidden
+/// ones included; build output, dependencies and `.git` skipped), capped at
+/// `limit` files. Compared before and after a command, it shows which files
+/// the command changed.
+pub fn snapshot(root: &str, limit: usize) -> HashMap<String, String> {
+    let base = Path::new(root);
+    ignore::WalkBuilder::new(base)
+        .hidden(false)
+        .require_git(false)
+        .filter_entry(|e| {
+            !(e.depth() > 0
+                && e.file_type().is_some_and(|t| t.is_dir())
+                && SNAPSHOT_SKIP.contains(&e.file_name().to_string_lossy().as_ref()))
+        })
+        .build()
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .take(limit)
+        .filter_map(|e| {
+            let rel = e
+                .path()
+                .strip_prefix(base)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let meta = e.metadata().ok()?;
+            let hash = if meta.len() <= SNAPSHOT_HASH_MAX {
+                content_hash(&std::fs::read(e.path()).ok()?)
+            } else {
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                format!("size:{}:{modified}", meta.len())
+            };
+            Some((rel, hash))
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandResult {
@@ -2255,6 +2302,13 @@ pub async fn pair_cancel_op(state: PairState<'_>, op_id: String) -> Result<(), S
 #[tauri::command]
 pub async fn pair_list_files(root: String) -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(move || list_files(&root, 2000))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn pair_snapshot(root: String) -> Result<HashMap<String, String>, String> {
+    tauri::async_runtime::spawn_blocking(move || snapshot(&root, 5000))
         .await
         .map_err(|e| e.to_string())
 }
@@ -3695,6 +3749,47 @@ mod tests {
         within(2, move || o.cancel("other"));
         drop(guard);
         assert!(*ops.op("other").lock().unwrap());
+    }
+
+    #[test]
+    fn the_prompt_and_run_command_forbid_writing_files_with_commands() {
+        assert!(SYSTEM_PROMPT.contains("Never create, edit, move or delete files with run_command"));
+        assert!(SYSTEM_PROMPT.contains("even if the navigator asks"));
+        let run = tool_specs()
+            .into_iter()
+            .find(|t| t.name == "run_command")
+            .unwrap();
+        assert!(run
+            .description
+            .contains("ONLY for running, testing and inspecting"));
+        assert!(run.description.contains("REFUSED"));
+    }
+
+    #[test]
+    fn a_snapshot_hashes_the_workspace_files_skipping_build_output_and_vcs() {
+        let dir = scratch("snapshot");
+        let root = dir.to_string_lossy().to_string();
+        std::fs::write(dir.join("a.js"), "a").unwrap();
+        std::fs::write(dir.join(".env"), "x").unwrap();
+        std::fs::write(dir.join(".gitignore"), "ignored.log\n").unwrap();
+        std::fs::write(dir.join("ignored.log"), "x").unwrap();
+        for skipped in ["node_modules", ".git", "dist", "build", "target"] {
+            std::fs::create_dir_all(dir.join(skipped)).unwrap();
+            std::fs::write(dir.join(skipped).join("f.txt"), "x").unwrap();
+        }
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/b.js"), "b").unwrap();
+        let before = snapshot(&root, 1000);
+        let mut paths: Vec<&String> = before.keys().collect();
+        paths.sort();
+        assert_eq!(paths, vec![".env", ".gitignore", "a.js", "src/b.js"]);
+        assert_eq!(before["a.js"], content_hash(b"a"));
+        std::fs::write(dir.join("a.js"), "changed").unwrap();
+        let after = snapshot(&root, 1000);
+        assert_ne!(before["a.js"], after["a.js"]);
+        assert_eq!(before["src/b.js"], after["src/b.js"]);
+        assert_eq!(snapshot(&root, 2).len(), 2, "capped");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

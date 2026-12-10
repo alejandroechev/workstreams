@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 use workstreams_lib::pair_pilot::{
-    command_key, commit_file, list_files, read_file, CommandRunner, Emitter, PairEngine,
+    command_key, commit_file, list_files, read_file, snapshot, CommandRunner, Emitter, PairEngine,
     SdkRuntime, TERM_EVENT,
 };
 
@@ -125,6 +125,7 @@ fn main() {
                     Ok(Value::Null)
                 }
                 "list_files" => Ok(json!(list_files(&s(&args, "root"), 2000))),
+                "snapshot" => Ok(json!(snapshot(&s(&args, "root"), 5000))),
                 "run_command" => {
                     let (tile, run) = (s(&args, "tileId"), s(&args, "runId"));
                     let mount = s(&args, "mountId");

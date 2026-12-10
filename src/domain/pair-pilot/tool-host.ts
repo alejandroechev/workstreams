@@ -4,6 +4,7 @@
  * partial-edit saving on interruption and rollback on Stop. It lives in the
  * tile, so the native engine and the in-memory fake agent share it.
  */
+import { fileWritingReason, refusedCommand } from "./command-guard";
 import { backspaceOut, typeOut, type Clock, type PauseGate, type Rng } from "./pacing";
 import { LiveEdit, findExactlyOnce, uniqueSpan } from "./edits";
 import { PathError, normalizeRel, resolveInWorkspace } from "./paths";
@@ -46,6 +47,8 @@ export interface WorkspaceIo {
   commit(abs: string, content: string, expectedHash: string | null, opId: string): Promise<CommitOutcome>;
   /** A Stop: once this resolves, the op's commit has happened or never will. */
   cancel(opId: string): Promise<void>;
+  /** Workspace-relative path → content hash, to see what a command changed. */
+  snapshot?(): Promise<Record<string, string>>;
   /** Runs `command` in the workspace; aborting `signal` kills it. */
   runCommand(command: string, signal: AbortSignal, onData: (data: string) => void, timeoutMs: number): Promise<PairCommandResult>;
 }
@@ -424,6 +427,12 @@ export class ToolHost {
   private async runCommandImpl(args: RunCommandArgs): Promise<string> {
     const command = String(args.command ?? "").trim();
     if (!command) return "ERROR: command is empty.";
+    // Files change only by being typed: commands that plainly write them are refused unrun.
+    const writes = fileWritingReason(command);
+    if (writes) {
+      this.deps.ui.transcript("warning", `Refused: ${command} — ${writes}`);
+      return refusedCommand(command, writes);
+    }
     let started = false;
     return this.paced(
       (u) => interruptedCommand(u, command, started),
@@ -439,14 +448,30 @@ export class ToolHost {
         ui.broadcast({ type: "term_start", id, command });
         ui.setStatus("running");
         const timeoutMs = this.deps.commandTimeoutMs ?? 120_000;
+        const before = await this.snapshot();
         const res = await this.deps.io.runCommand(command, run.signal, (data) => ui.broadcast({ type: "term_data", id, data }), timeoutMs);
         ui.broadcast({ type: "term_exit", id, code: res.code, timedOut: res.timedOut, killed: res.killed });
         ui.transcript("tool", `■ exit ${res.code ?? "?"}${res.timedOut ? " (timed out)" : ""}${res.killed ? " (killed)" : ""}`);
         ui.filesChanged();
+        const changed = before ? diffSnapshots(before, (await this.snapshot()) ?? before) : [];
+        if (changed.length > 0) ui.transcript("warning", `The command changed files: ${changed.map((c) => c.path).join(", ")}`);
         const status = res.timedOut ? `TIMED OUT after ${Math.round(timeoutMs / 1000)} s and was killed` : `exit code ${res.code}`;
-        return `Command \`${command}\` finished: ${status}.\nOutput (last ${res.output.length} chars):\n${res.output}`;
+        const warning =
+          changed.length > 0
+            ? `\nWARNING: this command changed files in the workspace: ${changed.map((c) => `${c.path} (${c.change})`).join(", ")}. Files must only change through type_code or replace_code; never use commands to write them.`
+            : "";
+        return `Command \`${command}\` finished: ${status}.${warning}\nOutput (last ${res.output.length} chars):\n${res.output}`;
       },
     );
+  }
+
+  /** The workspace's files and hashes, or null when unavailable. */
+  private async snapshot(): Promise<Record<string, string> | null> {
+    try {
+      return (await this.deps.io.snapshot?.()) ?? null;
+    } catch {
+      return null;
+    }
   }
 
   private async askNavigatorImpl(args: { question: string }): Promise<string> {
@@ -507,4 +532,15 @@ export class ToolHost {
 
 function answered(text: string): string {
   return `The navigator answered: "${text}"`;
+}
+
+/** What changed between two snapshots, sorted by path. */
+export function diffSnapshots(before: Record<string, string>, after: Record<string, string>): Array<{ path: string; change: "added" | "modified" | "deleted" }> {
+  const out: Array<{ path: string; change: "added" | "modified" | "deleted" }> = [];
+  for (const [path, hash] of Object.entries(after)) {
+    if (!(path in before)) out.push({ path, change: "added" });
+    else if (before[path] !== hash) out.push({ path, change: "modified" });
+  }
+  for (const path of Object.keys(before)) if (!(path in after)) out.push({ path, change: "deleted" });
+  return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }

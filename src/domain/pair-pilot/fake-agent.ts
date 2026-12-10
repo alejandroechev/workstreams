@@ -6,6 +6,9 @@
  */
 import type { PairAgentEvent } from "./types";
 
+/** A test run that, as a side effect, writes a snapshot file (the memory port simulates it). */
+export const FAKE_SNAPSHOT_COMMAND = "node --test --test-update-snapshots";
+
 export const FAKE_FIZZBUZZ = `function fizzbuzz(n) {
   const out = [];
   for (let i = 1; i <= n; i++) {
@@ -87,6 +90,7 @@ export class FakePairAgent {
     const task = /wants to build: "([\s\S]*)"\. The workspace/.exec(prompt)?.[1];
     if (task !== undefined) {
       if (/parallel/i.test(task)) return this.parallel(host);
+      if (/shell command/i.test(task)) return this.shellWrites(host);
       if (!this.remember(task, sessionId)) return this.fizzbuzz(host, task);
       await this.step(host, { name: "say", args: { text: "Got it, I'll remember that." } });
       return;
@@ -132,6 +136,17 @@ export class FakePairAgent {
       },
       { name: "run_command", args: { command: "node fizzbuzz.js", explanation: "Let's run it and check the output." } },
       { name: "say", args: { text: "Done. FizzBuzz is in fizzbuzz dot js and it prints the first fifteen values." } },
+    ];
+    for (const s of steps) if ((await this.step(host, s)) === false) return;
+  }
+
+  /** Asked to write a file with the shell (AT-5): it tries, is refused, then types it; its test run updates a snapshot. */
+  private async shellWrites(host: FakeAgentHost): Promise<void> {
+    const steps: Call[] = [
+      { name: "run_command", args: { command: "touch notes.txt", explanation: "Creating notes dot txt with a shell command." } },
+      { name: "type_code", args: { path: "notes.txt", code: "", explanation: "That was refused, so I'm creating notes dot txt with my typing tool instead." } },
+      { name: "run_command", args: { command: FAKE_SNAPSHOT_COMMAND, explanation: "Running the tests." } },
+      { name: "say", args: { text: "Notes dot txt is created. The test run also updated a snapshot file." } },
     ];
     for (const s of steps) if ((await this.step(host, s)) === false) return;
   }

@@ -291,6 +291,7 @@ const ROLE_COLORS: Record<TranscriptEntry["role"], string> = {
   system: "#6c7086",
   interrupt: "#f9e2af",
   note: "#bac2de",
+  warning: "#fab387",
 };
 const ROLE_LABELS: Record<TranscriptEntry["role"], string> = {
   agent: "Agent",
@@ -299,6 +300,7 @@ const ROLE_LABELS: Record<TranscriptEntry["role"], string> = {
   system: "",
   interrupt: "",
   note: "Agent",
+  warning: "",
 };
 
 export function Transcript({ entries, caption }: { entries: TranscriptEntry[]; caption: string | null }) {
@@ -313,6 +315,11 @@ export function Transcript({ entries, caption }: { entries: TranscriptEntry[]; c
           <div key={e.id} data-testid="pp-entry" data-role={e.role} style={{ color: ROLE_COLORS[e.role] }}>
             {e.role === "tool" ? (
               <span style={{ background: "#313244", borderRadius: 8, padding: "0 6px" }}>{e.text}</span>
+            ) : e.role === "warning" ? (
+              <span data-testid="pp-warning" style={{ background: "#45302b", borderRadius: 8, padding: "0 6px", display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <ExclamationTriangleIcon style={icon} aria-hidden="true" />
+                {e.text}
+              </span>
             ) : (
               <>
                 {ROLE_LABELS[e.role] && <strong>{ROLE_LABELS[e.role]}: </strong>}

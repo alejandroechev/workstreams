@@ -156,6 +156,16 @@ copied and adapted (no shared package) into `src/domain/pair-pilot/`:
   most 16 KiB per event, a flood keeping its tail), and the terminal panel
   keeps the last 2,000 lines. Runs are identified by tile, mount and run id,
   so a late kill from one mount never stops another mount's run.
+  **It never writes files:** the prompt and the tool description say so (not
+  even if the navigator asks), and commands that plainly write files
+  (redirections other than to `/dev/null` or stream duplication, `tee`,
+  `touch`, `rm`, `mv`, `cp`, `mkdir`, `sed -i`, `perl -i`, git subcommands
+  that rewrite the tree, `find -delete`, inline scripts that write files, ...)
+  are refused unrun with a result pointing to `type_code`/`replace_code` and
+  a warning chip in the transcript. The workspace is snapshotted (path to
+  hash, skipping `node_modules`, `.git` and build output) before and after
+  every command; files it changed anyway (a test runner updating snapshots)
+  are named in a warning chip and in the tool result.
 - **The router:** a navigator message answers `ask_navigator`, interrupts the
   running tool, is queued while the agent thinks, or starts a new turn when
   idle.

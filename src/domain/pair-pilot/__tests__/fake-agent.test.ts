@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FAKE_FIZZBUZZ, FAKE_MAIN, FakePairAgent, continuation, interruptionWords, type FakeAgentHost } from "../fake-agent";
+import { FAKE_FIZZBUZZ, FAKE_MAIN, FAKE_SNAPSHOT_COMMAND, FakePairAgent, continuation, interruptionWords, type FakeAgentHost } from "../fake-agent";
 import { navigatorPrompt, taskPrompt } from "../controller";
 import type { PairAgentEvent } from "../types";
 
@@ -158,5 +158,16 @@ describe("FakePairAgent edge cases", () => {
     const t2 = host((name) => (name === "type_code" ? 'INTERRUPTED by the navigator. Their words: "x". The edit to fizzbuzz.js was NOT applied.' : "ok"));
     await agent().runTurn(taskPrompt("Build FizzBuzz"), t2.h, "s1");
     expect(t2.calls.filter((c) => c.name === "type_code")).toHaveLength(5);
+  });
+});
+
+describe("FakePairAgent: asked to write files with commands (AT-5)", () => {
+  it("tries the shell, is refused, then types the file and runs a test that changes a snapshot", async () => {
+    const t = host((name, args) => (name === "run_command" && String(args.command).startsWith("touch") ? "REFUSED: `touch notes.txt` was NOT run" : "ok"));
+    await agent().runTurn(taskPrompt("Create notes.txt with a shell command"), t.h, "s1");
+    expect(t.calls.map((c) => c.name)).toEqual(["run_command", "type_code", "run_command", "say"]);
+    expect(t.calls[0]!.args.command).toBe("touch notes.txt");
+    expect(t.calls[1]!.args).toMatchObject({ path: "notes.txt", code: "" });
+    expect(t.calls[2]!.args.command).toBe(FAKE_SNAPSHOT_COMMAND);
   });
 });

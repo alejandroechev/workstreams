@@ -101,6 +101,8 @@ export interface PairPilotPort {
   cancelOp(opId: string): Promise<void>;
   /** Workspace-relative files, skipping ignored folders. */
   listFiles(root: string): Promise<string[]>;
+  /** Workspace-relative path → content hash of the non-ignored files (node_modules, .git, build output skipped). */
+  snapshot(root: string): Promise<Record<string, string>>;
   runCommand(
     tileId: string,
     req: { mountId: string; runId: string; cwd: string; command: string; timeoutMs: number },
@@ -114,7 +116,7 @@ export interface PairPilotPort {
 
 export type PairStatus = "idle" | "thinking" | "speaking" | "typing" | "running" | "waiting";
 
-export type TranscriptRole = "agent" | "navigator" | "tool" | "system" | "interrupt" | "note";
+export type TranscriptRole = "agent" | "navigator" | "tool" | "system" | "interrupt" | "note" | "warning";
 
 export interface TranscriptEntry {
   id: number;

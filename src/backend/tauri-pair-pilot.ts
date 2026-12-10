@@ -103,6 +103,10 @@ export class TauriPairPilot implements PairPilotPort {
     return (await invoke<string[]>("pair_list_files", { root })) ?? [];
   }
 
+  async snapshot(root: string): Promise<Record<string, string>> {
+    return (await invoke<Record<string, string>>("pair_snapshot", { root })) ?? {};
+  }
+
   async runCommand(
     tileId: string,
     req: { mountId: string; runId: string; cwd: string; command: string; timeoutMs: number },
