@@ -48,7 +48,8 @@ works in the workstream's directory or worktree.
 
 - **Runtime:** `copilot-sdk` 2.0.11, `ClientMode::CodingAgent`, with the user's
   Copilot CLI spawned over stdio (`RuntimeConnection::SpawnedStdio`,
-  `CliProgram::Path`). The CLI is found from the configured Copilot command
+  `CliProgram::Path`). The session id reaches the tile as soon as the session
+  opens and is saved at once. The CLI is found from the configured Copilot command
   when its program is `copilot`, then `copilot` on the repaired PATH (ADR 017),
   then the newest `~/.copilot-cli/<version>/copilot`; otherwise a clear error.
   `COPILOT_CLI_PATH` is removed from the child's environment (it breaks the
@@ -63,11 +64,18 @@ works in the workstream's directory or worktree.
 - **Resume:** the tile keeps the session id; after a restart the engine
   resumes it, re-supplying the system prompt (otherwise the prompt cache
   breaks).
-- **Relay:** a custom tool's handler emits `pair-pilot-tool` to the tile and
-  awaits `pair_tool_result`. Models do issue parallel calls and the SDK runs
-  them concurrently, so a tile's calls take turns on a fair (FIFO) lock, in
-  request order; the tile's tool host serializes again. Abort cancels every
-  waiting call (`ABORTED`) and aborts the SDK turn.
+- **Relay:** a custom tool's handler emits `pair-pilot-tool` to the tile,
+  which acknowledges it (`pair_tool_ack`) and answers with `pair_tool_result`.
+  A call no tile picks up within 15 s returns an error the agent can see.
+  Models do issue parallel calls and the SDK runs them concurrently, so each
+  call gets its **request sequence** from the model's message (or from its
+  arrival, if that comes first) and calls run strictly in that order.
+- **Turn generations:** every call and event carries the tile's generation.
+  An `INTERRUPTED` result retires it, so queued siblings return `SKIPPED`
+  without reaching the tile; a Stop retires it with `ABORTED`, aborts the SDK
+  turn, waits (bounded) for that turn's idle while swallowing its events, and
+  returns the new generation. The tile stays *stopping* until then, queues
+  messages sent meanwhile, and ignores calls and events of older generations.
 - **Events:** turn start, final messages, read-only tool notes, idle (with
   `aborted`) and errors reach the tile as `pair-pilot-event`.
 - **Seam:** `PairRuntime`/`PairSession` traits; Rust tests use a fake runtime.
@@ -80,14 +88,23 @@ copied and adapted (no shared package) into `src/domain/pair-pilot/`:
 - **Pacing:** characters per second with jitter and punctuation pauses,
   Instant, and a pause gate shared by typing and speech.
 - **`type_code` / `replace_code`:** typed into a live document; saved when the
-  edit completes. An interruption **keeps and saves** what was typed and tells
+  edit completes, after re-reading the file at the commit point: a file that
+  changed on disk meanwhile is left untouched and the agent is told to
+  re-read it, and a Stop or Enter that landed during the commit is reported
+  as what actually happened. An interruption **keeps and saves** what was typed and tells
   the agent exactly how to finish (`<<<REMAINING … REMAINING>>>`, or the
-  `PARTIAL`/`REPLACE` pair); the file is "unfinished" until a later edit
+  `PARTIAL`/`REPLACE` pair, widened until the partial text is unique in the
+  file); the file is "unfinished" until a later edit
   completes it. **Stop rolls back** the in-flight edit. Paths are confined to
-  the workspace (and the native writer re-checks).
+  the workspace, and natively every read and write resolves the real
+  location: a symlinked folder or file that leads outside is refused, and
+  nothing is written through a symlink (`O_NOFOLLOW`).
 - **`run_command`:** `sh -c` in its own process group through
-  `pair_run_command`, output streamed to the tile's terminal, a 120 s timeout,
-  killed by PID (never by name).
+  `pair_run_command`, output streamed to the tile's terminal, a 120 s timeout
+  that keeps running while output drains (background children holding the
+  pipes are killed with the group), killed by PID (never by name). A command
+  is registered before it spawns so an early Stop is kept; closing the tile
+  or quitting the app kills its commands.
 - **The router:** a navigator message answers `ask_navigator`, interrupts the
   running tool, is queued while the agent thinks, or starts a new turn when
   idle.
@@ -97,7 +114,10 @@ share it, and the typing animation needs no round trip per character.
 
 ### The voice: the WebView's speechSynthesis
 
-Sentence by sentence, each awaited on `end` **or** `error`; English voices
+One coordinator owns the app's single `speechSynthesis`, and each tile
+speaks through its own channel: a sentence at a time, and a tile's cancel,
+pause, resume or mute only touches its own utterances. Sentence by sentence,
+each awaited on `end` **or** `error`; English voices
 without the novelty ones (Zarvox, Bells, …); rate clamped to 0.7–1.6; the
 sentence being spoken as a live caption. Mute reads silently: each step waits
 a reading-time delay. Pause pauses the synthesizer and the gate together.
@@ -120,7 +140,8 @@ tile's Changes view does. The tile config keeps the session id, model, task,
 transcript (last 200), speed, mute, voice and rate.
 
 A hidden workstream keeps its tiles mounted, so a pairing goes on while you
-look elsewhere; unmounting the tile (closing the workstream) stops its turn.
+look elsewhere, and its config keeps saving; closing the tile or the
+workstream stops its turn and closes the native session.
 
 ### CLI parity
 
