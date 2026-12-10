@@ -1,0 +1,135 @@
+//! A headless bridge to the Pair Pilot engine (ADR 051), for the real-Copilot
+//! smoke run (`npm run smoke:pair`, AT-16). It speaks JSON lines: requests
+//! `{"id", "cmd", "args"}` on stdin, replies `{"id", "ok", "data"|"error"}`
+//! and engine events `{"event", "payload"}` on stdout. The TypeScript tool
+//! host and controller run on the other side, exactly as in the tile.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+use std::sync::{Arc, Mutex};
+use workstreams_lib::pair_pilot::{
+    list_files, read_file, write_file, CommandRunner, Emitter, PairEngine, SdkRuntime, TERM_EVENT,
+};
+
+struct Stdout(Mutex<std::io::Stdout>);
+
+impl Stdout {
+    fn line(&self, value: Value) {
+        let mut out = self.0.lock().unwrap();
+        let _ = writeln!(out, "{value}");
+        let _ = out.flush();
+    }
+}
+
+impl Emitter for Stdout {
+    fn emit(&self, event: &str, payload: Value) {
+        self.line(json!({"event": event, "payload": payload}));
+    }
+}
+
+fn s(args: &Value, key: &str) -> String {
+    args.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn main() {
+    let path_env = std::env::var("PATH").ok();
+    let out = Arc::new(Stdout(Mutex::new(std::io::stdout())));
+    let engine = Arc::new(PairEngine::new(
+        Arc::new(SdkRuntime::new(path_env.clone())),
+        out.clone(),
+    ));
+    let runner = Arc::new(CommandRunner::default());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(request) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let id = request["id"].clone();
+        let cmd = s(&request, "cmd");
+        let args = request["args"].clone();
+        let (engine, runner, out, path_env) = (
+            engine.clone(),
+            runner.clone(),
+            out.clone(),
+            path_env.clone(),
+        );
+        runtime.spawn(async move {
+            let result: Result<Value, String> = match cmd.as_str() {
+                "list_models" => engine
+                    .list_models(args.get("cliCommand").and_then(Value::as_str))
+                    .await
+                    .map(|m| json!(m)),
+                "send" => engine
+                    .send(
+                        &s(&args, "tileId"),
+                        &s(&args, "cwd"),
+                        &s(&args, "model"),
+                        args.get("sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        &s(&args, "prompt"),
+                        args.get("cliCommand")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    )
+                    .await
+                    .map(|id| json!(id)),
+                "tool_result" => engine
+                    .tool_result(&s(&args, "tileId"), &s(&args, "callId"), s(&args, "result"))
+                    .map(|_| Value::Null),
+                "abort" => engine.abort(&s(&args, "tileId")).await.map(|_| Value::Null),
+                "close" => {
+                    engine.close(&s(&args, "tileId")).await;
+                    Ok(Value::Null)
+                }
+                "read_file" => Ok(json!(read_file(&s(&args, "path")))),
+                "write_file" => {
+                    write_file(&s(&args, "root"), &s(&args, "path"), &s(&args, "content"))
+                        .map(|_| Value::Null)
+                }
+                "list_files" => Ok(json!(list_files(&s(&args, "root"), 2000))),
+                "run_command" => {
+                    let (tile, run) = (s(&args, "tileId"), s(&args, "runId"));
+                    let timeout = args["timeoutMs"].as_u64().unwrap_or(120_000);
+                    let emit = out.clone();
+                    tokio::task::spawn_blocking(move || {
+                        runner.run(
+                            &format!("{tile}:{run}"),
+                            &s(&args, "cwd"),
+                            &s(&args, "command"),
+                            std::time::Duration::from_millis(timeout),
+                            path_env,
+                            &|data| {
+                                emit.emit(
+                                    TERM_EVENT,
+                                    json!({"tileId": tile, "runId": run, "data": data}),
+                                )
+                            },
+                        )
+                    })
+                    .await
+                    .map(|r| json!(r))
+                    .map_err(|e| e.to_string())
+                }
+                "kill_command" => Ok(json!(runner.kill(&format!(
+                    "{}:{}",
+                    s(&args, "tileId"),
+                    s(&args, "runId")
+                )))),
+                other => Err(format!("unknown command {other}")),
+            };
+            out.line(match result {
+                Ok(data) => json!({"id": id, "ok": true, "data": data}),
+                Err(error) => json!({"id": id, "ok": false, "error": error}),
+            });
+        });
+    }
+}
