@@ -244,3 +244,104 @@ describe("browser speech and mute", () => {
     expect(t.captions.slice(-1)[0]).toBeNull();
   });
 });
+
+describe("SharedSpeech: one voice, owned per tile (f10)", () => {
+  async function shared() {
+    const { SharedSpeech } = await import("../speech");
+    const real = new FakeSynth();
+    const s = new SharedSpeech(real);
+    return { real, a: s.channel("a"), b: s.channel("b") };
+  }
+  const utt = (text: string) => {
+    const log: string[] = [];
+    const u: UtteranceLike = { text, rate: 1, voice: null, lang: "en-US", onend: () => log.push("end"), onerror: (e) => log.push(`error:${e.error}`) };
+    return { u, log };
+  };
+
+  it("plays one tile's sentence at a time, in order", async () => {
+    const { real, a, b } = await shared();
+    const x = utt("from a");
+    const y = utt("from b");
+    a.speak(x.u);
+    b.speak(y.u);
+    expect(real.queue.map((u) => u.text)).toEqual(["from a"]);
+    real.finishCurrent();
+    expect(x.log).toEqual(["end"]);
+    expect(real.queue.map((u) => u.text)).toEqual(["from b"]);
+  });
+
+  it("one tile's cancel, pause and resume never touch another tile's speech", async () => {
+    const { real, a, b } = await shared();
+    const x = utt("from a");
+    const y = utt("from b");
+    const z = utt("b again");
+    a.speak(x.u);
+    b.speak(y.u);
+    b.speak(z.u);
+    b.pause();
+    expect(real.paused).toBe(false);
+    b.cancel();
+    expect(real.cancels).toBe(0);
+    expect(y.log).toEqual(["error:canceled"]);
+    expect(z.log).toEqual(["error:canceled"]);
+    expect(x.log).toEqual([]);
+    a.pause();
+    expect(real.paused).toBe(true);
+    a.resume();
+    expect(real.paused).toBe(false);
+    a.cancel();
+    expect(x.log).toEqual(["error:canceled"]);
+    expect(real.getVoices()).toEqual(a.getVoices());
+  });
+
+  it("a paused tile's queued sentence waits while another tile speaks", async () => {
+    const { real, a, b } = await shared();
+    const x = utt("from a");
+    const y = utt("from b");
+    const w = utt("a later");
+    b.speak(y.u);
+    a.speak(x.u);
+    a.pause();
+    a.speak(w.u);
+    real.finishCurrent();
+    expect(real.queue).toEqual([]);
+    a.resume();
+    expect(real.queue.map((u) => u.text)).toEqual(["from a"]);
+  });
+
+  it("muting one tile's speaker leaves the other speaking", async () => {
+    const { SharedSpeech } = await import("../speech");
+    const real = new FakeSynth();
+    const s = new SharedSpeech(real);
+    const mk = (tile: string) =>
+      new WebSpeaker({ synth: s.channel(tile), makeUtterance: (text) => ({ text, rate: 1, voice: null, lang: "en-US" }), clock: new ManualClock(), gate: new PauseGate(), onCaption: () => {} });
+    const one = mk("one");
+    const two = mk("two");
+    let done = false;
+    void one.speak("Speaking for one.", new AbortController().signal).then(() => (done = true));
+    await flush();
+    two.setMuted(true);
+    await flush();
+    expect(done).toBe(false);
+    expect(real.cancels).toBe(0);
+  });
+
+  it("the browser's voice is one coordinator for every tile", async () => {
+    const { browserSpeechDeps } = await import("../speech");
+    Object.defineProperty(window, "speechSynthesis", { value: new FakeSynth(), configurable: true });
+    (window as unknown as Record<string, unknown>).SpeechSynthesisUtterance = class {
+      rate = 1;
+      voice = null;
+      lang = "en-US";
+      constructor(public text: string) {}
+    };
+    const real = window.speechSynthesis as unknown as FakeSynth;
+    const a = browserSpeechDeps("a").synth!;
+    const b = browserSpeechDeps("b").synth!;
+    a.speak({ text: "a", rate: 1, voice: null, lang: "en-US" });
+    b.speak({ text: "b", rate: 1, voice: null, lang: "en-US" });
+    expect(real.queue.map((u) => u.text)).toEqual(["a"]);
+    delete (window as unknown as Record<string, unknown>).speechSynthesis;
+    delete (window as unknown as Record<string, unknown>).SpeechSynthesisUtterance;
+  });
+});

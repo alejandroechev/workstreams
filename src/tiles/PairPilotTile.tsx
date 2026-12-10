@@ -99,7 +99,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const [snapshot, setSnapshot] = useState<PairSnapshot | null>(null);
   const { controller, speaker } = useMemo(() => {
     const gate = new PauseGate();
-    const speaker = new WebSpeaker({ ...browserSpeechDeps(), clock: realClock, gate, onCaption: setCaption });
+    const speaker = new WebSpeaker({ ...browserSpeechDeps(tileId), clock: realClock, gate, onCaption: setCaption });
     speaker.setRate(rate);
     speaker.setVoice(voice);
     const controller = new PairController({

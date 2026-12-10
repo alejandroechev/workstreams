@@ -51,12 +51,101 @@ export interface WebSpeakerDeps {
   onCaption(sentence: string | null): void;
 }
 
-/** The browser's speechSynthesis, when there is one. */
-export function browserSpeechDeps(): Pick<WebSpeakerDeps, "synth" | "makeUtterance"> {
+interface Owned {
+  tile: string;
+  u: UtteranceLike;
+  onend: UtteranceLike["onend"];
+  onerror: UtteranceLike["onerror"];
+}
+
+/**
+ * The app has one speechSynthesis, and every Pair Pilot tile shares it. The
+ * coordinator gives each tile a channel that owns its own utterances: one
+ * sentence plays at a time, and a tile's cancel, pause or resume only ever
+ * acts on its own speech, never another tile's.
+ */
+export class SharedSpeech {
+  private queue: Owned[] = [];
+  private current: Owned | null = null;
+  private readonly paused = new Set<string>();
+
+  constructor(private readonly real: SynthLike) {}
+
+  channel(tile: string): SynthLike {
+    return {
+      getVoices: () => this.real.getVoices(),
+      speak: (u) => this.speak(tile, u),
+      cancel: () => this.cancel(tile),
+      pause: () => this.pause(tile),
+      resume: () => this.resume(tile),
+      addEventListener: (type, fn) => this.real.addEventListener(type, fn),
+      removeEventListener: (type, fn) => this.real.removeEventListener(type, fn),
+    };
+  }
+
+  private speak(tile: string, u: UtteranceLike): void {
+    this.queue.push({ tile, u, onend: u.onend, onerror: u.onerror });
+    this.pump();
+  }
+
+  private pump(): void {
+    if (this.current) return;
+    const at = this.queue.findIndex((item) => !this.paused.has(item.tile));
+    if (at === -1) return;
+    const item = this.queue.splice(at, 1)[0]!;
+    this.current = item;
+    const finish = () => {
+      if (this.current !== item) return;
+      this.current = null;
+      this.pump();
+    };
+    item.u.onend = (e) => {
+      finish();
+      item.onend?.(e);
+    };
+    item.u.onerror = (e) => {
+      finish();
+      item.onerror?.(e);
+    };
+    this.real.speak(item.u);
+  }
+
+  private cancel(tile: string): void {
+    const mine = this.queue.filter((item) => item.tile === tile);
+    this.queue = this.queue.filter((item) => item.tile !== tile);
+    for (const item of mine) item.onerror?.({ error: "canceled" } as SpeechSynthesisErrorEvent);
+    if (this.current?.tile === tile) {
+      if (this.paused.has(tile)) this.real.resume();
+      this.real.cancel();
+    }
+  }
+
+  private pause(tile: string): void {
+    this.paused.add(tile);
+    if (this.current?.tile === tile) this.real.pause();
+  }
+
+  private resume(tile: string): void {
+    if (!this.paused.delete(tile)) return;
+    if (this.current?.tile === tile) this.real.resume();
+    this.pump();
+  }
+}
+
+const coordinators = new WeakMap<object, SharedSpeech>();
+
+/** The browser's speechSynthesis, shared through one coordinator, as `tile`'s channel. */
+export function browserSpeechDeps(tile = "default"): Pick<WebSpeakerDeps, "synth" | "makeUtterance"> {
   const w = typeof window === "undefined" ? undefined : (window as unknown as { speechSynthesis?: SynthLike; SpeechSynthesisUtterance?: new (t: string) => UtteranceLike });
   if (!w?.speechSynthesis || !w.SpeechSynthesisUtterance) return { synth: null, makeUtterance: null };
+  const real = w.speechSynthesis;
+  let shared = coordinators.get(real);
+  if (!shared) {
+    shared = new SharedSpeech(real);
+    coordinators.set(real, shared);
+  }
   const Utterance = w.SpeechSynthesisUtterance;
-  return { synth: w.speechSynthesis, makeUtterance: (text) => new Utterance(text) };
+  return { synth: shared.channel(tile), makeUtterance: (text) => new Utterance(text) };
 }
 
 export class WebSpeaker {
