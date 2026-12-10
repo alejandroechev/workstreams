@@ -69,13 +69,27 @@ works in the workstream's directory or worktree.
   A call no tile picks up within 15 s returns an error the agent can see.
   Models do issue parallel calls and the SDK runs them concurrently, so each
   call gets its **request sequence** from the model's message (or from its
-  arrival, if that comes first) and calls run strictly in that order.
+  arrival, if that comes first) and calls run strictly in that order. A call
+  never runs past a missing predecessor: if one does not arrive in time, the
+  rest of its batch fails with an ordering error, and the missing call, should
+  it arrive late, never runs either.
+- **Mounts:** every native session belongs to one *mount* of the tile (a
+  fresh id each time the tile component mounts) and has its own key. Send,
+  abort, close, acknowledgements, results and events all carry the mount, and
+  the engine refuses mismatches; a send from a new mount replaces (and
+  resumes) the old mount's session, and an old mount's late close or abort
+  does nothing. Open, send, abort and close for a tile run one at a time.
 - **Turn generations:** every call and event carries the tile's generation.
   An `INTERRUPTED` result retires it, so queued siblings return `SKIPPED`
   without reaching the tile; a Stop retires it with `ABORTED`, aborts the SDK
-  turn, waits (bounded) for that turn's idle while swallowing its events, and
-  returns the new generation. The tile stays *stopping* until then, queues
-  messages sent meanwhile, and ignores calls and events of older generations.
+  turn and waits for that turn's idle while swallowing its events, all within
+  5 s, and returns the new generation. If the Stop does not finish in time
+  (or fails), the session is fenced off and discarded, never reused: its late
+  calls and events are dropped, and the next send resumes it in a fresh
+  session. The tile stays *stopping* until then (bounded at 6 s; past it, or
+  on failure, it takes a new mount id), queues messages sent meanwhile, and
+  ignores calls and events of older generations or other mounts. An older
+  send's failure never ends a newer turn.
 - **Events:** turn start, final messages, read-only tool notes, idle (with
   `aborted`) and errors reach the tile as `pair-pilot-event`.
 - **Seam:** `PairRuntime`/`PairSession` traits; Rust tests use a fake runtime.
@@ -88,23 +102,34 @@ copied and adapted (no shared package) into `src/domain/pair-pilot/`:
 - **Pacing:** characters per second with jitter and punctuation pauses,
   Instant, and a pause gate shared by typing and speech.
 - **`type_code` / `replace_code`:** typed into a live document; saved when the
-  edit completes, after re-reading the file at the commit point: a file that
-  changed on disk meanwhile is left untouched and the agent is told to
-  re-read it, and a Stop or Enter that landed during the commit is reported
-  as what actually happened. An interruption **keeps and saves** what was typed and tells
+  edit completes, through one native **conditional commit**
+  (`pair_commit_file`): it writes only if the file still has the content hash
+  read at the start (or still does not exist) and the operation was not
+  cancelled, and returns `committed`, `conflict` or `cancelled`. A conflict
+  leaves the newer file untouched and tells the agent to re-read it; Stop
+  cancels the operation natively (`pair_cancel_op`) before the engine is
+  told, so a commit either happened already or never will, and the tool
+  result reports what actually happened. An unreadable or non-UTF-8 file is
+  an error, never "missing". An interruption **keeps and saves** what was typed and tells
   the agent exactly how to finish (`<<<REMAINING … REMAINING>>>`, or the
   `PARTIAL`/`REPLACE` pair, widened until the partial text is unique in the
-  file); the file is "unfinished" until a later edit
-  completes it. **Stop rolls back** the in-flight edit. Paths are confined to
-  the workspace, and natively every read and write resolves the real
-  location: a symlinked folder or file that leads outside is refused, and
-  nothing is written through a symlink (`O_NOFOLLOW`).
+  file, falling back to the whole file); the file is "unfinished" until a later edit
+  completes it. A replacement counts as complete only when the old text is
+  fully deleted and the new text fully typed. **Stop rolls back** the in-flight edit. Paths are confined to
+  the workspace, and natively every read and write is **anchored to a
+  descriptor** of the workspace folder: each path component is opened
+  relative to its verified parent with `O_NOFOLLOW` (`openat`, via rustix),
+  missing folders are created the same way (`mkdirat`), and the file itself
+  is opened with `O_NOFOLLOW`, so a symlink, or a folder swapped for one
+  mid-operation, can never lead outside.
 - **`run_command`:** `sh -c` in its own process group through
   `pair_run_command`, output streamed to the tile's terminal, a 120 s timeout
   that keeps running while output drains (background children holding the
   pipes are killed with the group), killed by PID (never by name). A command
-  is registered before it spawns so an early Stop is kept; closing the tile
-  or quitting the app kills its commands.
+  reserves its slot before it is queued to spawn, so an early Stop is kept;
+  closing the tile or quitting the app closes admission and kills its
+  commands. Output drains in bounded batches and only a bounded tail is kept,
+  so a chatty command cannot starve its deadline.
 - **The router:** a navigator message answers `ask_navigator`, interrupts the
   running tool, is queued while the agent thinks, or starts a new turn when
   idle.
@@ -116,7 +141,10 @@ share it, and the typing animation needs no round trip per character.
 
 One coordinator owns the app's single `speechSynthesis`, and each tile
 speaks through its own channel: a sentence at a time, and a tile's cancel,
-pause, resume or mute only touches its own utterances. Sentence by sentence,
+pause, resume or mute only touches its own utterances. A paused tile parks its
+sentence and gives up the synthesizer (the sentence replays from its start on
+resume), and a tile's caption and watchdog start only when its sentence
+actually starts playing, so queuing behind another tile never skips narration. Sentence by sentence,
 each awaited on `end` **or** `error`; English voices
 without the novelty ones (Zarvox, Bells, …); rate clamped to 0.7–1.6; the
 sentence being spoken as a live caption. Mute reads silently: each step waits
