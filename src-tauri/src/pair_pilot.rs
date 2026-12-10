@@ -937,17 +937,28 @@ pub fn content_hash(bytes: &[u8]) -> String {
 
 /// Edits the tile has stopped: a commit for one of them never writes.
 ///
-/// A commit holds this lock from its check to its last byte, and a Stop takes
-/// it to mark the operation, so once [`OpRegistry::cancel`] returns, the edit
-/// has either been written already (and says so) or never will be.
+/// Each operation has its own lock: a commit holds it from its check to the
+/// swap, and a Stop takes it to mark the operation, so once
+/// [`OpRegistry::cancel`] returns, the edit has either been written already
+/// (and says so) or never will be. Other operations never wait on it.
 #[derive(Default)]
 pub struct OpRegistry {
-    cancelled: Mutex<std::collections::HashSet<String>>,
+    ops: Mutex<HashMap<String, Arc<Mutex<bool>>>>,
 }
 
 impl OpRegistry {
+    /// The operation's lock, holding whether it was cancelled.
+    pub fn op(&self, op_id: &str) -> Arc<Mutex<bool>> {
+        self.ops
+            .lock()
+            .unwrap()
+            .entry(op_id.to_string())
+            .or_default()
+            .clone()
+    }
+
     pub fn cancel(&self, op_id: &str) {
-        self.cancelled.lock().unwrap().insert(op_id.to_string());
+        *self.op(op_id).lock().unwrap() = true;
     }
 }
 
@@ -996,7 +1007,8 @@ mod anchored {
     /// The folder holding the last component, or `Missing` when a folder on
     /// the way does not exist and `create` is false.
     pub fn parent(root: &str, path: &str, parts: &[String], create: bool) -> Result<Walk, String> {
-        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        // NONBLOCK: a FIFO met on the way fails at once instead of blocking.
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK;
         let mut dir =
             openat(CWD, root, dir_flags, Mode::empty()).map_err(|e| format!("{root}: {e}"))?;
         for part in &parts[..parts.len() - 1] {
@@ -1018,6 +1030,10 @@ mod anchored {
         Ok(Walk::Found(dir))
     }
 
+    /// Opens a file in `dir` without following a symlink and without blocking
+    /// (a FIFO or device would), and refuses anything but a regular file.
+    // The mode types differ by platform (u16 on macOS, u32 on Linux).
+    #[allow(clippy::unnecessary_cast)]
     pub fn open(
         dir: &OwnedFd,
         name: &str,
@@ -1028,14 +1044,64 @@ mod anchored {
         match openat(
             dir,
             name,
-            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::from_raw_mode(mode as rustix::fs::RawMode),
         ) {
-            Ok(fd) => Ok(Some(std::fs::File::from(fd))),
+            Ok(fd) => {
+                let stat = rustix::fs::fstat(&fd).map_err(|e| refused(path, e))?;
+                if rustix::fs::FileType::from_raw_mode(stat.st_mode as rustix::fs::RawMode)
+                    != rustix::fs::FileType::RegularFile
+                {
+                    return Err(format!(
+                        "{path} is not a regular file; Pair Pilot only edits text files"
+                    ));
+                }
+                Ok(Some(std::fs::File::from(fd)))
+            }
             Err(Errno::NOENT) => Ok(None),
             Err(Errno::EXIST) => Err("exists".to_string()),
+            // Opening a FIFO for writing without a reader.
+            Err(Errno::NXIO) => Err(format!(
+                "{path} is not a regular file; Pair Pilot only edits text files"
+            )),
             Err(e) => Err(refused(path, e)),
         }
+    }
+
+    /// Whether a name exists in `dir` (as anything, without following it).
+    pub fn exists(dir: &OwnedFd, name: &str) -> bool {
+        rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).is_ok()
+    }
+
+    /// The permission bits of an open file.
+    // The mode types differ by platform (u16 on macOS, u32 on Linux).
+    #[allow(clippy::unnecessary_cast)]
+    pub fn mode_of(file: &std::fs::File) -> Option<u32> {
+        rustix::fs::fstat(file)
+            .ok()
+            .map(|s| s.st_mode as u32 & 0o7777)
+    }
+
+    pub fn unlink(dir: &OwnedFd, name: &str) {
+        let _ = rustix::fs::unlinkat(dir, name, rustix::fs::AtFlags::empty());
+    }
+
+    /// Swaps `tmp` over `name` atomically.
+    pub fn replace(dir: &OwnedFd, tmp: &str, name: &str, path: &str) -> Result<(), String> {
+        rustix::fs::renameat(dir, tmp, dir, name).map_err(|e| refused(path, e))
+    }
+
+    /// Puts `tmp` at `name` only if nothing is there (the link fails if it is).
+    pub fn place_new(dir: &OwnedFd, tmp: &str, name: &str, path: &str) -> Result<bool, String> {
+        match rustix::fs::linkat(dir, tmp, dir, name, rustix::fs::AtFlags::empty()) {
+            Ok(()) => Ok(true),
+            Err(Errno::EXIST) => Ok(false),
+            Err(e) => Err(refused(path, e)),
+        }
+    }
+
+    pub fn sync_dir(dir: &OwnedFd) {
+        let _ = rustix::fs::fsync(dir);
     }
 
     pub use rustix::fs::OFlags as Flags;
@@ -1069,6 +1135,12 @@ pub fn read_file(root: &str, path: &str) -> Result<Option<FileRead>, String> {
 
 /// Writes `content` only if the file is still what the edit started from —
 /// `expected_hash`, or absent when `None` — and the operation was not stopped.
+///
+/// The new content goes to a temporary file in the same folder, is synced,
+/// and is then swapped in atomically (or, for a new file, linked in only if
+/// the name is still free), so a failed write never damages the file. The
+/// file is re-hashed just before the swap; a save that landed meanwhile is a
+/// conflict and is left as it is.
 #[cfg(unix)]
 pub fn commit_file(
     root: &str,
@@ -1078,48 +1150,114 @@ pub fn commit_file(
     ops: &OpRegistry,
     op_id: Option<&str>,
 ) -> Result<CommitOutcome, String> {
-    use std::io::{Seek, Write};
-    let parts = components(root, path)?;
-    let cancelled = ops.cancelled.lock().unwrap();
-    if op_id.is_some_and(|id| cancelled.contains(id)) {
-        return Ok(CommitOutcome::Cancelled);
+    commit_file_with(root, path, content, expected_hash, ops, op_id, &|| {})
+}
+
+/// The current state of the target: its hash, or `None` when absent.
+#[cfg(unix)]
+fn current_hash(
+    dir: &std::os::fd::OwnedFd,
+    name: &str,
+    path: &str,
+) -> Result<(Option<String>, Option<u32>), String> {
+    match anchored::open(dir, name, path, anchored::Flags::RDONLY, 0)? {
+        Some(mut file) => {
+            let mode = anchored::mode_of(&file);
+            Ok((Some(read_text(&mut file, path)?.hash), mode))
+        }
+        None if anchored::exists(dir, name) => Err(format!(
+            "{path} is not a regular file; Pair Pilot only edits text files"
+        )),
+        None => Ok((None, None)),
     }
+}
+
+/// [`commit_file`], with a hook that runs just before the final check (tests).
+#[cfg(unix)]
+pub fn commit_file_with(
+    root: &str,
+    path: &str,
+    content: &str,
+    expected_hash: Option<&str>,
+    ops: &OpRegistry,
+    op_id: Option<&str>,
+    before_swap: &dyn Fn(),
+) -> Result<CommitOutcome, String> {
+    use std::io::Write;
+    let parts = components(root, path)?;
+    let op = op_id.map(|id| ops.op(id));
+    let _held = match &op {
+        Some(op) => {
+            let guard = op.lock().unwrap();
+            if *guard {
+                return Ok(CommitOutcome::Cancelled);
+            }
+            Some(guard)
+        }
+        None => None,
+    };
     let anchored::Walk::Found(dir) = anchored::parent(root, path, &parts, true)? else {
         return Err(outside(path));
     };
     let name = parts.last().unwrap();
-    let mut file = match expected_hash {
-        // "Must not exist": created exclusively, so a file someone else made meanwhile is a conflict.
-        None => match anchored::open(
+    let matches = |now: &Option<String>| now.as_deref() == expected_hash;
+    let (now, mode) = match current_hash(&dir, name, path) {
+        Ok(found) => found,
+        // Something that is not a regular file where none was expected: a conflict.
+        Err(_) if expected_hash.is_none() && anchored::exists(&dir, name) => {
+            return Ok(CommitOutcome::Conflict)
+        }
+        Err(e) => return Err(e),
+    };
+    if !matches(&now) {
+        return Ok(CommitOutcome::Conflict);
+    }
+    let tmp = format!(".{name}.pair-pilot-{}.tmp", uuid::Uuid::new_v4().simple());
+    let written = (|| -> Result<(), String> {
+        let mut file = anchored::open(
             &dir,
-            name,
+            &tmp,
             path,
             anchored::Flags::WRONLY | anchored::Flags::CREATE | anchored::Flags::EXCL,
-            0o644,
-        ) {
-            Ok(Some(file)) => file,
-            Ok(None) => return Err(format!("{path} could not be created")),
-            Err(e) if e == "exists" => return Ok(CommitOutcome::Conflict),
-            Err(e) => return Err(e),
-        },
-        Some(expected) => {
-            let Some(mut file) = anchored::open(&dir, name, path, anchored::Flags::RDWR, 0)? else {
-                return Ok(CommitOutcome::Conflict);
-            };
-            let current = read_text(&mut file, path);
-            match current {
-                Ok(read) if read.hash == expected => file,
-                Ok(_) => return Ok(CommitOutcome::Conflict),
-                Err(e) => return Err(e),
+            mode.unwrap_or(0o644),
+        )?
+        .ok_or_else(|| format!("{path} could not be written"))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("{path} could not be written: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("{path} could not be written: {e}"))
+    })();
+    if let Err(e) = written {
+        anchored::unlink(&dir, &tmp);
+        return Err(e);
+    }
+    before_swap();
+    let swapped = match expected_hash {
+        None => anchored::place_new(&dir, &tmp, name, path),
+        Some(_) => match current_hash(&dir, name, path) {
+            Ok((now, _)) if matches(&now) => {
+                anchored::replace(&dir, &tmp, name, path).map(|()| true)
             }
-        }
+            Ok(_) => Ok(false),
+            Err(e) => Err(e),
+        },
     };
-    file.set_len(0).map_err(|e| e.to_string())?;
-    file.rewind().map_err(|e| e.to_string())?;
-    file.write_all(content.as_bytes())
-        .map_err(|e| e.to_string())?;
-    drop(cancelled);
-    Ok(CommitOutcome::Committed)
+    match swapped {
+        Ok(true) => {
+            // A new file was linked in: drop the temporary name (a rename already consumed it).
+            anchored::unlink(&dir, &tmp);
+            anchored::sync_dir(&dir);
+            Ok(CommitOutcome::Committed)
+        }
+        Ok(false) => {
+            anchored::unlink(&dir, &tmp);
+            Ok(CommitOutcome::Conflict)
+        }
+        Err(e) => {
+            anchored::unlink(&dir, &tmp);
+            Err(e)
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -1950,12 +2088,15 @@ pub async fn pair_close(
 }
 
 #[tauri::command]
-pub fn pair_read_file(root: String, path: String) -> Result<Option<FileRead>, String> {
-    read_file(&root, &path)
+pub async fn pair_read_file(root: String, path: String) -> Result<Option<FileRead>, String> {
+    // Off the IPC thread: file I/O may be slow.
+    tauri::async_runtime::spawn_blocking(move || read_file(&root, &path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn pair_commit_file(
+pub async fn pair_commit_file(
     state: PairState<'_>,
     root: String,
     path: String,
@@ -1963,20 +2104,29 @@ pub fn pair_commit_file(
     expected_hash: Option<String>,
     op_id: Option<String>,
 ) -> Result<CommitOutcome, String> {
-    commit_file(
-        &root,
-        &path,
-        &content,
-        expected_hash.as_deref(),
-        &state.ops,
-        op_id.as_deref(),
-    )
+    let ops = state.ops.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        commit_file(
+            &root,
+            &path,
+            &content,
+            expected_hash.as_deref(),
+            &ops,
+            op_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// A Stop for an edit: once this returns, its commit has happened or never will.
 #[tauri::command]
-pub fn pair_cancel_op(state: PairState<'_>, op_id: String) {
-    state.ops.cancel(&op_id);
+pub async fn pair_cancel_op(state: PairState<'_>, op_id: String) -> Result<(), String> {
+    // It may wait for that operation's commit to finish: off the IPC thread.
+    let ops = state.ops.clone();
+    tauri::async_runtime::spawn_blocking(move || ops.cancel(&op_id))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3102,6 +3252,153 @@ mod tests {
         assert!(result.killed);
         assert!(!dir.join("ran").exists());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Runs `f` on a thread; panics if it does not finish within `secs` (it hung).
+    fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(secs))
+            .expect("the file operation hung")
+    }
+
+    #[test]
+    fn a_commit_swaps_in_a_new_file_atomically_and_never_truncates_in_place() {
+        use std::io::Read;
+        let dir = scratch("atomic");
+        let root = dir.to_string_lossy().to_string();
+        let path = dir.join("a.js");
+        std::fs::write(&path, "old\n").unwrap();
+        let mut held = std::fs::File::open(&path).unwrap();
+        let ops = OpRegistry::default();
+        let before = read_file(&root, &path.to_string_lossy()).unwrap().unwrap();
+        let outcome = commit_file(
+            &root,
+            &path.to_string_lossy(),
+            "new\n",
+            Some(&before.hash),
+            &ops,
+            Some("op1"),
+        )
+        .unwrap();
+        assert_eq!(outcome, CommitOutcome::Committed);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+        // The old inode was replaced, not rewritten: a reader holding it still sees it whole.
+        let mut old = String::new();
+        held.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "old\n");
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["a.js"], "no temporary file is left behind");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_save_that_lands_just_before_the_swap_is_a_conflict_and_survives() {
+        let dir = scratch("late-save");
+        let root = dir.to_string_lossy().to_string();
+        let path = dir.join("a.js");
+        std::fs::write(&path, "old\n").unwrap();
+        let ops = OpRegistry::default();
+        let before = read_file(&root, &path.to_string_lossy()).unwrap().unwrap();
+        let p2 = path.clone();
+        let outcome = commit_file_with(
+            &root,
+            &path.to_string_lossy(),
+            "mine\n",
+            Some(&before.hash),
+            &ops,
+            Some("op1"),
+            &|| std::fs::write(&p2, "theirs\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(outcome, CommitOutcome::Conflict);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\n");
+        // A file created meanwhile where none was expected is a conflict too.
+        let fresh = dir.join("b.js");
+        let f2 = fresh.clone();
+        let outcome = commit_file_with(
+            &root,
+            &fresh.to_string_lossy(),
+            "mine\n",
+            None,
+            &ops,
+            Some("op2"),
+            &|| std::fs::write(&f2, "theirs\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(outcome, CommitOutcome::Conflict);
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "theirs\n");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            2,
+            "temporaries removed"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_commit_keeps_the_files_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("mode");
+        let root = dir.to_string_lossy().to_string();
+        let path = dir.join("run.sh");
+        std::fs::write(&path, "echo 1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = read_file(&root, &path.to_string_lossy()).unwrap().unwrap();
+        commit_file(
+            &root,
+            &path.to_string_lossy(),
+            "echo 2\n",
+            Some(&before.hash),
+            &OpRegistry::default(),
+            None,
+        )
+        .unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_fifo_or_other_special_file_is_refused_without_blocking() {
+        let dir = scratch("fifo");
+        let root = dir.to_string_lossy().to_string();
+        let fifo = dir.join("pipe");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let (r, f) = (root.clone(), fifo.to_string_lossy().to_string());
+        let read = within(3, move || read_file(&r, &f));
+        assert!(read.unwrap_err().contains("not a regular file"));
+        let (r, f) = (root.clone(), fifo.to_string_lossy().to_string());
+        let commit = within(3, move || {
+            commit_file(&r, &f, "x", Some("h"), &OpRegistry::default(), None)
+        });
+        assert!(commit.unwrap_err().contains("not a regular file"));
+        let (r, f) = (root, fifo.to_string_lossy().to_string());
+        let create = within(3, move || {
+            commit_file(&r, &f, "x", None, &OpRegistry::default(), None)
+        });
+        assert_eq!(create.unwrap(), CommitOutcome::Conflict);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_cancel_does_not_wait_on_another_operations_commit() {
+        let ops = Arc::new(OpRegistry::default());
+        let busy = ops.op("busy");
+        let guard = busy.lock().unwrap();
+        let o = ops.clone();
+        within(2, move || o.cancel("other"));
+        drop(guard);
+        assert!(*ops.op("other").lock().unwrap());
     }
 
     #[test]
