@@ -1905,3 +1905,146 @@ fn feature_runs_are_started_read_changed_and_stopped_through_the_cli() {
     drop(server);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Emits Pair Pilot CLI requests onto a channel, as the app emits them to the UI.
+struct ChannelEmitter(std::sync::Mutex<std::sync::mpsc::Sender<serde_json::Value>>);
+
+impl workstreams_lib::pair_pilot::Emitter for ChannelEmitter {
+    fn emit(&self, _event: &str, payload: serde_json::Value) {
+        let _ = self.0.lock().unwrap().send(payload);
+    }
+}
+
+/// Pair Pilot (ADR 051) through the real binary: each pair.* command reaches
+/// the caller's Pair Pilot tile over the real relay, and the tile's answer is
+/// what the CLI prints. The "tile" here is a small state machine standing in
+/// for the UI's controller, which the Playwright spec drives for real.
+#[test]
+fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli() {
+    use std::sync::Arc;
+    use workstreams_lib::pair_pilot::CliRelay;
+
+    let dir = scratch_dir("pair");
+    let path = socket_path_in(&dir, 19);
+    let db_path = dir.join("ws.db");
+    let db = workstreams_lib::db::open_db(&db_path).unwrap();
+    db.execute_batch(
+        "INSERT INTO workstreams (id, name, created_at, updated_at) VALUES ('w1','Mine','t','t'), ('w2','Empty','t','t');
+         INSERT INTO tiles (id, workstream_id, tile_type, title, created_at, updated_at) VALUES ('p1','w1','pair_pilot','Pair Pilot','t','t');",
+    )
+    .unwrap();
+    drop(db);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let relay = Arc::new(CliRelay::new(Arc::new(ChannelEmitter(
+        std::sync::Mutex::new(tx),
+    ))));
+    let tile_relay = relay.clone();
+    std::thread::spawn(move || {
+        let mut state = "idle";
+        let mut transcript: Vec<serde_json::Value> = Vec::new();
+        while let Ok(request) = rx.recv() {
+            assert_eq!(request["tileId"], "p1");
+            let params = &request["params"];
+            match request["cmd"].as_str().unwrap() {
+                "pair.start" => {
+                    state = "running";
+                    transcript
+                        .push(serde_json::json!({"role": "navigator", "text": params["task"]}));
+                }
+                "pair.pause" => state = "paused",
+                "pair.resume" => state = "running",
+                "pair.stop" => state = "idle",
+                "pair.say" => {
+                    transcript
+                        .push(serde_json::json!({"role": "navigator", "text": params["text"]}));
+                    transcript.push(serde_json::json!({"role": "agent", "text": "Because fifteen is divisible by both."}));
+                }
+                _ => {}
+            }
+            let status = serde_json::json!({
+                "state": state, "active_file": "fizzbuzz.js", "transcript": transcript
+            });
+            tile_relay.reply(request["requestId"].as_str().unwrap(), Ok(status));
+        }
+    });
+
+    let identities = Arc::new(IdentityRegistry::new());
+    let mine = identities.issue("tile-1", "w1");
+    let elsewhere = identities.issue("tile-2", "w2");
+    let serve_relay = relay.clone();
+    let server = AgentSocketServer::start(path.clone(), move |request: AgentRequest| {
+        let prepared = workstreams_lib::agent_registry::prepare(&request);
+        let db = workstreams_lib::db::open_db(&db_path).expect("db");
+        let caller = identities.resolve(request.token.as_deref()).ok();
+        let result = workstreams_lib::agent_registry::dispatch(
+            &request,
+            &CommandContext {
+                db: &db,
+                caller: caller.as_ref(),
+                provisioner: None,
+                pipelines: None,
+                planning: None,
+                prepared: Some(&prepared),
+            },
+        );
+        drop(db);
+        workstreams_lib::agent_registry::respond(
+            workstreams_lib::agent_registry::complete_pair_relay(result, Some(&*serve_relay)),
+        )
+    })
+    .unwrap();
+
+    let run = |token: &str, args: &[&str]| {
+        let output = cli()
+            .args(["agent", "call"])
+            .args(args)
+            .env(SOCKET_ENV_VAR, &path)
+            .env(TOKEN_ENV_VAR, token)
+            .output()
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), json)
+    };
+
+    let (code, started) = run(&mine, &["pair.start", "task=Build FizzBuzz"]);
+    assert_eq!(code, Some(0), "{started}");
+    let (code, status) = run(&mine, &["pair.status"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(status["data"]["state"], "running");
+    assert_eq!(status["data"]["active_file"], "fizzbuzz.js");
+    let (code, paused) = run(&mine, &["pair.pause"]);
+    assert_eq!(
+        (code, paused["data"]["state"].as_str()),
+        (Some(0), Some("paused"))
+    );
+    let (_, status) = run(&mine, &["pair.status"]);
+    assert_eq!(status["data"]["state"], "paused");
+    let (code, said) = run(&mine, &["pair.say", "text=why fifteen?"]);
+    assert_eq!(code, Some(0));
+    let lines = said["data"]["transcript"].as_array().unwrap();
+    assert!(lines
+        .iter()
+        .any(|l| l["role"] == "navigator" && l["text"] == "why fifteen?"));
+    assert!(lines.iter().any(|l| l["role"] == "agent"));
+    let (code, resumed) = run(&mine, &["pair.resume"]);
+    assert_eq!(
+        (code, resumed["data"]["state"].as_str()),
+        (Some(0), Some("running"))
+    );
+    let (code, stopped) = run(&mine, &["pair.stop"]);
+    assert_eq!(
+        (code, stopped["data"]["state"].as_str()),
+        (Some(0), Some("idle"))
+    );
+
+    // Bad parameters and a workstream without a Pair Pilot tile fail clearly.
+    let (code, missing) = run(&mine, &["pair.say"]);
+    assert_ne!(code, Some(0));
+    assert_eq!(missing["code"], "BAD_PARAMS");
+    let (code, none) = run(&elsewhere, &["pair.status"]);
+    assert_ne!(code, Some(0));
+    assert_eq!(none["code"], "NO_PAIR_TILE");
+    drop(server);
+    std::fs::remove_dir_all(&dir).ok();
+}

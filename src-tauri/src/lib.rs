@@ -35,6 +35,7 @@ mod loop_definition;
 mod loop_verifier;
 mod loops;
 mod orphan_prs;
+pub mod pair_pilot;
 pub mod periodic_runner;
 pub mod periodic_runs;
 pub mod periodic_schedules;
@@ -2701,6 +2702,7 @@ fn serve_agent_request(
     app: &AppHandle,
     db: &Arc<Mutex<Connection>>,
     identities: &agent_registry::IdentityRegistry,
+    pair_cli: &pair_pilot::CliRelay,
     request: agent_socket::AgentRequest,
 ) -> agent_socket::AgentResponse {
     // Resolve, but do not fail yet: a connectivity check must answer even when
@@ -2746,6 +2748,11 @@ fn serve_agent_request(
         &result,
         started.elapsed().as_millis(),
     );
+
+    // pair.* is answered by the Pair Pilot tile itself, after the lock is
+    // released: the tile may need the database to answer (ADR 051).
+    drop(conn);
+    let result = agent_registry::complete_pair_relay(result, Some(pair_cli));
 
     // Tell the UI something moved. Without this an agent's write stays
     // invisible until the user happens to click something, because the app
@@ -7768,15 +7775,21 @@ pub fn run() {
             // Open the agent channel. A failure here must not stop the app:
             // everything else still works, the agent surface is simply absent,
             // and the reason is on stderr rather than in a crash.
+            // Pair Pilot's engine, command runner and CLI relay (ADR 051).
+            app.manage(pair_pilot::PairPilotState::new(
+                app.handle().clone(),
+                shell_env::resolved_path(&pty::default_shell()),
+            ));
             #[cfg(unix)]
             {
                 let state = app.state::<AppState>();
                 let path = agent_socket::resolve_socket_path();
                 let db = Arc::clone(&state.db);
                 let identities = Arc::clone(&state.agent_identities);
+                let pair_cli = Arc::clone(&app.state::<pair_pilot::PairPilotState>().cli);
                 let handle = app.handle().clone();
                 let server = agent_socket::AgentSocketServer::start(path.clone(), move |request| {
-                    serve_agent_request(&handle, &db, &identities, request)
+                    serve_agent_request(&handle, &db, &identities, &pair_cli, request)
                 });
                 match server {
                     Ok(server) => {
@@ -7809,6 +7822,17 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            pair_pilot::pair_list_models,
+            pair_pilot::pair_send,
+            pair_pilot::pair_tool_result,
+            pair_pilot::pair_abort,
+            pair_pilot::pair_close,
+            pair_pilot::pair_read_file,
+            pair_pilot::pair_write_file,
+            pair_pilot::pair_list_files,
+            pair_pilot::pair_run_command,
+            pair_pilot::pair_kill_command,
+            pair_pilot::pair_cli_reply,
             get_pr_inbox,
             configure_pr_inbox,
             add_pipeline_watch,

@@ -35,6 +35,8 @@ grep-regex = "0.1"
 grep-matcher = "0.1"
 regex = "1"
 github-copilot-sdk = "1.0.11"
+# Pair Pilot (ADR 051): the v2 SDK, driving the installed Copilot CLI over stdio.
+copilot-sdk = "=2.0.11"
 async-trait = "0.1.92"
 tokio = { version = "1.53.1", features = ["sync", "time", "rt", "macros"] }
 serde_yaml = "0.9.34"

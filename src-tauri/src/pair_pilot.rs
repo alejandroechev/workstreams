@@ -1,0 +1,1634 @@
+//! Pair Pilot's engine (ADR 051): one Copilot SDK session per Pair Pilot
+//! tile, driven through the user's installed Copilot CLI over stdio, with
+//! only read-only built-ins plus five custom tools. Each custom tool call is
+//! relayed to the tile as a Tauri event and waits for the tile's result; calls
+//! for one tile run one at a time, in request order. The tile hosts the paced
+//! tools (typing, speech), so the engine never touches the workspace itself
+//! except through `run_command` and the file helpers below.
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
+
+pub const TOOL_EVENT: &str = "pair-pilot-tool";
+pub const AGENT_EVENT: &str = "pair-pilot-event";
+pub const TERM_EVENT: &str = "pair-pilot-term";
+pub const CLI_EVENT: &str = "pair-pilot-cli";
+
+pub const READ_ONLY_BUILTINS: [&str; 3] = ["view", "glob", "grep"];
+pub const CUSTOM_TOOLS: [&str; 5] = [
+    "say",
+    "type_code",
+    "replace_code",
+    "run_command",
+    "ask_navigator",
+];
+
+/// The result a tool call gets when the turn was stopped under it.
+pub const ABORTED_RESULT: &str =
+    "ABORTED: the navigator pressed Stop. Do not continue; wait for further instructions.";
+
+pub const SYSTEM_PROMPT: &str = r#"You are Pair Pilot, the DRIVER in a live pair-programming session inside Workstreams. A human NAVIGATOR listens to you through text-to-speech and watches a shared editor where your code appears as you type it. They can interrupt you at any moment by typing or dictating.
+
+How to work:
+- Call ONE tool at a time and wait for its result before calling the next. Never issue parallel tool calls: the navigator hears one voice and watches one caret.
+- Work in small, visible steps. Prefer edits of about 5–40 lines; never dump a large file at once — build files up across several type_code (mode "append") or replace_code calls.
+- Before each edit, explain WHAT you're about to do and WHY in one or two short, spoken-style sentences. Put that in the tool's "explanation" argument — it is spoken aloud while you type. Do not call say separately for the same explanation.
+- Write code ONLY with type_code / replace_code. Run commands ONLY with run_command. You may read files with view, glob and grep. You have no other way to change the workspace.
+- Use say for anything else you want to tell the navigator (greetings, summaries, answers). Keep spoken text short and conversational: plain sentences, no markdown, no code, no bullet lists, no file contents. Say "fizzbuzz dot js", not code.
+- At natural decision points (design choices, ambiguous requirements, before something big or destructive) check in with ask_navigator and follow their answer.
+- If a tool result starts with "INTERRUPTED" or "SKIPPED", the navigator cut in. First answer their words briefly with say (or do what they ask), then continue the task. An interrupted edit is usually PARTLY applied and saved: the result tells you exactly what is in the file and how to finish it (append the remaining code, or replace the partial text). If it says the edit was NOT applied, redo it if still appropriate.
+- If a tool result starts with "ABORTED", stop working and end your turn.
+- When the task is done, briefly say what you built and how to run it, then end your turn.
+- Do not write long text replies; the navigator mainly hears what you say via tools."#;
+
+/// A custom tool's name, description and JSON-schema parameters.
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub parameters: Value,
+}
+
+pub fn tool_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "say",
+            description: "Speak to the navigator out loud (text-to-speech). Use short, conversational plain sentences — no markdown or code. Returns when speech finished, or an INTERRUPTED message if the navigator cut in.",
+            parameters: json!({"type":"object","properties":{"text":{"type":"string","description":"What to say, 1–3 short sentences."}},"required":["text"]}),
+        },
+        ToolSpec {
+            name: "type_code",
+            description: "Type code into a workspace file at human pace while speaking `explanation` aloud, then save it. mode 'overwrite' (default) replaces the whole file with `code`; mode 'append' adds `code` to the end. Keep each call to roughly 5–40 lines. Returns 'typed N chars into <path>' or an INTERRUPTED message (the part typed so far is usually saved; the message says how to finish).",
+            parameters: json!({"type":"object","properties":{
+                "path":{"type":"string","description":"File path relative to the workspace root."},
+                "code":{"type":"string","description":"The exact code to type."},
+                "explanation":{"type":"string","description":"One or two spoken sentences: what you're typing and why."},
+                "mode":{"type":"string","enum":["overwrite","append"],"description":"Default 'overwrite'."}},
+                "required":["path","code","explanation"]}),
+        },
+        ToolSpec {
+            name: "replace_code",
+            description: "Replace an exact snippet in an existing workspace file: highlights `find`, speaks `explanation`, deletes the snippet visibly and types `replace` at human pace, then saves. `find` must occur exactly once (copy it exactly, including indentation). Returns an error if not found exactly once, or an INTERRUPTED message (the part done so far is usually saved; the message says how to finish).",
+            parameters: json!({"type":"object","properties":{
+                "path":{"type":"string","description":"File path relative to the workspace root."},
+                "find":{"type":"string","description":"Exact existing text to replace (must match exactly once)."},
+                "replace":{"type":"string","description":"Replacement text."},
+                "explanation":{"type":"string","description":"One or two spoken sentences: what you're changing and why."}},
+                "required":["path","find","replace","explanation"]}),
+        },
+        ToolSpec {
+            name: "run_command",
+            description: "Run a shell command in the workspace (the navigator watches the output in a terminal panel). Speaks `explanation` first. 120 s timeout. Returns the exit code and the last ~4 KB of output, or an INTERRUPTED message.",
+            parameters: json!({"type":"object","properties":{
+                "command":{"type":"string","description":"Shell command to run from the workspace root."},
+                "explanation":{"type":"string","description":"One spoken sentence on why you're running it."}},
+                "required":["command","explanation"]}),
+        },
+        ToolSpec {
+            name: "ask_navigator",
+            description: "Ask the navigator a question out loud and wait for their answer. Use at natural decision points. Returns their answer.",
+            parameters: json!({"type":"object","properties":{"question":{"type":"string","description":"A short spoken question."}},"required":["question"]}),
+        },
+    ]
+}
+
+/// Where engine output goes: the tile, as Tauri events (a recorder in tests).
+pub trait Emitter: Send + Sync {
+    fn emit(&self, event: &str, payload: Value);
+}
+
+/// Relays custom tool calls to the tile and waits for its results.
+///
+/// The SDK runs parallel tool calls concurrently (the spike saw two blocked
+/// at once), but the navigator experiences one voice and one caret, so calls
+/// for a tile take turns on a fair (FIFO) lock, in the order they arrived.
+pub struct ToolRelay {
+    emitter: Arc<dyn Emitter>,
+    pending: Mutex<HashMap<(String, String), oneshot::Sender<String>>>,
+    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// Removes a call's pending entry however its future ends (resolved or dropped by an abort).
+struct PendingGuard<'a> {
+    relay: &'a ToolRelay,
+    key: (String, String),
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.relay.pending.lock().unwrap().remove(&self.key);
+    }
+}
+
+impl ToolRelay {
+    pub fn new(emitter: Arc<dyn Emitter>) -> Self {
+        Self {
+            emitter,
+            pending: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn turn_lock(&self, tile_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.turns
+            .lock()
+            .unwrap()
+            .entry(tile_id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// Runs one tool call on the tile; returns its text result.
+    pub async fn call(&self, tile_id: &str, call_id: &str, name: &str, args: Value) -> String {
+        let lock = self.turn_lock(tile_id);
+        let _turn = lock.lock().await;
+        let (tx, rx) = oneshot::channel();
+        let key = (tile_id.to_string(), call_id.to_string());
+        self.pending.lock().unwrap().insert(key.clone(), tx);
+        let _guard = PendingGuard { relay: self, key };
+        self.emitter.emit(
+            TOOL_EVENT,
+            json!({"tileId": tile_id, "callId": call_id, "name": name, "args": args}),
+        );
+        rx.await.unwrap_or_else(|_| ABORTED_RESULT.to_string())
+    }
+
+    /// Delivers the tile's result for a call.
+    pub fn resolve(&self, tile_id: &str, call_id: &str, result: String) -> Result<(), String> {
+        let sender = self
+            .pending
+            .lock()
+            .unwrap()
+            .remove(&(tile_id.to_string(), call_id.to_string()))
+            .ok_or_else(|| format!("No pending tool call {call_id} for this tile"))?;
+        sender
+            .send(result)
+            .map_err(|_| "The agent stopped waiting for that tool call".to_string())
+    }
+
+    /// Ends every call waiting on the tile with ABORTED.
+    pub fn cancel_tile(&self, tile_id: &str) {
+        self.pending
+            .lock()
+            .unwrap()
+            .retain(|(tile, _), _| tile != tile_id);
+    }
+
+    pub fn pending_count(&self, tile_id: &str) -> usize {
+        self.pending
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(tile, _)| tile == tile_id)
+            .count()
+    }
+}
+
+/// What a tile asks the runtime to open.
+pub struct SessionSpec {
+    pub tile_id: String,
+    pub cwd: String,
+    pub model: String,
+    /// Resume this session instead of creating one.
+    pub resume_id: Option<String>,
+    /// The workspace's configured Copilot command, to find the CLI.
+    pub cli_command: Option<String>,
+}
+
+/// One open Copilot session.
+#[async_trait]
+pub trait PairSession: Send + Sync {
+    fn id(&self) -> String;
+    async fn send(&self, prompt: &str) -> Result<(), String>;
+    async fn abort(&self) -> Result<(), String>;
+    async fn disconnect(&self);
+}
+
+/// The seam between the engine and the Copilot SDK; tests supply a fake.
+#[async_trait]
+pub trait PairRuntime: Send + Sync {
+    async fn list_models(&self, cli_command: Option<&str>) -> Result<Vec<String>, String>;
+    async fn open(
+        &self,
+        spec: SessionSpec,
+        relay: Arc<ToolRelay>,
+        emitter: Arc<dyn Emitter>,
+    ) -> Result<Arc<dyn PairSession>, String>;
+}
+
+struct OpenSession {
+    session: Arc<dyn PairSession>,
+    model: String,
+    cwd: String,
+}
+
+/// The per-tile sessions.
+pub struct PairEngine {
+    runtime: Arc<dyn PairRuntime>,
+    emitter: Arc<dyn Emitter>,
+    relay: Arc<ToolRelay>,
+    sessions: tokio::sync::Mutex<HashMap<String, OpenSession>>,
+}
+
+impl PairEngine {
+    pub fn new(runtime: Arc<dyn PairRuntime>, emitter: Arc<dyn Emitter>) -> Self {
+        Self {
+            relay: Arc::new(ToolRelay::new(emitter.clone())),
+            runtime,
+            emitter,
+            sessions: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub async fn list_models(&self, cli_command: Option<&str>) -> Result<Vec<String>, String> {
+        self.runtime.list_models(cli_command).await
+    }
+
+    /// Starts a turn for the tile, opening (or resuming) its session first
+    /// when it has none, or when the model or folder changed. Returns the
+    /// session id, which the tile keeps for resume.
+    pub async fn send(
+        &self,
+        tile_id: &str,
+        cwd: &str,
+        model: &str,
+        session_id: Option<String>,
+        prompt: &str,
+        cli_command: Option<String>,
+    ) -> Result<String, String> {
+        let session = {
+            let mut sessions = self.sessions.lock().await;
+            let reusable = sessions
+                .get(tile_id)
+                .filter(|open| open.model == model && open.cwd == cwd)
+                .map(|open| open.session.clone());
+            match reusable {
+                Some(session) => session,
+                None => {
+                    let previous = sessions.remove(tile_id);
+                    let resume_id = previous
+                        .as_ref()
+                        .map(|open| open.session.id())
+                        .or(session_id);
+                    if let Some(previous) = previous {
+                        previous.session.disconnect().await;
+                    }
+                    let session = self
+                        .runtime
+                        .open(
+                            SessionSpec {
+                                tile_id: tile_id.to_string(),
+                                cwd: cwd.to_string(),
+                                model: model.to_string(),
+                                resume_id,
+                                cli_command,
+                            },
+                            self.relay.clone(),
+                            self.emitter.clone(),
+                        )
+                        .await?;
+                    sessions.insert(
+                        tile_id.to_string(),
+                        OpenSession {
+                            session: session.clone(),
+                            model: model.to_string(),
+                            cwd: cwd.to_string(),
+                        },
+                    );
+                    session
+                }
+            }
+        };
+        session.send(prompt).await?;
+        Ok(session.id())
+    }
+
+    pub fn tool_result(&self, tile_id: &str, call_id: &str, result: String) -> Result<(), String> {
+        self.relay.resolve(tile_id, call_id, result)
+    }
+
+    /// Stops the tile's turn: waiting tool calls end ABORTED and the SDK aborts.
+    pub async fn abort(&self, tile_id: &str) -> Result<(), String> {
+        self.relay.cancel_tile(tile_id);
+        let session = self
+            .sessions
+            .lock()
+            .await
+            .get(tile_id)
+            .map(|open| open.session.clone());
+        match session {
+            Some(session) => session.abort().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Drops the tile's session; it stays on disk for a later resume.
+    pub async fn close(&self, tile_id: &str) {
+        self.relay.cancel_tile(tile_id);
+        let open = self.sessions.lock().await.remove(tile_id);
+        if let Some(open) = open {
+            let _ = open.session.abort().await;
+            open.session.disconnect().await;
+        }
+    }
+
+    pub fn relay(&self) -> &ToolRelay {
+        &self.relay
+    }
+}
+
+/// Maps an SDK session event to what the tile shows, or nothing.
+pub fn agent_event(event_type: &str, data: &Value, from_subagent: bool) -> Option<Value> {
+    if from_subagent {
+        return None;
+    }
+    match event_type {
+        "assistant.turn_start" => Some(json!({"kind": "turn_start"})),
+        "assistant.message" => {
+            let text = data
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            (!text.is_empty()).then(|| json!({"kind": "message", "text": text}))
+        }
+        "tool.execution_start" => {
+            let tool = data.get("toolName").and_then(Value::as_str)?;
+            if !READ_ONLY_BUILTINS.contains(&tool) {
+                return None;
+            }
+            let args = data.get("arguments").cloned().unwrap_or(Value::Null);
+            let target = ["path", "pattern", "query"]
+                .iter()
+                .find_map(|k| args.get(*k).and_then(Value::as_str))
+                .unwrap_or("");
+            Some(
+                json!({"kind": "tool_note", "text": format!("{tool} {target}").trim().to_string()}),
+            )
+        }
+        "session.idle" => Some(json!({
+            "kind": "idle",
+            "aborted": data.get("aborted").and_then(Value::as_bool).unwrap_or(false)
+        })),
+        "session.error" => Some(json!({
+            "kind": "error",
+            "message": data.get("message").and_then(Value::as_str).unwrap_or("Unknown Copilot session error")
+        })),
+        _ => None,
+    }
+}
+
+/// Finds the Copilot CLI to spawn as the SDK's runtime (the spike's Fix A).
+///
+/// Order: the workspace's configured command when its program is `copilot`;
+/// `copilot` on PATH; the newest `~/.copilot-cli/<version>/copilot`. The
+/// SDK's own in-process runtime can't read the CLI's keychain login, so there
+/// is deliberately no fallback to it.
+pub fn resolve_cli_path(
+    configured: Option<&str>,
+    which: &dyn Fn(&str) -> Option<PathBuf>,
+    home: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(program) = configured.and_then(|c| c.split_whitespace().next()) {
+        let is_copilot = Path::new(program)
+            .file_name()
+            .is_some_and(|name| name == "copilot");
+        if is_copilot {
+            let path = Path::new(program);
+            if path.is_absolute() && path.exists() {
+                return Ok(path.to_path_buf());
+            }
+            if let Some(found) = which(program) {
+                return Ok(found);
+            }
+        }
+    }
+    if let Some(found) = which("copilot") {
+        return Ok(found);
+    }
+    if let Some(home) = home {
+        let root = home.join(".copilot-cli");
+        let mut versions: Vec<(Vec<u64>, PathBuf)> = std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let version: Option<Vec<u64>> = name.split('.').map(|p| p.parse().ok()).collect();
+                let bin = entry.path().join("copilot");
+                version.filter(|_| bin.is_file()).map(|v| (v, bin))
+            })
+            .collect();
+        versions.sort();
+        if let Some((_, bin)) = versions.pop() {
+            return Ok(bin);
+        }
+    }
+    Err("Pair Pilot needs the Copilot CLI, and none was found. Install it (so `copilot` is on your PATH) and sign in, then try again.".to_string())
+}
+
+/// Looks `program` up on `path` (a PATH value).
+pub fn which_in(program: &str, path: Option<&str>) -> Option<PathBuf> {
+    let path = path
+        .map(str::to_string)
+        .or_else(|| std::env::var("PATH").ok())?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|candidate| candidate.is_file())
+}
+
+// ---------- workspace helpers (file I/O and commands) ----------
+
+/// Resolves a path the tile wants to write, refusing anything outside `root`.
+pub fn contained_path(root: &str, path: &str) -> Result<PathBuf, String> {
+    let root = Path::new(root);
+    let target = Path::new(path);
+    let target = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        root.join(target)
+    };
+    let mut normal = PathBuf::new();
+    for part in target.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                normal.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => normal.push(other.as_os_str()),
+        }
+    }
+    if normal.starts_with(root) && normal != root {
+        Ok(normal)
+    } else {
+        Err(format!("{path} is outside the workspace"))
+    }
+}
+
+pub fn write_file(root: &str, path: &str, content: &str) -> Result<(), String> {
+    let target = contained_path(root, path)?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&target, content).map_err(|e| e.to_string())
+}
+
+pub fn read_file(path: &str) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+/// Workspace-relative files, honouring .gitignore, capped at `limit`.
+pub fn list_files(root: &str, limit: usize) -> Vec<String> {
+    let base = Path::new(root);
+    let mut out: Vec<String> = ignore::WalkBuilder::new(base)
+        .hidden(true)
+        .build()
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .filter_map(|e| {
+            e.path()
+                .strip_prefix(base)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+        })
+        .take(limit)
+        .collect();
+    out.sort();
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandResult {
+    pub code: Option<i32>,
+    pub output: String,
+    pub timed_out: bool,
+    pub killed: bool,
+}
+
+const OUTPUT_TAIL: usize = 4096;
+
+/// Runs `run_command`s in their own process group, killable by PID.
+#[derive(Default)]
+pub struct CommandRunner {
+    running: Mutex<HashMap<String, (u32, Arc<std::sync::atomic::AtomicBool>)>>,
+}
+
+impl CommandRunner {
+    /// Runs `sh -c command` in `cwd`, streaming output; blocks until it exits,
+    /// times out, or is killed through [`Self::kill`].
+    pub fn run(
+        &self,
+        key: &str,
+        cwd: &str,
+        command: &str,
+        timeout: std::time::Duration,
+        path_env: Option<String>,
+        on_data: &(dyn Fn(String) + Send + Sync),
+    ) -> CommandResult {
+        use std::io::Read;
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", command])
+            .current_dir(cwd)
+            .env("FORCE_COLOR", "0")
+            .env("CI", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(path) = path_env {
+            cmd.env("PATH", path);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let output = format!("[spawn error] {e}\n");
+                on_data(output.clone());
+                return CommandResult {
+                    code: None,
+                    output,
+                    timed_out: false,
+                    killed: false,
+                };
+            }
+        };
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.running
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), (child.id(), killed.clone()));
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let readers: Vec<_> = [
+            child
+                .stdout
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|mut stream| {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                }
+            })
+        })
+        .collect();
+        drop(tx);
+        let started = std::time::Instant::now();
+        let mut output = String::new();
+        let mut timed_out = false;
+        let push = |chunk: String, output: &mut String| {
+            output.push_str(&chunk);
+            on_data(chunk);
+        };
+        let code = loop {
+            while let Ok(chunk) = rx.try_recv() {
+                push(chunk, &mut output);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code(),
+                Ok(None) => {}
+                Err(_) => break None,
+            }
+            if !timed_out && started.elapsed() >= timeout {
+                timed_out = true;
+                kill_group(child.id());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        for reader in readers {
+            let _ = reader.join();
+        }
+        while let Ok(chunk) = rx.try_recv() {
+            push(chunk, &mut output);
+        }
+        self.running.lock().unwrap().remove(key);
+        if output.len() > OUTPUT_TAIL {
+            let mut cut = output.len() - OUTPUT_TAIL;
+            while !output.is_char_boundary(cut) {
+                cut += 1;
+            }
+            output = output[cut..].to_string();
+        }
+        CommandResult {
+            code,
+            output,
+            timed_out,
+            killed: killed.load(std::sync::atomic::Ordering::SeqCst),
+        }
+    }
+
+    /// Kills a running command's process group by its PID.
+    pub fn kill(&self, key: &str) -> bool {
+        let entry = self.running.lock().unwrap().get(key).cloned();
+        match entry {
+            Some((pid, killed)) => {
+                killed.store(true, std::sync::atomic::Ordering::SeqCst);
+                kill_group(pid);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+fn kill_group(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &format!("-{pid}")])
+        .status();
+}
+
+// ---------- pair.* CLI relay ----------
+
+/// Carries `pair.*` agent-CLI requests to the tile and its replies back.
+pub struct CliRelay {
+    emitter: Arc<dyn Emitter>,
+    pending: Mutex<HashMap<String, std::sync::mpsc::Sender<Result<Value, String>>>>,
+}
+
+impl CliRelay {
+    pub fn new(emitter: Arc<dyn Emitter>) -> Self {
+        Self {
+            emitter,
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Emits the request and blocks (on the socket's thread) for the reply.
+    pub fn forward(
+        &self,
+        tile_id: &str,
+        cmd: &str,
+        params: &Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending.lock().unwrap().insert(request_id.clone(), tx);
+        self.emitter.emit(
+            CLI_EVENT,
+            json!({"requestId": request_id, "tileId": tile_id, "cmd": cmd, "params": params}),
+        );
+        let reply = rx.recv_timeout(timeout);
+        self.pending.lock().unwrap().remove(&request_id);
+        reply.unwrap_or_else(|_| {
+            Err("The Pair Pilot tile did not answer. Open its workstream so the tile is loaded, then retry.".to_string())
+        })
+    }
+
+    pub fn reply(&self, request_id: &str, result: Result<Value, String>) -> bool {
+        match self.pending.lock().unwrap().remove(request_id) {
+            Some(tx) => tx.send(result).is_ok(),
+            None => false,
+        }
+    }
+}
+
+/// How long a `pair.*` command waits for the tile.
+pub const CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+impl crate::agent_registry::PairBridge for CliRelay {
+    fn forward(
+        &self,
+        tile_id: &str,
+        cmd: &str,
+        params: &Value,
+    ) -> Result<Value, crate::agent_protocol::AgentError> {
+        CliRelay::forward(self, tile_id, cmd, params, CLI_TIMEOUT).map_err(|message| {
+            crate::agent_protocol::AgentError::new(
+                "PAIR",
+                message,
+                "Read pair.status, then retry; the tile shows the same state.",
+            )
+        })
+    }
+}
+
+// ---------- the real runtime: copilot-sdk over the installed CLI ----------
+
+/// The Copilot SDK, with the user's installed CLI spawned over stdio.
+pub struct SdkRuntime {
+    client: tokio::sync::Mutex<Option<(PathBuf, Arc<copilot_sdk::Client>)>>,
+    path_env: Option<String>,
+}
+
+impl SdkRuntime {
+    pub fn new(path_env: Option<String>) -> Self {
+        Self {
+            client: tokio::sync::Mutex::new(None),
+            path_env,
+        }
+    }
+
+    async fn client(&self, cli_command: Option<&str>) -> Result<Arc<copilot_sdk::Client>, String> {
+        let home = dirs::home_dir();
+        let path_env = self.path_env.clone();
+        let cli = resolve_cli_path(
+            cli_command,
+            &|program| which_in(program, path_env.as_deref()),
+            home.as_deref(),
+        )?;
+        let mut slot = self.client.lock().await;
+        if let Some((path, client)) = slot.as_ref() {
+            if *path == cli {
+                return Ok(client.clone());
+            }
+        }
+        let mut process = copilot_sdk::SpawnedProcessOptions::new();
+        process.program = copilot_sdk::CliProgram::Path(cli.clone());
+        process.env_remove.push("COPILOT_CLI_PATH".into());
+        if let Some(path) = &self.path_env {
+            let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+                .filter(|(k, _)| k != "PATH" && k != "COPILOT_CLI_PATH")
+                .collect();
+            env.push(("PATH".into(), path.into()));
+            process.env = Some(env);
+        }
+        let options = copilot_sdk::ClientOptions::new(copilot_sdk::ClientMode::CodingAgent)
+            .with_runtime(copilot_sdk::RuntimeConnection::SpawnedStdio(process));
+        let client = copilot_sdk::Client::start(options)
+            .await
+            .map_err(|e| format!("Could not start the Copilot CLI at {}: {e}", cli.display()))?;
+        let client = Arc::new(client);
+        *slot = Some((cli, client.clone()));
+        Ok(client)
+    }
+}
+
+struct RelayTool {
+    tile_id: String,
+    relay: Arc<ToolRelay>,
+}
+
+#[async_trait]
+impl copilot_sdk::tool::ToolHandler for RelayTool {
+    async fn call(
+        &self,
+        invocation: copilot_sdk::ToolInvocation,
+    ) -> Result<copilot_sdk::ToolResult, copilot_sdk::Error> {
+        let result = self
+            .relay
+            .call(
+                &self.tile_id,
+                &invocation.tool_call_id,
+                &invocation.tool_name,
+                invocation.arguments,
+            )
+            .await;
+        Ok(copilot_sdk::ToolResult::Text(result))
+    }
+}
+
+fn sdk_tools(tile_id: &str, relay: &Arc<ToolRelay>) -> Vec<copilot_sdk::Tool> {
+    tool_specs()
+        .into_iter()
+        .map(|spec| {
+            copilot_sdk::Tool::new(spec.name)
+                .with_description(spec.description)
+                .with_parameters(spec.parameters)
+                .with_handler(Arc::new(RelayTool {
+                    tile_id: tile_id.to_string(),
+                    relay: relay.clone(),
+                }))
+        })
+        .collect()
+}
+
+fn available_tools() -> Result<Vec<String>, String> {
+    let mut set = copilot_sdk::mode::ToolSet::new()
+        .add_builtin_many(READ_ONLY_BUILTINS)
+        .map_err(|e| e.to_string())?;
+    for name in CUSTOM_TOOLS {
+        set = set.add_custom(name).map_err(|e| e.to_string())?;
+    }
+    Ok(set.to_vec())
+}
+
+/// Only reads and our own tools are approved; nothing else is available anyway.
+fn approve(request: &copilot_sdk::types::PermissionRequestData) -> bool {
+    use copilot_sdk::types::PermissionRequestKind as Kind;
+    matches!(request.kind, Some(Kind::Read) | Some(Kind::CustomTool))
+}
+
+struct SdkSession {
+    session: copilot_sdk::session::Session,
+}
+
+#[async_trait]
+impl PairSession for SdkSession {
+    fn id(&self) -> String {
+        self.session.id().to_string()
+    }
+    async fn send(&self, prompt: &str) -> Result<(), String> {
+        self.session
+            .send(prompt)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    async fn abort(&self) -> Result<(), String> {
+        self.session.abort().await.map_err(|e| e.to_string())
+    }
+    async fn disconnect(&self) {
+        let _ = self.session.disconnect().await;
+    }
+}
+
+#[async_trait]
+impl PairRuntime for SdkRuntime {
+    async fn list_models(&self, cli_command: Option<&str>) -> Result<Vec<String>, String> {
+        let client = self.client(cli_command).await?;
+        let models = client.list_models().await.map_err(|e| e.to_string())?;
+        Ok(models.into_iter().map(|m| m.id).collect())
+    }
+
+    async fn open(
+        &self,
+        spec: SessionSpec,
+        relay: Arc<ToolRelay>,
+        emitter: Arc<dyn Emitter>,
+    ) -> Result<Arc<dyn PairSession>, String> {
+        let client = self.client(spec.cli_command.as_deref()).await?;
+        let tools = sdk_tools(&spec.tile_id, &relay);
+        let allowed = available_tools()?;
+        let system = copilot_sdk::SystemMessageConfig::new()
+            .with_mode("append")
+            .with_content(SYSTEM_PROMPT);
+        let session = match &spec.resume_id {
+            Some(id) => client
+                .resume_session(
+                    copilot_sdk::ResumeSessionOptions::new(id.clone().into())
+                        .with_model(spec.model.clone())
+                        .with_working_directory(spec.cwd.clone())
+                        .with_system_message(system)
+                        .with_events(|mut e| {
+                            e.streaming = Some(true);
+                            e
+                        })
+                        .with_permissions(|g| g.approve_permissions_if(approve))
+                        .with_tools(|t| t.with_definitions(tools).with_available_tools(allowed)),
+                )
+                .await
+                .map_err(|e| format!("Could not resume the pairing session: {e}"))?,
+            None => client
+                .create_session(
+                    copilot_sdk::CreateSessionOptions::default()
+                        .with_model(spec.model.clone())
+                        .with_working_directory(spec.cwd.clone())
+                        .with_system_message(system)
+                        .with_events(|mut e| {
+                            e.streaming = Some(true);
+                            e
+                        })
+                        .with_permissions(|g| g.approve_permissions_if(approve))
+                        .with_tools(|t| t.with_definitions(tools).with_available_tools(allowed)),
+                )
+                .await
+                .map_err(|e| format!("Could not start a pairing session: {e}"))?,
+        };
+        let mut events = session.subscribe();
+        let tile_id = spec.tile_id.clone();
+        tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(event) => {
+                        if let Some(mut payload) =
+                            agent_event(&event.event_type, &event.data, event.agent_id.is_some())
+                        {
+                            payload["tileId"] = json!(tile_id);
+                            emitter.emit(AGENT_EVENT, payload);
+                        }
+                    }
+                    Err(e) => {
+                        if matches!(e.kind(), copilot_sdk::subscription::RecvErrorKind::Closed) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Arc::new(SdkSession { session }))
+    }
+}
+
+// ---------- Tauri wiring ----------
+
+struct AppEmitter(tauri::AppHandle);
+
+impl Emitter for AppEmitter {
+    fn emit(&self, event: &str, payload: Value) {
+        let _ = tauri::Emitter::emit(&self.0, event, payload);
+    }
+}
+
+/// Pair Pilot's app-wide state: the engine, running commands and the CLI relay.
+pub struct PairPilotState {
+    pub engine: Arc<PairEngine>,
+    pub commands: Arc<CommandRunner>,
+    pub cli: Arc<CliRelay>,
+    emitter: Arc<dyn Emitter>,
+    path_env: Option<String>,
+}
+
+impl PairPilotState {
+    pub fn new(app: tauri::AppHandle, path_env: Option<String>) -> Self {
+        let emitter: Arc<dyn Emitter> = Arc::new(AppEmitter(app));
+        Self {
+            engine: Arc::new(PairEngine::new(
+                Arc::new(SdkRuntime::new(path_env.clone())),
+                emitter.clone(),
+            )),
+            commands: Arc::new(CommandRunner::default()),
+            cli: Arc::new(CliRelay::new(emitter.clone())),
+            emitter,
+            path_env,
+        }
+    }
+}
+
+type PairState<'a> = tauri::State<'a, PairPilotState>;
+
+#[tauri::command]
+pub async fn pair_list_models(
+    state: PairState<'_>,
+    cli_command: Option<String>,
+) -> Result<Vec<String>, String> {
+    state.engine.list_models(cli_command.as_deref()).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn pair_send(
+    state: PairState<'_>,
+    tile_id: String,
+    cwd: String,
+    model: String,
+    session_id: Option<String>,
+    prompt: String,
+    cli_command: Option<String>,
+) -> Result<String, String> {
+    state
+        .engine
+        .send(&tile_id, &cwd, &model, session_id, &prompt, cli_command)
+        .await
+}
+
+#[tauri::command]
+pub fn pair_tool_result(
+    state: PairState<'_>,
+    tile_id: String,
+    call_id: String,
+    result: String,
+) -> Result<(), String> {
+    state.engine.tool_result(&tile_id, &call_id, result)
+}
+
+#[tauri::command]
+pub async fn pair_abort(state: PairState<'_>, tile_id: String) -> Result<(), String> {
+    state.engine.abort(&tile_id).await
+}
+
+#[tauri::command]
+pub async fn pair_close(state: PairState<'_>, tile_id: String) -> Result<(), String> {
+    state.engine.close(&tile_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn pair_read_file(path: String) -> Option<String> {
+    read_file(&path)
+}
+
+#[tauri::command]
+pub fn pair_write_file(root: String, path: String, content: String) -> Result<(), String> {
+    write_file(&root, &path, &content)
+}
+
+#[tauri::command]
+pub async fn pair_list_files(root: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_files(&root, 2000))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn pair_run_command(
+    state: PairState<'_>,
+    tile_id: String,
+    run_id: String,
+    cwd: String,
+    command: String,
+    timeout_ms: u64,
+) -> Result<CommandResult, String> {
+    let runner = state.commands.clone();
+    let emitter = state.emitter.clone();
+    let path_env = state.path_env.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = format!("{tile_id}:{run_id}");
+        runner.run(
+            &key,
+            &cwd,
+            &command,
+            std::time::Duration::from_millis(timeout_ms),
+            path_env,
+            &|data| {
+                emitter.emit(
+                    TERM_EVENT,
+                    json!({"tileId": tile_id, "runId": run_id, "data": data}),
+                )
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn pair_kill_command(state: PairState<'_>, tile_id: String, run_id: String) -> bool {
+    state.commands.kill(&format!("{tile_id}:{run_id}"))
+}
+
+#[tauri::command]
+pub fn pair_cli_reply(
+    state: PairState<'_>,
+    request_id: String,
+    ok: bool,
+    data: Value,
+    error: Option<String>,
+) -> bool {
+    let result = if ok {
+        Ok(data)
+    } else {
+        Err(error.unwrap_or_else(|| "The Pair Pilot tile refused the command".to_string()))
+    };
+    state.cli.reply(&request_id, result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Recorder {
+        events: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl Emitter for Recorder {
+        fn emit(&self, event: &str, payload: Value) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((event.to_string(), payload));
+        }
+    }
+
+    impl Recorder {
+        fn tool_calls(&self) -> Vec<Value> {
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(e, _)| e == TOOL_EVENT)
+                .map(|(_, p)| p.clone())
+                .collect()
+        }
+    }
+
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_calls_for_a_tile_run_one_at_a_time_in_request_order() {
+        let recorder = Arc::new(Recorder::default());
+        let relay = Arc::new(ToolRelay::new(recorder.clone()));
+        let a = tokio::spawn({
+            let relay = relay.clone();
+            async move {
+                relay
+                    .call("t1", "a", "type_code", json!({"path": "a.js"}))
+                    .await
+            }
+        });
+        settle().await;
+        let b = tokio::spawn({
+            let relay = relay.clone();
+            async move {
+                relay
+                    .call("t1", "b", "type_code", json!({"path": "b.js"}))
+                    .await
+            }
+        });
+        settle().await;
+        assert_eq!(recorder.tool_calls().len(), 1, "b waits for a");
+        assert_eq!(recorder.tool_calls()[0]["callId"], "a");
+        relay.resolve("t1", "a", "typed a".into()).unwrap();
+        assert_eq!(a.await.unwrap(), "typed a");
+        settle().await;
+        assert_eq!(recorder.tool_calls()[1]["callId"], "b");
+        assert_eq!(recorder.tool_calls()[1]["tileId"], "t1");
+        relay.resolve("t1", "b", "typed b".into()).unwrap();
+        assert_eq!(b.await.unwrap(), "typed b");
+    }
+
+    #[tokio::test]
+    async fn other_tiles_do_not_wait() {
+        let recorder = Arc::new(Recorder::default());
+        let relay = Arc::new(ToolRelay::new(recorder.clone()));
+        let r1 = relay.clone();
+        tokio::spawn(async move { r1.call("t1", "a", "say", json!({})).await });
+        let r2 = relay.clone();
+        tokio::spawn(async move { r2.call("t2", "b", "say", json!({})).await });
+        settle().await;
+        assert_eq!(recorder.tool_calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_tile_ends_its_calls_aborted_and_unknown_results_are_refused() {
+        let recorder = Arc::new(Recorder::default());
+        let relay = Arc::new(ToolRelay::new(recorder.clone()));
+        let r = relay.clone();
+        let call = tokio::spawn(async move { r.call("t1", "a", "say", json!({})).await });
+        settle().await;
+        assert_eq!(relay.pending_count("t1"), 1);
+        relay.cancel_tile("t1");
+        assert_eq!(call.await.unwrap(), ABORTED_RESULT);
+        assert!(relay.resolve("t1", "a", "late".into()).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_call_leaves_nothing_pending() {
+        let recorder = Arc::new(Recorder::default());
+        let relay = Arc::new(ToolRelay::new(recorder.clone()));
+        let r = relay.clone();
+        let call = tokio::spawn(async move { r.call("t1", "a", "say", json!({})).await });
+        settle().await;
+        call.abort();
+        let _ = call.await;
+        assert_eq!(relay.pending_count("t1"), 0);
+    }
+
+    /// A runtime whose sessions record what they were asked.
+    #[derive(Default)]
+    struct FakeRuntime {
+        opened: Mutex<Vec<(String, String, Option<String>)>>,
+        sent: Arc<Mutex<Vec<String>>>,
+        aborts: Arc<AtomicUsize>,
+        disconnects: Arc<AtomicUsize>,
+        fail: bool,
+    }
+
+    struct FakeSession {
+        id: String,
+        sent: Arc<Mutex<Vec<String>>>,
+        aborts: Arc<AtomicUsize>,
+        disconnects: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl PairSession for FakeSession {
+        fn id(&self) -> String {
+            self.id.clone()
+        }
+        async fn send(&self, prompt: &str) -> Result<(), String> {
+            self.sent.lock().unwrap().push(prompt.to_string());
+            Ok(())
+        }
+        async fn abort(&self) -> Result<(), String> {
+            self.aborts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn disconnect(&self) {
+            self.disconnects.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl PairRuntime for FakeRuntime {
+        async fn list_models(&self, _: Option<&str>) -> Result<Vec<String>, String> {
+            Ok(vec!["claude-opus-5.5".into(), "gpt-6.2-sol".into()])
+        }
+        async fn open(
+            &self,
+            spec: SessionSpec,
+            _relay: Arc<ToolRelay>,
+            _emitter: Arc<dyn Emitter>,
+        ) -> Result<Arc<dyn PairSession>, String> {
+            if self.fail {
+                return Err("no CLI".into());
+            }
+            let mut opened = self.opened.lock().unwrap();
+            opened.push((spec.model.clone(), spec.cwd.clone(), spec.resume_id.clone()));
+            Ok(Arc::new(FakeSession {
+                id: spec
+                    .resume_id
+                    .unwrap_or_else(|| format!("s{}", opened.len())),
+                sent: self.sent.clone(),
+                aborts: self.aborts.clone(),
+                disconnects: self.disconnects.clone(),
+            }))
+        }
+    }
+
+    fn engine(runtime: Arc<FakeRuntime>) -> PairEngine {
+        PairEngine::new(runtime, Arc::new(Recorder::default()))
+    }
+
+    #[tokio::test]
+    async fn a_tile_keeps_its_session_across_turns() {
+        let runtime = Arc::new(FakeRuntime::default());
+        let engine = engine(runtime.clone());
+        let id = engine
+            .send("t1", "/w", "m1", None, "task", None)
+            .await
+            .unwrap();
+        let again = engine
+            .send("t1", "/w", "m1", Some(id.clone()), "more", None)
+            .await
+            .unwrap();
+        assert_eq!(id, again);
+        assert_eq!(runtime.opened.lock().unwrap().len(), 1);
+        assert_eq!(*runtime.sent.lock().unwrap(), vec!["task", "more"]);
+        assert_eq!(engine.list_models(None).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_the_saved_session_is_resumed() {
+        let runtime = Arc::new(FakeRuntime::default());
+        let engine = engine(runtime.clone());
+        let id = engine
+            .send(
+                "t1",
+                "/w",
+                "m1",
+                Some("saved".into()),
+                "what was the codeword?",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(id, "saved");
+        assert_eq!(
+            runtime.opened.lock().unwrap()[0],
+            (
+                "m1".to_string(),
+                "/w".to_string(),
+                Some("saved".to_string())
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_the_model_resumes_the_same_session_with_the_new_model() {
+        let runtime = Arc::new(FakeRuntime::default());
+        let engine = engine(runtime.clone());
+        let id = engine
+            .send("t1", "/w", "m1", None, "a", None)
+            .await
+            .unwrap();
+        let id2 = engine
+            .send("t1", "/w", "m2", Some(id.clone()), "b", None)
+            .await
+            .unwrap();
+        assert_eq!(id, id2);
+        let opened = runtime.opened.lock().unwrap();
+        assert_eq!(opened[1], ("m2".to_string(), "/w".to_string(), Some(id)));
+        assert_eq!(runtime.disconnects.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn abort_and_close_reach_the_session_and_cancel_pending_calls() {
+        let runtime = Arc::new(FakeRuntime::default());
+        let engine = Arc::new(engine(runtime.clone()));
+        engine
+            .send("t1", "/w", "m1", None, "a", None)
+            .await
+            .unwrap();
+        let e = engine.clone();
+        let call = tokio::spawn(async move { e.relay().call("t1", "c1", "say", json!({})).await });
+        settle().await;
+        engine.abort("t1").await.unwrap();
+        assert_eq!(call.await.unwrap(), ABORTED_RESULT);
+        assert_eq!(runtime.aborts.load(Ordering::SeqCst), 1);
+        engine.close("t1").await;
+        assert_eq!(runtime.disconnects.load(Ordering::SeqCst), 1);
+        engine.abort("t1").await.unwrap();
+        assert!(engine.tool_result("t1", "c1", "x".into()).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_runtime_failure_is_reported() {
+        let runtime = Arc::new(FakeRuntime {
+            fail: true,
+            ..Default::default()
+        });
+        let engine = engine(runtime);
+        assert_eq!(
+            engine
+                .send("t1", "/w", "m", None, "a", None)
+                .await
+                .unwrap_err(),
+            "no CLI"
+        );
+    }
+
+    #[test]
+    fn sdk_events_map_to_tile_events() {
+        assert_eq!(
+            agent_event("session.idle", &json!({"aborted": true}), false),
+            Some(json!({"kind": "idle", "aborted": true}))
+        );
+        assert_eq!(agent_event("session.idle", &json!({}), true), None);
+        assert_eq!(
+            agent_event("assistant.message", &json!({"content": " Done. "}), false),
+            Some(json!({"kind": "message", "text": "Done."}))
+        );
+        assert_eq!(
+            agent_event("assistant.message", &json!({"content": ""}), false),
+            None
+        );
+        assert_eq!(
+            agent_event(
+                "tool.execution_start",
+                &json!({"toolName": "view", "arguments": {"path": "a.js"}}),
+                false
+            ),
+            Some(json!({"kind": "tool_note", "text": "view a.js"}))
+        );
+        assert_eq!(
+            agent_event("tool.execution_start", &json!({"toolName": "say"}), false),
+            None
+        );
+        assert_eq!(
+            agent_event("session.error", &json!({"message": "boom"}), false),
+            Some(json!({"kind": "error", "message": "boom"}))
+        );
+        assert_eq!(
+            agent_event("assistant.turn_start", &json!({}), false),
+            Some(json!({"kind": "turn_start"}))
+        );
+        assert_eq!(agent_event("model.call_start", &json!({}), false), None);
+    }
+
+    #[test]
+    fn only_read_only_builtins_and_the_five_custom_tools_are_available() {
+        let names: Vec<&str> = tool_specs().iter().map(|s| s.name).collect();
+        assert_eq!(names, CUSTOM_TOOLS);
+        let allowed = available_tools().unwrap();
+        assert_eq!(allowed.len(), 8);
+        for name in READ_ONLY_BUILTINS {
+            assert!(allowed.iter().any(|a| a.ends_with(name)), "{allowed:?}");
+        }
+        assert!(!allowed
+            .iter()
+            .any(|a| a.contains("bash") || a.contains("edit") || a.contains("create")));
+        for spec in tool_specs() {
+            assert_eq!(spec.parameters["type"], "object");
+        }
+    }
+
+    #[test]
+    fn permissions_approve_reads_and_custom_tools_only() {
+        use copilot_sdk::types::{PermissionRequestData, PermissionRequestKind as Kind};
+        let request = |kind| PermissionRequestData {
+            kind: Some(kind),
+            tool_call_id: None,
+            managed_approval_required: None,
+            managed_settings_enabled: false,
+            extra: json!({}),
+        };
+        assert!(approve(&request(Kind::Read)));
+        assert!(approve(&request(Kind::CustomTool)));
+        assert!(!approve(&request(Kind::Shell)));
+        assert!(!approve(&request(Kind::Write)));
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pp-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_cli_is_found_from_the_configured_command_then_path_then_the_install_folder() {
+        let none = |_: &str| None;
+        let home = scratch("home");
+        assert!(resolve_cli_path(None, &none, Some(&home))
+            .unwrap_err()
+            .contains("needs the Copilot CLI"));
+        for v in ["1.0.98", "1.0.120", "1.0.119.lock"] {
+            let dir = home.join(".copilot-cli").join(v);
+            std::fs::create_dir_all(&dir).unwrap();
+            if !v.ends_with("lock") {
+                std::fs::write(dir.join("copilot"), "").unwrap();
+            }
+        }
+        assert_eq!(
+            resolve_cli_path(Some("agency copilot --yolo"), &none, Some(&home)).unwrap(),
+            home.join(".copilot-cli/1.0.120/copilot")
+        );
+        let on_path = |p: &str| (p == "copilot").then(|| PathBuf::from("/bin/copilot"));
+        assert_eq!(
+            resolve_cli_path(None, &on_path, Some(&home)).unwrap(),
+            PathBuf::from("/bin/copilot")
+        );
+        let explicit = home.join(".copilot-cli/1.0.98/copilot");
+        let configured = format!("{} --yolo", explicit.display());
+        assert_eq!(
+            resolve_cli_path(Some(&configured), &on_path, Some(&home)).unwrap(),
+            explicit
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn which_in_finds_programs_on_the_given_path() {
+        let dir = scratch("which");
+        std::fs::write(dir.join("copilot"), "").unwrap();
+        assert_eq!(
+            which_in("copilot", Some(&dir.to_string_lossy())),
+            Some(dir.join("copilot"))
+        );
+        assert_eq!(which_in("nope", Some(&dir.to_string_lossy())), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn files_are_written_only_inside_the_workspace() {
+        let dir = scratch("files");
+        let root = dir.to_string_lossy().to_string();
+        write_file(&root, &format!("{root}/src/a.js"), "a").unwrap();
+        write_file(&root, "b.js", "b").unwrap();
+        assert_eq!(read_file(&format!("{root}/src/a.js")).as_deref(), Some("a"));
+        assert_eq!(read_file(&format!("{root}/none")), None);
+        assert!(write_file(&root, "../escape.js", "x").is_err());
+        assert!(write_file(&root, "/etc/passwd", "x").is_err());
+        assert!(write_file(&root, &root, "x").is_err());
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "node_modules\n").unwrap();
+        std::fs::write(dir.join("node_modules/x.js"), "").unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        assert_eq!(list_files(&root, 100), vec!["b.js", "src/a.js"]);
+        assert_eq!(list_files(&root, 1).len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn commands_stream_output_and_report_the_exit_code() {
+        let dir = scratch("cmd");
+        let runner = CommandRunner::default();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let s = seen.clone();
+        let result = runner.run(
+            "t1:r1",
+            &dir.to_string_lossy(),
+            "echo hi; echo err >&2; exit 3",
+            std::time::Duration::from_secs(10),
+            None,
+            &move |d| s.lock().unwrap().push_str(&d),
+        );
+        assert_eq!(result.code, Some(3));
+        assert!(!result.timed_out && !result.killed);
+        assert!(result.output.contains("hi") && result.output.contains("err"));
+        assert_eq!(*seen.lock().unwrap(), result.output);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_command_times_out_and_is_killed() {
+        let runner = CommandRunner::default();
+        let result = runner.run(
+            "t1:r1",
+            "/",
+            "sleep 30",
+            std::time::Duration::from_millis(200),
+            None,
+            &|_| {},
+        );
+        assert!(result.timed_out);
+        assert!(!runner.kill("t1:r1"), "nothing left running");
+    }
+
+    #[test]
+    fn a_running_command_is_killed_by_its_key() {
+        let runner = Arc::new(CommandRunner::default());
+        let r = runner.clone();
+        let handle = std::thread::spawn(move || {
+            r.run(
+                "t1:r9",
+                "/",
+                "sleep 30",
+                std::time::Duration::from_secs(60),
+                None,
+                &|_| {},
+            )
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !runner.kill("t1:r9") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the command never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let result = handle.join().unwrap();
+        assert!(result.killed);
+        assert!(!result.timed_out);
+    }
+
+    #[test]
+    fn a_command_that_cannot_start_reports_why() {
+        let runner = CommandRunner::default();
+        let result = runner.run(
+            "k",
+            "/no/such/dir",
+            "true",
+            std::time::Duration::from_secs(1),
+            None,
+            &|_| {},
+        );
+        assert_eq!(result.code, None);
+        assert!(result.output.contains("spawn error"));
+    }
+
+    #[test]
+    fn long_output_keeps_only_the_tail() {
+        let runner = CommandRunner::default();
+        let result = runner.run(
+            "k",
+            "/",
+            "i=0; while [ $i -lt 2000 ]; do echo line-$i; i=$((i+1)); done",
+            std::time::Duration::from_secs(10),
+            None,
+            &|_| {},
+        );
+        assert!(result.output.len() <= OUTPUT_TAIL);
+        assert!(result.output.contains("line-1999"));
+    }
+
+    #[test]
+    fn the_cli_relay_carries_a_request_to_the_tile_and_its_reply_back() {
+        let recorder = Arc::new(Recorder::default());
+        let relay = Arc::new(CliRelay::new(recorder.clone()));
+        let r = relay.clone();
+        let rec = recorder.clone();
+        std::thread::spawn(move || loop {
+            let request = rec
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(e, _)| e == CLI_EVENT)
+                .map(|(_, p)| p.clone());
+            if let Some(request) = request {
+                assert_eq!(request["cmd"], "pair.status");
+                assert_eq!(request["tileId"], "t1");
+                r.reply(
+                    request["requestId"].as_str().unwrap(),
+                    Ok(json!({"state": "idle"})),
+                );
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        });
+        let reply = relay
+            .forward(
+                "t1",
+                "pair.status",
+                &json!({}),
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(reply, json!({"state": "idle"}));
+        assert!(!relay.reply("unknown", Ok(json!(null))));
+        let err = relay
+            .forward(
+                "t1",
+                "pair.status",
+                &json!({}),
+                std::time::Duration::from_millis(50),
+            )
+            .unwrap_err();
+        assert!(err.contains("did not answer"));
+    }
+}

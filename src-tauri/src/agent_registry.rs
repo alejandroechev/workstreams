@@ -873,6 +873,54 @@ pub const COMMANDS: &[Command] = &[
         handler: diagram_add_image,
     },
     Command {
+        id: "pair.start",
+        log_params: &["model"],
+        summary: "Start a pairing in this workstream's Pair Pilot tile, as its Start button does (params: task, model = optional model id)",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_start,
+    },
+    Command {
+        id: "pair.say",
+        log_params: &[],
+        summary: "Send text to the Pair Pilot tile exactly like its ask box: answers a question, interrupts the current step, or starts a new turn when idle (params: text)",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_say,
+    },
+    Command {
+        id: "pair.pause",
+        log_params: &[],
+        summary: "Pause the Pair Pilot agent's typing and speech",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_pause,
+    },
+    Command {
+        id: "pair.resume",
+        log_params: &[],
+        summary: "Resume the Pair Pilot agent from where it paused",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_resume,
+    },
+    Command {
+        id: "pair.stop",
+        log_params: &[],
+        summary: "Stop the Pair Pilot agent's turn; its in-flight edit is rolled back",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_stop,
+    },
+    Command {
+        id: "pair.status",
+        log_params: &[],
+        summary: "Read the Pair Pilot tile's state (running, paused, idle), active file, model, session and latest transcript lines",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_status,
+    },
+    Command {
         id: "learning.check",
         log_params: &[],
         summary: "Queue a Rust Pocket check on this Mac (params: request = JSON {card_id, card_version, harness {before, after, cases|tests, constraints, serde}, source, toolchain?}; request=@- reads stdin). Returns the job; read its result with learning.jobs",
@@ -3435,6 +3483,139 @@ fn schedule_delete(
 }
 
 /// The caller's own workstream: diagram commands never reach another one.
+/// The tile end of `pair.*`: the app supplies one that relays to the UI.
+///
+/// The pairing's state lives in the tile (the tool host types and speaks
+/// there), so these commands are answered by the tile itself. The registry
+/// only resolves *which* tile, under the database lock; the relay then runs
+/// after the lock is released, because the tile may need the database to
+/// answer (ADR 051).
+pub trait PairBridge {
+    fn forward(
+        &self,
+        tile_id: &str,
+        cmd: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, AgentError>;
+}
+
+/// Resolves the caller's Pair Pilot tile and validates the parameters.
+fn pair_relay(
+    context: &CommandContext,
+    cmd: &str,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let workstream_id = own_workstream(context)?;
+    let tile_id: Option<String> = context
+        .db
+        .query_row(
+            "SELECT id FROM tiles WHERE workstream_id = ?1 AND tile_type = 'pair_pilot'
+             ORDER BY created_at, id LIMIT 1",
+            [&workstream_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| AgentError::new("DB", e.to_string(), "Retry in a moment."))?;
+    let tile_id = tile_id.ok_or_else(|| {
+        AgentError::new(
+            "NO_PAIR_TILE",
+            "This workstream has no Pair Pilot tile",
+            "Add one with Add tile → Pair Pilot, or use New pairing workstream.",
+        )
+    })?;
+    let text = |key: &str| {
+        params
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    if cmd == "pair.start" && text("task").is_none() {
+        return Err(AgentError::new(
+            "BAD_PARAMS",
+            "pair.start needs a task",
+            "Pass task=\"what to build\".",
+        ));
+    }
+    if cmd == "pair.say" && text("text").is_none() {
+        return Err(AgentError::new(
+            "BAD_PARAMS",
+            "pair.say needs text",
+            "Pass text=\"your words\".",
+        ));
+    }
+    Ok(CommandOutcome::read(serde_json::json!({
+        "relay": {"tile_id": tile_id, "cmd": cmd, "params": params}
+    })))
+}
+
+fn pair_start(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.start", params)
+}
+
+fn pair_say(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.say", params)
+}
+
+fn pair_pause(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.pause", params)
+}
+
+fn pair_resume(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.resume", params)
+}
+
+fn pair_stop(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.stop", params)
+}
+
+fn pair_status(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.status", params)
+}
+
+/// Finishes a `pair.*` command by asking the tile, once the lock is released.
+/// Anything else passes through untouched.
+pub fn complete_pair_relay(
+    result: Result<CommandOutcome, AgentError>,
+    bridge: Option<&dyn PairBridge>,
+) -> Result<CommandOutcome, AgentError> {
+    let outcome = result?;
+    let Some(relay) = outcome.data.get("relay").cloned() else {
+        return Ok(outcome);
+    };
+    let bridge = bridge.ok_or_else(|| {
+        AgentError::new(
+            "NO_PAIR_TILE",
+            "No Pair Pilot tile is open to answer",
+            "Open the workstream's Pair Pilot tile in the app, then retry.",
+        )
+    })?;
+    let data = bridge.forward(
+        relay["tile_id"].as_str().unwrap_or_default(),
+        relay["cmd"].as_str().unwrap_or_default(),
+        &relay["params"],
+    )?;
+    Ok(CommandOutcome::read(data))
+}
+
 fn own_workstream(context: &CommandContext) -> Result<String, AgentError> {
     let caller = context.caller()?;
     caller.workstream_id().map(str::to_string).ok_or_else(|| {
@@ -7821,6 +8002,110 @@ mod tests {
     }
 
     // ── diagram.* ─────────────────────────────────────────────────────────
+
+    fn pair_fixture() -> Connection {
+        let db = memory_db();
+        seed_workstream(&db, "w1", None);
+        seed_workstream(&db, "w2", None);
+        db.execute_batch(
+            "INSERT INTO tiles (id, workstream_id, tile_type, title, created_at, updated_at) VALUES ('p1','w1','pair_pilot','Pair Pilot','t','t');",
+        )
+        .unwrap();
+        db
+    }
+
+    /// A tile that answers like the real one: the command it got, as status.
+    struct FakePairTile;
+
+    impl PairBridge for FakePairTile {
+        fn forward(
+            &self,
+            tile_id: &str,
+            cmd: &str,
+            params: &serde_json::Value,
+        ) -> Result<serde_json::Value, AgentError> {
+            if cmd == "pair.start" && params["task"] == "busy" {
+                return Err(AgentError::new("PAIR", "already working", "stop it first"));
+            }
+            Ok(serde_json::json!({"tile": tile_id, "cmd": cmd, "params": params}))
+        }
+    }
+
+    #[test]
+    fn pair_commands_target_the_callers_pair_pilot_tile() {
+        let db = pair_fixture();
+        let me = agent("tile-1", "w1");
+        for cmd in ["pair.status", "pair.pause", "pair.resume", "pair.stop"] {
+            let out = call(&db, &me, cmd, serde_json::json!({})).unwrap();
+            assert_eq!(out.data["relay"]["tile_id"], "p1", "{cmd}");
+            assert_eq!(out.data["relay"]["cmd"], cmd);
+        }
+        let start = call(
+            &db,
+            &me,
+            "pair.start",
+            serde_json::json!({"task": "Build FizzBuzz", "model": "m"}),
+        )
+        .unwrap();
+        assert_eq!(start.data["relay"]["params"]["task"], "Build FizzBuzz");
+        let relayed = complete_pair_relay(Ok(start), Some(&FakePairTile)).unwrap();
+        assert_eq!(relayed.data["tile"], "p1");
+        assert_eq!(relayed.data["params"]["model"], "m");
+        let say = call(
+            &db,
+            &me,
+            "pair.say",
+            serde_json::json!({"text": "why fifteen?"}),
+        )
+        .unwrap();
+        assert_eq!(say.data["relay"]["params"]["text"], "why fifteen?");
+    }
+
+    #[test]
+    fn pair_commands_validate_their_parameters_and_need_a_pair_tile() {
+        let db = pair_fixture();
+        let me = agent("tile-1", "w1");
+        assert_eq!(
+            call(&db, &me, "pair.start", serde_json::json!({}))
+                .unwrap_err()
+                .code,
+            "BAD_PARAMS"
+        );
+        assert_eq!(
+            call(&db, &me, "pair.say", serde_json::json!({"text": " "}))
+                .unwrap_err()
+                .code,
+            "BAD_PARAMS"
+        );
+        let other = agent("tile-2", "w2");
+        assert_eq!(
+            call(&db, &other, "pair.status", serde_json::json!({}))
+                .unwrap_err()
+                .code,
+            "NO_PAIR_TILE"
+        );
+    }
+
+    #[test]
+    fn a_pair_relay_needs_a_bridge_and_passes_the_tiles_refusal_on() {
+        let db = pair_fixture();
+        let me = agent("tile-1", "w1");
+        let start = || call(&db, &me, "pair.start", serde_json::json!({"task": "busy"}));
+        assert_eq!(
+            complete_pair_relay(start(), None).unwrap_err().code,
+            "NO_PAIR_TILE"
+        );
+        assert_eq!(
+            complete_pair_relay(start(), Some(&FakePairTile))
+                .unwrap_err()
+                .code,
+            "PAIR"
+        );
+        // Anything that is not a relay passes through untouched.
+        let other = CommandOutcome::read(serde_json::json!({"pong": true}));
+        let passed = complete_pair_relay(Ok(other), None).unwrap();
+        assert_eq!(passed.data["pong"], true);
+    }
 
     fn diagram_fixture() -> Connection {
         let db = memory_db();
