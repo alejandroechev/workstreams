@@ -140,3 +140,45 @@ describe("gatedSleep", () => {
     expect(done).toBe(true);
   });
 });
+
+describe("realClock and aborts", () => {
+  it("sleeps for real, resolves at once for 0 ms or an aborted signal, and early on abort", async () => {
+    const { realClock } = await import("../pacing");
+    const ac = new AbortController();
+    ac.abort();
+    await realClock.sleep(10_000, ac.signal);
+    await realClock.sleep(0);
+    await realClock.sleep(5);
+    const later = new AbortController();
+    const p = realClock.sleep(10_000, later.signal);
+    later.abort();
+    await p;
+    expect(realClock.now()).toBeGreaterThan(0);
+  });
+
+  it("typeOut stops at once when aborted before it starts, or while paused", async () => {
+    const ac = new AbortController();
+    ac.abort();
+    expect(await typeOut("abc", { speed: () => 10, clock: new InstantClock(), gate: new PauseGate(), signal: ac.signal, onChunk: () => {} })).toBe(0);
+    const gate = new PauseGate();
+    gate.pause();
+    const ac2 = new AbortController();
+    const p = typeOut("abc", { speed: () => 10, clock: new InstantClock(), gate, signal: ac2.signal, onChunk: () => {} });
+    ac2.abort();
+    expect(await p).toBe(0);
+  });
+
+  it("backspaceOut stops when aborted, and deletes nothing for an empty snippet", async () => {
+    const deletions: number[] = [];
+    expect(await backspaceOut(0, { speed: () => 10, clock: new InstantClock(), gate: new PauseGate(), onDelete: (k) => deletions.push(k) })).toBe(0);
+    const ac = new AbortController();
+    ac.abort();
+    expect(await backspaceOut(10, { speed: () => 10, clock: new InstantClock(), gate: new PauseGate(), signal: ac.signal, onDelete: (k) => deletions.push(k) })).toBe(0);
+    const clock = new ManualClock();
+    const ac2 = new AbortController();
+    const p = backspaceOut(10, { speed: () => 10, clock, gate: new PauseGate(), signal: ac2.signal, onDelete: (k) => deletions.push(k) });
+    ac2.abort();
+    expect(await p).toBe(0);
+    expect(deletions).toEqual([]);
+  });
+});

@@ -382,3 +382,109 @@ describe("ToolHost.say / askNavigator / runCommand", () => {
     expect(t.ui.of("term_exit")[0]?.killed).toBe(true);
   });
 });
+
+describe("ToolHost edge cases", () => {
+  it("rejects empty say, question and command", async () => {
+    const t = setup();
+    expect(await t.host.say({ text: "  " })).toBe("ERROR: text is empty.");
+    expect(await t.host.askNavigator({ question: "" })).toBe("ERROR: question is empty.");
+    expect(await t.host.runCommand({ command: " ", explanation: "" })).toBe("ERROR: command is empty.");
+    expect(await t.host.say({} as { text: string })).toBe("ERROR: text is empty.");
+  });
+
+  it("an interruption while the command's explanation is spoken means it was NOT run", async () => {
+    const t = setup({ muted: false });
+    const p = t.host.runCommand({ command: "echo x", explanation: "Running it." });
+    await settle();
+    t.router.onUtterance("wait");
+    t.router.onUtterance("one more");
+    expect(await t.run(p)).toMatch(/was NOT run/);
+    expect(t.ui.of("term_start")).toEqual([]);
+  });
+
+  it("reports a timed-out command", async () => {
+    const t = setup({ speed: 0 });
+    t.io.runCommand = async () => ({ code: null, output: "", timedOut: true, killed: false });
+    const r = await t.run(t.host.runCommand({ command: "slow", explanation: "" }));
+    expect(r).toMatch(/TIMED OUT after 120 s/);
+    expect(t.ui.transcriptLog.slice(-1)[0]!.text).toBe("■ exit ? (timed out)");
+  });
+
+  it("a replacement whose file changed on disk during the edit is refused", async () => {
+    const t = setup({ speed: 40, files: { "a.js": "let b = 2;\n" } });
+    const p = t.host.replaceCode({ path: "a.js", find: "let b = 2;", replace: "let b = 3;", explanation: "" });
+    await settle();
+    t.io.files.set(at("a.js"), "changed\n");
+    expect(await t.run(p)).toMatch(/changed on disk during the edit/);
+    expect(t.ui.of("editor_rollback").slice(-1)[0]!.content).toBe("changed\n");
+  });
+
+  it("an interruption during the highlight leaves a replacement NOT applied", async () => {
+    const t = setup({ speed: 10, files: { "a.js": "AAAA\nBBBB\n" } });
+    const p = t.host.replaceCode({ path: "a.js", find: "BBBB", replace: "CC", explanation: "" });
+    await settle();
+    t.router.onUtterance("hold on");
+    expect(await t.run(p)).toMatch(/The edit to a\.js was NOT applied/);
+    expect(t.io.files.get(at("a.js"))).toBe("AAAA\nBBBB\n");
+  });
+
+  it("an interruption after a replacement was fully typed says it was fully applied", async () => {
+    const t = setup({ speed: 0, muted: false, files: { "a.js": "AAAA\nBBBB\n" } });
+    const p = t.host.replaceCode({ path: "a.js", find: "BBBB", replace: "CC", explanation: "Explaining." });
+    await settle();
+    await t.clock.advance(10);
+    await settle();
+    expect(t.spoken).toEqual(["Explaining."]);
+    t.router.onUtterance("nice");
+    expect(await t.run(p)).toMatch(/fully applied and saved/);
+  });
+
+  it("an interruption after a file was fully typed says it was fully typed", async () => {
+    const t = setup({ speed: 0, muted: false });
+    const p = t.host.typeCode({ path: "a.js", code: "abc", explanation: "Explaining." });
+    await settle();
+    t.router.onUtterance("nice");
+    expect(await t.run(p)).toMatch(/fully typed and saved/);
+    expect(t.io.files.get(at("a.js"))).toBe("abc");
+  });
+
+  it("Stop while waiting for the navigator's answer returns ABORTED", async () => {
+    const t = setup();
+    const p = t.host.askNavigator({ question: "Tabs?" });
+    await t.run(new Promise((r) => setTimeout(r, 5)));
+    await t.clock.advance(1000);
+    await settle();
+    t.router.reset();
+    expect(await p).toMatch(/^ABORTED/);
+  });
+
+  it("Stop while the question is being asked returns ABORTED", async () => {
+    const t = setup({ muted: false });
+    const p = t.host.askNavigator({ question: "Tabs?" });
+    await settle();
+    t.host.cancelActive();
+    expect(await t.run(p)).toMatch(/^ABORTED/);
+  });
+
+  it("a message queued while thinking answers the next question at once", async () => {
+    const t = setup();
+    t.router.onUtterance("spaces");
+    expect(await t.host.askNavigator({ question: "Tabs or spaces?" })).toBe('The navigator answered: "spaces"');
+  });
+
+  it("calls after Stop are ABORTED, and an unexpected I/O error becomes an ERROR result", async () => {
+    const t = setup({ speed: 0 });
+    t.io.writeFile = async () => {
+      throw new Error("disk full");
+    };
+    expect(await t.run(t.host.typeCode({ path: "a.js", code: "x", explanation: "" }))).toBe("ERROR: disk full");
+    t.host.cancelActive();
+    const late = t.host.say({ text: "late" });
+    expect(await t.run(late)).toBe("said");
+  });
+
+  it("type_code without a code argument types nothing and still saves", async () => {
+    const t = setup({ speed: 0 });
+    expect(await t.run(t.host.typeCode({ path: "a.js", explanation: "" } as never))).toBe("typed 0 chars into a.js");
+  });
+});

@@ -109,3 +109,45 @@ describe("TauriPairPilot", () => {
     off();
   });
 });
+
+describe("TauriPairPilot edge cases", () => {
+  let port: TauriPairPilot;
+  beforeEach(() => {
+    invoke.mockReset();
+    invoke.mockResolvedValue(undefined);
+    listeners.clear();
+    port = new TauriPairPilot();
+  });
+
+  it("unsubscribing before listen resolves drops the late listener, and events after unsubscribe are ignored", async () => {
+    const seen: unknown[] = [];
+    const off = port.connect("t1", { onToolCall: async () => "x", onEvent: (e) => seen.push(e) });
+    off();
+    await flush();
+    emit("pair-pilot-event", { tileId: "t1", kind: "idle", aborted: false });
+    expect(seen).toEqual([]);
+  });
+
+  it("fills in missing args and params, and refuses with a plain error", async () => {
+    port.connect("t1", { onToolCall: async (c) => JSON.stringify(c.args), onEvent: () => {} });
+    port.onCliRequest("t1", async (req) => {
+      if (req.cmd === "pair.stop") throw "nope";
+      return req.params;
+    });
+    await flush();
+    emit("pair-pilot-tool", { tileId: "t1", callId: "c1", name: "say" });
+    emit("pair-pilot-cli", { requestId: "q1", tileId: "t1", cmd: "pair.status" });
+    emit("pair-pilot-cli", { requestId: "q2", tileId: "t1", cmd: "pair.stop", params: {} });
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("pair_tool_result", { tileId: "t1", callId: "c1", result: "{}" });
+    expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q1", ok: true, data: {}, error: null });
+    expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q2", ok: false, data: null, error: "nope" });
+    invoke.mockResolvedValueOnce("s");
+    await port.send("t1", { cwd: "/w", model: "m", prompt: "p", sessionId: null });
+    expect(invoke).toHaveBeenLastCalledWith("pair_send", { tileId: "t1", cwd: "/w", model: "m", prompt: "p", sessionId: null, cliCommand: null });
+    invoke.mockResolvedValueOnce(undefined);
+    expect(await port.listFiles("/w")).toEqual([]);
+    invoke.mockResolvedValueOnce(undefined);
+    expect(await port.readFile("/w/a")).toBeNull();
+  });
+});

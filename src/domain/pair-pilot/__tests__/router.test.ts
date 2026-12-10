@@ -97,3 +97,19 @@ describe("InterruptRouter", () => {
     expect(router.state).toBe("tool");
   });
 });
+
+describe("InterruptRouter state guards", () => {
+  it("turnStarted keeps a non-idle state, and ending a tool outside the tool state keeps it", async () => {
+    const { router } = setup();
+    router.turnStarted();
+    const tool: Interruptible = { interrupt: vi.fn() };
+    router.beginTool(tool);
+    router.turnStarted();
+    expect(router.state).toBe("tool");
+    const answer = router.waitForAnswer();
+    router.endTool(tool);
+    expect(router.state).toBe("asking");
+    router.onUtterance("ok");
+    await answer;
+  });
+});

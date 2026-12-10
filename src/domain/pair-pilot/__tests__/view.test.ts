@@ -33,3 +33,9 @@ describe("isNarrow", () => {
     expect(isNarrow(0)).toBe(false);
   });
 });
+
+describe("fileListEntries without work", () => {
+  it("lists plain files when nothing is mid-work", () => {
+    expect(fileListEntries(["a.js"], null, [])).toEqual([{ path: "a.js", marker: null }]);
+  });
+});

@@ -335,4 +335,89 @@ describe("PairController", () => {
     expect(c.relative("/ws/src/a.js")).toBe("src/a.js");
     expect(c.relative("/elsewhere/a.js")).toBeNull();
   });
+
+  it("mirrors replacements: highlight, delete and insert on the live document, ignoring other files", async () => {
+    const { c, port, clock } = setup();
+    port.files.set("/ws/a.js", "let b = 2;\n");
+    c.start("x");
+    c.setSpeed(40);
+    const p = port.handlers!.onToolCall({ callId: "1", name: "replace_code", args: { path: "a.js", find: "2", replace: "3", explanation: "" } });
+    const seen: Array<string | null> = [];
+    await runUntil(clock, () => {
+      const d = c.snapshot().liveDoc;
+      if (d?.highlight) seen.push("highlight");
+      return port.files.get("/ws/a.js") === "let b = 3;\n";
+    });
+    expect(await p).toMatch(/^replaced/);
+    expect(seen.length).toBeGreaterThan(0);
+    const tools = c.tools as unknown as { deps: { ui: { broadcast(m: unknown): void } } };
+    tools.deps.ui.broadcast({ type: "editor_insert", path: "other.js", at: 0, text: "x" });
+    tools.deps.ui.broadcast({ type: "editor_delete", path: "other.js", from: 0, to: 1 });
+    tools.deps.ui.broadcast({ type: "editor_highlight", path: "other.js", from: 0, to: 1 });
+    tools.deps.ui.broadcast({ type: "term_data", id: "nope", data: "x" });
+    tools.deps.ui.broadcast({ type: "term_exit", id: "nope", code: 0, timedOut: false, killed: false });
+    expect(c.snapshot().liveDoc!.content).toBe("let b = 3;\n");
+  });
+
+  it("ignores blank submits, double pauses and resumes, and blank agent messages", async () => {
+    const { c, port, v } = setup();
+    c.submit("   ");
+    expect(c.snapshot().transcript).toEqual([]);
+    c.resume();
+    c.pause();
+    c.pause();
+    expect(v.paused).toBe(1);
+    c.resume();
+    c.start("x");
+    port.handlers!.onEvent({ kind: "message", text: "  " });
+    port.handlers!.onEvent({ kind: "idle", aborted: false });
+    port.handlers!.onEvent({ kind: "idle", aborted: false });
+    expect(c.snapshot().transcript.map((e) => e.role)).toEqual(["navigator"]);
+  });
+
+  it("Stop when idle does not abort the engine", () => {
+    const { c, port } = setup();
+    c.stop();
+    expect(port.aborts).toBe(0);
+    expect(c.snapshot().transcript[0]!.text).toBe("Stopped by the navigator.");
+  });
+
+  it("an abort failure is noted in the transcript", async () => {
+    const { c, port } = setup();
+    port.abort = async () => {
+      throw new Error("gone");
+    };
+    c.start("x");
+    c.stop();
+    await flush();
+    expect(c.snapshot().transcript.slice(-1)[0]!.text).toBe("Abort failed: gone");
+  });
+
+  it("a non-Error send failure is reported too, and tool calls without args work", async () => {
+    const { c, port } = setup();
+    port.send = async () => {
+      throw "offline";
+    };
+    c.start("x");
+    await flush();
+    expect(c.snapshot().transcript.slice(-1)[0]!.text).toBe("Could not reach the agent: offline");
+    c.start("y");
+    expect(await port.handlers!.onToolCall({ callId: "1", name: "say", args: undefined as never })).toBe("ERROR: text is empty.");
+  });
+
+  it("a CLI start without params is refused, and a model param is optional", async () => {
+    const { port } = setup();
+    await expect(port.cli!({ requestId: "r", cmd: "pair.start", params: undefined as never })).rejects.toThrow(/task is empty/);
+    expect(await port.cli!({ requestId: "r", cmd: "pair.start", params: { task: "t", model: "" } })).toMatchObject({ model: "claude-opus-5.5" });
+  });
+
+  it("a message queued while the turn winds down starts the next turn", async () => {
+    const { c, port } = setup();
+    c.start("x");
+    c.submit("one more thing");
+    port.handlers!.onEvent({ kind: "idle", aborted: false });
+    await flush();
+    expect(port.sends.map((s) => s.prompt)).toEqual([taskPrompt("x"), navigatorPrompt("one more thing")]);
+    expect(c.snapshot().status).toBe("thinking");
+  });
 });

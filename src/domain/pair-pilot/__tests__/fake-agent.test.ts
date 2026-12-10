@@ -117,3 +117,46 @@ describe("FakePairAgent", () => {
     expect(t.calls).toEqual([{ name: "say", args: { text: expect.stringContaining("what did we build?") } }]);
   });
 });
+
+describe("FakePairAgent edge cases", () => {
+  it("reads empty words from an odd INTERRUPTED result, and takes a raw prompt as words", async () => {
+    expect(interruptionWords("INTERRUPTED somehow")).toBe("");
+    const t = host(() => "ok");
+    await agent().runTurn("just text", t.h, "s1");
+    expect(String(t.calls[0]!.args.text)).toContain("just text");
+  });
+
+  it("remembers a codeword given as the task", async () => {
+    const t = host(() => "ok");
+    await agent().runTurn(taskPrompt("the codeword is HERON"), t.h, "s1");
+    expect(t.calls).toEqual([{ name: "say", args: { text: "Got it, I'll remember that." } }]);
+  });
+
+  it("stops when its answer to an interruption is aborted, and when aborted mid-step", async () => {
+    const t = host((name) => (name === "type_code" ? 'INTERRUPTED by the navigator. Their words: "x". The edit to fizzbuzz.js was NOT applied.' : name === "say" && t.calls.length > 1 ? "ABORTED" : "ok"));
+    await agent().runTurn(taskPrompt("Build FizzBuzz"), t.h, "s1");
+    expect(t.calls.map((c) => c.name)).toEqual(["say", "type_code", "say"]);
+    let n = 0;
+    const t2 = host(() => "ok");
+    await new FakePairAgent({ thinkMs: 1, memory: memory(), isAborted: () => n++ > 0 }).runTurn(taskPrompt("Build FizzBuzz"), t2.h, "s1");
+    expect(t2.calls).toHaveLength(0);
+    await agent(() => true).runTurn(taskPrompt("parallel"), t2.h, "s1");
+    expect(t2.calls).toHaveLength(0);
+  });
+
+  it("an edit that was fully applied before the interruption is not redone, and a NOT applied one is", async () => {
+    let first = true;
+    const t = host((name) => {
+      if (name === "type_code" && first) {
+        first = false;
+        return 'INTERRUPTED by the navigator. Their words: "x". The edit to fizzbuzz.js was fully typed and saved. Answer them';
+      }
+      return name === "ask_navigator" ? 'The navigator answered: "no"' : "ok";
+    });
+    await agent().runTurn(taskPrompt("Build FizzBuzz"), t.h, "s1");
+    expect(t.calls.slice(1, 4).map((c) => c.name)).toEqual(["type_code", "say", "ask_navigator"]);
+    const t2 = host((name) => (name === "type_code" ? 'INTERRUPTED by the navigator. Their words: "x". The edit to fizzbuzz.js was NOT applied.' : "ok"));
+    await agent().runTurn(taskPrompt("Build FizzBuzz"), t2.h, "s1");
+    expect(t2.calls.filter((c) => c.name === "type_code")).toHaveLength(5);
+  });
+});

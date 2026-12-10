@@ -32,3 +32,13 @@ describe("readingTimeMs", () => {
     expect(readingTimeMs("hi")).toBe(400);
   });
 });
+
+describe("splitSentences long words", () => {
+  it("cuts at spaces when there is no comma, and hard-cuts one long word", () => {
+    const spaced = Array.from({ length: 40 }, (_, i) => `w${i}`).join(" ");
+    for (const p of splitSentences(spaced, 30)) expect(p.length).toBeLessThanOrEqual(30);
+    const word = "x".repeat(70);
+    expect(splitSentences(word, 30)).toEqual(["x".repeat(30), "x".repeat(30), "x".repeat(10)]);
+    expect(splitSentences("Hi. . Ok")).toEqual(["Hi. . Ok"]);
+  });
+});

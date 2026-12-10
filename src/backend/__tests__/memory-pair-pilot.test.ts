@@ -140,3 +140,41 @@ describe("MemoryPairPilot", () => {
     expect(said.slice(-1)[0]).toBe("The codeword was PELICAN.");
   });
 });
+
+describe("MemoryPairPilot edge cases", () => {
+  it("non-Error throws, silent commands, stale unsubscribes and a closed tile", async () => {
+    expect(simulateNode("throw 'boom'")).toEqual({ code: 1, output: "boom\n" });
+    const { port, files } = setup();
+    files.set("/w/quiet.js", "");
+    const out: string[] = [];
+    await port.runCommand("t1", { runId: "r", cwd: "/w/", command: "node quiet.js", timeoutMs: 10 }, (d) => out.push(d));
+    expect(out).toEqual([]);
+    const off1 = port.connect("t1", { onToolCall: async () => "ok", onEvent: () => {} });
+    const events: string[] = [];
+    port.connect("t1", { onToolCall: () => new Promise(() => {}), onEvent: (e) => events.push(e.kind) });
+    off1();
+    const offCli1 = port.onCliRequest("t1", async () => 1);
+    port.onCliRequest("t1", async () => 2);
+    offCli1();
+    expect(await port.cliCall("w1", "pair.status", {})).toBe(2);
+    await port.send("t1", { cwd: "/w", model: "m", prompt: navigatorPrompt("hi"), sessionId: null });
+    expect(events).toContain("turn_start");
+    const timed = await port.runCommand("t1", { runId: "s", cwd: "/w", command: "sleep 1", timeoutMs: 5 }, () => {});
+    expect(timed).toMatchObject({ timedOut: true, killed: false });
+  });
+
+  it("a tool call for a tile that disconnected mid-turn is ABORTED", async () => {
+    const { port } = setup();
+    let idle = false;
+    const off = port.connect("t1", {
+      onToolCall: async () => {
+        off();
+        return "said";
+      },
+      onEvent: (e) => (idle = e.kind === "idle"),
+    });
+    await port.send("t1", { cwd: "/w", model: "m", prompt: taskPrompt("Build FizzBuzz"), sessionId: null });
+    await until(() => port.log.some((l) => l.kind === "tool_result" && l.result.startsWith("ABORTED")));
+    expect(idle).toBe(false);
+  });
+});

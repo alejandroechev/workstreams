@@ -209,3 +209,38 @@ describe("WebSpeaker", () => {
     expect(done).toBe(true);
   });
 });
+
+describe("browser speech and mute", () => {
+  it("finds the browser's speechSynthesis, or reports none", async () => {
+    const { browserSpeechDeps } = await import("../speech");
+    expect(browserSpeechDeps()).toEqual({ synth: null, makeUtterance: null });
+    const w = window as unknown as Record<string, unknown>;
+    Object.defineProperty(window, "speechSynthesis", { value: new FakeSynth(), configurable: true });
+    w.SpeechSynthesisUtterance = class {
+      rate = 1;
+      voice = null;
+      lang = "en-US";
+      constructor(public text: string) {}
+    };
+    const deps = browserSpeechDeps();
+    expect(deps.synth).not.toBeNull();
+    expect(deps.makeUtterance!("hi").text).toBe("hi");
+    delete w.speechSynthesis;
+    delete w.SpeechSynthesisUtterance;
+  });
+
+  it("unmuting does not cancel, and an aborted signal while paused ends the speech", async () => {
+    const t = setup();
+    t.speaker.setMuted(false);
+    expect(t.synth.cancels).toBe(0);
+    expect(t.speaker.isMuted).toBe(false);
+    t.gate.pause();
+    const ac = new AbortController();
+    const p = t.speaker.speak("First one. Second one.", ac.signal);
+    ac.abort();
+    await p;
+    expect(t.synth.spoken).toEqual([]);
+    t.speaker.cancel();
+    expect(t.captions.slice(-1)[0]).toBeNull();
+  });
+});
