@@ -32,6 +32,8 @@ export interface UtteranceLike {
   onerror?: ((e: SpeechSynthesisErrorEvent) => void) | null;
   /** Ours, not the DOM's: called when the coordinator starts playing it (again, after a park). */
   onplay?: (() => void) | null;
+  /** Ours: called when the coordinator parks it (its tile paused); it replays later. */
+  onpark?: (() => void) | null;
 }
 
 /** The parts of `window.speechSynthesis` the speaker uses. */
@@ -59,6 +61,7 @@ interface Owned {
   onend: UtteranceLike["onend"];
   onerror: UtteranceLike["onerror"];
   onplay: UtteranceLike["onplay"];
+  onpark: UtteranceLike["onpark"];
   /** Bumped on every play and park, so events of an earlier play are ignored. */
   token: number;
 }
@@ -98,7 +101,7 @@ export class SharedSpeech {
   }
 
   private speak(tile: string, u: UtteranceLike): void {
-    this.queue.push({ tile, u, onend: u.onend, onerror: u.onerror, onplay: u.onplay, token: 0 });
+    this.queue.push({ tile, u, onend: u.onend, onerror: u.onerror, onplay: u.onplay, onpark: u.onpark, token: 0 });
     this.pump();
   }
 
@@ -122,11 +125,23 @@ export class SharedSpeech {
     this.real.speak(play);
   }
 
+  /**
+   * Cancels a tile's speech. The playing sentence is settled and its slot
+   * released at once: the browser's own error event (which a wedged engine
+   * may never fire) is ignored, so no tile can hold the voice forever.
+   */
   private cancel(tile: string): void {
     const mine = this.queue.filter((item) => item.tile === tile);
     this.queue = this.queue.filter((item) => item.tile !== tile);
+    const playing = this.current?.tile === tile ? this.current : null;
+    if (playing) {
+      playing.token++;
+      this.current = null;
+      this.real.cancel();
+      mine.unshift(playing);
+    }
     for (const item of mine) item.onerror?.({ error: "canceled" } as SpeechSynthesisErrorEvent);
-    if (this.current?.tile === tile) this.real.cancel();
+    this.pump();
   }
 
   private pause(tile: string): void {
@@ -138,6 +153,7 @@ export class SharedSpeech {
     this.current = null;
     this.queue.unshift(item);
     this.real.cancel();
+    item.onpark?.();
     this.pump();
   }
 
@@ -272,12 +288,13 @@ export class WebSpeaker {
     }
     return new Promise<void>((resolve) => {
       let settled = false;
-      const watchdog = new AbortController();
+      /** The current play's watchdog; a park stops it and a replay starts a fresh one. */
+      let watchdog: AbortController | null = null;
       const done = () => {
         if (settled) return;
         settled = true;
         this.live.delete(u);
-        watchdog.abort();
+        watchdog?.abort();
         signal.removeEventListener("abort", onAbort);
         resolve();
       };
@@ -285,23 +302,28 @@ export class WebSpeaker {
         synth.cancel();
         done();
       };
-      let watching = false;
       u.onend = done;
       u.onerror = done;
-      // The caption and the watchdog start when playback starts, not while
-      // the sentence waits for another tile's voice.
+      // The caption and the watchdog start when playback starts (again for a
+      // replay), not while the sentence waits for another tile's voice.
       u.onplay = () => {
         if (settled) return;
         this.deps.onCaption(sentence);
-        if (watching) return;
-        watching = true;
+        watchdog?.abort();
+        const mine = new AbortController();
+        watchdog = mine;
         const words = sentence.split(/\s+/).length;
         const limit = ((words / 150) * 60_000) / this.rate + 4000;
-        void gatedSleep(this.deps.clock, this.deps.gate, limit, watchdog.signal).then(() => {
-          if (settled) return;
+        void gatedSleep(this.deps.clock, this.deps.gate, limit, mine.signal).then(() => {
+          if (settled || mine.signal.aborted) return;
           synth.cancel();
           done();
         });
+      };
+      u.onpark = () => {
+        watchdog?.abort();
+        watchdog = null;
+        this.deps.onCaption(null);
       };
       this.live.add(u);
       signal.addEventListener("abort", onAbort, { once: true });

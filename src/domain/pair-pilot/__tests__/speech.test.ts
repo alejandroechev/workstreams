@@ -398,3 +398,83 @@ describe("SharedSpeech playback slots (round 2 f9)", () => {
     expect(done).toBe(true);
   });
 });
+
+describe("SharedSpeech cancel and watchdogs (round 3 f8)", () => {
+  /** A browser whose cancel never fires the utterance's error. */
+  class WedgedSynth extends FakeSynth {
+    cancel() {
+      this.cancels++;
+    }
+  }
+
+  it("a cancel releases the slot without waiting on the browser, so other tiles still speak", async () => {
+    const { SharedSpeech } = await import("../speech");
+    const real = new WedgedSynth();
+    const s = new SharedSpeech(real);
+    const clock = new ManualClock();
+    const mk = (tile: string) =>
+      new WebSpeaker({ synth: s.channel(tile), makeUtterance: (text) => ({ text, rate: 1, voice: null, lang: "en-US" }), clock, gate: new PauseGate(), onCaption: () => {} });
+    const one = mk("one");
+    const two = mk("two");
+    let oneDone = false;
+    void one.speak("Never ends.", new AbortController().signal).then(() => (oneDone = true));
+    let twoDone = false;
+    void two.speak("Then me.", new AbortController().signal).then(() => (twoDone = true));
+    await flush();
+    // The first sentence's watchdog gives up on it; the browser never confirms.
+    await clock.advance(6000);
+    await flush();
+    expect(oneDone).toBe(true);
+    expect(real.queue.map((u) => u.text).slice(-1)).toEqual(["Then me."]);
+    real.queue.slice(-1)[0]!.onend?.({} as SpeechSynthesisEvent);
+    await flush();
+    expect(twoDone).toBe(true);
+  });
+
+  it("a channel cancel of the playing sentence settles it at once and plays the next tile", async () => {
+    const { SharedSpeech } = await import("../speech");
+    const real = new WedgedSynth();
+    const s = new SharedSpeech(real);
+    const a = s.channel("a");
+    const b = s.channel("b");
+    const log: string[] = [];
+    a.speak({ text: "a", rate: 1, voice: null, lang: "en-US", onerror: (e) => log.push(`a:${e.error}`) });
+    b.speak({ text: "b", rate: 1, voice: null, lang: "en-US", onplay: () => log.push("b:play") });
+    a.cancel();
+    expect(log).toEqual(["a:canceled", "b:play"]);
+  });
+
+  it("a parked sentence's watchdog stops on park and restarts only when its replay plays", async () => {
+    const { SharedSpeech } = await import("../speech");
+    const real = new FakeSynth();
+    const s = new SharedSpeech(real);
+    const clock = new ManualClock();
+    const gate = new PauseGate();
+    const one = new WebSpeaker({ synth: s.channel("one"), makeUtterance: (text) => ({ text, rate: 1, voice: null, lang: "en-US" }), clock, gate, onCaption: () => {} });
+    const two = new WebSpeaker({ synth: s.channel("two"), makeUtterance: (text) => ({ text, rate: 1, voice: null, lang: "en-US" }), clock, gate: new PauseGate(), onCaption: () => {} });
+    let done = false;
+    void one.speak("A short first one.", new AbortController().signal).then(() => (done = true));
+    await flush();
+    await clock.advance(3000);
+    gate.pause();
+    one.pause();
+    void two.speak(`${"word ".repeat(60)}end.`, new AbortController().signal);
+    await flush();
+    gate.resume();
+    one.resume();
+    // The replay waits behind the other tile, longer than the first watchdog's remainder.
+    await clock.advance(5000);
+    await flush();
+    expect(done).toBe(false);
+    real.finishCurrent();
+    await flush();
+    expect(real.queue.map((u) => u.text)).toEqual(["A short first one."]);
+    // A fresh watchdog for the replay: not expired yet.
+    await clock.advance(3000);
+    await flush();
+    expect(done).toBe(false);
+    real.finishCurrent();
+    await flush();
+    expect(done).toBe(true);
+  });
+});
