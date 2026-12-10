@@ -118,6 +118,8 @@ struct TileCalls {
     retired: HashMap<u64, &'static str>,
     /// A Stop is in progress: the aborted turn's events are swallowed.
     aborting: bool,
+    /// Bumped by every Stop; a send that saw it change never starts its turn.
+    abort_epoch: u64,
     idle_seen: bool,
     next_seq: u64,
     next_run: u64,
@@ -464,6 +466,7 @@ impl ToolRelay {
         let generation = self.with_tile(tile_id, |t| {
             let current = t.generation;
             t.retire(current, ABORTED_RESULT);
+            t.abort_epoch += 1;
             t.aborting = true;
             t.idle_seen = false;
             t.generation
@@ -474,6 +477,10 @@ impl ToolRelay {
             .retain(|(tile, _), _| tile != tile_id);
         self.notify.notify_waiters();
         generation
+    }
+
+    pub fn abort_epoch(&self, tile_id: &str) -> u64 {
+        self.with_tile(tile_id, |t| t.abort_epoch)
     }
 
     pub fn end_abort(&self, tile_id: &str) {
@@ -551,6 +558,10 @@ pub trait PairSession: Send + Sync {
     async fn send(&self, prompt: &str) -> Result<(), String>;
     async fn abort(&self) -> Result<(), String>;
     async fn disconnect(&self);
+    /// Drops the session's transport for good (the SDK: stops, or kills, its
+    /// own CLI process), so nothing sent through it can reach a later
+    /// session — even one resuming the same id.
+    async fn shutdown(&self);
 }
 
 /// The seam between the engine and the Copilot SDK; tests supply a fake.
@@ -575,18 +586,25 @@ struct OpenSession {
 
 /// The per-tile sessions.
 ///
-/// Every operation on a tile (open, send, abort, close) runs under that
-/// tile's own lock, and carries the identity of the tile *mount* that issued
-/// it: a send from a new mount replaces the old mount's session, and an old
-/// mount's abort or close never touches a newer one. Each opened session has
-/// its own key; once it is fenced (replaced, or discarded after a Stop that
-/// did not finish in time) its tool calls and events never reach the tile.
+/// Every operation carries the identity of the tile *mount* that issued it: a
+/// send from a new mount replaces the old mount's session, and an old mount's
+/// abort or close never touches a newer one. Each opened session has its own
+/// key; once it is fenced its tool calls and events never reach the tile.
+///
+/// Sends for a tile run one at a time. A Stop or a close fences the tile at
+/// once (a new generation; waiting calls end ABORTED) without waiting for a
+/// send that may be stuck opening a session; that send then never starts its
+/// turn. A discarded session is torn down in the background — bounded, and
+/// ending with its transport shut down for good — and the next open for the
+/// tile waits for that teardown, so a late abort or disconnect of the old
+/// session can never reach the one that resumes its id.
 pub struct PairEngine {
     runtime: Arc<dyn PairRuntime>,
     emitter: Arc<dyn Emitter>,
     relay: Arc<ToolRelay>,
     sessions: Mutex<HashMap<String, OpenSession>>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    teardowns: Mutex<HashMap<String, Vec<tokio::task::JoinHandle<()>>>>,
     next_key: std::sync::atomic::AtomicU64,
     /// The bound on a whole Stop: the abort call and the aborted turn's idle.
     abort_wait: std::time::Duration,
@@ -610,6 +628,7 @@ impl PairEngine {
             emitter,
             sessions: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
+            teardowns: Mutex::new(HashMap::new()),
             next_key: std::sync::atomic::AtomicU64::new(1),
             abort_wait,
         }
@@ -628,21 +647,43 @@ impl PairEngine {
         self.runtime.list_models(cli_command).await
     }
 
-    /// Drops the tile's session from the engine and fences it off, then lets
-    /// it wind down in the background (bounded); it stays on disk for resume.
+    /// Drops the tile's session from the engine and fences it off, then tears
+    /// it down in the background: a bounded abort and disconnect, then its
+    /// transport is shut down. It stays on disk for resume.
     fn discard(&self, tile_id: &str) -> Option<String> {
         let open = self.sessions.lock().unwrap().remove(tile_id)?;
         self.relay.fence(tile_id);
         let id = open.session.id();
         let wait = self.abort_wait;
-        tokio::spawn(async move {
+        let teardown = tokio::spawn(async move {
             let _ = tokio::time::timeout(wait, async {
                 let _ = open.session.abort().await;
                 open.session.disconnect().await;
             })
             .await;
+            open.session.shutdown().await;
         });
+        self.teardowns
+            .lock()
+            .unwrap()
+            .entry(tile_id.to_string())
+            .or_default()
+            .push(teardown);
         Some(id)
+    }
+
+    /// The barrier before an open: every discarded session of the tile is
+    /// fully torn down first.
+    async fn await_teardowns(&self, tile_id: &str) {
+        let pending = self
+            .teardowns
+            .lock()
+            .unwrap()
+            .remove(tile_id)
+            .unwrap_or_default();
+        for teardown in pending {
+            let _ = teardown.await;
+        }
     }
 
     /// Starts a turn for the tile, opening (or resuming) its session first
@@ -661,6 +702,7 @@ impl PairEngine {
     ) -> Result<String, String> {
         let lock = self.tile_lock(tile_id);
         let _op = lock.lock().await;
+        let epoch = self.relay.abort_epoch(tile_id);
         let reusable = self
             .sessions
             .lock()
@@ -672,6 +714,7 @@ impl PairEngine {
             Some(session) => session,
             None => {
                 let resume_id = self.discard(tile_id).or(session_id);
+                self.await_teardowns(tile_id).await;
                 let key = self
                     .next_key
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -711,7 +754,15 @@ impl PairEngine {
                 session
             }
         };
+        // A Stop or close landed while the session was opening: the turn never starts.
+        if self.relay.abort_epoch(tile_id) != epoch {
+            return Err("The pairing was stopped before the turn started.".to_string());
+        }
         session.send(prompt).await?;
+        if self.relay.abort_epoch(tile_id) != epoch {
+            // It landed while the prompt was being sent: stop that turn too.
+            let _ = tokio::time::timeout(self.abort_wait, session.abort()).await;
+        }
         Ok(session.id())
     }
 
@@ -729,15 +780,14 @@ impl PairEngine {
         self.relay.ack(tile_id, mount, call_id)
     }
 
-    /// Stops the tile's turn: its generation is retired (waiting and queued
-    /// calls end ABORTED), and the SDK abort plus the aborted turn's idle are
-    /// awaited together, bounded. If that does not finish in time (or fails),
-    /// the session is discarded instead of reused: fenced off, and resumed
-    /// fresh on the next send. Returns the new generation. An abort from a
-    /// mount that no longer owns the tile does nothing.
+    /// Stops the tile's turn. The fence comes first and at once: the
+    /// generation is retired (waiting and queued calls end ABORTED) without
+    /// waiting for any other operation. Then the SDK abort and the aborted
+    /// turn's idle are awaited together, bounded; if that does not finish in
+    /// time (or fails), the session is discarded instead of reused, and
+    /// resumed fresh on the next send. Returns the new generation. An abort
+    /// from a mount that no longer owns the tile does nothing.
     pub async fn abort(&self, tile_id: &str, mount: &str) -> Result<u64, String> {
-        let lock = self.tile_lock(tile_id);
-        let _op = lock.lock().await;
         if self
             .relay
             .mount(tile_id)
@@ -769,12 +819,10 @@ impl PairEngine {
         Ok(generation)
     }
 
-    /// The tile (or its workstream) closed: its session is discarded. A close
-    /// from a mount that no longer owns the tile does nothing. Returns whether
-    /// it acted.
+    /// The tile (or its workstream) closed: its session is fenced and
+    /// discarded at once. A close from a mount that no longer owns the tile
+    /// does nothing. Returns whether it acted.
     pub async fn close(&self, tile_id: &str, mount: &str) -> bool {
-        let lock = self.tile_lock(tile_id);
-        let _op = lock.lock().await;
         if self
             .relay
             .mount(tile_id)
@@ -1815,20 +1863,34 @@ impl SdkRuntime {
         }
     }
 
-    async fn client(&self, cli_command: Option<&str>) -> Result<Arc<copilot_sdk::Client>, String> {
+    fn cli_path(&self, cli_command: Option<&str>) -> Result<PathBuf, String> {
         let home = dirs::home_dir();
         let path_env = self.path_env.clone();
-        let cli = resolve_cli_path(
+        resolve_cli_path(
             cli_command,
             &|program| which_in(program, path_env.as_deref()),
             home.as_deref(),
-        )?;
+        )
+    }
+
+    /// The shared client, for listing models.
+    async fn client(&self, cli_command: Option<&str>) -> Result<Arc<copilot_sdk::Client>, String> {
+        let cli = self.cli_path(cli_command)?;
         let mut slot = self.client.lock().await;
         if let Some((path, client)) = slot.as_ref() {
             if *path == cli {
                 return Ok(client.clone());
             }
         }
+        let client = self.start_client(&cli).await?;
+        *slot = Some((cli, client.clone()));
+        Ok(client)
+    }
+
+    /// A client of its own (its own CLI process over stdio), so a session's
+    /// transport can be shut down without touching any other session.
+    async fn start_client(&self, cli: &Path) -> Result<Arc<copilot_sdk::Client>, String> {
+        let cli = cli.to_path_buf();
         let mut process = copilot_sdk::SpawnedProcessOptions::new();
         process.program = copilot_sdk::CliProgram::Path(cli.clone());
         process.env_remove.push("COPILOT_CLI_PATH".into());
@@ -1844,9 +1906,7 @@ impl SdkRuntime {
         let client = copilot_sdk::Client::start(options)
             .await
             .map_err(|e| format!("Could not start the Copilot CLI at {}: {e}", cli.display()))?;
-        let client = Arc::new(client);
-        *slot = Some((cli, client.clone()));
-        Ok(client)
+        Ok(Arc::new(client))
     }
 }
 
@@ -1910,6 +1970,8 @@ fn approve(request: &copilot_sdk::types::PermissionRequestData) -> bool {
 
 struct SdkSession {
     session: copilot_sdk::session::Session,
+    /// The session's own client: shutting it down ends its CLI process.
+    client: Arc<copilot_sdk::Client>,
 }
 
 #[async_trait]
@@ -1930,6 +1992,14 @@ impl PairSession for SdkSession {
     async fn disconnect(&self) {
         let _ = self.session.disconnect().await;
     }
+    async fn shutdown(&self) {
+        let stopped =
+            tokio::time::timeout(std::time::Duration::from_secs(2), self.client.stop()).await;
+        if !matches!(stopped, Ok(Ok(()))) {
+            // Its CLI process is killed by PID: nothing it had queued can reach another session.
+            self.client.force_stop();
+        }
+    }
 }
 
 #[async_trait]
@@ -1946,7 +2016,8 @@ impl PairRuntime for SdkRuntime {
         relay: Arc<ToolRelay>,
         _emitter: Arc<dyn Emitter>,
     ) -> Result<Arc<dyn PairSession>, String> {
-        let client = self.client(spec.cli_command.as_deref()).await?;
+        let cli = self.cli_path(spec.cli_command.as_deref())?;
+        let client = self.start_client(&cli).await?;
         let tools = sdk_tools(&spec.tile_id, spec.key, &relay);
         let allowed = available_tools()?;
         let system = copilot_sdk::SystemMessageConfig::new()
@@ -1967,7 +2038,7 @@ impl PairRuntime for SdkRuntime {
                         .with_tools(|t| t.with_definitions(tools).with_available_tools(allowed)),
                 )
                 .await
-                .map_err(|e| format!("Could not resume the pairing session: {e}"))?,
+                .map_err(|e| format!("Could not resume the pairing session: {e}")),
             None => client
                 .create_session(
                     copilot_sdk::CreateSessionOptions::default()
@@ -1982,7 +2053,14 @@ impl PairRuntime for SdkRuntime {
                         .with_tools(|t| t.with_definitions(tools).with_available_tools(allowed)),
                 )
                 .await
-                .map_err(|e| format!("Could not start a pairing session: {e}"))?,
+                .map_err(|e| format!("Could not start a pairing session: {e}")),
+        };
+        let session = match session {
+            Ok(session) => session,
+            Err(e) => {
+                client.force_stop();
+                return Err(e);
+            }
         };
         let mut events = session.subscribe();
         let tile_id = spec.tile_id.clone();
@@ -2010,7 +2088,7 @@ impl PairRuntime for SdkRuntime {
                 }
             }
         });
-        Ok(Arc::new(SdkSession { session }))
+        Ok(Arc::new(SdkSession { session, client }))
     }
 }
 
@@ -2549,13 +2627,23 @@ mod tests {
         disconnects: Arc<AtomicUsize>,
         fail: bool,
         hang_abort: bool,
+        /// How long opening a session takes.
+        open_ms: u64,
+        /// How long a disconnect takes.
+        disconnect_ms: u64,
+        /// Every lifecycle step, in order: "open s1", "abort s1#1", "shutdown s1#1"…
+        log: Arc<Mutex<Vec<String>>>,
     }
 
     struct FakeSession {
         id: String,
+        /// Which open of that id this is: "s1#2" is the second session object for s1.
+        label: String,
         tile: String,
         key: u64,
         hang_abort: bool,
+        disconnect_ms: u64,
+        log: Arc<Mutex<Vec<String>>>,
         relay: Arc<ToolRelay>,
         sent: Arc<Mutex<Vec<String>>>,
         aborts: Arc<AtomicUsize>,
@@ -2573,6 +2661,10 @@ mod tests {
         }
         async fn abort(&self) -> Result<(), String> {
             self.aborts.fetch_add(1, Ordering::SeqCst);
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("abort {}", self.label));
             if self.hang_abort {
                 std::future::pending::<()>().await;
             }
@@ -2585,7 +2677,18 @@ mod tests {
             Ok(())
         }
         async fn disconnect(&self) {
+            tokio::time::sleep(std::time::Duration::from_millis(self.disconnect_ms)).await;
             self.disconnects.fetch_add(1, Ordering::SeqCst);
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("disconnect {}", self.label));
+        }
+        async fn shutdown(&self) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("shutdown {}", self.label));
         }
     }
 
@@ -2603,15 +2706,22 @@ mod tests {
             if self.fail {
                 return Err("no CLI".into());
             }
+            tokio::time::sleep(std::time::Duration::from_millis(self.open_ms)).await;
             let mut opened = self.opened.lock().unwrap();
             opened.push((spec.model.clone(), spec.cwd.clone(), spec.resume_id.clone()));
+            let id = spec
+                .resume_id
+                .unwrap_or_else(|| format!("s{}", opened.len()));
+            let label = format!("{id}#{}", opened.len());
+            self.log.lock().unwrap().push(format!("open {label}"));
             Ok(Arc::new(FakeSession {
-                id: spec
-                    .resume_id
-                    .unwrap_or_else(|| format!("s{}", opened.len())),
+                id,
+                label,
                 tile: spec.tile_id.clone(),
                 key: spec.key,
                 hang_abort: self.hang_abort,
+                disconnect_ms: self.disconnect_ms,
+                log: self.log.clone(),
                 relay,
                 sent: self.sent.clone(),
                 aborts: self.aborts.clone(),
@@ -2727,7 +2837,7 @@ mod tests {
         assert_eq!(call.await.unwrap(), ABORTED_RESULT);
         assert_eq!(runtime.aborts.load(Ordering::SeqCst), 1);
         assert!(engine.close("t1", "m").await);
-        settle().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(runtime.disconnects.load(Ordering::SeqCst), 1);
         assert_eq!(engine.abort("t1", "m").await.unwrap(), 3);
         assert!(engine.tool_result("t1", "m", "c1", "x".into()).is_err());
@@ -2848,6 +2958,81 @@ mod tests {
             .unwrap();
         assert_ne!(engine.session_key("t1"), Some(old_key));
         assert_eq!(runtime.opened.lock().unwrap()[1].2, Some(id));
+    }
+
+    #[tokio::test]
+    async fn a_discarded_session_is_fully_torn_down_before_its_id_is_resumed() {
+        let runtime = Arc::new(FakeRuntime {
+            hang_abort: true,
+            disconnect_ms: 150,
+            ..Default::default()
+        });
+        let recorder = Arc::new(Recorder::default());
+        let relay = relay(&recorder);
+        let engine = PairEngine::with_relay(
+            runtime.clone(),
+            recorder,
+            relay,
+            std::time::Duration::from_millis(100),
+        );
+        let id = engine
+            .send("t1", "m", "/w", "m1", None, "a", None)
+            .await
+            .unwrap();
+        // The Stop times out: the session is discarded and torn down in the background.
+        engine.abort("t1", "m").await.unwrap();
+        // The next send resumes the same id — only after the old one is gone.
+        let again = engine
+            .send("t1", "m", "/w", "m1", Some(id.clone()), "b", None)
+            .await
+            .unwrap();
+        assert_eq!(again, id, "the conversation's context is kept");
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let log = runtime.log.lock().unwrap().clone();
+        let shutdown = log.iter().position(|l| l == "shutdown s1#1").unwrap();
+        let reopen = log.iter().position(|l| l == "open s1#2").unwrap();
+        assert!(shutdown < reopen, "{log:?}");
+        assert!(
+            log[reopen..].iter().all(|l| !l.ends_with("s1#1")),
+            "nothing of the old session after the resume: {log:?}"
+        );
+        assert_eq!(runtime.opened.lock().unwrap()[1].2, Some(id));
+    }
+
+    #[tokio::test]
+    async fn a_stop_fences_at_once_even_while_a_send_is_stuck_opening() {
+        let runtime = Arc::new(FakeRuntime {
+            open_ms: 400,
+            ..Default::default()
+        });
+        let recorder = Arc::new(Recorder::default());
+        let relay = relay(&recorder);
+        let engine = Arc::new(PairEngine::with_relay(
+            runtime.clone(),
+            recorder,
+            relay,
+            std::time::Duration::from_millis(100),
+        ));
+        let e = engine.clone();
+        let send =
+            tokio::spawn(async move { e.send("t1", "m", "/w", "m1", None, "go", None).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let started = std::time::Instant::now();
+        let generation = engine.abort("t1", "m").await.unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "the Stop did not wait for the open"
+        );
+        assert_eq!(engine.relay().generation("t1"), generation);
+        // The open finishes later, but its turn never starts.
+        assert!(send.await.unwrap().is_err());
+        assert!(runtime.sent.lock().unwrap().is_empty());
+        // The next send uses the session normally.
+        engine
+            .send("t1", "m", "/w", "m1", None, "again", None)
+            .await
+            .unwrap();
+        assert_eq!(*runtime.sent.lock().unwrap(), vec!["again"]);
     }
 
     #[tokio::test]

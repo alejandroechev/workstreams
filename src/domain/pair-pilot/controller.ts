@@ -365,8 +365,8 @@ export class PairController {
     const timedOut = clock.sleep(STOP_TIMEOUT_MS, timer.signal).then(() => {
       if (!timer.signal.aborted) throw new Error("the engine did not acknowledge in time");
     });
-    const done = cancelled
-      .then(() => Promise.race([this.deps.port.abort(this.deps.tileId, mount), timedOut]))
+    // The deadline covers the whole chain: the native cancel, then the abort.
+    const done = Promise.race([cancelled.then(() => this.deps.port.abort(this.deps.tileId, mount)), timedOut])
       .then((generation) => {
         if (typeof generation === "number") this.minGeneration = Math.max(this.minGeneration, generation);
       })

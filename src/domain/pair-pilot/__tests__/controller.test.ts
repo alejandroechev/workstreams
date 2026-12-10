@@ -639,3 +639,23 @@ describe("PairController terminal history (round 3 f7)", () => {
     expect(capTerminal([{ id: "t1", command: "x", output: "y".repeat(TERMINAL_CHAR_LIMIT * 2), code: 0, done: true, timedOut: false, killed: false }])[0].output.length).toBeLessThanOrEqual(TERMINAL_CHAR_LIMIT);
   });
 });
+
+describe("PairController Stop deadline (round 3 f3)", () => {
+  it("covers the native cancel too: a hung cancel still ends the Stop in time and rotates the mount", async () => {
+    const { c, port, clock } = setup();
+    c.start("x");
+    const first = port.sends[0].mountId;
+    const typing = port.handlers!.onToolCall({ callId: "a", name: "type_code", args: { path: "a.js", code: "const a = 1;\n".repeat(20) } });
+    await clock.advance(200);
+    port.cancelOp = () => new Promise(() => {});
+    const stopping = c.stop();
+    c.submit("next");
+    await clock.advance(STOP_TIMEOUT_MS);
+    await stopping;
+    await flush();
+    expect(c.snapshot().stopping).toBe(false);
+    expect(port.sends[1].mountId).not.toBe(first);
+    expect(port.sends[1].prompt).toBe(navigatorPrompt("next"));
+    void typing;
+  });
+});
