@@ -318,6 +318,18 @@ describe("PairController", () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
+  it("reconnects after a dispose, as a remount does", () => {
+    const port = new StubPort();
+    const changes: unknown[] = [];
+    const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: voice(), onChange: (s) => changes.push(s) });
+    c.connect();
+    c.dispose();
+    c.connect();
+    expect(port.handlers).not.toBeNull();
+    c.setSpeed(5);
+    expect(changes).toHaveLength(1);
+  });
+
   it("resolves workspace-relative paths", () => {
     const { c } = setup();
     expect(c.relative("/ws/src/a.js")).toBe("src/a.js");

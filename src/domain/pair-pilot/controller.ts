@@ -177,8 +177,9 @@ export class PairController {
     });
   }
 
-  /** Subscribes to the port; call once when the tile mounts. */
+  /** Subscribes to the port when the tile mounts (again after a dispose, as React's StrictMode does). */
   connect(): void {
+    this.disposed = false;
     this.disposers.push(
       this.deps.port.connect(this.deps.tileId, {
         onToolCall: (call) => this.onToolCall(call),
