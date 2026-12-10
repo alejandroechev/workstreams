@@ -1,0 +1,211 @@
+import { describe, expect, it } from "vitest";
+import { PauseGate } from "../pacing";
+import { MAX_RATE, MIN_RATE, WebSpeaker, clampRate, filterEnglishVoices, type SynthLike, type UtteranceLike } from "../speech";
+import { ManualClock, flush } from "./fake-clock";
+
+type Voice = { name: string; lang: string };
+
+/** speechSynthesis double: utterances finish when the test says so; cancel fires `error`. */
+class FakeSynth implements SynthLike {
+  queue: UtteranceLike[] = [];
+  spoken: Array<{ text: string; rate: number; voice: string | null }> = [];
+  paused = false;
+  cancels = 0;
+  voices: Voice[] = [];
+  private listeners: Array<() => void> = [];
+  getVoices() {
+    return this.voices as unknown as SpeechSynthesisVoice[];
+  }
+  speak(u: UtteranceLike) {
+    this.queue.push(u);
+    this.spoken.push({ text: u.text, rate: u.rate, voice: (u.voice as Voice | null)?.name ?? null });
+  }
+  cancel() {
+    this.cancels++;
+    const q = this.queue;
+    this.queue = [];
+    for (const u of q) u.onerror?.({ error: "canceled" } as SpeechSynthesisErrorEvent);
+  }
+  pause() {
+    this.paused = true;
+  }
+  resume() {
+    this.paused = false;
+  }
+  addEventListener(_: string, fn: () => void) {
+    this.listeners.push(fn);
+  }
+  removeEventListener() {}
+  fireVoicesChanged() {
+    for (const fn of this.listeners) fn();
+  }
+  finishCurrent() {
+    const u = this.queue.shift();
+    u?.onend?.({} as SpeechSynthesisEvent);
+  }
+}
+
+function setup() {
+  const synth = new FakeSynth();
+  const clock = new ManualClock();
+  const gate = new PauseGate();
+  const captions: Array<string | null> = [];
+  const speaker = new WebSpeaker({
+    synth,
+    makeUtterance: (text) => ({ text, rate: 1, voice: null, lang: "en-US" }),
+    clock,
+    gate,
+    onCaption: (c) => captions.push(c),
+  });
+  return { synth, clock, gate, captions, speaker };
+}
+
+describe("filterEnglishVoices", () => {
+  it("keeps English voices and drops novelty ones", () => {
+    const voices = [
+      { name: "Samantha", lang: "en-US" },
+      { name: "Daniel", lang: "en-GB" },
+      { name: "Zarvox", lang: "en-US" },
+      { name: "Bells", lang: "en-US" },
+      { name: "Bad News", lang: "en-US" },
+      { name: "Amélie", lang: "fr-CA" },
+    ] as SpeechSynthesisVoice[];
+    expect(filterEnglishVoices(voices).map((v) => v.name)).toEqual(["Samantha", "Daniel"]);
+  });
+});
+
+describe("clampRate", () => {
+  it("keeps the rate within 0.7–1.6", () => {
+    expect(MIN_RATE).toBe(0.7);
+    expect(MAX_RATE).toBe(1.6);
+    expect(clampRate(0.1)).toBe(0.7);
+    expect(clampRate(3)).toBe(1.6);
+    expect(clampRate(1.2)).toBe(1.2);
+    expect(clampRate(Number.NaN)).toBe(1);
+  });
+});
+
+describe("WebSpeaker", () => {
+  it("loads voices after voiceschanged when the first list is empty", async () => {
+    const t = setup();
+    const p = t.speaker.loadVoices(5000);
+    t.synth.voices = [{ name: "Samantha", lang: "en-US" }, { name: "Zarvox", lang: "en-US" }];
+    t.synth.fireVoicesChanged();
+    expect((await p).map((v) => v.name)).toEqual(["Samantha"]);
+  });
+
+  it("gives up waiting for voices after the timeout", async () => {
+    const t = setup();
+    const p = t.speaker.loadVoices(1000);
+    await t.clock.advance(1000);
+    expect(await p).toEqual([]);
+  });
+
+  it("speaks sentence by sentence with captions, waiting for each end", async () => {
+    const t = setup();
+    t.speaker.setRate(1.3);
+    let done = false;
+    void t.speaker.speak("First one. Second one!", new AbortController().signal).then(() => (done = true));
+    await flush();
+    expect(t.synth.spoken.map((s) => s.text)).toEqual(["First one."]);
+    expect(t.synth.spoken[0]!.rate).toBe(1.3);
+    expect(t.captions.slice(-1)[0]).toBe("First one.");
+    t.synth.finishCurrent();
+    await flush();
+    expect(t.synth.spoken.map((s) => s.text)).toEqual(["First one.", "Second one!"]);
+    expect(t.captions.slice(-1)[0]).toBe("Second one!");
+    expect(done).toBe(false);
+    t.synth.finishCurrent();
+    await flush();
+    expect(done).toBe(true);
+    expect(t.captions.slice(-1)[0]).toBeNull();
+  });
+
+  it("uses the chosen voice", async () => {
+    const t = setup();
+    t.synth.voices = [{ name: "Samantha", lang: "en-US" }, { name: "Daniel", lang: "en-GB" }];
+    await t.speaker.loadVoices();
+    t.speaker.setVoice("Daniel");
+    void t.speaker.speak("Hi there.", new AbortController().signal);
+    await flush();
+    expect(t.synth.spoken[0]!.voice).toBe("Daniel");
+  });
+
+  it("aborting cancels speech and settles even though cancel fires error, not end", async () => {
+    const t = setup();
+    const ac = new AbortController();
+    let done = false;
+    void t.speaker.speak("One. Two. Three.", ac.signal).then(() => (done = true));
+    await flush();
+    ac.abort();
+    await flush();
+    expect(done).toBe(true);
+    expect(t.synth.cancels).toBeGreaterThan(0);
+    expect(t.synth.spoken).toHaveLength(1);
+    expect(t.captions.slice(-1)[0]).toBeNull();
+  });
+
+  it("muted: speaks nothing and waits a reading-time delay instead", async () => {
+    const t = setup();
+    t.speaker.setMuted(true);
+    let done = false;
+    void t.speaker.speak("one two three four", new AbortController().signal).then(() => (done = true));
+    await t.clock.advance(1000);
+    expect(done).toBe(false);
+    await t.clock.advance(300);
+    await flush();
+    expect(done).toBe(true);
+    expect(t.synth.spoken).toEqual([]);
+  });
+
+  it("muting mid-speech cancels the current sentence and reads the rest silently", async () => {
+    const t = setup();
+    let done = false;
+    void t.speaker.speak("First one. Second one.", new AbortController().signal).then(() => (done = true));
+    await flush();
+    t.speaker.setMuted(true);
+    await t.clock.advance(1000);
+    await flush();
+    expect(done).toBe(true);
+    expect(t.synth.spoken.map((s) => s.text)).toEqual(["First one."]);
+  });
+
+  it("pause and resume forward to the synth, and a paused gate holds the next sentence", async () => {
+    const t = setup();
+    void t.speaker.speak("First one. Second one.", new AbortController().signal);
+    await flush();
+    t.gate.pause();
+    t.speaker.pause();
+    expect(t.synth.paused).toBe(true);
+    t.synth.finishCurrent();
+    await flush();
+    expect(t.synth.spoken).toHaveLength(1);
+    t.gate.resume();
+    t.speaker.resume();
+    await flush();
+    expect(t.synth.paused).toBe(false);
+    expect(t.synth.spoken).toHaveLength(2);
+  });
+
+  it("a sentence whose end never fires is given up after a watchdog delay", async () => {
+    const t = setup();
+    let done = false;
+    void t.speaker.speak("Stuck sentence.", new AbortController().signal).then(() => (done = true));
+    await t.clock.advance(10_000);
+    await flush();
+    expect(done).toBe(true);
+  });
+
+  it("without speechSynthesis it falls back to the reading delay", async () => {
+    const speaker = new WebSpeaker({ synth: null, makeUtterance: null, clock: new ManualClock(), gate: new PauseGate(), onCaption: () => {} });
+    expect(speaker.supported).toBe(false);
+    expect(await speaker.loadVoices()).toEqual([]);
+    const clock = new ManualClock();
+    const s2 = new WebSpeaker({ synth: null, makeUtterance: null, clock, gate: new PauseGate(), onCaption: () => {} });
+    let done = false;
+    void s2.speak("Hello.", new AbortController().signal).then(() => (done = true));
+    await clock.advance(500);
+    await flush();
+    expect(done).toBe(true);
+  });
+});
