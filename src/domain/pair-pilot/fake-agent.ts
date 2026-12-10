@@ -1,0 +1,168 @@
+/**
+ * The in-memory fake pair agent (ADR 051): a scripted driver for dev and E2E
+ * that exercises every tool, follows an interrupted edit's REMAINING/PARTIAL
+ * instructions as the real agent is told to, can issue parallel calls, and
+ * remembers per-session facts so a resumed session "remembers".
+ */
+import type { PairAgentEvent } from "./types";
+
+export const FAKE_FIZZBUZZ = `function fizzbuzz(n) {
+  const out = [];
+  for (let i = 1; i <= n; i++) {
+    if (i % 15 === 0) out.push("FizzBuzz");
+    else if (i % 3 === 0) out.push("Fizz");
+    else if (i % 5 === 0) out.push("Buzz");
+    else out.push(String(i));
+  }
+  return out;
+}
+
+module.exports = { fizzbuzz };
+`;
+
+export const FAKE_MAIN = `module.exports = { fizzbuzz };
+
+if (require.main === module) {
+  console.log(fizzbuzz(15).join("\\n"));
+}
+`;
+
+export const FIZZBUZZ_EXPLANATION =
+  "I'm writing the fizzbuzz function. It loops from one to n and checks fifteen first, so FizzBuzz wins over Fizz and Buzz.";
+
+export const FAKE_RUNNER_QUESTION = "Should I add a little runner that prints the first fifteen values?";
+
+/** How the fake reaches the tile: a tool call, or an engine event. */
+export interface FakeAgentHost {
+  call(name: string, args: Record<string, unknown>): Promise<string>;
+  event(e: PairAgentEvent): void;
+}
+
+export interface FakeMemory {
+  get(key: string): string | null;
+  set(key: string, value: string): void;
+}
+
+export interface FakeAgentOptions {
+  thinkMs: number;
+  memory: FakeMemory;
+  isAborted(): boolean;
+}
+
+/** The navigator's words in an INTERRUPTED result. */
+export function interruptionWords(result: string): string | undefined {
+  if (!result.startsWith("INTERRUPTED")) return undefined;
+  return /Their words: "([\s\S]*?)"\./.exec(result)?.[1] ?? "";
+}
+
+type Call = { name: string; args: Record<string, unknown> };
+
+/**
+ * How to finish an edit an interruption left partly applied: "done" when it
+ * was fully applied, undefined when it should simply be redone.
+ */
+export function continuation(result: string): Call | "done" | undefined {
+  if (/was fully (typed|applied) and saved/.test(result)) return "done";
+  const file = /The edit to (\S+) was PARTLY applied/.exec(result)?.[1];
+  if (!file) return undefined;
+  const remaining = /<<<REMAINING\n([\s\S]*)\nREMAINING>>>/.exec(result)?.[1];
+  if (remaining !== undefined) {
+    return { name: "type_code", args: { path: file, code: remaining, explanation: "Picking up where I left off.", mode: "append" } };
+  }
+  const region = /<<<PARTIAL\n([\s\S]*)\nPARTIAL>>>/.exec(result)?.[1];
+  const replace = /<<<REPLACE\n([\s\S]*)\nREPLACE>>>/.exec(result)?.[1];
+  if (region !== undefined && replace !== undefined) {
+    return { name: "replace_code", args: { path: file, find: region, replace, explanation: "Finishing that change." } };
+  }
+  return undefined;
+}
+
+const sleep = (ms: number) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
+
+export class FakePairAgent {
+  constructor(private readonly opts: FakeAgentOptions) {}
+
+  /** Runs one turn for `prompt` (a task or a navigator message). */
+  async runTurn(prompt: string, host: FakeAgentHost, sessionId: string): Promise<void> {
+    const task = /wants to build: "([\s\S]*)"\. The workspace/.exec(prompt)?.[1];
+    if (task !== undefined) {
+      if (/parallel/i.test(task)) return this.parallel(host);
+      if (!this.remember(task, sessionId)) return this.fizzbuzz(host, task);
+      await this.step(host, { name: "say", args: { text: "Got it, I'll remember that." } });
+      return;
+    }
+    const words = /^The navigator says: "([\s\S]*)"$/.exec(prompt)?.[1] ?? prompt;
+    await this.reply(host, words, sessionId);
+  }
+
+  /** Runs a tool; on interruption answers briefly and finishes the step. False when aborted. */
+  private async step(host: FakeAgentHost, first: Call): Promise<string | false> {
+    let call = first;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (this.opts.isAborted()) return false;
+      await sleep(this.opts.thinkMs);
+      if (this.opts.isAborted()) return false;
+      const result = await host.call(call.name, call.args);
+      if (result.startsWith("ABORTED")) return false;
+      const words = interruptionWords(result);
+      if (words === undefined) return result;
+      await sleep(this.opts.thinkMs);
+      const answer = await host.call("say", { text: `Good question. You asked: ${words}. Fifteen comes first because it is divisible by both three and five. Now I'll continue where I was.` });
+      if (answer.startsWith("ABORTED")) return false;
+      const next = continuation(result);
+      if (next === "done") return result;
+      if (next) call = next;
+    }
+    return false;
+  }
+
+  private async fizzbuzz(host: FakeAgentHost, task: string): Promise<void> {
+    const steps: Call[] = [
+      { name: "say", args: { text: `Hi! I'll drive. You asked: ${task.slice(0, 80)}. Let's start with a FizzBuzz function.` } },
+      { name: "type_code", args: { path: "fizzbuzz.js", code: FAKE_FIZZBUZZ, explanation: FIZZBUZZ_EXPLANATION } },
+      { name: "ask_navigator", args: { question: FAKE_RUNNER_QUESTION } },
+      {
+        name: "replace_code",
+        args: {
+          path: "fizzbuzz.js",
+          find: "module.exports = { fizzbuzz };\n",
+          replace: FAKE_MAIN,
+          explanation: "Okay. I'm adding a main block so running the file prints the first fifteen values.",
+        },
+      },
+      { name: "run_command", args: { command: "node fizzbuzz.js", explanation: "Let's run it and check the output." } },
+      { name: "say", args: { text: "Done. FizzBuzz is in fizzbuzz dot js and it prints the first fifteen values." } },
+    ];
+    for (const s of steps) if ((await this.step(host, s)) === false) return;
+  }
+
+  /** Three calls at once, as models sometimes do; the tile must run them in order. */
+  private async parallel(host: FakeAgentHost): Promise<void> {
+    if (this.opts.isAborted()) return;
+    await Promise.all([
+      host.call("type_code", { path: "a.js", code: "const a = 1;\nmodule.exports = { a };\n", explanation: "First, a dot js." }),
+      host.call("type_code", { path: "b.js", code: "const b = 2;\nmodule.exports = { b };\n", explanation: "Then b dot js." }),
+      host.call("say", { text: "Both files are written." }),
+    ]);
+  }
+
+  private remember(text: string, sessionId: string): boolean {
+    const m = /codeword is (\w+)/i.exec(text);
+    if (!m) return false;
+    this.opts.memory.set(`${sessionId}:codeword`, m[1]!);
+    return true;
+  }
+
+  private async reply(host: FakeAgentHost, words: string, sessionId: string): Promise<void> {
+    if (this.remember(words, sessionId)) {
+      await this.step(host, { name: "say", args: { text: "Got it, I'll remember that." } });
+      return;
+    }
+    if (/what was the codeword/i.test(words)) {
+      const codeword = this.opts.memory.get(`${sessionId}:codeword`);
+      await this.step(host, { name: "say", args: { text: codeword ? `The codeword was ${codeword}.` : "I don't know the codeword." } });
+      return;
+    }
+    await this.step(host, { name: "say", args: { text: `You said: ${words}. Got it, thanks.` } });
+  }
+}

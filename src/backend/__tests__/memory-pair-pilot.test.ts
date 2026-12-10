@@ -1,0 +1,142 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { MemoryPairPilot, DEFAULT_FAKE_MODELS, simulateNode } from "../memory-pair-pilot";
+import { taskPrompt, navigatorPrompt } from "../../domain/pair-pilot/controller";
+import type { PairAgentEvent } from "../../domain/pair-pilot/types";
+
+function setup() {
+  const files = new Map<string, string>();
+  const port = new MemoryPairPilot({
+    readFile: (p) => files.get(p) ?? null,
+    writeFile: (p, c) => void files.set(p, c),
+    listPaths: () => [...files.keys()],
+    findPairTile: (ws) => (ws === "w1" ? "t1" : null),
+    thinkMs: 0,
+    storage: null,
+  });
+  return { files, port };
+}
+
+const until = async (cond: () => boolean) => {
+  for (let i = 0; i < 200 && !cond(); i++) await new Promise((r) => setTimeout(r, 1));
+};
+
+afterEach(() => {
+  delete (window as unknown as Record<string, unknown>).__WS_PAIR_MODELS__;
+  delete (window as unknown as Record<string, unknown>).__WS_PAIR_LOG__;
+});
+
+describe("MemoryPairPilot", () => {
+  it("lists the seeded models, defaulting to a list with claude-opus-5.5", async () => {
+    const { port } = setup();
+    expect(await port.listModels()).toEqual(DEFAULT_FAKE_MODELS);
+    expect(DEFAULT_FAKE_MODELS).toContain("claude-opus-5.5");
+    (window as unknown as Record<string, unknown>).__WS_PAIR_MODELS__ = ["m1", "m2"];
+    expect(await port.listModels()).toEqual(["m1", "m2"]);
+  });
+
+  it("runs a fake turn through the tile's handlers, logging tool results, then goes idle", async () => {
+    const { port } = setup();
+    const events: PairAgentEvent[] = [];
+    port.connect("t1", {
+      onToolCall: async (c) => (c.name === "ask_navigator" ? 'The navigator answered: "yes"' : `ok ${c.name}`),
+      onEvent: (e) => events.push(e),
+    });
+    const { sessionId } = await port.send("t1", { cwd: "/w", model: "m", prompt: taskPrompt("Build FizzBuzz"), sessionId: null });
+    expect(sessionId).toMatch(/^fake-/);
+    await until(() => events.some((e) => e.kind === "idle"));
+    expect(events[0]).toEqual({ kind: "turn_start" });
+    expect(events.slice(-1)[0]).toEqual({ kind: "idle", aborted: false });
+    const log = port.log.filter((l) => l.kind === "tool_result");
+    expect(log.map((l) => l.name)).toEqual(["say", "type_code", "ask_navigator", "replace_code", "run_command", "say"]);
+    expect(port.log[0]).toMatchObject({ kind: "send", sessionId, resumed: false, model: "m" });
+    expect((window as unknown as { __WS_PAIR_LOG__: unknown[] }).__WS_PAIR_LOG__.length).toBe(port.log.length);
+  });
+
+  it("resumes a given session id and refuses a second turn at once", async () => {
+    const { port } = setup();
+    port.connect("t1", { onToolCall: () => new Promise(() => {}), onEvent: () => {} });
+    await port.send("t1", { cwd: "/w", model: "m", prompt: navigatorPrompt("hi"), sessionId: "fake-old" });
+    expect(port.log[0]).toMatchObject({ sessionId: "fake-old", resumed: true });
+    await expect(port.send("t1", { cwd: "/w", model: "m", prompt: "x", sessionId: "fake-old" })).rejects.toThrow(/already/);
+  });
+
+  it("fails a turn for a tile with no connection", async () => {
+    const { port } = setup();
+    await expect(port.send("nobody", { cwd: "/w", model: "m", prompt: "x", sessionId: null })).rejects.toThrow(/not connected/);
+  });
+
+  it("abort ends the turn as aborted", async () => {
+    const { port } = setup();
+    const events: PairAgentEvent[] = [];
+    let release!: (v: string) => void;
+    port.connect("t1", { onToolCall: () => new Promise((r) => (release = r)), onEvent: (e) => events.push(e) });
+    await port.send("t1", { cwd: "/w", model: "m", prompt: taskPrompt("Build FizzBuzz"), sessionId: null });
+    await until(() => release !== undefined);
+    await port.abort("t1");
+    release("ABORTED: stop");
+    await until(() => events.some((e) => e.kind === "idle"));
+    expect(events.slice(-1)[0]).toEqual({ kind: "idle", aborted: true });
+    await port.close("t1");
+  });
+
+  it("reads, writes and lists workspace files", async () => {
+    const { port, files } = setup();
+    await port.writeFile("/w", "/w/src/a.js", "x");
+    await expect(port.writeFile("/w", "/etc/passwd", "x")).rejects.toThrow(/outside/);
+    expect(files.get("/w/src/a.js")).toBe("x");
+    expect(await port.readFile("/w/src/a.js")).toBe("x");
+    expect(await port.readFile("/w/none")).toBeNull();
+    files.set("/w/node_modules/x.js", "");
+    files.set("/w/.dir", "");
+    files.set("/other/b.js", "");
+    expect(await port.listFiles("/w")).toEqual(["src/a.js"]);
+  });
+
+  it("simulates node scripts and other commands", async () => {
+    const { port, files } = setup();
+    files.set("/w/f.js", 'if (require.main === module) { console.log("FizzBuzz"); }');
+    const out: string[] = [];
+    expect(await port.runCommand("t1", { runId: "r1", cwd: "/w", command: "node f.js", timeoutMs: 1000 }, (d) => out.push(d))).toEqual({
+      code: 0, output: "FizzBuzz\n", timedOut: false, killed: false,
+    });
+    expect(out.join("")).toBe("FizzBuzz\n");
+    expect((await port.runCommand("t1", { runId: "r2", cwd: "/w", command: "node missing.js", timeoutMs: 1000 }, () => {})).code).toBe(1);
+    expect((await port.runCommand("t1", { runId: "r3", cwd: "/w", command: "ls", timeoutMs: 1000 }, () => {})).code).toBe(0);
+    const sleeping = port.runCommand("t1", { runId: "r4", cwd: "/w", command: "sleep 30", timeoutMs: 60_000 }, () => {});
+    await port.killCommand("t1", "r4");
+    expect((await sleeping).killed).toBe(true);
+    await port.killCommand("t1", "none");
+  });
+
+  it("simulateNode reports thrown errors as exit 1", () => {
+    expect(simulateNode("throw new Error('bad')")).toEqual({ code: 1, output: "Error: bad\n" });
+    expect(simulateNode("console.error('e')")).toEqual({ code: 0, output: "e\n" });
+  });
+
+  it("relays pair.* CLI calls to the workstream's Pair Pilot tile", async () => {
+    const { port } = setup();
+    await expect(port.cliCall("w1", "pair.status", {})).rejects.toThrow(/not open/);
+    const off = port.onCliRequest("t1", async (req) => ({ echoed: req.cmd, params: req.params }));
+    expect(await port.cliCall("w1", "pair.status", { a: 1 })).toEqual({ echoed: "pair.status", params: { a: 1 } });
+    await expect(port.cliCall("w2", "pair.status", {})).rejects.toThrow(/No Pair Pilot tile/);
+    off();
+  });
+
+  it("remembers facts in storage across instances", async () => {
+    const store = new Map<string, string>();
+    const storage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) };
+    const mk = () => new MemoryPairPilot({ readFile: () => null, writeFile: () => {}, listPaths: () => [], findPairTile: () => null, thinkMs: 0, storage });
+    const said: string[] = [];
+    const a = mk();
+    let idle = false;
+    a.connect("t1", { onToolCall: async (c) => (said.push(String(c.args.text)), "said"), onEvent: (e) => (idle = e.kind === "idle") });
+    await a.send("t1", { cwd: "/w", model: "m", prompt: navigatorPrompt("the codeword is PELICAN"), sessionId: "fake-9" });
+    await until(() => idle);
+    idle = false;
+    const b = mk();
+    b.connect("t1", { onToolCall: async (c) => (said.push(String(c.args.text)), "said"), onEvent: (e) => (idle = e.kind === "idle") });
+    await b.send("t1", { cwd: "/w", model: "m", prompt: navigatorPrompt("what was the codeword?"), sessionId: "fake-9" });
+    await until(() => idle);
+    expect(said.slice(-1)[0]).toBe("The codeword was PELICAN.");
+  });
+});

@@ -1,0 +1,210 @@
+/**
+ * The in-memory Pair Pilot port (ADR 051): the fake pair agent in place of
+ * the Copilot SDK, the memory backend's files as the workspace, simulated
+ * commands, and a pair.* CLI relay — so dev and E2E run fully offline.
+ */
+import { FakePairAgent } from "../domain/pair-pilot/fake-agent";
+import { relativeTo } from "../domain/pair-pilot/paths";
+import type {
+  PairAgentHandlers,
+  PairCliRequest,
+  PairCommandResult,
+  PairPilotPort,
+  PairSendRequest,
+} from "../domain/pair-pilot/types";
+
+export const DEFAULT_FAKE_MODELS = ["claude-opus-5.5", "claude-sonnet-5.5", "gpt-6.2-sol", "claude-haiku-5.5"];
+
+export type FakePairLogEntry =
+  | { kind: "send"; tileId: string; sessionId: string; resumed: boolean; model: string; prompt: string }
+  | { kind: "tool_result"; tileId: string; name: string; args: Record<string, unknown>; result: string };
+
+interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+export interface MemoryPairPilotDeps {
+  readFile(path: string): string | null;
+  writeFile(path: string, content: string): void;
+  listPaths(): string[];
+  /** The Pair Pilot tile in a workstream, for the CLI relay. */
+  findPairTile(workstreamId: string): string | null;
+  thinkMs: number;
+  /** Where the fake keeps per-session facts (localStorage in the browser). */
+  storage: StorageLike | null;
+}
+
+type Win = { __WS_PAIR_MODELS__?: string[]; __WS_PAIR_LOG__?: FakePairLogEntry[] };
+
+const IGNORED = /(^|\/)(node_modules|\.git|target|dist)(\/|$)/;
+
+/** Runs a CommonJS script the way `node file.js` would, capturing its console. */
+export function simulateNode(code: string): { code: number; output: string } {
+  let output = "";
+  const print = (...args: unknown[]) => {
+    output += `${args.map(String).join(" ")}\n`;
+  };
+  const module = { exports: {} as Record<string, unknown> };
+  const require = Object.assign(
+    (name: string) => {
+      throw new Error(`Cannot find module '${name}'`);
+    },
+    { main: module },
+  );
+  try {
+    new Function("module", "exports", "require", "console", code)(module, module.exports, require, { log: print, error: print, info: print, warn: print });
+    return { code: 0, output };
+  } catch (e) {
+    return { code: 1, output: `${output}${e instanceof Error ? `${e.name}: ${e.message}` : String(e)}\n` };
+  }
+}
+
+export class MemoryPairPilot implements PairPilotPort {
+  readonly log: FakePairLogEntry[] = [];
+  private readonly handlers = new Map<string, PairAgentHandlers>();
+  private readonly cli = new Map<string, (req: PairCliRequest) => Promise<unknown>>();
+  private readonly running = new Map<string, { aborted: boolean }>();
+  private readonly open = new Map<string, string>();
+  private readonly kills = new Map<string, () => void>();
+  private readonly facts = new Map<string, string>();
+  private seq = 0;
+
+  constructor(private readonly deps: MemoryPairPilotDeps) {}
+
+  async listModels(): Promise<string[]> {
+    return this.win()?.__WS_PAIR_MODELS__ ?? DEFAULT_FAKE_MODELS;
+  }
+
+  connect(tileId: string, handlers: PairAgentHandlers): () => void {
+    this.handlers.set(tileId, handlers);
+    return () => {
+      if (this.handlers.get(tileId) === handlers) this.handlers.delete(tileId);
+    };
+  }
+
+  async send(tileId: string, req: PairSendRequest): Promise<{ sessionId: string }> {
+    if (!this.handlers.has(tileId)) throw new Error("The Pair Pilot tile is not connected.");
+    if (this.running.has(tileId)) throw new Error("A turn is already running for this tile.");
+    const resumed = req.sessionId !== null && this.open.get(tileId) !== req.sessionId;
+    const sessionId = req.sessionId ?? `fake-${Date.now().toString(36)}-${++this.seq}`;
+    this.open.set(tileId, sessionId);
+    this.record({ kind: "send", tileId, sessionId, resumed, model: req.model, prompt: req.prompt });
+    const state = { aborted: false };
+    this.running.set(tileId, state);
+    const handler = () => this.handlers.get(tileId);
+    const agent = new FakePairAgent({ thinkMs: this.deps.thinkMs, memory: this.memory(), isAborted: () => state.aborted });
+    void (async () => {
+      handler()?.onEvent({ kind: "turn_start" });
+      try {
+        await agent.runTurn(req.prompt, {
+          call: async (name, args) => {
+            const h = handler();
+            const result = h ? await h.onToolCall({ callId: `c${++this.seq}`, name, args }) : "ABORTED: the tile closed.";
+            this.record({ kind: "tool_result", tileId, name, args, result });
+            return result;
+          },
+          event: (e) => handler()?.onEvent(e),
+        }, sessionId);
+      } finally {
+        this.running.delete(tileId);
+        handler()?.onEvent({ kind: "idle", aborted: state.aborted });
+      }
+    })();
+    return { sessionId };
+  }
+
+  async abort(tileId: string): Promise<void> {
+    const state = this.running.get(tileId);
+    if (state) state.aborted = true;
+  }
+
+  async close(tileId: string): Promise<void> {
+    await this.abort(tileId);
+    this.open.delete(tileId);
+  }
+
+  async readFile(path: string): Promise<string | null> {
+    return this.deps.readFile(path);
+  }
+
+  async writeFile(root: string, path: string, content: string): Promise<void> {
+    if (relativeTo(root, path) === null) throw new Error(`${path} is outside the workspace.`);
+    this.deps.writeFile(path, content);
+  }
+
+  async listFiles(root: string): Promise<string[]> {
+    return this.deps
+      .listPaths()
+      .map((p) => relativeTo(root, p))
+      .filter((p): p is string => p !== null && !IGNORED.test(p) && !p.endsWith(".dir"))
+      .sort();
+  }
+
+  runCommand(
+    tileId: string,
+    req: { runId: string; cwd: string; command: string; timeoutMs: number },
+    onOutput: (data: string) => void,
+  ): Promise<PairCommandResult> {
+    const key = `${tileId}:${req.runId}`;
+    if (/^sleep\b/.test(req.command)) {
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => finish(false), req.timeoutMs);
+        const finish = (killed: boolean) => {
+          clearTimeout(timer);
+          this.kills.delete(key);
+          resolve({ code: null, output: "", timedOut: !killed, killed });
+        };
+        this.kills.set(key, () => finish(true));
+      });
+    }
+    const node = /^node\s+(\S+)$/.exec(req.command.trim());
+    let result: { code: number; output: string };
+    if (node) {
+      const code = this.deps.readFile(`${req.cwd.replace(/\/+$/, "")}/${node[1]}`);
+      result = code === null ? { code: 1, output: `Error: Cannot find module '${node[1]}'\n` } : simulateNode(code);
+    } else {
+      result = { code: 0, output: `(simulated) ${req.command}\n` };
+    }
+    if (result.output) onOutput(result.output);
+    return Promise.resolve({ code: result.code, output: result.output, timedOut: false, killed: false });
+  }
+
+  async killCommand(tileId: string, runId: string): Promise<void> {
+    this.kills.get(`${tileId}:${runId}`)?.();
+  }
+
+  onCliRequest(tileId: string, handler: (req: PairCliRequest) => Promise<unknown>): () => void {
+    this.cli.set(tileId, handler);
+    return () => {
+      if (this.cli.get(tileId) === handler) this.cli.delete(tileId);
+    };
+  }
+
+  /** What `workstreams agent call pair.*` does against the native registry. */
+  async cliCall(workstreamId: string, cmd: string, params: Record<string, unknown>): Promise<unknown> {
+    const tileId = this.deps.findPairTile(workstreamId);
+    if (!tileId) throw new Error("No Pair Pilot tile in this workstream.");
+    const handler = this.cli.get(tileId);
+    if (!handler) throw new Error("The Pair Pilot tile is not open.");
+    return handler({ requestId: `cli-${++this.seq}`, cmd, params });
+  }
+
+  private memory() {
+    const storage = this.deps.storage;
+    return {
+      get: (k: string) => (storage ? storage.getItem(`ws-pair-fake:${k}`) : this.facts.get(k) ?? null),
+      set: (k: string, v: string) => (storage ? storage.setItem(`ws-pair-fake:${k}`, v) : void this.facts.set(k, v)),
+    };
+  }
+
+  private record(entry: FakePairLogEntry): void {
+    this.log.push(entry);
+    const w = this.win();
+    if (w) (w.__WS_PAIR_LOG__ ??= []).push(entry);
+  }
+
+  private win(): Win | undefined {
+    return typeof window === "undefined" ? undefined : (window as unknown as Win);
+  }
+}

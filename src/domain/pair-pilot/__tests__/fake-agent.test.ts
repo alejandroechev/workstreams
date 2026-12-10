@@ -1,0 +1,119 @@
+import { describe, expect, it } from "vitest";
+import { FAKE_FIZZBUZZ, FAKE_MAIN, FakePairAgent, continuation, interruptionWords, type FakeAgentHost } from "../fake-agent";
+import { navigatorPrompt, taskPrompt } from "../controller";
+import type { PairAgentEvent } from "../types";
+
+/** A host that answers every tool call from a script of results. */
+function host(results: (name: string, args: Record<string, unknown>) => string | Promise<string>) {
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const events: PairAgentEvent[] = [];
+  const h: FakeAgentHost = {
+    call: async (name, args) => {
+      calls.push({ name, args });
+      return results(name, args);
+    },
+    event: (e) => events.push(e),
+  };
+  return { h, calls, events };
+}
+
+const memory = () => {
+  const m = new Map<string, string>();
+  return { get: (k: string) => m.get(k) ?? null, set: (k: string, v: string) => void m.set(k, v) };
+};
+
+function agent(aborted = () => false) {
+  return new FakePairAgent({ thinkMs: 0, memory: memory(), isAborted: aborted });
+}
+
+describe("interruptionWords / continuation", () => {
+  it("reads the navigator's words from an INTERRUPTED result", () => {
+    expect(interruptionWords('INTERRUPTED by the navigator. Their words: "why?". The edit')).toBe("why?");
+    expect(interruptionWords("typed 3 chars")).toBeUndefined();
+  });
+  it("finishes a partly typed file by appending the remaining code", () => {
+    const next = continuation('The edit to a.js was PARTLY applied and saved: 1 of 3.\n<<<REMAINING\nbc\nREMAINING>>>\n');
+    expect(next).toEqual({ name: "type_code", args: { path: "a.js", code: "bc", explanation: "Picking up where I left off.", mode: "append" } });
+  });
+  it("finishes a partly applied replacement with the PARTIAL text", () => {
+    const next = continuation("The edit to a.js was PARTLY applied and saved: x\n<<<PARTIAL\nCC\nPARTIAL>>>\nthen\n<<<REPLACE\nCCCC\nREPLACE>>>");
+    expect(next).toEqual({ name: "replace_code", args: { path: "a.js", find: "CC", replace: "CCCC", explanation: "Finishing that change." } });
+  });
+  it("needs nothing more for a fully applied edit, and redoes a NOT applied one", () => {
+    expect(continuation("The edit to a.js was fully typed and saved.")).toBe("done");
+    expect(continuation("The edit to a.js was NOT applied.")).toBeUndefined();
+  });
+});
+
+describe("FakePairAgent", () => {
+  it("drives the FizzBuzz script through every tool", async () => {
+    const t = host((name) => (name === "ask_navigator" ? 'The navigator answered: "yes"' : "ok"));
+    await agent().runTurn(taskPrompt("Build FizzBuzz"), t.h, "s1");
+    expect(t.calls.map((c) => c.name)).toEqual(["say", "type_code", "ask_navigator", "replace_code", "run_command", "say"]);
+    expect(t.calls[1]!.args).toMatchObject({ path: "fizzbuzz.js", code: FAKE_FIZZBUZZ });
+    expect(t.calls[3]!.args).toMatchObject({ replace: FAKE_MAIN });
+    expect(t.calls[4]!.args).toMatchObject({ command: "node fizzbuzz.js" });
+  });
+
+  it("answers an interruption, then finishes the edit from where it stopped", async () => {
+    let first = true;
+    const t = host((name, args) => {
+      if (name === "type_code" && first) {
+        first = false;
+        return `INTERRUPTED by the navigator. Their words: "why fifteen?". The edit to fizzbuzz.js was PARTLY applied and saved: 5 of 9 characters were typed. The code NOT yet typed is:\n<<<REMAINING\n${String(args.code).slice(5)}\nREMAINING>>>\nTo finish it, call type_code on fizzbuzz.js with mode "append".`;
+      }
+      return name === "ask_navigator" ? 'The navigator answered: "no"' : "ok";
+    });
+    await agent().runTurn(taskPrompt("Build FizzBuzz"), t.h, "s1");
+    expect(t.calls.slice(1, 4).map((c) => c.name)).toEqual(["type_code", "say", "type_code"]);
+    expect(String(t.calls[2]!.args.text)).toMatch(/why fifteen\?/);
+    expect(t.calls[3]!.args).toMatchObject({ mode: "append", code: FAKE_FIZZBUZZ.slice(5) });
+  });
+
+  it("stops at an ABORTED result", async () => {
+    const t = host(() => "ABORTED: the navigator pressed Stop.");
+    await agent().runTurn(taskPrompt("Build FizzBuzz"), t.h, "s1");
+    expect(t.calls).toHaveLength(1);
+  });
+
+  it("stops when the turn is aborted", async () => {
+    const t = host(() => "ok");
+    await agent(() => true).runTurn(taskPrompt("Build FizzBuzz"), t.h, "s1");
+    expect(t.calls).toHaveLength(0);
+  });
+
+  it("issues parallel calls at once when the task asks for it", async () => {
+    let inFlight = 0;
+    let most = 0;
+    const t = host(async () => {
+      inFlight++;
+      most = Math.max(most, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+      return "ok";
+    });
+    await agent().runTurn(taskPrompt("parallel files"), t.h, "s1");
+    expect(t.calls.slice(0, 3).map((c) => [c.name, c.args.path ?? null])).toEqual([["type_code", "a.js"], ["type_code", "b.js"], ["say", null]]);
+    expect(most).toBe(3);
+  });
+
+  it("remembers a codeword per session and answers later", async () => {
+    const mem = memory();
+    const a = new FakePairAgent({ thinkMs: 0, memory: mem, isAborted: () => false });
+    const t1 = host(() => "ok");
+    await a.runTurn(navigatorPrompt("the codeword is PELICAN"), t1.h, "s1");
+    const b = new FakePairAgent({ thinkMs: 0, memory: mem, isAborted: () => false });
+    const t2 = host(() => "ok");
+    await b.runTurn(navigatorPrompt("what was the codeword?"), t2.h, "s1");
+    expect(String(t2.calls[0]!.args.text)).toContain("PELICAN");
+    const t3 = host(() => "ok");
+    await b.runTurn(navigatorPrompt("what was the codeword?"), t3.h, "other");
+    expect(String(t3.calls[0]!.args.text)).toMatch(/don't know/);
+  });
+
+  it("replies to a follow-up message naming the text", async () => {
+    const t = host(() => "ok");
+    await agent().runTurn(navigatorPrompt("what did we build?"), t.h, "s1");
+    expect(t.calls).toEqual([{ name: "say", args: { text: expect.stringContaining("what did we build?") } }]);
+  });
+});
