@@ -103,6 +103,9 @@ pub trait Emitter: Send + Sync {
 /// What a sibling of an interrupted call returns: it never reaches the tile.
 pub const SKIPPED_RESULT: &str = "SKIPPED: the navigator interrupted an earlier step, so this call was NOT run. Answer them with say first, then redo it if still appropriate.";
 
+/// What the rest of a batch returns when an earlier call in it never arrived.
+pub const ORDER_RESULT: &str = "SKIPPED: an earlier tool call in this batch never reached Pair Pilot, so this call was NOT run. Redo the remaining steps one call at a time.";
+
 /// What a call returns when no tile picks it up in time.
 pub const NO_TILE_RESULT: &str = "ERROR: the Pair Pilot tile is not open, so this tool call was NOT run. Use say to tell the navigator, then end your turn.";
 
@@ -275,8 +278,12 @@ impl ToolRelay {
                 .await
                 .is_err()
             {
+                // Never run past a missing predecessor: the rest of the batch
+                // fails, and the missing call, should it arrive late, finds its
+                // generation retired and never runs either.
                 self.with_tile(tile_id, |t| {
                     if t.next_run == blocker && !t.arrived.contains(&blocker) {
+                        t.retire(generation, ORDER_RESULT);
                         t.finish(blocker);
                     }
                 });
@@ -1701,20 +1708,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_requested_call_that_never_arrives_does_not_stall_the_next() {
+    async fn a_missing_predecessor_fails_the_rest_of_the_batch_and_a_late_one_never_runs() {
         let recorder = Arc::new(Recorder::default());
         let relay = relay(&recorder);
-        relay.note_requested("t1", &["ghost".into(), "b".into()]);
+        relay.note_requested("t1", &["ghost".into(), "b".into(), "c".into()]);
         let b = spawn_call(&relay, "t1", "b");
+        let c = spawn_call(&relay, "t1", "c");
+        assert_eq!(b.await.unwrap(), ORDER_RESULT);
+        assert_eq!(c.await.unwrap(), ORDER_RESULT);
+        let late = spawn_call(&relay, "t1", "ghost");
+        assert_eq!(late.await.unwrap(), ORDER_RESULT);
+        assert!(recorder.tool_calls().is_empty(), "nothing ran out of order");
+        // The agent's next request runs normally.
+        relay.note_requested("t1", &["d".into()]);
+        let d = spawn_call(&relay, "t1", "d");
         for _ in 0..40 {
             if !recorder.tool_calls().is_empty() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert_eq!(recorder.tool_calls()[0]["callId"], "b");
-        answer(&relay, "t1", "b", "ok");
-        assert_eq!(b.await.unwrap(), "ok");
+        answer(&relay, "t1", "d", "ok");
+        assert_eq!(d.await.unwrap(), "ok");
     }
 
     #[tokio::test]
