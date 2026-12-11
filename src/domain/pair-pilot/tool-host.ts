@@ -8,6 +8,7 @@ import { fileWritingReason, refusedCommand } from "./command-guard";
 import { backspaceOut, typeOut, type Clock, type PauseGate, type Rng } from "./pacing";
 import { LiveEdit, findExactlyOnce, uniqueSpan } from "./edits";
 import { PathError, normalizeRel, resolveInWorkspace } from "./paths";
+import { splitSentences } from "./sentences";
 import type { InterruptRouter, Interruptible } from "./router";
 import type { CommitOutcome, PairCommandResult, PairFile, PairSettings, PairStatus, TranscriptRole } from "./types";
 
@@ -25,7 +26,10 @@ export type PairUiEvent =
   | { type: "term_exit"; id: string; code: number | null; timedOut: boolean; killed: boolean }
   | { type: "tool_result"; tool: string; target?: string; result: string }
   | { type: "waiting_for_navigator"; question: string }
-  | { type: "speech_stop" };
+  | { type: "speech_stop" }
+  /** A spoken sentence starts or ends (the subtitles and the timeline's beats). */
+  | { type: "sentence_start"; text: string }
+  | { type: "sentence_end" };
 
 export interface UiPort {
   broadcast(msg: PairUiEvent): void;
@@ -192,10 +196,14 @@ export class ToolHost {
     this.chain = new Promise<void>((r) => (release = r));
     await prev;
     try {
+      // While the gate is held (paused, or the navigator is rewound), no new step starts…
+      await this.deps.gate.wait();
       let result: string;
       if (this.epoch !== epoch && this.lastBreak) {
         result = this.lastBreak.kind === "abort" ? ABORTED_RESULT : skippedAfterInterruption(this.lastBreak.words);
       } else result = await run();
+      // …and a finished one does not return: the agent cannot get ahead of what was seen.
+      await this.deps.gate.wait();
       this.deps.ui.broadcast({ type: "tool_result", tool, target, result });
       return result;
     } finally {
@@ -220,6 +228,20 @@ export class ToolHost {
     return this.deps.io.cancel(run.opId).catch(() => {});
   }
 
+  /** Speaks sentence by sentence, marking each one's start and end. */
+  private async speak(text: string, signal: AbortSignal): Promise<void> {
+    for (const sentence of splitSentences(text)) {
+      await this.deps.gate.wait(signal);
+      if (signal.aborted) return;
+      this.deps.ui.broadcast({ type: "sentence_start", text: sentence });
+      try {
+        await this.deps.speech.speak(sentence, signal);
+      } finally {
+        this.deps.ui.broadcast({ type: "sentence_end" });
+      }
+    }
+  }
+
   private newRun(): ToolRun {
     return new ToolRun(`op${++this.opSeq}`);
   }
@@ -230,7 +252,7 @@ export class ToolHost {
     return this.paced(interruptedSay, async (run) => {
       this.deps.ui.transcript("agent", text);
       this.deps.ui.setStatus("speaking");
-      await this.deps.speech.speak(text, run.signal);
+      await this.speak(text, run.signal);
       return "said";
     });
   }
@@ -262,7 +284,7 @@ export class ToolHost {
         ui.broadcast({ type: "editor_open", path: rel, content: base });
         this.setWork(rel);
         ui.setStatus("typing");
-        const speaking = this.deps.speech.speak(args.explanation ?? "", run.signal);
+        const speaking = this.speak(args.explanation ?? "", run.signal);
         const start = base.length;
         const typed = await typeOut(code, {
           speed: () => this.deps.settings().speed,
@@ -333,7 +355,7 @@ export class ToolHost {
         ui.broadcast({ type: "editor_highlight", path: rel, from, to: from + find.length });
         this.setWork(rel);
         ui.setStatus("typing");
-        const speaking = this.deps.speech.speak(args.explanation ?? "", run.signal);
+        const speaking = this.speak(args.explanation ?? "", run.signal);
         // Let the navigator see the highlighted lines before they disappear.
         const highlightMs = this.deps.settings().speed > 0 ? Math.min(900, 18_000 / this.deps.settings().speed) : 0;
         await this.deps.clock.sleep(highlightMs, run.signal);
@@ -440,7 +462,7 @@ export class ToolHost {
         const { ui } = this.deps;
         if (args.explanation?.trim()) ui.transcript("agent", args.explanation.trim());
         ui.setStatus("speaking");
-        await this.deps.speech.speak(args.explanation ?? "", run.signal);
+        await this.speak(args.explanation ?? "", run.signal);
         if (run.signal.aborted) return "aborted";
         started = true;
         const id = `t${++this.termSeq}`;
@@ -484,7 +506,7 @@ export class ToolHost {
     try {
       this.deps.ui.transcript("agent", question);
       this.deps.ui.setStatus("speaking");
-      await this.deps.speech.speak(question, run.signal);
+      await this.speak(question, run.signal);
     } finally {
       this.deps.router.endTool(run);
       this.active = undefined;

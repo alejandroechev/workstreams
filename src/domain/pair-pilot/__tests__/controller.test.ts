@@ -681,3 +681,176 @@ describe("PairController run_command guard (AT-5)", () => {
     expect(c.snapshot().transcript.slice(-1)[0]).toMatchObject({ role: "warning" });
   });
 });
+
+describe("PairController playback (ADR 052)", () => {
+  /** A voice whose sentences each take `ms` of clock time, and a replay voice that records. */
+  function timed(ms = 1000) {
+    const port = new StubPort();
+    const clock = new ManualClock();
+    const v = voice();
+    v.speak = async function (text, signal) {
+      if (!text.trim()) return;
+      this.spoken.push(text);
+      await clock.sleep(ms, signal);
+    };
+    const replayed: string[] = [];
+    const replayVoice = {
+      muted: false,
+      cancels: 0,
+      async speak(text: string) {
+        replayed.push(text);
+      },
+      cancel() {
+        this.cancels++;
+      },
+      setMuted(m: boolean) {
+        this.muted = m;
+      },
+    };
+    const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: v, replayVoice, clock, rng: () => 0.5 });
+    c.connect();
+    return { c, port, clock, v, replayed, replayVoice };
+  }
+
+  async function sayAndType(t: ReturnType<typeof timed>) {
+    t.c.start("x");
+    t.c.setSpeed(40);
+    const said = t.port.handlers!.onToolCall({ callId: "1", name: "say", args: { text: "Alpha one. Beta two." } });
+    await runUntil(t.clock, () => false, 50);
+    expect(await said).toBe("said");
+    const typed = t.port.handlers!.onToolCall({ callId: "2", name: "type_code", args: { path: "a.js", code: "const a = 1;\n", explanation: "" } });
+    await runUntil(t.clock, () => t.port.files.has("/ws/a.js"));
+    expect(await typed).toMatch(/^typed/);
+  }
+
+  it("records what the tile showed, so stepping back shows the past, view-only", async () => {
+    const t = timed();
+    await sayAndType(t);
+    expect(t.c.snapshot().playback).toMatchObject({ behind: false, speed: 1, direction: 1 });
+    expect(t.c.snapshot().view.doc).toMatchObject({ path: "a.js", content: "const a = 1;\n" });
+    t.c.step(-1);
+    let s = t.c.snapshot();
+    expect(s.playback.behind).toBe(true);
+    expect(s.paused).toBe(true);
+    expect(s.view.doc).toEqual({ path: "a.js", content: "", caret: 0, highlight: null });
+    t.c.step(-1);
+    s = t.c.snapshot();
+    expect(s.view.doc).toBeNull();
+    expect(s.view.subtitle).toEqual({ role: "agent", text: "Beta two." });
+    expect(t.port.files.get("/ws/a.js")).toBe("const a = 1;\n");
+    expect(s.playback.markers.map((m) => m.kind)).toEqual(["question", "edit"]);
+    t.c.goLive();
+    s = t.c.snapshot();
+    expect([s.playback.behind, s.paused]).toEqual([false, false]);
+    expect(t.c.cliStatus().playhead).toEqual({ behind_ms: 0, speed: 1, direction: "forward" });
+  });
+
+  it("holds the live step while rewound, and lets it finish once playback reaches live", async () => {
+    const t = timed();
+    t.c.start("x");
+    t.c.setSpeed(10);
+    let result: string | undefined;
+    void t.port.handlers!.onToolCall({ callId: "1", name: "type_code", args: { path: "a.js", code: "abcdefghij".repeat(3), explanation: "" } }).then((r) => (result = r));
+    await runUntil(t.clock, () => (t.c.snapshot().liveDoc?.content.length ?? 0) > 5);
+    const edge = t.c.snapshot().playback.live;
+    t.c.step(-1);
+    const held = t.c.snapshot().liveDoc!.content.length;
+    await runUntil(t.clock, () => false, 100);
+    expect(t.c.snapshot().liveDoc!.content.length).toBe(held);
+    expect(result).toBeUndefined();
+    expect(t.c.snapshot().playback.live).toBe(edge);
+    t.c.playPause();
+    expect(t.c.snapshot().paused).toBe(false);
+    await runUntil(t.clock, () => result !== undefined);
+    expect(result).toBe("typed 30 chars into a.js");
+    expect(t.c.snapshot().playback.behind).toBe(false);
+  });
+
+  it("speaks replayed sentences only at 1x forward; faster or reverse is subtitles only", async () => {
+    const t = timed();
+    await sayAndType(t);
+    t.c.seek(0);
+    t.c.playPause();
+    await runUntil(t.clock, () => t.replayed.length >= 2, 60);
+    expect(t.replayed).toEqual(["Alpha one.", "Beta two."]);
+    t.c.seek(0);
+    t.c.cycleSpeed(1);
+    expect(t.c.snapshot().playback).toMatchObject({ speed: 2, direction: 1 });
+    const subtitles = new Set<string>();
+    for (let i = 0; i < 30 && t.c.snapshot().playback.behind; i++) {
+      await t.clock.advance(50);
+      subtitles.add(t.c.snapshot().view.subtitle?.text ?? "");
+    }
+    expect(subtitles.has("Beta two.")).toBe(true);
+    t.c.cycleSpeed(-1);
+    expect(t.c.snapshot().playback).toMatchObject({ behind: true, speed: 2, direction: -1 });
+    await runUntil(t.clock, () => t.c.snapshot().playback.position === 0);
+    expect(t.c.snapshot().paused).toBe(true);
+    expect(t.replayed).toEqual(["Alpha one.", "Beta two."]);
+    expect(t.c.snapshot().playback.speed).toBe(1);
+  });
+
+  it("the ask box's first keystroke pauses a replay too", async () => {
+    const t = timed();
+    await sayAndType(t);
+    t.c.seek(0);
+    t.c.playPause();
+    t.c.askInput("w");
+    expect(t.c.snapshot().paused).toBe(true);
+    const at = t.c.snapshot().playback.position;
+    await t.clock.advance(500);
+    expect(t.c.snapshot().playback.position).toBe(at);
+  });
+
+  it("the live edge stands still while paused, rewound or idle", async () => {
+    const t = timed();
+    t.c.start("x");
+    await t.clock.advance(1000);
+    expect(t.c.snapshot().playback.live).toBe(1000);
+    t.c.pause();
+    await t.clock.advance(1000);
+    expect(t.c.snapshot().playback.live).toBe(1000);
+    t.c.resume();
+    await t.clock.advance(500);
+    expect(t.c.snapshot().playback.live).toBe(1500);
+    t.port.handlers!.onEvent({ kind: "idle", aborted: false });
+    await t.clock.advance(5000);
+    expect(t.c.snapshot().playback.live).toBe(1500);
+  });
+
+  it("drives the player from the CLI: seek, speed, live, and the playhead in status", async () => {
+    const t = timed();
+    await sayAndType(t);
+    const cli = (cmd: string, params: Record<string, unknown> = {}) => t.port.cli!({ requestId: "r", cmd, params }) as Promise<ReturnType<PairController["cliStatus"]>>;
+    let st = await cli("pair.seek", { beats: -2 });
+    expect(st.playhead.behind_ms).toBeGreaterThan(0);
+    expect(st.state).toBe("paused");
+    st = await cli("pair.speed", { value: 4, direction: "reverse" });
+    expect(st.playhead).toMatchObject({ speed: 4, direction: "reverse" });
+    expect(st.state).toBe("running");
+    st = await cli("pair.live");
+    expect(st.playhead).toEqual({ behind_ms: 0, speed: 1, direction: "forward" });
+    st = await cli("pair.seek", { beats: 1 });
+    expect(st.playhead.behind_ms).toBe(0);
+    await expect(cli("pair.seek", { beats: 0 })).rejects.toThrow(/beats/);
+    await expect(cli("pair.speed", { value: 3 })).rejects.toThrow(/1, 2, 4 or 8/);
+    await expect(cli("pair.speed", { value: 2, direction: "sideways" })).rejects.toThrow(/direction/);
+  });
+
+  it("lists the tool calls and their results, with the engine's notes", async () => {
+    const t = timed();
+    await sayAndType(t);
+    t.port.handlers!.onEvent({ kind: "tool_note", text: "view a.js" });
+    expect(t.c.snapshot().toolCalls.map((c) => [c.tool, c.target ?? null, c.result.split(" ")[0]])).toEqual([
+      ["say", null, "said"],
+      ["type_code", "a.js", "typed"],
+      ["note", null, "view"],
+    ]);
+  });
+
+  it("mutes the replay voice with the live one", () => {
+    const t = timed();
+    t.c.setMuted(true);
+    expect(t.replayVoice.muted).toBe(true);
+  });
+});

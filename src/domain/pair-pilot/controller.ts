@@ -20,6 +20,7 @@ import {
   type TranscriptRole,
 } from "./types";
 import { DEFAULT_SPEED } from "./pacing";
+import { Playback, Timeline, type CommandState, type Direction, type PlaySpeed, type Subtitle, type TimelineMarker } from "./timeline";
 
 export const TRANSCRIPT_LIMIT = 200;
 export const COMMAND_TIMEOUT_MS = 120_000;
@@ -33,6 +34,10 @@ export const STOP_TIMEOUT_MS = 6_000;
 export const TERMINAL_LINE_LIMIT = 2_000;
 /** And at most this many characters, for floods without newlines. */
 export const TERMINAL_CHAR_LIMIT = 200_000;
+/** How often a replay moves the playhead. */
+export const PLAYBACK_TICK_MS = 50;
+/** The Tools pane keeps this many tool calls. */
+export const TOOL_CALL_LIMIT = 200;
 
 export function navigatorPrompt(text: string): string {
   return `The navigator says: "${text}"`;
@@ -49,6 +54,39 @@ export interface PairVoice {
   resume(): void;
   cancel(): void;
   setMuted(muted: boolean): void;
+}
+
+/** A second voice for replayed sentences: the live one stays parked while rewound. */
+export interface ReplayVoice {
+  speak(text: string, signal: AbortSignal): Promise<void>;
+  cancel(): void;
+  setMuted(muted: boolean): void;
+}
+
+export interface ToolCallEntry {
+  id: number;
+  tool: string;
+  target?: string;
+  result: string;
+}
+
+/** Where the playhead is, for the player bar. */
+export interface PairPlayback {
+  behind: boolean;
+  behindMs: number;
+  /** Timeline time of the playhead and of the live edge. */
+  position: number;
+  live: number;
+  speed: PlaySpeed;
+  direction: Direction;
+  markers: TimelineMarker[];
+}
+
+/** What the playhead shows: the agent's file, the subtitle and the command chip. */
+export interface PairView {
+  doc: LiveDoc | null;
+  subtitle: Subtitle | null;
+  command: CommandState | null;
 }
 
 export interface TermRun {
@@ -116,6 +154,9 @@ export interface PairSnapshot {
   waitingQuestion: string | null;
   settings: PairSettings;
   filesVersion: number;
+  playback: PairPlayback;
+  view: PairView;
+  toolCalls: ToolCallEntry[];
 }
 
 export interface PairCliStatus {
@@ -126,6 +167,7 @@ export interface PairCliStatus {
   session_id: string | null;
   waiting_question: string | null;
   transcript: Array<{ role: TranscriptRole; text: string }>;
+  playhead: { behind_ms: number; speed: PlaySpeed; direction: "forward" | "reverse" };
 }
 
 export interface PairControllerDeps {
@@ -133,6 +175,8 @@ export interface PairControllerDeps {
   workspace: string;
   port: PairPilotPort;
   voice: PairVoice;
+  /** Speaks sentences replayed at 1x (ADR 052). */
+  replayVoice?: ReplayVoice;
   /** The workspace's configured Copilot command, to find the CLI. */
   cliCommand?: string | null;
   initial?: PairTileConfig;
@@ -192,9 +236,23 @@ export class PairController {
   /** Bumped by every send, so an older send's outcome never touches a newer turn. */
   private turnSeq = 0;
   private disposed = false;
+  /** Everything shown, for the player (ADR 052). In memory for the tile's lifetime. */
+  readonly timeline: Timeline;
+  private readonly playback = new Playback();
+  /** The player is paused (⏯, the ask box or a seek); being rewound holds the live agent too. */
+  private userPaused = false;
+  private ticker: AbortController | null = null;
+  private replay: AbortController | null = null;
+  /** The next replay tick speaks a sentence starting exactly at the playhead. */
+  private replayInclusive = true;
+  private toolCalls: ToolCallEntry[] = [];
+  private toolSeq = 0;
+  private markersCache: { length: number; markers: TimelineMarker[] } = { length: -1, markers: [] };
 
   constructor(private readonly deps: PairControllerDeps) {
     this.gate = deps.gate ?? new PauseGate();
+    this.timeline = new Timeline(deps.clock ?? realClock);
+    this.timeline.freeze();
     const init = deps.initial ?? {};
     this.transcript = [...(init.transcript ?? [])];
     this.nextEntryId = this.transcript.reduce((m, e) => Math.max(m, e.id), 0) + 1;
@@ -203,6 +261,7 @@ export class PairController {
     this.task = init.task ?? "";
     this.settings = { speed: init.speed ?? DEFAULT_SPEED, muted: init.muted ?? false };
     deps.voice.setMuted(this.settings.muted);
+    deps.replayVoice?.setMuted(this.settings.muted);
     this.router = new InterruptRouter({ sendPrompt: (text) => this.send(navigatorPrompt(text)) });
     this.tools = new ToolHost({
       workspace: deps.workspace,
@@ -251,6 +310,9 @@ export class PairController {
     if (this.disposed) return;
     if (this.turnActive) void this.stop();
     this.disposed = true;
+    this.ticker?.abort();
+    this.ticker = null;
+    this.cancelReplay();
     for (const d of this.disposers.splice(0)) d();
     this.deps.port.close(this.deps.tileId, this.mountId).catch(() => {});
   }
@@ -258,7 +320,7 @@ export class PairController {
   snapshot(): PairSnapshot {
     return {
       status: this.status,
-      paused: this.gate.paused,
+      paused: this.userPaused,
       turnActive: this.turnActive,
       stopping: this.stopping !== null,
       started: this.transcript.length > 0 || this.sessionId !== null,
@@ -273,7 +335,41 @@ export class PairController {
       waitingQuestion: this.waitingQuestion,
       settings: { ...this.settings },
       filesVersion: this.filesVersion,
+      playback: this.playbackState(),
+      view: this.view(),
+      toolCalls: this.toolCalls,
     };
+  }
+
+  private playbackState(): PairPlayback {
+    const live = this.timeline.now();
+    const events = this.timeline.events.length;
+    if (this.markersCache.length !== events) this.markersCache = { length: events, markers: this.timeline.markers() };
+    return {
+      behind: this.playback.behind,
+      behindMs: this.playback.behindMs(live),
+      position: this.playback.position(live),
+      live,
+      speed: this.playback.speed,
+      direction: this.playback.direction,
+      markers: this.markersCache.markers,
+    };
+  }
+
+  private view(): PairView {
+    const live = this.timeline.now();
+    const at = this.playback.position(live);
+    return {
+      doc: this.playback.behind ? this.timeline.docAt(at) : this.liveDoc,
+      subtitle: this.timeline.subtitleAt(at),
+      command: this.timeline.commandAt(at),
+    };
+  }
+
+  /** A file as the playhead shows it: its past version while rewound, else null (read it from disk). */
+  fileAtPlayhead(path: string): string | null {
+    if (!this.playback.behind) return this.liveDoc?.path === path ? this.liveDoc.content : null;
+    return this.timeline.fileAt(path, this.playback.position(this.timeline.now()));
   }
 
   // ---- actions (UI and CLI) ----
@@ -286,6 +382,7 @@ export class PairController {
     if (model) this.model = model;
     this.task = t;
     this.addTranscript("navigator", t);
+    this.timeline.record({ kind: "navigator", text: t });
     this.router.turnStarted();
     this.send(taskPrompt(t));
   }
@@ -294,7 +391,9 @@ export class PairController {
   submit(text: string): void {
     const t = text.trim();
     if (!t) return;
+    if (this.playback.behind) this.goLive();
     this.addTranscript("navigator", t);
+    this.timeline.record({ kind: "navigator", text: t });
     if (this.stopping) {
       this.afterStop.push(t);
       this.addTranscript("system", "Queued: sent once the Stop finishes.");
@@ -308,7 +407,7 @@ export class PairController {
 
   /** The ask box's value changed: the first keystroke pauses, clearing it resumes. */
   askInput(value: string): void {
-    if (value.length > 0 && !this.askHeld && this.turnActive && this.router.state !== "asking" && !this.gate.paused) {
+    if (value.length > 0 && !this.askHeld && this.turnActive && this.router.state !== "asking" && !this.userPaused) {
       this.askHeld = true;
       this.pause();
     } else if (value.length === 0 && this.askHeld) {
@@ -318,18 +417,147 @@ export class PairController {
   }
 
   pause(): void {
-    if (this.gate.paused) return;
-    this.gate.pause();
-    this.deps.voice.pause();
+    if (this.userPaused) return;
+    this.userPaused = true;
+    this.cancelReplay();
+    this.applyGate();
     this.changed();
   }
 
+  /** Plays, at 1x forward (from the playhead, when rewound). */
   resume(): void {
     this.askHeld = false;
-    if (!this.gate.paused) return;
-    this.gate.resume();
-    this.deps.voice.resume();
+    if (!this.userPaused && this.playback.speed === 1 && this.playback.direction === 1) return;
+    this.userPaused = false;
+    this.playback.normal();
+    this.replayInclusive = true;
+    this.applyGate();
     this.changed();
+  }
+
+  // ---- the player (ADR 052) ----
+
+  /** ⏯ and Option+Space. */
+  playPause(): void {
+    if (this.userPaused) this.resume();
+    else this.pause();
+  }
+
+  /** One beat back or forward; the player pauses there, like a frame step. */
+  step(dir: Direction): void {
+    this.playback.step(this.timeline, dir, this.timeline.now());
+    this.afterSeek();
+  }
+
+  /** Jumps to a timeline time (a marker); the player pauses there. */
+  seek(t: number): void {
+    this.playback.seek(t, this.timeline.now());
+    this.afterSeek();
+  }
+
+  /** ⏪ / ⏩ and Option+Shift+←/→: 2x, 4x, 8x in that direction. */
+  cycleSpeed(dir: Direction): void {
+    this.playback.cycle(dir, this.timeline.now());
+    this.play();
+  }
+
+  /** Sets a speed and direction directly (the CLI). */
+  setPlaybackSpeed(speed: PlaySpeed, dir: Direction): void {
+    this.playback.set(speed, dir, this.timeline.now());
+    this.play();
+  }
+
+  /** Back to live: the chip and Option+L. Plays, unless the ask box holds the pause. */
+  goLive(): void {
+    this.playback.live();
+    this.cancelReplay();
+    if (!this.askHeld) this.userPaused = false;
+    this.applyGate();
+    this.changed();
+  }
+
+  private play(): void {
+    this.cancelReplay();
+    this.askHeld = false;
+    this.userPaused = false;
+    this.replayInclusive = true;
+    this.applyGate();
+    this.changed();
+  }
+
+  private afterSeek(): void {
+    this.cancelReplay();
+    this.replayInclusive = true;
+    if (this.playback.behind) this.userPaused = true;
+    this.applyGate();
+    this.changed();
+  }
+
+  /**
+   * The live agent runs only while playing at the live edge; otherwise its
+   * typing and speech hold where they are, its tool call does not return and
+   * the timeline's clock stands still. A rewound, playing player ticks.
+   */
+  private applyGate(): void {
+    const hold = this.userPaused || this.playback.behind;
+    if (hold && !this.gate.paused) {
+      this.gate.pause();
+      this.deps.voice.pause();
+    } else if (!hold && this.gate.paused) {
+      this.gate.resume();
+      this.deps.voice.resume();
+    }
+    if (hold || !this.turnActive) this.timeline.freeze();
+    else this.timeline.unfreeze();
+    const ticking = this.playback.behind && !this.userPaused && !this.disposed;
+    if (ticking && !this.ticker) void this.runTicker();
+    else if (!ticking && this.ticker) {
+      this.ticker.abort();
+      this.ticker = null;
+    }
+  }
+
+  private async runTicker(): Promise<void> {
+    const ac = new AbortController();
+    this.ticker = ac;
+    const clock = this.deps.clock ?? realClock;
+    let last = clock.now();
+    while (!ac.signal.aborted) {
+      await clock.sleep(PLAYBACK_TICK_MS, ac.signal);
+      if (ac.signal.aborted) break;
+      const now = clock.now();
+      const live = this.timeline.now();
+      const { from, to, reachedLive, reachedStart } = this.playback.tick(now - last, live);
+      last = now;
+      if (this.playback.speed === 1 && this.playback.direction === 1 && to > from) this.replaySentences(from, to);
+      this.replayInclusive = false;
+      if (reachedStart) {
+        this.playback.normal();
+        this.userPaused = true;
+      }
+      if (reachedLive || reachedStart) {
+        if (this.ticker === ac) this.ticker = null;
+        ac.abort();
+        if (reachedLive) this.cancelReplay();
+        this.applyGate();
+      }
+      this.changed();
+    }
+  }
+
+  private replaySentences(from: number, to: number): void {
+    const voice = this.deps.replayVoice;
+    if (!voice) return;
+    this.replay ??= new AbortController();
+    const signal = this.replay.signal;
+    for (const e of this.timeline.sentencesIn(this.replayInclusive ? from - 0.5 : from, to)) void voice.speak(e.text, signal).catch(() => {});
+  }
+
+  private cancelReplay(): void {
+    if (!this.replay) return;
+    this.replay.abort();
+    this.replay = null;
+    this.deps.replayVoice?.cancel();
   }
 
   /**
@@ -345,11 +573,11 @@ export class PairController {
     this.router.reset();
     this.deps.voice.cancel();
     this.askHeld = false;
-    if (this.gate.paused) {
-      this.gate.resume();
-      this.deps.voice.resume();
-    }
+    this.userPaused = false;
+    this.playback.live();
+    this.cancelReplay();
     this.turnActive = false;
+    this.applyGate();
     this.waitingQuestion = null;
     this.status = "idle";
     this.editing = null;
@@ -396,6 +624,7 @@ export class PairController {
   setMuted(muted: boolean): void {
     this.settings.muted = muted;
     this.deps.voice.setMuted(muted);
+    this.deps.replayVoice?.setMuted(muted);
     this.persistAndChange();
   }
 
@@ -405,14 +634,16 @@ export class PairController {
   }
 
   cliStatus(): PairCliStatus {
+    const live = this.timeline.now();
     return {
-      state: this.stopping ? "stopping" : this.turnActive ? (this.gate.paused ? "paused" : "running") : "idle",
+      state: this.stopping ? "stopping" : this.turnActive ? (this.userPaused ? "paused" : "running") : "idle",
       status: this.status,
       active_file: this.liveDoc?.path ?? this.editing,
       model: this.model,
       session_id: this.sessionId,
       waiting_question: this.waitingQuestion,
       transcript: this.transcript.slice(-10).map((e) => ({ role: e.role, text: e.text })),
+      playhead: { behind_ms: this.playback.behindMs(live), speed: this.playback.speed, direction: this.playback.direction > 0 ? "forward" : "reverse" },
     };
   }
 
@@ -437,6 +668,23 @@ export class PairController {
         break;
       case "pair.status":
         break;
+      case "pair.seek": {
+        const beats = Number(p.beats);
+        if (!Number.isInteger(beats) || beats === 0) throw new PairCliError("BAD_PARAMS", "beats must be a non-zero whole number (negative steps back).");
+        for (let i = 0; i < Math.abs(beats); i++) this.step(beats < 0 ? -1 : 1);
+        break;
+      }
+      case "pair.live":
+        this.goLive();
+        break;
+      case "pair.speed": {
+        const value = Number(p.value ?? 1);
+        if (![1, 2, 4, 8].includes(value)) throw new PairCliError("BAD_PARAMS", "value must be 1, 2, 4 or 8.");
+        const direction = p.direction ?? "forward";
+        if (direction !== "forward" && direction !== "reverse") throw new PairCliError("BAD_PARAMS", 'direction must be "forward" or "reverse".');
+        this.setPlaybackSpeed(value as PlaySpeed, direction === "forward" ? 1 : -1);
+        break;
+      }
       default:
         throw new PairCliError("UNKNOWN_COMMAND", `No such command: ${req.cmd}`);
     }
@@ -450,6 +698,7 @@ export class PairController {
     this.stopped = false;
     this.turnActive = true;
     this.status = "thinking";
+    this.applyGate();
     this.changed();
     this.deps.port
       .send(this.deps.tileId, { mountId: this.mountId, cwd: this.deps.workspace, model: this.model, prompt, sessionId: this.sessionId, cliCommand: this.deps.cliCommand ?? null })
@@ -507,6 +756,8 @@ export class PairController {
         return;
       case "tool_note":
         this.addTranscript("tool", event.text);
+        this.addToolCall({ tool: "note", result: event.text });
+        this.changed();
         return;
       case "error":
         this.addTranscript("system", `Agent error: ${event.message}`);
@@ -519,6 +770,7 @@ export class PairController {
 
   private endTurn(): void {
     this.turnActive = false;
+    this.applyGate();
     this.waitingQuestion = null;
     this.router.turnEnded();
     // A message queued while the turn wound down starts the next one.
@@ -526,8 +778,46 @@ export class PairController {
     this.changed();
   }
 
+  private addToolCall(entry: Omit<ToolCallEntry, "id">): void {
+    this.toolCalls = [...this.toolCalls, { id: ++this.toolSeq, ...entry }].slice(-TOOL_CALL_LIMIT);
+  }
+
+  /** Every frame the tile shows goes on the timeline, so the player can replay it. */
+  private record(msg: PairUiEvent): void {
+    const tl = this.timeline;
+    switch (msg.type) {
+      case "editor_open":
+        return tl.record({ kind: "open", path: msg.path, content: msg.content });
+      case "editor_saved":
+        return tl.record({ kind: "saved", path: msg.path, content: msg.content });
+      case "editor_rollback":
+        return tl.record({ kind: "rollback", path: msg.path, content: msg.content });
+      case "editor_insert":
+        return tl.record({ kind: "insert", path: msg.path, at: msg.at, text: msg.text });
+      case "editor_delete":
+        return tl.record({ kind: "delete", path: msg.path, from: msg.from, to: msg.to });
+      case "editor_highlight":
+        return tl.record({ kind: "highlight", path: msg.path, from: msg.from, to: msg.to });
+      case "sentence_start":
+        return tl.record({ kind: "sentence", text: msg.text });
+      case "sentence_end":
+        return tl.record({ kind: "sentence_end" });
+      case "term_start":
+        return tl.record({ kind: "command", id: msg.id, command: msg.command });
+      case "term_data":
+        return tl.record({ kind: "output", id: msg.id, data: msg.data });
+      case "term_exit":
+        return tl.record({ kind: "exit", id: msg.id, code: msg.code, timedOut: msg.timedOut, killed: msg.killed });
+      case "waiting_for_navigator":
+        return tl.record({ kind: "question", text: msg.question });
+      case "tool_result":
+        return this.addToolCall({ tool: msg.tool, target: msg.target, result: msg.result });
+    }
+  }
+
   private onUi(msg: PairUiEvent): void {
     this.deps.trace?.(msg);
+    this.record(msg);
     switch (msg.type) {
       case "editor_open":
         this.liveDoc = { path: msg.path, content: msg.content, caret: msg.content.length, highlight: null };

@@ -781,3 +781,45 @@ describe("ToolHost.runCommand never writes files (AT-5)", () => {
     expect(await t.run(t.host.runCommand({ command: "echo ok", explanation: "" }))).toMatch(/exit code 0/);
   });
 });
+
+describe("ToolHost playback (ADR 052)", () => {
+  it("speaks sentence by sentence, marking where each starts and ends", async () => {
+    const t = setup({ muted: false });
+    const p = t.host.say({ text: "First one. Second one." });
+    await settle();
+    expect(t.spoken).toEqual(["First one."]);
+    t.pendingSpeech.shift()!();
+    await settle();
+    expect(t.spoken).toEqual(["First one.", "Second one."]);
+    t.pendingSpeech.shift()!();
+    expect(await t.run(p)).toBe("said");
+    const marks = t.ui.messages.filter((m) => m.type === "sentence_start" || m.type === "sentence_end");
+    expect(marks).toEqual([
+      { type: "sentence_start", text: "First one." },
+      { type: "sentence_end" },
+      { type: "sentence_start", text: "Second one." },
+      { type: "sentence_end" },
+    ]);
+  });
+
+  it("a held gate keeps a finished step's result back, and the next step from starting", async () => {
+    const t = setup({ speed: 0, muted: false });
+    const first = t.host.typeCode({ path: "a.js", code: "abc", explanation: "Typing a." });
+    const second = t.host.typeCode({ path: "b.js", code: "def", explanation: "" });
+    let firstResult: string | undefined;
+    void first.then((r) => (firstResult = r));
+    await settle();
+    // Typed, and its explanation ends just as the navigator rewinds.
+    t.gate.pause();
+    t.pendingSpeech.shift()!();
+    await t.clock.advance(5000);
+    await settle();
+    expect(t.io.files.get(at("a.js"))).toBe("abc");
+    expect(firstResult).toBeUndefined();
+    expect(t.ui.of("editor_open").map((m) => m.path)).toEqual(["a.js"]);
+    t.gate.resume();
+    expect(await t.run(first)).toBe("typed 3 chars into a.js");
+    expect(await t.run(second)).toBe("typed 3 chars into b.js");
+    expect(t.ui.of("editor_open").map((m) => m.path)).toEqual(["a.js", "b.js"]);
+  });
+});

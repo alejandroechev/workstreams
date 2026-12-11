@@ -252,6 +252,18 @@ describe("Playback", () => {
     expect(p.position(10_000)).toBe(0);
   });
 
+  it("sets a speed and direction directly", () => {
+    const p = new Playback();
+    p.set(4, 1, 100);
+    expect([p.speed, p.behind]).toEqual([1, false]);
+    p.set(4, -1, 100);
+    expect([p.speed, p.direction, p.position(100)]).toEqual([4, -1, 100]);
+    p.set(8, 1, 100);
+    expect([p.speed, p.direction]).toEqual([8, 1]);
+    p.set(1, -1, 100);
+    expect([p.speed, p.direction]).toEqual([1, 1]);
+  });
+
   it("goes live at 1x", () => {
     const p = new Playback();
     p.seek(10, 100);

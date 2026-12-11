@@ -293,6 +293,14 @@ export class Playback {
     this.direction = dir;
   }
 
+  /** A speed and direction directly; forward at live stays live at 1x. */
+  set(speed: PlaySpeed, dir: Direction, live: number): void {
+    if (speed === 1 || (dir > 0 && this.at === null)) return this.normal();
+    if (this.at === null) this.at = live;
+    this.speed = speed;
+    this.direction = dir;
+  }
+
   /** Play: 1x forward. */
   normal(): void {
     this.speed = 1;
