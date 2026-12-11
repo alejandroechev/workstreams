@@ -60,3 +60,13 @@ describe("today's version while rewound (review #4)", () => {
     );
   });
 });
+
+describe("lines by the editor's newline rules (review round 2 #9)", () => {
+  it("slices CR-only and CRLF files by line, keeping their own newlines inside", () => {
+    expect(sliceLines("a\rb\rc\r", 2, 3)).toBe("b\rc");
+    expect(sliceLines("a\r\nb\r\nc\r\n", 2, 2)).toBe("b");
+    expect(sliceLines("a\r\nb\r\nc", 1, 2)).toBe("a\r\nb");
+    expect(lineCount("a\rb\r")).toBe(2);
+    expect(lineCount("a\r\nb")).toBe(2);
+  });
+});

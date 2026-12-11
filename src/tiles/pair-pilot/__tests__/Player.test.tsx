@@ -54,6 +54,7 @@ describe("PlayerBar", () => {
       { t: 60_000, kind: "command", label: "node a.js → exit 0" },
       { t: 80_000, kind: "question", label: "why?" },
     ],
+    pending: null,
     ...over,
   });
   function bar(over: Partial<Parameters<typeof PlayerBar>[0]> = {}) {

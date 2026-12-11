@@ -5,7 +5,7 @@
  * tile, so the native engine and the in-memory fake agent share it.
  */
 import { fileWritingReason, refusedCommand } from "./command-guard";
-import { backspaceOut, typeOut, type Clock, type PauseGate, type Rng } from "./pacing";
+import { backspaceOut, typeOut, type Clock, type EffectKind, type PauseGate, type Rng } from "./pacing";
 import { LiveEdit, findExactlyOnce, uniqueSpan } from "./edits";
 import { PathError, normalizeRel, resolveInWorkspace } from "./paths";
 import { splitSentences } from "./sentences";
@@ -91,6 +91,8 @@ export interface RunCommandArgs {
 /** One in-flight paced tool call. Interrupting or cancelling aborts its signal. */
 class ToolRun implements Interruptible {
   readonly ac = new AbortController();
+  /** Aborted by a Stop only: an interruption still saves (at live); a Stop never authorises native I/O. */
+  readonly stopAc = new AbortController();
 
   constructor(readonly opId: string) {}
 
@@ -98,6 +100,8 @@ class ToolRun implements Interruptible {
   cancelReason: string | undefined;
   /** What this run wrote to disk, so a late Stop can say so. */
   committed: string | undefined;
+  /** Its long effect tokens: a Stop releases them once its op is cancelled, so a stuck write never wedges the player. */
+  readonly holds: Array<() => void> = [];
 
   get signal(): AbortSignal {
     return this.ac.signal;
@@ -111,6 +115,7 @@ class ToolRun implements Interruptible {
 
   cancel(reason: string): void {
     this.cancelReason = reason;
+    this.stopAc.abort();
     this.ac.abort();
   }
 }
@@ -152,9 +157,6 @@ export class ToolHost {
   private readonly unfinished = new Set<string>();
   private termSeq = 0;
   private opSeq = 0;
-  /** Native commits under way: the player may not rewind past one (review #1). */
-  private inFlight = 0;
-  private settledWaiters: Array<() => void> = [];
 
   constructor(private readonly deps: ToolHostDeps) {}
 
@@ -172,23 +174,34 @@ export class ToolHost {
     return this.deps.workspace;
   }
 
-  /** A native commit is under way: it may be about to change disk. */
-  get committing(): boolean {
-    return this.inFlight > 0;
-  }
-
-  /** Resolves once no native commit is under way. */
-  commitsSettled(): Promise<void> {
-    return this.inFlight === 0 ? Promise.resolve() : new Promise((r) => this.settledWaiters.push(r));
-  }
-
   /**
-   * Waits until playback is live and playing (or `signal` aborts). The check
-   * and whatever the caller does next run in one synchronous step, so a
-   * rewind can never slip in between (review #1, #2).
+   * Acts at a live moment (ADR 052): takes an effect token and runs `effect`
+   * in the same synchronous step — no await between the check and the act.
+   * While the gate is held it waits and tries again. A "step" token is
+   * released as soon as `effect` returns; a long one ("write", "command") is
+   * held until the promise `effect` returns settles, so a rewind waits for it.
+   * Null when `signal` aborted first (nothing was done).
    */
-  private async whenLive(signal?: AbortSignal): Promise<void> {
-    while (this.deps.gate.paused && !signal?.aborted) await this.deps.gate.wait(signal);
+  private async atLive<T>(kind: EffectKind, signal: AbortSignal | undefined, effect: () => T, owner?: ToolRun): Promise<{ value: T } | null> {
+    for (;;) {
+      if (signal?.aborted) return null;
+      const release = this.deps.gate.tryEnter(kind);
+      if (release) {
+        let value: T;
+        try {
+          value = effect();
+        } catch (e) {
+          release();
+          throw e;
+        }
+        if (kind !== "step" && value instanceof Promise) {
+          owner?.holds.push(release);
+          value.then(release, release);
+        } else release();
+        return { value };
+      }
+      await this.deps.gate.wait(signal);
+    }
   }
 
   say(args: { text: string }): Promise<string> {
@@ -212,34 +225,45 @@ export class ToolHost {
    * driver sequentially (one voice, one caret), so calls run one at a time in request
    * order. Calls requested before an interruption/Stop are skipped: the plan is stale.
    */
-  private async serialized(tool: string, run: () => Promise<string>, target?: string): Promise<string> {
+  private serialized(tool: string, run: () => Promise<string>, target?: string): Promise<string> {
     const epoch = this.epoch;
     const prev = this.chain;
-    let release!: () => void;
-    this.chain = new Promise<void>((r) => (release = r));
-    await prev;
-    try {
-      // While the gate is held (paused, or the navigator is rewound), no new step starts…
-      await this.whenLive();
-      let result: string;
-      if (this.epoch !== epoch && this.lastBreak) {
-        result = this.lastBreak.kind === "abort" ? ABORTED_RESULT : skippedAfterInterruption(this.lastBreak.words);
-      } else {
+    let releaseChain!: () => void;
+    this.chain = new Promise<void>((r) => (releaseChain = r));
+    return new Promise<string>((resolve) => {
+      void (async () => {
         try {
-          result = await run();
-        } catch (e) {
-          // A failure goes back like any result: as an ERROR, through the gate (review #3).
-          result = `ERROR: ${e instanceof Error ? e.message : String(e)}`;
+          await prev;
+          let result: string;
+          if (this.epoch !== epoch && this.lastBreak) {
+            result = this.lastBreak.kind === "abort" ? ABORTED_RESULT : skippedAfterInterruption(this.lastBreak.words);
+          } else {
+            // A step starts at live: its synchronous start runs with the token taken.
+            const started = await this.atLive("step", undefined, () => {
+              try {
+                return run();
+              } catch (e) {
+                return Promise.reject(e);
+              }
+            });
+            try {
+              result = await started!.value;
+            } catch (e) {
+              // A failure goes back like any result: as an ERROR (review round 1 #3).
+              result = `ERROR: ${e instanceof Error ? e.message : String(e)}`;
+            }
+          }
+          // Handed back at live, in the same step as the check: the agent never gets
+          // ahead of what was seen. A Stop releases the gate, so a held call still ends.
+          await this.atLive("step", undefined, () => {
+            this.deps.ui.broadcast({ type: "tool_result", tool, target, result });
+            resolve(result);
+          });
+        } finally {
+          releaseChain();
         }
-      }
-      // …and a finished one does not return: the agent cannot get ahead of what was seen.
-      // A Stop releases the gate, so a held call still ends.
-      await this.whenLive();
-      this.deps.ui.broadcast({ type: "tool_result", tool, target, result });
-      return result;
-    } finally {
-      release();
-    }
+      })();
+    });
   }
 
   private breakEpoch(kind: "interrupt" | "abort", words = ""): void {
@@ -256,19 +280,31 @@ export class ToolHost {
     const run = this.active;
     if (!run) return Promise.resolve();
     run.cancel(reason);
-    return this.deps.io.cancel(run.opId).catch(() => {});
+    // Once the op is cancelled its write has happened or never will (and a command was told to die):
+    // its tokens no longer hold the player.
+    return this.deps.io
+      .cancel(run.opId)
+      .catch(() => {})
+      .finally(() => {
+        for (const release of run.holds) release();
+      });
   }
 
   /** Speaks sentence by sentence, marking each one's start and end. */
   private async speak(text: string, signal: AbortSignal): Promise<void> {
+    const end = () => this.deps.ui.broadcast({ type: "sentence_end" });
     for (const sentence of splitSentences(text)) {
-      await this.deps.gate.wait(signal);
-      if (signal.aborted) return;
-      this.deps.ui.broadcast({ type: "sentence_start", text: sentence });
+      // The subtitle and the voice start together, at live.
+      const started = await this.atLive("step", signal, () => {
+        this.deps.ui.broadcast({ type: "sentence_start", text: sentence });
+        return this.deps.speech.speak(sentence, signal);
+      });
+      if (!started) return;
       try {
-        await this.deps.speech.speak(sentence, signal);
+        await started.value;
       } finally {
-        this.deps.ui.broadcast({ type: "sentence_end" });
+        // Its end shows at live too; cut short (Enter or Stop, both live), at once.
+        if (!(await this.atLive("step", signal, end))) end();
       }
     }
   }
@@ -304,20 +340,23 @@ export class ToolHost {
       async (run) => {
         // Unreadable or non-text files throw: an ERROR, never "missing".
         const before = await this.deps.io.readFile(abs);
-        // Nothing shows (or starts) while held: the edit begins at live.
-        await this.whenLive(run.signal);
-        if (run.signal.aborted) return "not started";
         const original = before?.content ?? "";
         const base = mode === "append" ? original : "";
         const live = new LiveEdit(rel, original);
         live.setBase(base);
         const { ui } = this.deps;
-        ui.transcript("tool", `✎ typing ${rel}${mode === "append" ? " (append)" : ""}`);
-        if (args.explanation?.trim()) ui.transcript("agent", args.explanation.trim());
-        ui.broadcast(mode === "append" ? { type: "editor_open", path: rel, content: base } : { type: "editor_open", path: rel, content: base, original: before?.content ?? null });
-        this.setWork(rel);
-        ui.setStatus("typing");
-        const speaking = this.speak(args.explanation ?? "", run.signal);
+        // Nothing shows (or starts) while held: the edit begins at live, in one step with the check.
+        const opened = await this.atLive("step", run.signal, () => {
+          ui.transcript("tool", `✎ typing ${rel}${mode === "append" ? " (append)" : ""}`);
+          if (args.explanation?.trim()) ui.transcript("agent", args.explanation.trim());
+          // `original`: the file before it, or null when it did not exist (also for an append).
+          ui.broadcast({ type: "editor_open", path: rel, content: base, original: before?.content ?? null });
+          this.setWork(rel);
+          ui.setStatus("typing");
+          return this.speak(args.explanation ?? "", run.signal);
+        });
+        if (!opened) return "not started";
+        const speaking = opened.value;
         const start = base.length;
         const typed = await typeOut(code, {
           speed: () => this.deps.settings().speed,
@@ -342,7 +381,7 @@ export class ToolHost {
           this.setWork(null);
           return "rolled back";
         }
-        const outcome = await this.commit(run, abs, rel, live, before);
+        const outcome = await this.commit(run, abs, rel, live, before, () => this.setWork(null, rel, typed < code.length));
         if (outcome !== "committed") {
           if (outcome === "conflict" && interrupted) progress = `The edit was NOT saved: ${conflictOnDisk(rel)}`;
           return outcome === "conflict" && !interrupted ? `ERROR: ${conflictOnDisk(rel)}` : "not saved";
@@ -352,7 +391,6 @@ export class ToolHost {
             ? `The edit to ${rel} was fully typed and saved.`
             : `The edit to ${rel} was PARTLY applied and saved: ${typed} of ${code.length} characters were typed. The code NOT yet typed is:\n<<<REMAINING\n${code.slice(typed)}\nREMAINING>>>\nTo finish it, call type_code on ${rel} with mode "append" and that remaining code.`;
         run.committed = progress;
-        this.setWork(null, rel, typed < code.length);
         return typed >= code.length ? `typed ${code.length} chars into ${rel}` : "partly applied";
       },
     );
@@ -374,7 +412,6 @@ export class ToolHost {
       (u) => (progress ? interruptedPartialEdit(u, progress) : interruptedEdit(u, rel)),
       async (run) => {
         const before = await this.deps.io.readFile(abs);
-        await this.whenLive(run.signal);
         if (run.signal.aborted) return "not started";
         if (before === null) return `ERROR: ${rel} does not exist. Use type_code to create it.`;
         const original = before.content;
@@ -383,13 +420,17 @@ export class ToolHost {
         const { ui } = this.deps;
         const live = new LiveEdit(rel, original);
         const from = found.index;
-        ui.transcript("tool", `✎ editing ${rel}`);
-        if (args.explanation?.trim()) ui.transcript("agent", args.explanation.trim());
-        ui.broadcast({ type: "editor_open", path: rel, content: original });
-        ui.broadcast({ type: "editor_highlight", path: rel, from, to: from + find.length });
-        this.setWork(rel);
-        ui.setStatus("typing");
-        const speaking = this.speak(args.explanation ?? "", run.signal);
+        const opened = await this.atLive("step", run.signal, () => {
+          ui.transcript("tool", `✎ editing ${rel}`);
+          if (args.explanation?.trim()) ui.transcript("agent", args.explanation.trim());
+          ui.broadcast({ type: "editor_open", path: rel, content: original });
+          ui.broadcast({ type: "editor_highlight", path: rel, from, to: from + find.length });
+          this.setWork(rel);
+          ui.setStatus("typing");
+          return this.speak(args.explanation ?? "", run.signal);
+        });
+        if (!opened) return "not started";
+        const speaking = opened.value;
         // Let the navigator see the highlighted lines before they disappear.
         const highlightMs = this.deps.settings().speed > 0 ? Math.min(900, 18_000 / this.deps.settings().speed) : 0;
         await this.deps.clock.sleep(highlightMs, run.signal);
@@ -439,7 +480,7 @@ export class ToolHost {
             return "rolled back";
           }
         }
-        const outcome = await this.commit(run, abs, rel, live, before);
+        const outcome = await this.commit(run, abs, rel, live, before, () => this.setWork(null, rel, !complete));
         if (outcome !== "committed") {
           if (outcome === "conflict" && interrupted) progress = `The edit was NOT saved: ${conflictOnDisk(rel)}`;
           return outcome === "conflict" && !interrupted ? `ERROR: ${conflictOnDisk(rel)}` : "not saved";
@@ -452,7 +493,6 @@ export class ToolHost {
           progress = `The edit to ${rel} was fully applied and saved.`;
         }
         run.committed = progress;
-        this.setWork(null, rel, !complete);
         return complete ? `replaced ${find.length} chars with ${replace.length} chars in ${rel}` : "partly applied";
       },
     );
@@ -463,30 +503,34 @@ export class ToolHost {
    * what the edit started from and the run was not stopped. The editor shows
    * what is on disk afterwards, whatever happened.
    */
-  private async commit(run: ToolRun, abs: string, rel: string, live: LiveEdit, before: PairFile | null): Promise<CommitOutcome> {
+  private async commit(run: ToolRun, abs: string, rel: string, live: LiveEdit, before: PairFile | null, onCommitted: () => void): Promise<CommitOutcome> {
     const { ui } = this.deps;
-    // Disk changes only at live: the commit starts there, and a rewind waits for it to settle (review #1).
-    await this.whenLive(run.signal);
-    let outcome: CommitOutcome;
-    this.inFlight++;
-    try {
-      outcome = await this.deps.io.commit(abs, live.current, before?.hash ?? null, run.opId);
-    } finally {
-      if (--this.inFlight === 0) for (const w of this.settledWaiters.splice(0)) w();
-    }
-    if (outcome === "committed") {
-      ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
-      ui.filesChanged();
-    } else if (outcome === "cancelled") {
-      ui.broadcast({ type: "editor_rollback", path: rel, content: live.rollback() });
+    const rollback = (content: string) => {
+      ui.broadcast({ type: "editor_rollback", path: rel, content });
       this.setWork(null);
-    } else {
-      const now = await this.deps.io.readFile(abs).catch(() => null);
-      ui.broadcast({ type: "editor_rollback", path: rel, content: now?.content ?? "" });
-      this.setWork(null);
+    };
+    // Disk changes only at live: the write starts in one step with the check and holds the gate
+    // (a rewind waits) until it and its frames are done. An interruption waits for live; a Stop
+    // never authorises the write.
+    const writing = await this.atLive("write", run.stopAc.signal, () =>
+      this.deps.io.commit(abs, live.current, before?.hash ?? null, run.opId).then(async (outcome) => {
+        if (outcome === "committed") {
+          ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
+          onCommitted();
+          ui.filesChanged();
+        } else if (outcome === "cancelled") rollback(live.rollback());
+        else rollback((await this.deps.io.readFile(abs).catch(() => null))?.content ?? "");
+        return outcome;
+      }),
+      run,
+    );
+    if (!writing) {
+      rollback(live.rollback());
+      return "cancelled";
     }
-    return outcome;
+    return writing.value;
   }
+
 
   private async runCommandImpl(args: RunCommandArgs): Promise<string> {
     const command = String(args.command ?? "").trim();
@@ -507,27 +551,31 @@ export class ToolHost {
         await this.speak(args.explanation ?? "", run.signal);
         if (run.signal.aborted) return "aborted";
         const before = await this.snapshot();
-        // It launches (and shows) only at live: nothing runs while held (review #2).
-        await this.whenLive(run.signal);
-        if (run.signal.aborted) return "aborted";
-        started = true;
-        const id = `t${++this.termSeq}`;
-        ui.transcript("tool", `▶ ${command}`);
-        ui.broadcast({ type: "term_start", id, command });
-        ui.setStatus("running");
-        const timeoutMs = this.deps.commandTimeoutMs ?? 120_000;
-        const res = await this.deps.io.runCommand(command, run.signal, (data) => ui.broadcast({ type: "term_data", id, data }), timeoutMs);
-        ui.broadcast({ type: "term_exit", id, code: res.code, timedOut: res.timedOut, killed: res.killed });
-        ui.transcript("tool", `■ exit ${res.code ?? "?"}${res.timedOut ? " (timed out)" : ""}${res.killed ? " (killed)" : ""}`);
-        ui.filesChanged();
-        const changed = before ? diffSnapshots(before, (await this.snapshot()) ?? before) : [];
-        if (changed.length > 0) ui.transcript("warning", `The command changed files: ${changed.map((c) => c.path).join(", ")}`);
-        const status = res.timedOut ? `TIMED OUT after ${Math.round(timeoutMs / 1000)} s and was killed` : `exit code ${res.code}`;
-        const warning =
-          changed.length > 0
-            ? `\nWARNING: this command changed files in the workspace: ${changed.map((c) => `${c.path} (${c.change})`).join(", ")}. Files must only change through type_code or replace_code; never use commands to write them.`
-            : "";
-        return `Command \`${command}\` finished: ${status}.${warning}\nOutput (last ${res.output.length} chars):\n${res.output}`;
+        // It launches (and shows) only at live, in one step with the check, and holds the gate
+        // until it has exited (or been killed): no rewind while a command may write (review round 2 #2).
+        const launched = await this.atLive("command", run.signal, () => {
+          started = true;
+          const id = `t${++this.termSeq}`;
+          ui.transcript("tool", `▶ ${command}`);
+          ui.broadcast({ type: "term_start", id, command });
+          ui.setStatus("running");
+          const timeoutMs = this.deps.commandTimeoutMs ?? 120_000;
+          return this.deps.io.runCommand(command, run.signal, (data) => ui.broadcast({ type: "term_data", id, data }), timeoutMs).then(async (res) => {
+            ui.broadcast({ type: "term_exit", id, code: res.code, timedOut: res.timedOut, killed: res.killed });
+            ui.transcript("tool", `■ exit ${res.code ?? "?"}${res.timedOut ? " (timed out)" : ""}${res.killed ? " (killed)" : ""}`);
+            ui.filesChanged();
+            const changed = before ? diffSnapshots(before, (await this.snapshot()) ?? before) : [];
+            if (changed.length > 0) ui.transcript("warning", `The command changed files: ${changed.map((c) => c.path).join(", ")}`);
+            const status = res.timedOut ? `TIMED OUT after ${Math.round(timeoutMs / 1000)} s and was killed` : `exit code ${res.code}`;
+            const warning =
+              changed.length > 0
+                ? `\nWARNING: this command changed files in the workspace: ${changed.map((c) => `${c.path} (${c.change})`).join(", ")}. Files must only change through type_code or replace_code; never use commands to write them.`
+                : "";
+            return `Command \`${command}\` finished: ${status}.${warning}\nOutput (last ${res.output.length} chars):\n${res.output}`;
+          });
+        }, run);
+        if (!launched) return "aborted";
+        return launched.value;
       },
     );
   }
@@ -559,8 +607,11 @@ export class ToolHost {
     if (run.cancelReason) return ABORTED_RESULT;
     // Barging in while the question is being asked counts as the answer.
     if (run.utterance !== undefined) return answered(run.utterance);
-    this.deps.ui.setStatus("waiting");
-    this.deps.ui.broadcast({ type: "waiting_for_navigator", question });
+    // The question shows (sticky) at live.
+    await this.atLive("step", undefined, () => {
+      this.deps.ui.setStatus("waiting");
+      this.deps.ui.broadcast({ type: "waiting_for_navigator", question });
+    });
     const answer = await this.deps.router.waitForAnswer();
     this.deps.ui.setStatus("thinking");
     if (!answer) return ABORTED_RESULT;

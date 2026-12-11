@@ -487,8 +487,9 @@ export function PairEditor({
         else clearTimeout(timer);
       }),
       editor.onDidChangeCursorSelection((e) => {
-        // The agent's typing moves a selection; it is not a new one.
-        if (e.source === "modelChange") return;
+        // Only the user's own selections count: not the agent's typing moving one ("modelChange"),
+        // nor Monaco restoring a tab's saved one ("restoreState"), nor code setting one ("api").
+        if (e.source !== "mouse" && e.source !== "keyboard") return;
         // A click that starts a new selection first collapses the old one: keep the old one.
         if (e.selection.isEmpty() && pending) commit();
         pending = capture(e.selection);

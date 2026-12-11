@@ -81,6 +81,8 @@ export interface PairPlayback {
   speed: PlaySpeed;
   direction: Direction;
   markers: TimelineMarker[];
+  /** A rewind waits for this to finish. */
+  pending: "command" | "write" | null;
 }
 
 /** What the playhead shows: the agent's file, the subtitle and the command chip. */
@@ -107,7 +109,17 @@ export interface SubmitContext {
   viewing?: { path: string; content: string; startLine: number; endLine: number; current?: boolean };
   /** The playhead the message was composed at (default: now). */
   moment?: Moment;
+  /** The viewing block, already resolved at `moment` (pair.say). */
+  resolvedViewing?: ViewingContext;
 }
+
+interface PendingNav {
+  actions: Array<() => void>;
+  waiters: Array<(done: boolean) => void>;
+}
+
+/** How long a CLI player move may wait for a save or command before it is refused. */
+export const NAV_CLI_TIMEOUT_MS = 10_000;
 
 export interface TermRun {
   id: string;
@@ -268,10 +280,8 @@ export class PairController {
   /** The next replay tick speaks a sentence starting exactly at the playhead. */
   private replayInclusive = true;
   private toolCalls: ToolCallEntry[] = [];
-  /** Player moves waiting for a native commit to settle (review #1). */
-  private historyChain: Promise<void> = Promise.resolve();
-  private historyQueued = 0;
-  private historyEpoch = 0;
+  /** Player moves waiting for long effects (a save, a command) to end. */
+  private pendingNav: PendingNav | null = null;
   /** Bumped by every connect and dispose: an async CLI request of an older connection does nothing. */
   private connection = 0;
   private toolSeq = 0;
@@ -337,6 +347,7 @@ export class PairController {
    */
   dispose(): void {
     if (this.disposed) return;
+    this.cancelNav();
     if (this.turnActive) void this.stop();
     this.disposed = true;
     this.connection++;
@@ -384,6 +395,7 @@ export class PairController {
       speed: this.playback.speed,
       direction: this.playback.direction,
       markers: this.markersCache.markers,
+      pending: this.pendingNav ? (this.gate.inFlight().includes("command") ? "command" : "write") : null,
     };
   }
 
@@ -438,7 +450,9 @@ export class PairController {
     const t = text.trim();
     if (!t) return;
     const moment = ctx.moment ?? this.moment();
-    const viewing = moment.behind ? this.viewingContext(ctx.viewing, moment) : undefined;
+    const viewing = ctx.resolvedViewing ?? (moment.behind ? this.viewingContext(ctx.viewing, moment) : undefined);
+    // Enter goes live: a move still waiting to start is dropped.
+    this.cancelNav();
     if (this.playback.behind) this.goLive();
     const selections = ctx.selections ?? [];
     this.addTranscript("navigator", selections.length > 0 ? `${t} — with ${selections.map(chipLabel).join(", ")}` : t);
@@ -457,7 +471,9 @@ export class PairController {
 
   /** The ask box's value changed: the first keystroke pauses, clearing it resumes. */
   askInput(value: string): void {
-    if (value.length > 0 && !this.askHeld && this.turnActive && this.router.state !== "asking" && !this.userPaused) {
+    // It pauses the agent's turn, or a replay playing while the agent is idle.
+    const running = (this.turnActive && this.router.state !== "asking") || this.playback.behind;
+    if (value.length > 0 && !this.askHeld && running && !this.userPaused) {
       this.askHeld = true;
       this.pause();
     } else if (value.length === 0 && this.askHeld) {
@@ -496,9 +512,15 @@ export class PairController {
     return { ...doc, agoMs, changed: !doc.current && now !== null && now !== doc.content };
   }
 
-  /** pair.say's selections: file and lines, read as the playhead shows them (else from disk). */
-  private async cliSelections(raw: unknown, moment: Moment): Promise<SelectionChip[]> {
-    if (raw === undefined || raw === null || raw === "") return [];
+  /**
+   * pair.say's selections, in two phases (review round 2 #7). Synchronously,
+   * at the moment the command arrives: validate them and take every version
+   * known in memory (the agent's live file, the timeline's past). Only the
+   * rest is then read from disk, as it is now; `stillOpen` is checked after
+   * each read.
+   */
+  private cliSelections(raw: unknown, moment: Moment): { known: Array<SelectionChip | null>; pending: Array<{ index: number; path: string; start: number; end: number }> } {
+    if (raw === undefined || raw === null || raw === "") return { known: [], pending: [] };
     if (typeof raw === "string") {
       // From the CLI every value is text: the list arrives as JSON.
       try {
@@ -508,7 +530,8 @@ export class PairController {
       }
     }
     if (!Array.isArray(raw)) throw new PairCliError("BAD_PARAMS", "selections must be a list of {path, start_line, end_line}.");
-    const out: SelectionChip[] = [];
+    const known: Array<SelectionChip | null> = [];
+    const pending: Array<{ index: number; path: string; start: number; end: number }> = [];
     for (const [i, item] of raw.entries()) {
       const r = (item ?? {}) as Record<string, unknown>;
       const path = String(r.path ?? "").trim();
@@ -519,17 +542,27 @@ export class PairController {
       }
       const version = this.versionAtPlayhead(path, moment);
       if (version.state === "absent") throw new PairCliError("BAD_PARAMS", `${path} did not exist at the playhead.`);
-      let content = version.state === "known" ? version.content : null;
-      if (content === null) {
-        const abs = `${this.deps.workspace.replace(/\/+$/, "")}/${path}`;
-        content = (await this.deps.port.readFile(this.deps.workspace, abs).catch(() => null))?.content ?? null;
+      if (version.state === "known") {
+        known.push({ id: i + 1, path, startLine: start, endLine: end, text: sliceLines(version.content, start, end), agoMs: moment.behindMs });
+      } else {
+        known.push(null);
+        pending.push({ index: i, path, start, end });
       }
-      if (content === null) throw new PairCliError("BAD_PARAMS", `Cannot read ${path} for the selection.`);
-      // With no history for that file, the disk is today's version and says so.
-      const current = version.state === "unknown" && moment.behind;
-      out.push({ id: i + 1, path, startLine: start, endLine: end, text: sliceLines(content, start, end), agoMs: version.state === "known" ? moment.behindMs : 0, current });
     }
-    return out;
+    return { known, pending };
+  }
+
+  /** Reads the selections no in-memory version had, from disk (today's version, said so when rewound). */
+  private async readSelections(sel: ReturnType<PairController["cliSelections"]>, moment: Moment, stillOpen: () => boolean): Promise<SelectionChip[]> {
+    const out = [...sel.known];
+    for (const p of sel.pending) {
+      const abs = `${this.deps.workspace.replace(/\/+$/, "")}/${p.path}`;
+      const content = (await this.deps.port.readFile(this.deps.workspace, abs).catch(() => null))?.content ?? null;
+      if (!stillOpen()) throw new PairCliError("PAIR_CLOSED", "The Pair Pilot tile closed.");
+      if (content === null) throw new PairCliError("BAD_PARAMS", `Cannot read ${p.path} for the selection.`);
+      out[p.index] = { id: p.index + 1, path: p.path, startLine: p.start, endLine: p.end, text: sliceLines(content, p.start, p.end), agoMs: 0, current: moment.behind };
+    }
+    return out.filter((c): c is SelectionChip => c !== null);
   }
 
   // ---- the player (ADR 052) ----
@@ -540,62 +573,102 @@ export class PairController {
     else this.pause();
   }
 
-  /** `n` beats back (negative) or forward, in one move; the player pauses there, like a frame step. */
-  step(n: number): Promise<void> {
-    return this.viaHistory(() => {
+  /**
+   * `n` beats back (negative) or forward, in one move; the player pauses there, like a frame step.
+   * Resolves true once done, false if it was cancelled while waiting (see {@link navigate}).
+   */
+  step(n: number): Promise<boolean> {
+    return this.navigate(() => {
       this.playback.step(this.timeline, n, this.timeline.now());
       this.afterSeek();
     });
   }
 
   /** Jumps to a timeline time (a marker); the player pauses there. */
-  seek(t: number): Promise<void> {
-    return this.viaHistory(() => {
+  seek(t: number): Promise<boolean> {
+    return this.navigate(() => {
       this.playback.seek(t, this.timeline.now());
       this.afterSeek();
     });
   }
 
   /** ⏪ / ⏩ and Option+Shift+←/→: 2x, 4x, 8x in that direction. */
-  cycleSpeed(dir: Direction): Promise<void> {
-    return this.viaHistory(() => {
+  cycleSpeed(dir: Direction): Promise<boolean> {
+    return this.navigate(() => {
       this.playback.cycle(dir, this.timeline.now());
       this.play();
     });
   }
 
   /** Sets a speed and direction directly (the CLI). */
-  setPlaybackSpeed(speed: PlaySpeed, dir: Direction): Promise<void> {
-    return this.viaHistory(() => {
+  setPlaybackSpeed(speed: PlaySpeed, dir: Direction): Promise<boolean> {
+    return this.navigate(() => {
       this.playback.set(speed, dir, this.timeline.now());
       this.play();
     });
   }
 
   /**
-   * Runs a player move, but never while a native commit is under way: disk
-   * only changes at live, so entering history waits for the write to settle
-   * (review #1). Moves run in order; going live drops those still waiting.
+   * Runs a player move. While a long effect is in flight (a save, a command)
+   * the move waits — pending — until it ends: the gate is held meanwhile, so
+   * nothing new starts, and the status says why. Going live, Enter, Stop,
+   * dispose and a CLI deadline cancel what is pending (resolving false); it
+   * never runs later (review round 2 #2, #3).
    */
-  private viaHistory(action: () => void): Promise<void> {
-    const epoch = this.historyEpoch;
-    const attempt = (): void | Promise<void> => {
-      if (epoch !== this.historyEpoch || this.disposed) return;
-      if (this.tools.committing) return this.tools.commitsSettled().then(attempt);
+  private navigate(action: () => void): Promise<boolean> {
+    if (this.disposed) return Promise.resolve(false);
+    if (!this.pendingNav && !this.gate.busy) {
       action();
-    };
-    if (this.historyQueued === 0 && !this.tools.committing) {
-      action();
-      return Promise.resolve();
+      return Promise.resolve(true);
     }
-    this.historyQueued++;
-    this.historyChain = this.historyChain.then(attempt).finally(() => this.historyQueued--);
-    return this.historyChain;
+    let nav = this.pendingNav;
+    if (!nav) {
+      const created: PendingNav = { actions: [], waiters: [] };
+      nav = this.pendingNav = created;
+      this.applyGate();
+      this.changed();
+      void this.gate.drained().then(() => this.flushNav(created));
+    }
+    nav.actions.push(action);
+    return new Promise((resolve) => nav!.waiters.push(resolve));
+  }
+
+  private flushNav(nav: PendingNav): void {
+    if (this.pendingNav !== nav) return;
+    this.pendingNav = null;
+    for (const action of nav.actions) action();
+    this.applyGate();
+    this.changed();
+    for (const w of nav.waiters) w(true);
+  }
+
+  /** Drops any move waiting to start; its callers learn it did not happen. */
+  private cancelNav(): void {
+    const nav = this.pendingNav;
+    if (!nav) return;
+    this.pendingNav = null;
+    this.applyGate();
+    this.changed();
+    for (const w of nav.waiters) w(false);
+  }
+
+  /** A CLI move: done in time, or refused (and cancelled) — never late. */
+  private async cliNavigate(move: Promise<boolean>): Promise<void> {
+    const clock = this.deps.clock ?? realClock;
+    const timer = new AbortController();
+    const expired = clock.sleep(NAV_CLI_TIMEOUT_MS, timer.signal).then(() => !timer.signal.aborted && ("expired" as const));
+    const outcome = await Promise.race([move, expired]);
+    timer.abort();
+    if (outcome === "expired") {
+      this.cancelNav();
+      throw new PairCliError("PAIR_BUSY", "A command or a save is still running, so the player cannot rewind yet; try again when it finishes.");
+    }
+    if (outcome === false) throw new PairCliError("PAIR_BUSY", "The move was cancelled (the player went live).");
   }
 
   /** Back to live: the chip and Option+L. Plays, unless the ask box holds the pause. */
   goLive(): void {
-    this.historyEpoch++;
+    this.cancelNav();
     this.playback.live();
     this.cancelReplay();
     if (!this.askHeld) this.userPaused = false;
@@ -626,7 +699,9 @@ export class PairController {
    * the timeline's clock stands still. A rewound, playing player ticks.
    */
   private applyGate(): void {
-    const hold = this.userPaused || this.playback.behind;
+    const behind = this.userPaused || this.playback.behind;
+    // A pending move also holds the gate, so nothing new starts before it.
+    const hold = behind || this.pendingNav !== null;
     if (hold && !this.gate.paused) {
       this.gate.pause();
       this.deps.voice.pause();
@@ -634,7 +709,7 @@ export class PairController {
       this.gate.resume();
       this.deps.voice.resume();
     }
-    if (hold || !this.turnActive) this.timeline.freeze();
+    if (behind || !this.turnActive) this.timeline.freeze();
     else this.timeline.unfreeze();
     const ticking = this.playback.behind && !this.userPaused && !this.disposed;
     if (ticking && !this.ticker) void this.runTicker();
@@ -692,6 +767,7 @@ export class PairController {
    * until the engine acknowledges; the returned promise settles then.
    */
   stop(): Promise<void> {
+    this.cancelNav();
     const wasActive = this.turnActive;
     this.addTranscript("system", "Stopped by the navigator.");
     this.stopped = true;
@@ -784,12 +860,14 @@ export class PairController {
       case "pair.say": {
         const text = String(p.text ?? "").trim();
         if (!text) throw new PairCliError("BAD_PARAMS", "The text is empty.");
-        // One playhead for the selections and the viewing block, captured now.
+        // One moment for the selections and the viewing block: everything in memory is taken now.
         const moment = this.moment();
+        const viewing = moment.behind ? this.viewingContext(undefined, moment) : undefined;
         const connection = this.connection;
-        const selections = await this.cliSelections(p.selections, moment);
-        if (connection !== this.connection || this.disposed) throw new PairCliError("PAIR_CLOSED", "The Pair Pilot tile closed.");
-        this.submit(text, { selections, moment });
+        const stillOpen = () => connection === this.connection && !this.disposed;
+        const selections = await this.readSelections(this.cliSelections(p.selections, moment), moment, stillOpen);
+        if (!stillOpen()) throw new PairCliError("PAIR_CLOSED", "The Pair Pilot tile closed.");
+        this.submit(text, { selections, moment, resolvedViewing: viewing });
         break;
       }
       case "pair.pause":
@@ -803,7 +881,7 @@ export class PairController {
       case "pair.seek": {
         const raw = typeof p.beats === "number" ? p.beats : /^\s*-?\d+\s*$/.test(String(p.beats ?? "")) ? Number(p.beats) : NaN;
         if (!Number.isSafeInteger(raw) || raw === 0) throw new PairCliError("BAD_PARAMS", "beats must be a non-zero whole number (negative steps back).");
-        await this.step(raw);
+        await this.cliNavigate(this.step(raw));
         break;
       }
       case "pair.live":
@@ -814,7 +892,7 @@ export class PairController {
         if (![1, 2, 4, 8].includes(value)) throw new PairCliError("BAD_PARAMS", "value must be 1, 2, 4 or 8.");
         const direction = p.direction ?? "forward";
         if (direction !== "forward" && direction !== "reverse") throw new PairCliError("BAD_PARAMS", 'direction must be "forward" or "reverse".');
-        await this.setPlaybackSpeed(value as PlaySpeed, direction === "forward" ? 1 : -1);
+        await this.cliNavigate(this.setPlaybackSpeed(value as PlaySpeed, direction === "forward" ? 1 : -1));
         break;
       }
       default:

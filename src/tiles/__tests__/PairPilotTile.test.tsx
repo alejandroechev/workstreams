@@ -290,6 +290,24 @@ describe("PairPilotTile review round 1", () => {
   });
 });
 
+describe("PairPilotTile review round 2", () => {
+  it("#5 a slow read of an earlier tab never lands under a later one", async () => {
+    const { backend } = setup(JSON.stringify({ pair: { speed: 0, transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }), W, { "a.md": "AAA", "b.md": "BBB" });
+    const port = backend.pairPilot();
+    const read = port.readFile.bind(port);
+    const gates: Record<string, () => void> = {};
+    vi.spyOn(port, "readFile").mockImplementation((root, path) => new Promise((r) => (gates[path.split("/").pop()!] = () => r(read(root, path)))));
+    fireEvent.click(await screen.findByTestId("pp-tabs-menu"));
+    fireEvent.click(await screen.findByText("a.md"));
+    fireEvent.click(screen.getByTestId("pp-tabs-menu"));
+    fireEvent.click(await screen.findByText("b.md"));
+    await act(async () => gates["b.md"]!());
+    await act(async () => gates["a.md"]!());
+    expect(screen.getByTestId("pp-editor").getAttribute("data-path")).toBe("b.md");
+    expect(screen.getByTestId("pp-editor-text").textContent).toBe("BBB");
+  });
+});
+
 describe("pair config helpers", () => {
   it("reads and writes the pair part, keeping other keys", () => {
     expect(readPairConfig("not json")).toEqual({});

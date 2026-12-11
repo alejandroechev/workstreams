@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { PairController, PairCliError, STOP_TIMEOUT_MS, TERMINAL_CHAR_LIMIT, TERMINAL_LINE_LIMIT, capTerminal, navigatorPrompt, taskPrompt, type PairVoice } from "../controller";
+import { NAV_CLI_TIMEOUT_MS, PairController, PairCliError, STOP_TIMEOUT_MS, TERMINAL_CHAR_LIMIT, TERMINAL_LINE_LIMIT, capTerminal, navigatorPrompt, taskPrompt, type PairVoice } from "../controller";
 import type { CommitOutcome, PairAgentHandlers, PairCliRequest, PairCommandResult, PairPilotPort, PairSendRequest, PairTileConfig } from "../types";
 import { ManualClock, flush } from "./fake-clock";
 
@@ -1017,7 +1017,7 @@ describe("PairController playback (ADR 052)", () => {
     t.port.files.set = (k, v) => (behindWhenWritten.push(t.c.snapshot().playback.behind), set(k, v));
     let result: string | undefined;
     void t.port.handlers!.onToolCall({ callId: "1", name: "type_code", args: { path: "a.js", code: "abc", explanation: "" } }).then((r) => (result = r));
-    await runUntil(t.clock, () => t.c.tools.committing);
+    await runUntil(t.clock, () => t.c.gate.inFlight().includes("write"));
     t.c.step(-1);
     const seeking = t.port.cli!({ requestId: "r", cmd: "pair.seek", params: { beats: -1 } }) as Promise<ReturnType<PairController["cliStatus"]>>;
     expect(t.c.snapshot().playback.behind).toBe(false);
@@ -1048,6 +1048,143 @@ describe("PairController playback (ADR 052)", () => {
     void t.c.stop();
     await runUntil(t.clock, () => result !== undefined);
     expect(result).toMatch(/^ABORTED/);
+  });
+
+  /** A port whose next commit (or command) waits for the test. */
+  function holdNext(t: ReturnType<typeof timed>, what: "commitFile" | "runCommand") {
+    const h = { release: () => {}, started: false };
+    if (what === "commitFile") {
+      const commit = t.port.commitFile.bind(t.port);
+      t.port.commitFile = (...a) => ((h.started = true), new Promise((r) => (h.release = () => r(commit(...a)))));
+    } else {
+      t.port.runCommand = () => ((h.started = true), new Promise((r) => (h.release = () => r({ code: 0, output: "ok\n", timedOut: false, killed: false }))));
+    }
+    return h;
+  }
+
+  it("round 2 #2: a rewind while a command runs waits for it to end, says so, and no new effect starts meanwhile", async () => {
+    const t = timed();
+    t.c.start("x");
+    const cmd = holdNext(t, "runCommand");
+    let result: string | undefined;
+    void t.port.handlers!.onToolCall({ callId: "1", name: "run_command", args: { command: "npm test", explanation: "" } }).then((r) => (result = r));
+    await runUntil(t.clock, () => cmd.started);
+    expect(t.c.gate.inFlight()).toEqual(["command"]);
+    let applied: boolean | undefined;
+    void t.c.step(-1).then((ok) => (applied = ok));
+    let s = t.c.snapshot();
+    expect([s.playback.behind, s.playback.pending, t.c.gate.paused]).toEqual([false, "command", true]);
+    // Nothing new starts while the rewind waits.
+    const next = t.port.handlers!.onToolCall({ callId: "2", name: "say", args: { text: "Next." } });
+    await runUntil(t.clock, () => false, 10);
+    expect(t.c.snapshot().transcript.some((e) => e.text === "Next.")).toBe(false);
+    cmd.release();
+    await runUntil(t.clock, () => applied !== undefined);
+    s = t.c.snapshot();
+    expect([applied, s.playback.behind, s.playback.pending]).toEqual([true, true, null]);
+    expect(result).toBeUndefined();
+    t.c.goLive();
+    let said: string | undefined;
+    void next.then((r) => (said = r));
+    await runUntil(t.clock, () => said !== undefined);
+    expect(result).toMatch(/exit code 0/);
+    expect(said).toBe("said");
+  });
+
+  it("round 2 #3: Enter cancels a rewind waiting for a write; it never happens later", async () => {
+    const t = timed();
+    t.c.start("x");
+    const write = holdNext(t, "commitFile");
+    let result: string | undefined;
+    void t.port.handlers!.onToolCall({ callId: "1", name: "type_code", args: { path: "a.js", code: "abc", explanation: "" } }).then((r) => (result = r));
+    await runUntil(t.clock, () => write.started);
+    const waiting = t.c.step(-1);
+    expect(t.c.snapshot().playback.pending).toBe("write");
+    t.c.submit("hm");
+    expect(await waiting).toBe(false);
+    expect(t.c.snapshot().playback.pending).toBeNull();
+    write.release();
+    await runUntil(t.clock, () => result !== undefined);
+    expect(t.c.snapshot().playback.behind).toBe(false);
+  });
+
+  it("round 2 #3: Stop and dispose cancel a waiting rewind and release a stuck write", async () => {
+    const t = timed();
+    t.c.start("x");
+    const write = holdNext(t, "commitFile");
+    void t.port.handlers!.onToolCall({ callId: "1", name: "type_code", args: { path: "a.js", code: "abc", explanation: "" } });
+    await runUntil(t.clock, () => write.started);
+    const waiting = t.c.step(-1);
+    await t.c.stop();
+    expect(await waiting).toBe(false);
+    await runUntil(t.clock, () => !t.c.gate.busy, 10);
+    expect(t.c.gate.busy).toBe(false);
+    // Navigation is not wedged by the write that never finished.
+    expect(await t.c.step(-1)).toBe(true);
+    expect(t.c.snapshot().playback.behind).toBe(true);
+    // Dispose settles a waiting rewind too.
+    const t2 = timed();
+    t2.c.start("x");
+    const write2 = holdNext(t2, "commitFile");
+    void t2.port.handlers!.onToolCall({ callId: "1", name: "type_code", args: { path: "a.js", code: "abc", explanation: "" } });
+    await runUntil(t2.clock, () => write2.started);
+    const waiting2 = t2.c.step(-1);
+    t2.c.dispose();
+    expect(await waiting2).toBe(false);
+  });
+
+  it("round 2 #3: a CLI seek that cannot start in time fails, and never runs later", async () => {
+    const t = timed();
+    t.c.start("x");
+    const write = holdNext(t, "commitFile");
+    void t.port.handlers!.onToolCall({ callId: "1", name: "type_code", args: { path: "a.js", code: "abc", explanation: "" } });
+    await runUntil(t.clock, () => write.started);
+    const seeking = t.port.cli!({ requestId: "r", cmd: "pair.seek", params: { beats: -1 } });
+    const failed = expect(seeking).rejects.toThrow(/still running|try again/);
+    await t.clock.advance(NAV_CLI_TIMEOUT_MS + 100);
+    await failed;
+    write.release();
+    await runUntil(t.clock, () => !t.c.gate.busy);
+    expect(t.c.snapshot().playback.behind).toBe(false);
+  });
+
+  it("round 2 #7: pair.say takes every in-memory version at the moment it arrives, before any disk read", async () => {
+    const t = timed();
+    await sayAndType(t);
+    t.port.files.set("/ws/notes.md", "n\n");
+    let release!: () => void;
+    const read = t.port.readFile.bind(t.port);
+    t.port.readFile = (root, p) => (p.endsWith("notes.md") ? new Promise((r) => (release = () => r(read(root, p)))) : read(root, p));
+    const saying = t.port.cli!({ requestId: "r", cmd: "pair.say", params: { text: "same?", selections: [{ path: "notes.md", start_line: 1, end_line: 1 }, { path: "a.js", start_line: 1, end_line: 1 }] } });
+    // While notes.md is read, the agent rewrites a.js.
+    let rewritten = false;
+    void t.port.handlers!.onToolCall({ callId: "9", name: "type_code", args: { path: "a.js", code: "const z = 9;\n", explanation: "" } }).then(() => (rewritten = true));
+    await runUntil(t.clock, () => rewritten);
+    expect(t.c.snapshot().liveDoc?.content).toBe("const z = 9;\n");
+    t.port.handlers!.onEvent({ kind: "idle", aborted: false });
+    release();
+    await saying;
+    const received = t.port.sends.slice(-1)[0]?.prompt ?? "";
+    expect(received).toContain("<<<SELECTION a.js:1\nconst a = 1;\nSELECTION>>>");
+    expect(received).not.toContain("<<<SELECTION a.js:1\nconst z = 9;");
+  });
+
+  it("round 2 #10: typing pauses a replay even with the agent idle; clearing resumes it", async () => {
+    const t = timed();
+    await sayAndType(t);
+    t.port.handlers!.onEvent({ kind: "idle", aborted: false });
+    await t.c.seek(0);
+    t.c.playPause();
+    expect(t.c.snapshot().paused).toBe(false);
+    t.c.askInput("w");
+    expect(t.c.snapshot().paused).toBe(true);
+    const at = t.c.snapshot().playback.position;
+    await t.clock.advance(300);
+    expect(t.c.snapshot().playback.position).toBe(at);
+    t.c.askInput("");
+    expect(t.c.snapshot().paused).toBe(false);
+    await t.clock.advance(300);
+    expect(t.c.snapshot().playback.position).toBeGreaterThan(at);
   });
 
   it("mutes the replay voice with the live one", () => {

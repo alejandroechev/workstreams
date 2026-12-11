@@ -216,3 +216,33 @@ describe("backspaceOut honours the pause gate (f11)", () => {
     expect(await p).toBe(4);
   });
 });
+
+describe("PauseGate effects (review round 2 #1)", () => {
+  it("grants an effect token only while open, synchronously", () => {
+    const g = new PauseGate();
+    const release = g.tryEnter("step");
+    expect(release).toBeTypeOf("function");
+    expect(g.busy).toBe(true);
+    release!();
+    release!();
+    expect(g.busy).toBe(false);
+    g.pause();
+    expect(g.tryEnter("step")).toBeNull();
+  });
+
+  it("knows which long effects are in flight, and when they have all ended", async () => {
+    const g = new PauseGate();
+    const command = g.tryEnter("command")!;
+    const write = g.tryEnter("write")!;
+    expect(g.inFlight()).toEqual(["command", "write"]);
+    let drained = false;
+    void g.drained().then(() => (drained = true));
+    command();
+    await flush();
+    expect([drained, g.inFlight()]).toEqual([false, ["write"]]);
+    write();
+    await flush();
+    expect(drained).toBe(true);
+    await expect(g.drained()).resolves.toBeUndefined();
+  });
+});

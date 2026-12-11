@@ -26,7 +26,7 @@ const snapshot = (over: Partial<PairSnapshot> = {}): PairSnapshot => ({
   settings: { speed: 30, muted: false },
   filesVersion: 0,
   files: [],
-  playback: { behind: false, behindMs: 0, position: 0, live: 0, speed: 1, direction: 1, markers: [] },
+  playback: { behind: false, behindMs: 0, position: 0, live: 0, speed: 1, direction: 1, markers: [], pending: null },
   view: { doc: null, subtitle: null, command: null },
   toolCalls: [],
   ...over,
@@ -323,6 +323,29 @@ describe("PairEditor (v2)", () => {
         vi.advanceTimersByTime(SELECTION_SETTLE_MS);
       });
       expect(onSelect).toHaveBeenCalledWith({ startLine: 1, endLine: 1, text: "ab\r\n", path: "w.js", agoMs: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("round 2 #6: only selections the user makes count; Monaco restoring a tab's selection does not", () => {
+    vi.useFakeTimers();
+    try {
+      const onSelect = vi.fn();
+      render(<PairEditor path="a.js" content={"one\ntwo\n"} live={null} onSelect={onSelect} selectionContext={() => ({ path: "a.js", agoMs: 0 })} />);
+      act(() => {
+        ed().select(1, 1, 1, 4);
+        // A tab switch restores a saved selection, and an API call sets one: neither is the user's.
+        ed().handlers.selection!({ source: "restoreState", selection: sel(2, 1, 2, 4) });
+        ed().handlers.selection!({ source: "api", selection: sel(2, 1, 2, 2) });
+        vi.advanceTimersByTime(SELECTION_SETTLE_MS);
+      });
+      expect(onSelect.mock.calls.map((c) => c[0].text)).toEqual(["one"]);
+      act(() => {
+        ed().handlers.selection!({ source: "restoreState", selection: sel(1, 1, 2, 1) });
+        vi.advanceTimersByTime(SELECTION_SETTLE_MS);
+      });
+      expect(onSelect).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }

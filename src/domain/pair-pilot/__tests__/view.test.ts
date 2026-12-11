@@ -105,3 +105,12 @@ describe("playerKey (ADR 052)", () => {
     expect(key("KeyK")).toBeNull();
   });
 });
+
+describe("pending rewind (review round 2 #2)", () => {
+  it("says a rewind waits for a command or a save", () => {
+    const base = { paused: false, stopping: false, status: "running" as const, behind: false, speed: 1, direction: 1 as const };
+    expect(playerStatus({ ...base, pending: "command" })).toBe("Rewind after command finishes…");
+    expect(playerStatus({ ...base, pending: "write" })).toBe("Rewind after save…");
+    expect(playerStatus({ ...base, pending: null })).toBe("1× · Running");
+  });
+});

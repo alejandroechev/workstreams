@@ -184,7 +184,9 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const [follow, setFollow] = useState(true);
   const [opened, setOpened] = useState<string[]>([]);
   const [viewPath, setViewPath] = useState<string | null>(null);
-  const [diskContent, setDiskContent] = useState("");
+  // A tab's disk read, keyed by workspace and path: a slower, superseded read never lands under another tab.
+  const [disk, setDisk] = useState<Record<string, string>>({});
+  const diskKey = (rel: string) => `${workspace}\u0000${rel}`;
   const agentDoc = snapshot?.view.doc ?? null;
   useEffect(() => {
     if (follow) setViewPath(null);
@@ -200,11 +202,11 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       // Already shown: keep it (and any selection in it) as it is.
       if (rel === viewPath) return;
       setViewPath(rel);
-      setDiskContent("");
+
       port
         .readFile(workspace, `${workspace.replace(/\/+$/, "")}/${rel}`)
-        .then((f) => setDiskContent(f?.content ?? ""))
-        .catch((e: unknown) => setDiskContent(`Could not open ${rel}: ${e instanceof Error ? e.message : String(e)}`));
+        .then((f) => setDisk((d) => ({ ...d, [diskKey(rel)]: f?.content ?? "" })))
+        .catch((e: unknown) => setDisk((d) => ({ ...d, [diskKey(rel)]: `Could not open ${rel}: ${e instanceof Error ? e.message : String(e)}` })));
     },
     [agentDoc?.path, port, workspace, viewPath],
   );
@@ -212,6 +214,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   // A tab's file at the playhead: never today's version passed off as the past (review #4).
   const behind = snapshot?.playback.behind ?? false;
   const version = viewPath === null ? null : controller.versionAtPlayhead(viewPath);
+  const diskContent = viewPath !== null ? disk[diskKey(viewPath)] ?? "" : "";
   const shownContent = viewPath === null ? agentDoc?.content ?? "" : version?.state === "known" ? version.content : version?.state === "absent" ? "" : diskContent;
   const historical = viewPath === null || version?.state === "known";
   const historyNote =
@@ -391,7 +394,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       <PlayerBar
         playback={snapshot.playback}
         paused={snapshot.paused}
-        label={playerStatus({ ...snapshot, behind: snapshot.playback.behind, speed: snapshot.playback.speed, direction: snapshot.playback.direction })}
+        label={playerStatus({ ...snapshot, behind: snapshot.playback.behind, speed: snapshot.playback.speed, direction: snapshot.playback.direction, pending: snapshot.playback.pending })}
         status={snapshot.stopping ? "stopping" : snapshot.paused ? "paused" : snapshot.status}
         onRewind={() => controller.cycleSpeed(-1)}
         onStepBack={() => controller.step(-1)}

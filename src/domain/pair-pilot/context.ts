@@ -41,18 +41,27 @@ export function chipLabel(c: SelectionChip): string {
   return `${c.path}:${lineRange(c.startLine, c.endLine)}${c.current ? " (now)" : c.agoMs > 0 ? ` (${formatClock(c.agoMs)} ago)` : ""}`;
 }
 
+/** Line terminators as the editor counts them: CRLF, LF, or a lone CR. */
+const NEWLINE = /\r\n|\r|\n/g;
+
 /** How many lines `text` has (a trailing newline does not start one). */
 export function lineCount(text: string): number {
   if (text === "") return 1;
-  return text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
+  const breaks = text.match(NEWLINE)?.length ?? 0;
+  return breaks + 1 - (/(\r\n|\r|\n)$/.test(text) ? 1 : 0);
 }
 
-/** Lines `start`..`end` (1-based, inclusive) of `text`, clamped to the file. */
+/** Lines `start`..`end` (1-based, inclusive) of `text`, clamped, with the file's own newlines between them. */
 export function sliceLines(text: string, start: number, end: number): string {
-  return text
-    .split("\n")
-    .slice(Math.max(0, start - 1), Math.max(0, end))
-    .join("\n");
+  const starts = [0];
+  for (const m of text.matchAll(NEWLINE)) starts.push(m.index! + m[0].length);
+  const from = starts[Math.max(0, start - 1)];
+  if (from === undefined) return "";
+  // Up to the end of line `end`, without its terminator.
+  const next = starts[end];
+  let to = next === undefined ? text.length : next;
+  if (next !== undefined) to -= text.slice(0, next).endsWith("\r\n") ? 2 : 1;
+  return text.slice(from, Math.max(from, to));
 }
 
 /** The navigator's words plus a structured block with what they were looking at and selected. */

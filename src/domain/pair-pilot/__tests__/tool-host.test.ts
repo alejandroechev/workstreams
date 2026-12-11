@@ -77,9 +77,9 @@ const settle = async () => {
   for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
 };
 
-function setup(opts: { muted?: boolean; speed?: number; files?: Record<string, string> } = {}) {
+function setup(opts: { muted?: boolean; speed?: number; files?: Record<string, string>; gate?: PauseGate } = {}) {
   const clock = new ManualClock();
-  const gate = new PauseGate();
+  const gate = opts.gate ?? new PauseGate();
   const ui = new RecordingUi();
   const io = new MemIo();
   for (const [k, v] of Object.entries(opts.files ?? {})) io.files.set(at(k), v);
@@ -783,6 +783,12 @@ describe("ToolHost.runCommand never writes files (AT-5)", () => {
 });
 
 describe("ToolHost playback (ADR 052)", () => {
+  it("round 2 #4: a first append to a missing file says it did not exist", async () => {
+    const t = setup({ speed: 0 });
+    await t.run(t.host.typeCode({ path: "new.js", code: "x", explanation: "", mode: "append" }));
+    expect(t.ui.of("editor_open")).toEqual([{ type: "editor_open", path: "new.js", content: "", original: null }]);
+  });
+
   it("review #4: an overwrite says what the file was before it (or that it did not exist)", async () => {
     const t = setup({ speed: 0, files: { "old.js": "OLD" } });
     await t.run(t.host.typeCode({ path: "old.js", code: "new", explanation: "" }));
@@ -791,7 +797,7 @@ describe("ToolHost playback (ADR 052)", () => {
     expect(t.ui.of("editor_open")).toEqual([
       { type: "editor_open", path: "old.js", content: "", original: "OLD" },
       { type: "editor_open", path: "fresh.js", content: "", original: null },
-      { type: "editor_open", path: "old.js", content: "new" },
+      { type: "editor_open", path: "old.js", content: "new", original: "new" },
     ]);
   });
 
@@ -827,7 +833,7 @@ describe("ToolHost playback (ADR 052)", () => {
     await t.clock.advance(5000);
     await settle();
     expect(t.io.files.has(at("a.js"))).toBe(false);
-    expect(t.host.committing).toBe(false);
+    expect(t.gate.busy).toBe(false);
     expect(firstResult).toBeUndefined();
     expect(t.ui.of("editor_open").map((m) => m.path)).toEqual(["a.js"]);
     t.gate.resume();
@@ -856,15 +862,15 @@ describe("ToolHost review round 1", () => {
     };
     const p = t.host.typeCode({ path: "a.js", code: "abc", explanation: "" });
     await settle();
-    expect(t.host.committing).toBe(true);
+    expect(t.gate.inFlight()).toEqual(["write"]);
     let settled = false;
-    void t.host.commitsSettled().then(() => (settled = true));
+    void t.gate.drained().then(() => (settled = true));
     await settle();
     expect(settled).toBe(false);
     write.resolve();
     await settle();
     expect(settled).toBe(true);
-    expect(t.host.committing).toBe(false);
+    expect(t.gate.busy).toBe(false);
     expect(await t.run(p)).toBe("typed 3 chars into a.js");
   });
 
@@ -935,5 +941,136 @@ describe("ToolHost review round 1", () => {
     await settle();
     expect(failed).toBe(false);
     expect(result).toBe("ERROR: voice broke");
+  });
+});
+
+/**
+ * A gate that "rewinds" right after anyone sees it open: a pause lands in the
+ * next microtask (and lifts on the next macrotask). An effect that awaits
+ * between its check and its act is caught acting while paused.
+ */
+class HostileGate extends PauseGate {
+  hostile = true;
+  get paused(): boolean {
+    const p = super.paused;
+    if (!p && this.hostile)
+      queueMicrotask(() => {
+        if (super.paused) return;
+        this.pause();
+        setTimeout(() => this.resume(), 0);
+      });
+    return p;
+  }
+  /** The state, without provoking a rewind. */
+  get raw(): boolean {
+    return super.paused;
+  }
+}
+
+describe("ToolHost review round 2", () => {
+  it("#1 every frame, write, launch and result happens at a live moment, even when a rewind lands right after each check", async () => {
+    const gate = new HostileGate();
+    const t = setup({ speed: 0, muted: true, gate, files: { "b.js": "OLD\n" } });
+    const actedWhilePaused: string[] = [];
+    const frames = new Set(["editor_open", "editor_insert", "editor_delete", "sentence_start", "term_start", "waiting_for_navigator", "tool_result"]);
+    const broadcast = t.ui.broadcast.bind(t.ui);
+    t.ui.broadcast = (m) => {
+      if (frames.has(m.type) && gate.raw) actedWhilePaused.push(m.type);
+      broadcast(m);
+    };
+    const commit = t.io.commit.bind(t.io);
+    t.io.commit = (...a) => {
+      if (gate.raw) actedWhilePaused.push("commit");
+      return commit(...a);
+    };
+    const runCommand = t.io.runCommand.bind(t.io);
+    t.io.runCommand = (...a) => {
+      if (gate.raw) actedWhilePaused.push("runCommand");
+      return runCommand(...a);
+    };
+    const track = (p: Promise<string>) => p;
+    await t.run(track(t.host.say({ text: "One. Two." })));
+    await t.run(track(t.host.typeCode({ path: "a.js", code: "abc", explanation: "Typing." })));
+    await t.run(track(t.host.replaceCode({ path: "b.js", find: "OLD", replace: "NEW", explanation: "" })));
+    await t.run(track(t.host.runCommand({ command: "echo hi", explanation: "" })));
+    const asked = track(t.host.askNavigator({ question: "Shall I?" }));
+    await t.run(new Promise<void>((r) => setTimeout(r, 0)).then(async () => {
+      for (let i = 0; i < 200 && t.router.state !== "asking"; i++) {
+        await settle();
+        await t.clock.advance(50);
+      }
+    }));
+    gate.hostile = false;
+    t.router.onUtterance("yes");
+    await t.run(asked);
+    expect(actedWhilePaused).toEqual([]);
+    expect(t.io.files.get(at("a.js"))).toBe("abc");
+    expect(t.io.files.get(at("b.js"))).toBe("NEW\n");
+  });
+
+  it("#1 a failing call's ERROR also waits for a live moment", async () => {
+    const gate = new HostileGate();
+    const t = setup({ muted: false, gate });
+    t.host = new ToolHost({ workspace: ws, clock: t.clock, gate, router: t.router, speech: { speak: () => Promise.reject(new Error("voice broke")) }, ui: t.ui, io: t.io, settings: () => t.settings });
+    const handedBackWhilePaused: boolean[] = [];
+    const broadcast = t.ui.broadcast.bind(t.ui);
+    t.ui.broadcast = (m) => {
+      if (m.type === "tool_result") handedBackWhilePaused.push(gate.raw);
+      broadcast(m);
+    };
+    expect(await t.run(t.host.say({ text: "Hi." }))).toBe("ERROR: voice broke");
+    expect(handedBackWhilePaused).toEqual([false]);
+  });
+
+  it("#1 Stop while an edit waits to be saved never writes", async () => {
+    const t = setup({ speed: 0, muted: false });
+    let commits = 0;
+    const commit = t.io.commit.bind(t.io);
+    t.io.commit = (...a) => (commits++, commit(...a));
+    const p = t.host.typeCode({ path: "a.js", code: "abc", explanation: "Typing." });
+    await settle();
+    t.gate.pause();
+    t.pendingSpeech.shift()!();
+    await t.clock.advance(1000);
+    await settle();
+    const cancelling = t.host.cancelActive();
+    t.gate.resume();
+    await cancelling;
+    expect(await t.run(p)).toMatch(/^ABORTED/);
+    expect(commits).toBe(0);
+    expect(t.io.files.has(at("a.js"))).toBe(false);
+  });
+
+  it("#1 an interrupted edit waiting to be saved is saved only at live", async () => {
+    const t = setup({ speed: 0, muted: false });
+    const p = t.host.typeCode({ path: "a.js", code: "abc", explanation: "Typing." });
+    await settle();
+    t.gate.pause();
+    t.router.onUtterance("hm");
+    await t.clock.advance(1000);
+    await settle();
+    expect(t.io.files.has(at("a.js"))).toBe(false);
+    t.gate.resume();
+    expect(await t.run(p)).toMatch(/^INTERRUPTED/);
+    expect(t.io.files.get(at("a.js"))).toBe("abc");
+  });
+
+  it("#2 a native write and a running command hold the gate busy until they end", async () => {
+    const t = setup({ speed: 0, muted: true });
+    let release!: () => void;
+    const commit = t.io.commit.bind(t.io);
+    t.io.commit = (...a) => new Promise((r) => (release = () => r(commit(...a))));
+    const edit = t.host.typeCode({ path: "a.js", code: "abc", explanation: "" });
+    for (let i = 0; i < 20 && !t.gate.busy; i++) await settle();
+    expect(t.gate.inFlight()).toEqual(["write"]);
+    release();
+    await t.run(edit);
+    expect(t.gate.busy).toBe(false);
+    const cmd = t.host.runCommand({ command: "sleep 9", explanation: "" });
+    for (let i = 0; i < 20 && !t.gate.busy; i++) await settle();
+    expect(t.gate.inFlight()).toEqual(["command"]);
+    await t.host.cancelActive();
+    await t.run(cmd);
+    expect(t.gate.busy).toBe(false);
   });
 });

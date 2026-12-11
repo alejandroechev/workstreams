@@ -52,8 +52,11 @@ export function readPane(value: unknown): PaneId | null {
 }
 
 /** The player bar's label: "Paused", or the speed and what is happening ("1× · Speaking"). */
-export function playerStatus(p: { paused: boolean; stopping: boolean; status: PairStatus; behind: boolean; speed: number; direction: Direction }): string {
+export function playerStatus(p: { paused: boolean; stopping: boolean; status: PairStatus; behind: boolean; speed: number; direction: Direction; pending?: "command" | "write" | null }): string {
   if (p.stopping) return "Stopping";
+  // A rewind waits for a command or a save to finish (ADR 052).
+  if (p.pending === "command") return "Rewind after command finishes…";
+  if (p.pending === "write") return "Rewind after save…";
   if (p.paused) return "Paused";
   return `${p.speed}×${p.direction < 0 ? " reverse" : ""} · ${p.behind ? "Replaying" : LABELS[p.status]}`;
 }
