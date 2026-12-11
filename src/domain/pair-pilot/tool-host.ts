@@ -221,6 +221,17 @@ export class ToolHost {
     }
   }
 
+  /**
+   * May a built-in read run now? Answered at live, in one step with the
+   * check; "denied" if an interruption or a Stop came while it waited (ADR 052).
+   */
+  async readGate(): Promise<"approved" | "denied"> {
+    const epoch = this.epoch;
+    const turn = this.turn;
+    const answer = await this.atLive("step", undefined, () => (this.epoch === epoch && this.turn === turn ? "approved" : "denied"));
+    return answer!.value;
+  }
+
   say(args: { text: string }): Promise<string> {
     return this.serialized("say", () => this.sayImpl(args));
   }

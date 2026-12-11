@@ -1121,3 +1121,28 @@ describe("ToolHost review round 3", () => {
     expect(t.gate.busy).toBe(false);
   });
 });
+
+describe("built-in reads ask the gate (review round 3 #4)", () => {
+  it("approves at live, holds while rewound, and denies after a Stop", async () => {
+    const t = setup();
+    expect(await t.host.readGate()).toBe("approved");
+    t.gate.pause();
+    let held: string | undefined;
+    void t.host.readGate().then((r) => (held = r));
+    await t.clock.advance(1000);
+    await settle();
+    expect(held).toBeUndefined();
+    t.gate.resume();
+    await settle();
+    expect(held).toBe("approved");
+    t.gate.pause();
+    let stopped: string | undefined;
+    void t.host.readGate().then((r) => (stopped = r));
+    await settle();
+    const stopping = t.host.cancelActive();
+    t.gate.resume();
+    await stopping;
+    await settle();
+    expect(stopped).toBe("denied");
+  });
+});

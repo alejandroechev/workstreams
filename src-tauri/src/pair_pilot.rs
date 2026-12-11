@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
 pub const TOOL_EVENT: &str = "pair-pilot-tool";
+/// A built-in read asks the tile's gate (ADR 052): it runs only at live.
+pub const GATE_EVENT: &str = "pair-pilot-gate";
 pub const AGENT_EVENT: &str = "pair-pilot-event";
 pub const TERM_EVENT: &str = "pair-pilot-term";
 pub const CLI_EVENT: &str = "pair-pilot-cli";
@@ -421,6 +423,48 @@ impl ToolRelay {
             self.notify.notify_waiters();
         }
         result
+    }
+
+    /// Asks the tile whether a built-in read may run now (ADR 052): the tile
+    /// answers "approved" only at live (playing, not rewound, no rewind
+    /// pending, no Stop since). It holds the request while the navigator is
+    /// behind; one nobody picks up in time, a fenced session, a dropped reply
+    /// or any other answer is a no.
+    pub async fn gate(&self, tile_id: &str, key: u64) -> bool {
+        let Some(mount) = self.with_tile(tile_id, |t| {
+            (t.session_key == Some(key)).then(|| t.mount.clone().unwrap_or_default())
+        }) else {
+            return false;
+        };
+        let generation = self.generation(tile_id);
+        let call_id = format!("gate-{}", uuid::Uuid::new_v4());
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(
+            (tile_id.to_string(), call_id.clone()),
+            PendingCall {
+                mount: mount.clone(),
+                key,
+                ack: Some(ack_tx),
+                result: result_tx,
+            },
+        );
+        struct Forget<'a>(&'a ToolRelay, (String, String));
+        impl Drop for Forget<'_> {
+            fn drop(&mut self) {
+                self.0.pending.lock().unwrap().remove(&self.1);
+            }
+        }
+        let _forget = Forget(self, (tile_id.to_string(), call_id.clone()));
+        self.emitter.emit(
+            GATE_EVENT,
+            json!({"tileId": tile_id, "callId": call_id, "mountId": mount, "generation": generation}),
+        );
+        match tokio::time::timeout(self.ack_timeout, ack_rx).await {
+            Ok(Ok(())) => {}
+            _ => return false,
+        }
+        matches!(result_rx.await.as_deref(), Ok("approved"))
     }
 
     /// The tile picked a call up.
@@ -2035,10 +2079,47 @@ fn available_tools() -> Result<Vec<String>, String> {
     Ok(set.to_vec())
 }
 
-/// Only reads and our own tools are approved; nothing else is available anyway.
-fn approve(request: &copilot_sdk::types::PermissionRequestData) -> bool {
+/// Only reads and our own tools are approved; nothing else is available
+/// anyway. A built-in read (view, glob, grep) runs inside the SDK, so it is
+/// gated here: approved only once the tile's gate grants it, i.e. at live
+/// (ADR 052). Our own tools are gated in the tile itself.
+pub(crate) async fn permission_decision<F, Fut>(
+    kind: Option<copilot_sdk::types::PermissionRequestKind>,
+    gate: F,
+) -> copilot_sdk::handler::PermissionResult
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    use copilot_sdk::handler::PermissionResult;
     use copilot_sdk::types::PermissionRequestKind as Kind;
-    matches!(request.kind, Some(Kind::Read) | Some(Kind::CustomTool))
+    match kind {
+        Some(Kind::CustomTool) => PermissionResult::approve_once(),
+        Some(Kind::Read) if gate().await => PermissionResult::approve_once(),
+        Some(Kind::Read) => PermissionResult::reject(Some(
+            "Not read: the navigator stopped the pairing. Wait for their next message.".to_string(),
+        )),
+        _ => PermissionResult::reject(None),
+    }
+}
+
+/// The session's permission handler: built-in reads wait for the tile's gate.
+struct GatedPermissions {
+    tile_id: String,
+    key: u64,
+    relay: Arc<ToolRelay>,
+}
+
+#[async_trait]
+impl copilot_sdk::handler::PermissionHandler for GatedPermissions {
+    async fn handle(
+        &self,
+        _session_id: copilot_sdk::SessionId,
+        _request_id: copilot_sdk::RequestId,
+        data: copilot_sdk::types::PermissionRequestData,
+    ) -> copilot_sdk::handler::PermissionResult {
+        permission_decision(data.kind, || self.relay.gate(&self.tile_id, self.key)).await
+    }
 }
 
 struct SdkSession {
@@ -2092,6 +2173,12 @@ impl PairRuntime for SdkRuntime {
         let cli = self.cli_path(spec.cli_command.as_deref())?;
         let client = self.start_client(&cli).await?;
         let tools = sdk_tools(&spec.tile_id, spec.key, &relay);
+        let permissions: Arc<dyn copilot_sdk::handler::PermissionHandler> =
+            Arc::new(GatedPermissions {
+                tile_id: spec.tile_id.clone(),
+                key: spec.key,
+                relay: relay.clone(),
+            });
         let allowed = available_tools()?;
         let system = copilot_sdk::SystemMessageConfig::new()
             .with_mode("append")
@@ -2107,7 +2194,7 @@ impl PairRuntime for SdkRuntime {
                             e.streaming = Some(true);
                             e
                         })
-                        .with_permissions(|g| g.approve_permissions_if(approve))
+                        .with_permissions(|g| g.with_on_request(permissions.clone()))
                         .with_tools(|t| t.with_definitions(tools).with_available_tools(allowed)),
                 )
                 .await
@@ -2122,7 +2209,7 @@ impl PairRuntime for SdkRuntime {
                             e.streaming = Some(true);
                             e
                         })
-                        .with_permissions(|g| g.approve_permissions_if(approve))
+                        .with_permissions(|g| g.with_on_request(permissions.clone()))
                         .with_tools(|t| t.with_definitions(tools).with_available_tools(allowed)),
                 )
                 .await
@@ -3189,20 +3276,87 @@ mod tests {
         }
     }
 
-    #[test]
-    fn permissions_approve_reads_and_custom_tools_only() {
-        use copilot_sdk::types::{PermissionRequestData, PermissionRequestKind as Kind};
-        let request = |kind| PermissionRequestData {
-            kind: Some(kind),
-            tool_call_id: None,
-            managed_approval_required: None,
-            managed_settings_enabled: false,
-            extra: json!({}),
+    #[tokio::test]
+    async fn built_in_reads_wait_for_the_tiles_gate_and_nothing_else_is_approved() {
+        use copilot_sdk::handler::PermissionResult;
+        use copilot_sdk::types::PermissionRequestKind as Kind;
+        let approved = |r: &PermissionResult| format!("{r:?}").contains("ApproveOnce");
+        let gate_asked = std::sync::atomic::AtomicUsize::new(0);
+        let gate = |open: bool| {
+            gate_asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move { open }
         };
-        assert!(approve(&request(Kind::Read)));
-        assert!(approve(&request(Kind::CustomTool)));
-        assert!(!approve(&request(Kind::Shell)));
-        assert!(!approve(&request(Kind::Write)));
+        // A read is approved only when the tile's gate grants it.
+        assert!(approved(
+            &permission_decision(Some(Kind::Read), || gate(true)).await
+        ));
+        assert!(!approved(
+            &permission_decision(Some(Kind::Read), || gate(false)).await
+        ));
+        // Our own tools are gated in the tile itself; nothing else is ever approved.
+        assert!(approved(
+            &permission_decision(Some(Kind::CustomTool), || gate(false)).await
+        ));
+        assert!(!approved(
+            &permission_decision(Some(Kind::Shell), || gate(true)).await
+        ));
+        assert!(!approved(
+            &permission_decision(Some(Kind::Write), || gate(true)).await
+        ));
+        assert!(!approved(&permission_decision(None, || gate(true)).await));
+        assert_eq!(gate_asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_read_gate_is_relayed_to_the_tile_and_held_until_it_answers() {
+        let recorder = Arc::new(Recorder::default());
+        let relay = relay(&recorder);
+        let r = relay.clone();
+        let pending = tokio::spawn(async move { r.gate("t1", KEY).await });
+        settle().await;
+        let asked: Vec<Value> = recorder
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(e, _)| e == GATE_EVENT)
+            .map(|(_, p)| p.clone())
+            .collect();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0]["tileId"], "t1");
+        assert_eq!(asked[0]["mountId"], "m");
+        let call = asked[0]["callId"].as_str().unwrap().to_string();
+        relay.ack("t1", "m", &call).unwrap();
+        // Held while the tile has not answered (the navigator is behind live).
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(!pending.is_finished());
+        relay.resolve("t1", "m", &call, "approved".into()).unwrap();
+        assert!(pending.await.unwrap());
+        // Denied by the tile (a Stop), not picked up in time, or a fenced session: no read.
+        let r = relay.clone();
+        let denied = tokio::spawn(async move { r.gate("t1", KEY).await });
+        settle().await;
+        let call = recorder
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(e, _)| e == GATE_EVENT)
+            .unwrap()
+            .1["callId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        relay.ack("t1", "m", &call).unwrap();
+        relay.resolve("t1", "m", &call, "denied".into()).unwrap();
+        assert!(!denied.await.unwrap());
+        assert!(!relay.gate("t1", KEY).await, "nobody picks it up");
+        relay.fence("t1");
+        assert!(
+            !relay.gate("t1", KEY).await,
+            "a fenced session reads nothing"
+        );
     }
 
     fn scratch(label: &str) -> PathBuf {

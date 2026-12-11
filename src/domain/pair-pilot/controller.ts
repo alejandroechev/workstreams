@@ -338,6 +338,7 @@ export class PairController {
     this.disposers.push(
       this.deps.port.connect(this.deps.tileId, {
         onToolCall: (call) => this.onToolCall(call),
+        onGate: (req) => (this.stopped || this.stopping || this.isStale(req.generation, req.mountId) ? Promise.resolve("denied") : this.tools.readGate()),
         onEvent: (event) => this.onAgentEvent(event),
       }),
       this.deps.port.onCliRequest(this.deps.tileId, (req) => this.handleCli(req)),

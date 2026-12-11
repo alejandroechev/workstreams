@@ -99,6 +99,25 @@ stuck write cannot wedge the player. A Stop never authorises a write; an
 interrupted edit is saved, at live. So disk never changes, no command runs
 and nothing is handed to the agent while the playhead is behind.
 
+Round 3 closed the remaining paths:
+
+- **Starts re-check.** A queued call re-checks, in the same synchronous step
+  as it would start, that no interruption or Stop came while it waited; a
+  Stop retires the turn (after at most 2 s for a write already under way to
+  report its outcome), so its queued calls end `ABORTED` without effects,
+  the next turn never waits on a stuck step, and a retired turn's late
+  completions show nothing.
+- **Commands end before rewinds.** A command's token is released only when
+  its run has ended; a stopped command is killed (`SIGKILL` to its process
+  group) again every second until then.
+- **Built-in reads are gated too.** `view`, `glob` and `grep` run inside the
+  SDK, so the session's permission handler (`copilot-sdk`'s async
+  `PermissionHandler`) asks the tile's gate for each read request
+  (`pair-pilot-gate`, answered through the tool relay's ack/result) and
+  approves it only at live; a Stop, another mount, or no tile denies it.
+- **Refusals keep their code.** The tile's `pair.*` refusals carry their own
+  structured code (e.g. `PAIR_BUSY`) back through `pair_cli_reply`.
+
 **Holding a step forever is safe.** The native relay waits for a tool's
 result with no deadline once the tile has acknowledged the call (only the
 acknowledgement is bounded, 15 s); `ask_navigator` already blocks

@@ -36,6 +36,11 @@ export type PairAgentEvent = (
 export interface PairAgentHandlers {
   /** Runs one custom tool call; resolves with the text result for the agent. */
   onToolCall(call: PairToolCall): Promise<string>;
+  /**
+   * May a built-in read (view, glob, grep) run now? Answered only at live
+   * (ADR 052); "denied" after a Stop or for another mount. Without it, reads are denied.
+   */
+  onGate?(req: { callId: string; generation?: number; mountId?: string }): Promise<"approved" | "denied">;
   onEvent(event: PairAgentEvent): void;
 }
 

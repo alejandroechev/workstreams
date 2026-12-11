@@ -17,6 +17,7 @@ import type {
 } from "../domain/pair-pilot/types";
 
 export const PAIR_TOOL_EVENT = "pair-pilot-tool";
+export const PAIR_GATE_EVENT = "pair-pilot-gate";
 export const PAIR_AGENT_EVENT = "pair-pilot-event";
 export const PAIR_TERM_EVENT = "pair-pilot-term";
 export const PAIR_CLI_EVENT = "pair-pilot-cli";
@@ -55,6 +56,15 @@ export class TauriPairPilot implements PairPilotPort {
         .catch((e: unknown) => `ERROR: ${e instanceof Error ? e.message : String(e)}`)
         .then((result) => invoke("pair_tool_result", { tileId, mountId, callId: p.callId, result }));
     });
+    // A built-in read asks the tile's gate; it is answered (approved) only at live.
+    const offGates = subscribe<Tagged<{ callId: string; generation?: number; mountId?: string }>>(PAIR_GATE_EVENT, (p) => {
+      if (p.tileId !== tileId) return;
+      const mountId = p.mountId ?? "";
+      void invoke("pair_tool_ack", { tileId, mountId, callId: p.callId })
+        .then(() => (handlers.onGate ? handlers.onGate({ callId: p.callId, generation: p.generation, mountId: p.mountId }) : "denied"))
+        .catch(() => "denied")
+        .then((result) => invoke("pair_tool_result", { tileId, mountId, callId: p.callId, result }));
+    });
     const offEvents = subscribe<Tagged<PairAgentEvent>>(PAIR_AGENT_EVENT, (p) => {
       if (p.tileId !== tileId) return;
       const { tileId: _tile, ...event } = p;
@@ -62,6 +72,7 @@ export class TauriPairPilot implements PairPilotPort {
     });
     return () => {
       offTools();
+      offGates();
       offEvents();
     };
   }

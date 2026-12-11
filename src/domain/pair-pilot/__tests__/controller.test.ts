@@ -1216,6 +1216,21 @@ describe("PairController playback (ADR 052)", () => {
     expect(rewound).toBe(true);
   });
 
+  it("round 3 #4: a built-in read waits for live; another mount's is denied", async () => {
+    const t = timed();
+    t.c.start("x");
+    expect(await t.port.handlers!.onGate!({ callId: "g1" })).toBe("approved");
+    expect(await t.port.handlers!.onGate!({ callId: "g2", mountId: "someone-else" })).toBe("denied");
+    t.c.pause();
+    let held: string | undefined;
+    void t.port.handlers!.onGate!({ callId: "g3" }).then((r) => (held = r));
+    await runUntil(t.clock, () => false, 5);
+    expect(held).toBeUndefined();
+    t.c.resume();
+    await runUntil(t.clock, () => held !== undefined);
+    expect(held).toBe("approved");
+  });
+
   it("mutes the replay voice with the live one", () => {
     const t = timed();
     t.c.setMuted(true);

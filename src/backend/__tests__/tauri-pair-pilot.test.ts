@@ -73,6 +73,30 @@ describe("TauriPairPilot", () => {
     expect(events).toHaveLength(1);
   });
 
+  it("relays a built-in read's gate request to the tile and answers it (review round 3 #4)", async () => {
+    const gates: string[] = [];
+    port.connect("t1", {
+      onToolCall: async () => "x",
+      onEvent: () => {},
+      onGate: async (g) => (gates.push(g.callId), g.callId === "g1" ? "approved" : "denied"),
+    });
+    await flush();
+    emit("pair-pilot-gate", { tileId: "t1", callId: "g1", mountId: "m1", generation: 2 });
+    emit("pair-pilot-gate", { tileId: "other", callId: "g9", mountId: "m1" });
+    await flush();
+    expect(gates).toEqual(["g1"]);
+    expect(invoke).toHaveBeenCalledWith("pair_tool_ack", { tileId: "t1", mountId: "m1", callId: "g1" });
+    expect(invoke).toHaveBeenCalledWith("pair_tool_result", { tileId: "t1", mountId: "m1", callId: "g1", result: "approved" });
+  });
+
+  it("a tile without a gate handler denies built-in reads", async () => {
+    port.connect("t1", { onToolCall: async () => "x", onEvent: () => {} });
+    await flush();
+    emit("pair-pilot-gate", { tileId: "t1", callId: "g1", mountId: "m1" });
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("pair_tool_result", { tileId: "t1", mountId: "m1", callId: "g1", result: "denied" });
+  });
+
   it("a tool call that throws answers with an error", async () => {
     port.connect("t1", { onToolCall: async () => { throw new Error("bad"); }, onEvent: () => {} });
     await flush();

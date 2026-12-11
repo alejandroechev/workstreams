@@ -17,6 +17,8 @@ export type ToolLog = { name: string; args: Record<string, unknown>; result: str
 /** The engine over the bridge's JSON lines, logging every tool call and result. */
 export class BridgePort implements PairPilotPort {
   readonly tools: ToolLog[] = [];
+  /** Every built-in read's gate request, and when and how it was answered. */
+  readonly gates: Array<{ asked: number; answered: number; result: string }> = [];
   /** Every call as it reaches the tile, before its result. */
   readonly received: Array<{ name: string; at: number }> = [];
   private seq = 0;
@@ -54,6 +56,18 @@ export class BridgePort implements PairPilotPort {
         this.tools.push({ name: call.name, args: call.args, result, at: Date.now() });
         return this.call("tool_result", { tileId: this.tile, mountId: call.mountId ?? "", callId: call.callId, result });
       });
+    } else if (msg.event === "pair-pilot-gate" && this.handlers) {
+      // A built-in read asks the tile's gate (ADR 052), as the Tauri adapter does.
+      const handlers = this.handlers;
+      const mountId = String(payload.mountId ?? "");
+      const callId = String(payload.callId);
+      const asked = Date.now();
+      void this.call("tool_ack", { tileId: this.tile, mountId, callId })
+        .then(() => (handlers.onGate ? handlers.onGate({ callId, generation: payload.generation as number | undefined, mountId }) : "denied"))
+        .then((result) => {
+          this.gates.push({ asked, answered: Date.now(), result });
+          return this.call("tool_result", { tileId: this.tile, mountId, callId, result });
+        });
     } else if (msg.event === "pair-pilot-event" && this.handlers) {
       const { tileId: _t, ...event } = payload;
       this.handlers.onEvent(event as never);

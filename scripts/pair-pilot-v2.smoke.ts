@@ -64,6 +64,7 @@ test("AT-14: a real pairing — rewind, hold, select the past, ask, finish, node
   const started = Date.now();
   const evidence: string[] = [];
   let chip: SelectionChip | null = null;
+  let readsWhileBehind = 0;
   let hold = { calls: 0, results: 0, after: { calls: 0, results: 0 }, live: "", liveAfter: "" };
   try {
     controller.start(TASK, MODEL);
@@ -77,7 +78,9 @@ test("AT-14: a real pairing — rewind, hold, select the past, ask, finish, node
     evidence.push(`Rewound ${formatClock(snap!.playback.behindMs)} (${snap!.playback.behindMs} ms) to ${past.path} at ${past.content.length} chars; live had ${snap!.liveDoc?.content.length} chars.`);
     // While behind, nothing completes and nothing new starts.
     hold = { calls: port.received.length, results: port.tools.length, after: { calls: 0, results: 0 }, live: snap!.liveDoc?.content ?? "", liveAfter: "" };
+    const holdFrom = Date.now();
     await new Promise((r) => setTimeout(r, HOLD_MS));
+    readsWhileBehind = port.gates.filter((g) => g.result === "approved" && g.answered >= holdFrom).length;
     hold.after = { calls: port.received.length, results: port.tools.length };
     hold.liveAfter = snap!.liveDoc?.content ?? "";
     evidence.push(`Held ${HOLD_MS} ms behind live: calls ${hold.calls}→${hold.after.calls}, results ${hold.results}→${hold.after.results}, live text unchanged=${hold.live === hold.liveAfter}.`);
@@ -135,6 +138,7 @@ test("AT-14: a real pairing — rewind, hold, select the past, ask, finish, node
       `- Its answer: ${JSON.stringify(answerText)}`,
       `- Words of the selected line in the answer: ${JSON.stringify(shared)}`,
       `- Sentences replayed aloud (1× forward only): ${replayed.length}`,
+      `- Built-in reads asked the gate: ${port.gates.length} (${port.gates.filter((g) => g.result === "approved").length} approved); approved while behind: ${readsWhileBehind}`,
       "",
       "## What the agent received",
       "",
@@ -160,6 +164,8 @@ test("AT-14: a real pairing — rewind, hold, select the past, ask, finish, node
 
     expect(hold.after).toEqual({ calls: hold.calls, results: hold.results });
     expect(hold.liveAfter).toBe(hold.live);
+    // No built-in read was let through while behind (ADR 052).
+    expect(readsWhileBehind).toBe(0);
     expect(interrupted).toBeGreaterThanOrEqual(0);
     expect(received).toContain(`<<<SELECTION ${chip.path}:${chip.startLine}\n${chip.text}\nSELECTION>>>`);
     expect(received).toMatch(/as it was \d+:\d\d ago/);

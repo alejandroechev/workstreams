@@ -171,7 +171,7 @@ graph TB
     TileGrid --> LoopControl
     TileGrid --> DiagramTile
     TileGrid --> PairPilotTile
-    PairPilotTile -- "Tauri: pair_send / pair_tool_result / pair_abort / pair_run_command / pair_cli_reply<br/>events: pair-pilot-tool / -event / -term / -cli" --> PairPilotRS
+    PairPilotTile -- "Tauri: pair_send / pair_tool_result / pair_abort / pair_run_command / pair_cli_reply<br/>events: pair-pilot-tool / -gate / -event / -term / -cli" --> PairPilotRS
     PairPilotRS -- "SDK over stdio (user's login)" --> CopilotCLI
     AgentRegistryRS -- "pair.start/say/pause/resume/status/seek/live/speed<br/>resolved under the lock, relayed after" --> PairPilotRS
     PairPilotTile -- "config: session id, model, transcript" --> AppDB
