@@ -146,6 +146,17 @@ list of `{path, start_line, end_line}` read as the player shows them. The
 registry validates the parameters (CLI values arrive as text) and relays to
 the tile as ADR 051 does.
 
+### Tests
+
+Playwright covers AT-1…AT-13 against the dev server with the fake pair agent
+(`e2e/tests/pair-pilot-v2.spec.ts`; ADR 051's spec is updated for the new
+layout), plus the Option keys in WebKit (`pair-pilot-keys.webkit.spec.ts`).
+AT-14 is a real pairing through the headless engine
+(`scripts/pair-pilot-v2.smoke.ts`, part of `npm run smoke:pair`): it rewinds
+mid-file, checks that nothing completes while behind, selects a line of the
+past version, asks about it and lets the agent finish; its evidence is in
+[`docs/pair-pilot/smoke-run-v2.md`](../pair-pilot/smoke-run-v2.md).
+
 ## Consequences
 
 - The navigator can re-watch anything since the tile mounted, and the agent

@@ -7,5 +7,7 @@ export default defineConfig({
     include: ["scripts/*.smoke.ts"],
     testTimeout: 20 * 60_000,
     retry: 0,
+    // One real pairing at a time.
+    fileParallelism: false,
   },
 });

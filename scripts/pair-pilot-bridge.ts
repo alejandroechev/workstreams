@@ -17,6 +17,8 @@ export type ToolLog = { name: string; args: Record<string, unknown>; result: str
 /** The engine over the bridge's JSON lines, logging every tool call and result. */
 export class BridgePort implements PairPilotPort {
   readonly tools: ToolLog[] = [];
+  /** Every call as it reaches the tile, before its result. */
+  readonly received: Array<{ name: string; at: number }> = [];
   private seq = 0;
   private pending = new Map<number, { resolve(v: unknown): void; reject(e: Error): void }>();
   private handlers: PairAgentHandlers | null = null;
@@ -47,6 +49,7 @@ export class BridgePort implements PairPilotPort {
     if (msg.event === "pair-pilot-tool" && this.handlers) {
       const call = { callId: String(payload.callId), name: String(payload.name), args: (payload.args ?? {}) as Record<string, unknown>, generation: payload.generation as number | undefined, mountId: payload.mountId as string | undefined };
       const handlers = this.handlers;
+      this.received.push({ name: call.name, at: Date.now() });
       void this.call("tool_ack", { tileId: this.tile, mountId: call.mountId ?? "", callId: call.callId }).then(() => handlers.onToolCall(call)).then((result) => {
         this.tools.push({ name: call.name, args: call.args, result, at: Date.now() });
         return this.call("tool_result", { tileId: this.tile, mountId: call.mountId ?? "", callId: call.callId, result });

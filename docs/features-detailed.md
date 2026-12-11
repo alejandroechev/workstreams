@@ -791,8 +791,10 @@ tile; it works in the workstream's folder or worktree.
 
 The engine is the Rust Copilot SDK driving your installed Copilot CLI with
 your login; the first message takes about 10 s while it loads. macOS only, and
-no voice input (dictate with an external tool). `npm run smoke:pair` runs a
-real pairing headless ([transcript](pair-pilot/smoke-run.md)).
+no voice input (dictate with an external tool). `npm run smoke:pair` runs real
+pairings headless: an interruption ([transcript](pair-pilot/smoke-run.md)) and
+the player — rewind, hold, select the past, ask
+([transcript](pair-pilot/smoke-run-v2.md)).
 
 ## Diagram tile
 
