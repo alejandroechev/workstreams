@@ -28,6 +28,7 @@ import { MAX_RATE, MIN_RATE } from "../../domain/pair-pilot/speech";
 import { MAX_SPEED, MIN_SPEED } from "../../domain/pair-pilot/pacing";
 import type { TranscriptEntry } from "../../domain/pair-pilot/types";
 import { detectLanguage } from "../../domain/tile-config";
+import { lfOffset, rawSlice, toLf } from "../../domain/pair-pilot/eol";
 
 const btn: React.CSSProperties = {
   background: "#313244",
@@ -338,8 +339,16 @@ type Monaco = Parameters<OnMount>[1];
 export interface EditorSelection {
   startLine: number;
   endLine: number;
+  /** The exact text, newlines as in the file. */
   text: string;
+  /** What `selectionContext` said when it was made (its file and playhead). */
+  path?: string;
+  agoMs?: number;
+  current?: boolean;
 }
+
+/** Where a selection is being made: the file shown and how far behind live. Null: nothing to select from. */
+export type SelectionContext = { path: string; agoMs: number; current?: boolean } | null;
 
 /** How long after the last selection change (a drag, a double or triple click, shift+arrows) it becomes a chip. */
 export const SELECTION_SETTLE_MS = 300;
@@ -370,6 +379,8 @@ export function PairEditor({
   obscuredBottom = 0,
   onSelect,
   visibleLinesRef,
+  selectionContext,
+  flushSelectionRef,
 }: {
   path: string | null;
   content: string;
@@ -379,6 +390,10 @@ export function PairEditor({
   onSelect?(selection: EditorSelection): void;
   /** Set to a reader of the visible line range, while mounted. */
   visibleLinesRef?: { current: (() => { start: number; end: number } | null) | null };
+  /** Read when a selection is made, so its chip names that file and moment. */
+  selectionContext?(): SelectionContext;
+  /** Set to a function returning (and dropping) the selection waiting to settle, for a send. */
+  flushSelectionRef?: { current: (() => EditorSelection | null) | null };
 }) {
   const editorRef = useRef<{ editor: MonacoEditor; monaco: Monaco } | null>(null);
   const decorations = useRef<string[]>([]);
@@ -386,6 +401,11 @@ export function PairEditor({
   onSelectRef.current = onSelect;
   const obscuredRef = useRef(obscuredBottom);
   obscuredRef.current = obscuredBottom;
+  const contextRef = useRef(selectionContext);
+  contextRef.current = selectionContext;
+  // The raw text (newlines as in the file); the model holds it in LF.
+  const rawRef = useRef(content);
+  rawRef.current = content;
   const cleanupRef = useRef<(() => void) | null>(null);
   useEffect(() => () => cleanupRef.current?.(), []);
   useEffect(() => {
@@ -394,7 +414,7 @@ export function PairEditor({
     if (!m || !model) return;
     // Offsets (the caret, highlights) and selected text are in "\n" text; Monaco may default to CRLF.
     if (model.getEOL() !== "\n") model.setEOL(0);
-    const edit = minimalEdit(model.getValue(), content);
+    const edit = minimalEdit(model.getValue(), toLf(content));
     if (edit) {
       const a = model.getPositionAt(edit.start);
       const b = model.getPositionAt(edit.end);
@@ -402,7 +422,7 @@ export function PairEditor({
     }
     const next: Parameters<MonacoEditor["deltaDecorations"]>[1] = [];
     if (live && live.caret !== null && live.caret <= content.length) {
-      const pos = model.getPositionAt(live.caret);
+      const pos = model.getPositionAt(lfOffset(content, live.caret));
       next.push({ range: new m.monaco.Range(pos.lineNumber, pos.column, pos.lineNumber, pos.column), options: { beforeContentClassName: "pp-agent-caret" } });
       m.editor.revealPositionInCenterIfOutsideViewport(pos);
       // Keep the caret above the subtitles.
@@ -411,8 +431,8 @@ export function PairEditor({
       if (seen && seen.top + seen.height > clear) m.editor.setScrollTop(m.editor.getScrollTop() + seen.top + seen.height - clear + 4);
     }
     if (live?.highlight) {
-      const a = model.getPositionAt(live.highlight.from);
-      const b = model.getPositionAt(live.highlight.to);
+      const a = model.getPositionAt(lfOffset(content, live.highlight.from));
+      const b = model.getPositionAt(lfOffset(content, live.highlight.to));
       next.push({ range: new m.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column), options: { className: "pp-agent-highlight" } });
     }
     decorations.current = m.editor.deltaDecorations(decorations.current, next);
@@ -430,17 +450,30 @@ export function PairEditor({
       };
     }
     let down = false;
-    let pending: { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number; isEmpty(): boolean } | null = null;
+    // The selection being made, captured as it changes (text, file, moment); only its chip waits to settle.
+    let pending: EditorSelection | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const commit = () => {
+    const capture = (sel: { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number; isEmpty(): boolean }): EditorSelection | null => {
+      const model = editor.getModel();
+      if (sel.isEmpty() || !model) return null;
+      const where = contextRef.current ? contextRef.current() : undefined;
+      if (where === null) return null;
+      const endLine = sel.endColumn === 1 && sel.endLineNumber > sel.startLineNumber ? sel.endLineNumber - 1 : sel.endLineNumber;
+      const from = model.getOffsetAt({ lineNumber: sel.startLineNumber, column: sel.startColumn });
+      const to = model.getOffsetAt({ lineNumber: sel.endLineNumber, column: sel.endColumn });
+      return { startLine: sel.startLineNumber, endLine, text: rawSlice(rawRef.current, from, to), ...(where ?? {}) };
+    };
+    const take = (): EditorSelection | null => {
       clearTimeout(timer);
       const sel = pending;
       pending = null;
-      const model = editor.getModel();
-      if (!sel || sel.isEmpty() || !model) return;
-      const endLine = sel.endColumn === 1 && sel.endLineNumber > sel.startLineNumber ? sel.endLineNumber - 1 : sel.endLineNumber;
-      onSelectRef.current?.({ startLine: sel.startLineNumber, endLine, text: model.getValueInRange(sel) });
+      return sel;
     };
+    const commit = () => {
+      const sel = take();
+      if (sel) onSelectRef.current?.(sel);
+    };
+    if (flushSelectionRef) flushSelectionRef.current = take;
     const settle = () => {
       clearTimeout(timer);
       timer = setTimeout(commit, SELECTION_SETTLE_MS);
@@ -457,8 +490,8 @@ export function PairEditor({
         // The agent's typing moves a selection; it is not a new one.
         if (e.source === "modelChange") return;
         // A click that starts a new selection first collapses the old one: keep the old one.
-        if (e.selection.isEmpty() && pending && !pending.isEmpty()) commit();
-        pending = e.selection;
+        if (e.selection.isEmpty() && pending) commit();
+        pending = capture(e.selection);
         if (!down) settle();
       }),
     ];
@@ -470,13 +503,14 @@ export function PairEditor({
     window.addEventListener("mouseup", up);
     cleanupRef.current = () => {
       if (visibleLinesRef) visibleLinesRef.current = null;
+      if (flushSelectionRef) flushSelectionRef.current = null;
       clearTimeout(timer);
       window.removeEventListener("mouseup", up);
       for (const d of subs) d.dispose();
     };
     const model = editor.getModel();
     if (model && model.getEOL() !== "\n") model.setEOL(0);
-    if (model && model.getValue() !== content) model.setValue(content);
+    if (model && model.getValue() !== toLf(content)) model.setValue(toLf(content));
     editor.updateOptions({ padding: { bottom: obscuredRef.current } });
   };
   return (

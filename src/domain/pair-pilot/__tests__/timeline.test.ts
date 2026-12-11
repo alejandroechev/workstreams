@@ -261,7 +261,7 @@ describe("Playback", () => {
     p.set(8, 1, 100);
     expect([p.speed, p.direction]).toEqual([8, 1]);
     p.set(1, -1, 100);
-    expect([p.speed, p.direction]).toEqual([1, 1]);
+    expect([p.speed, p.direction]).toEqual([1, -1]);
   });
 
   it("goes live at 1x", () => {
@@ -279,5 +279,65 @@ describe("formatClock", () => {
     expect(formatClock(72_400)).toBe("1:12");
     expect(formatClock(3_725_000)).toBe("62:05");
     expect(formatClock(-5)).toBe("0:00");
+  });
+});
+
+describe("review round 1", () => {
+  it("#9 a sentence and a message at the same time: the later event wins", () => {
+    const { tl } = setup();
+    tl.record({ kind: "navigator", text: "why?" });
+    tl.record({ kind: "sentence", text: "Because." });
+    expect(tl.subtitleAt(0)).toEqual({ role: "agent", text: "Because." });
+    tl.record({ kind: "sentence_end" });
+    tl.record({ kind: "navigator", text: "ok" });
+    expect(tl.subtitleAt(0)).toEqual({ role: "navigator", text: "ok" });
+  });
+
+  it("#10 1x reverse is honoured; 1x forward behind live plays forward", () => {
+    const p = new Playback();
+    p.set(1, -1, 100);
+    expect([p.speed, p.direction, p.behind]).toEqual([1, -1, true]);
+    p.set(1, 1, 100);
+    expect([p.speed, p.direction, p.behind]).toEqual([1, 1, true]);
+    p.live();
+    p.set(1, 1, 100);
+    expect(p.behind).toBe(false);
+  });
+
+  it("#8 steps many beats in one move, clamped at the start and at live", async () => {
+    const { tl } = await scripted();
+    const p = new Playback();
+    const L = tl.now();
+    p.step(tl, -2, L);
+    expect(p.position(L)).toBe(2500);
+    p.step(tl, 1, L);
+    expect(p.position(L)).toBe(3200);
+    p.step(tl, -3, L);
+    expect(p.position(L)).toBe(100);
+    p.step(tl, -Number.MAX_SAFE_INTEGER, L);
+    expect(p.position(L)).toBe(0);
+    p.step(tl, 3, L);
+    expect(p.position(L)).toBe(2500);
+    p.step(tl, Number.MAX_SAFE_INTEGER, L);
+    expect(p.behind).toBe(false);
+    p.step(tl, 0, L);
+    expect(p.behind).toBe(false);
+  });
+
+  it("#4 knows a file's version before its first edit: absent, a known original, or no history", async () => {
+    const { tl, at } = setup();
+    await at(100);
+    tl.record({ kind: "open", path: "new.js", content: "", original: null });
+    tl.record({ kind: "open", path: "old.js", content: "", original: "OLD" });
+    await at(200);
+    tl.record({ kind: "insert", path: "old.js", at: 0, text: "x" });
+    expect(tl.versionAt("new.js", 50)).toEqual({ state: "absent" });
+    expect(tl.versionAt("old.js", 50)).toEqual({ state: "known", content: "OLD" });
+    expect(tl.versionAt("old.js", 200)).toEqual({ state: "known", content: "x" });
+    expect(tl.versionAt("new.js", 150)).toEqual({ state: "known", content: "" });
+    expect(tl.versionAt("other.js", 150)).toEqual({ state: "unknown" });
+    // An open without a recorded original (replace_code opens the file as it is) is its own baseline.
+    tl.record({ kind: "open", path: "r.js", content: "R" });
+    expect(tl.versionAt("r.js", 0)).toEqual({ state: "known", content: "R" });
   });
 });

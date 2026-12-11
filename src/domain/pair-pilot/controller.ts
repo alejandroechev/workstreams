@@ -21,7 +21,7 @@ import {
 } from "./types";
 import { DEFAULT_SPEED } from "./pacing";
 import { chipLabel, lineCount, sliceLines, withContext, type SelectionChip, type ViewingContext } from "./context";
-import { Playback, Timeline, type CommandState, type Direction, type PlaySpeed, type Subtitle, type TimelineMarker } from "./timeline";
+import { Playback, Timeline, type CommandState, type Direction, type FileVersion, type PlaySpeed, type Subtitle, type TimelineMarker } from "./timeline";
 
 export const TRANSCRIPT_LIMIT = 200;
 export const COMMAND_TIMEOUT_MS = 120_000;
@@ -90,11 +90,23 @@ export interface PairView {
   command: CommandState | null;
 }
 
+/** A playhead position, captured once. */
+export interface Moment {
+  behind: boolean;
+  position: number;
+  behindMs: number;
+}
+
 /** What a message carries besides the words (ADR 052). */
 export interface SubmitContext {
   selections?: readonly SelectionChip[];
-  /** The file shown while rewound and its visible lines; by default the agent's file at the playhead, whole. */
-  viewing?: { path: string; content: string; startLine: number; endLine: number };
+  /**
+   * The file shown while rewound and its visible lines; by default the agent's file at the playhead, whole.
+   * `current`: it is today's version (no history for that moment).
+   */
+  viewing?: { path: string; content: string; startLine: number; endLine: number; current?: boolean };
+  /** The playhead the message was composed at (default: now). */
+  moment?: Moment;
 }
 
 export interface TermRun {
@@ -256,6 +268,8 @@ export class PairController {
   /** The next replay tick speaks a sentence starting exactly at the playhead. */
   private replayInclusive = true;
   private toolCalls: ToolCallEntry[] = [];
+  /** Bumped by every connect and dispose: an async CLI request of an older connection does nothing. */
+  private connection = 0;
   private toolSeq = 0;
   private markersCache: { length: number; markers: TimelineMarker[] } = { length: -1, markers: [] };
 
@@ -303,6 +317,7 @@ export class PairController {
   /** Subscribes to the port when the tile mounts (again after a dispose, as React's StrictMode does). */
   connect(): void {
     this.disposed = false;
+    this.connection++;
     this.disposers.push(
       this.deps.port.connect(this.deps.tileId, {
         onToolCall: (call) => this.onToolCall(call),
@@ -320,6 +335,7 @@ export class PairController {
     if (this.disposed) return;
     if (this.turnActive) void this.stop();
     this.disposed = true;
+    this.connection++;
     this.ticker?.abort();
     this.ticker = null;
     this.cancelReplay();
@@ -377,10 +393,21 @@ export class PairController {
     };
   }
 
-  /** A file as the playhead shows it: its past version while rewound, else null (read it from disk). */
-  fileAtPlayhead(path: string): string | null {
-    if (!this.playback.behind) return this.liveDoc?.path === path ? this.liveDoc.content : null;
-    return this.timeline.fileAt(path, this.playback.position(this.timeline.now()));
+  /**
+   * A file as the playhead shows it. While rewound: its version then, that it
+   * did not exist yet, or "unknown" (no history: the disk is only today's
+   * version, never the past one). At live: the agent's live document, else
+   * "unknown" (read the disk, which is now).
+   */
+  versionAtPlayhead(path: string, moment: Moment = this.moment()): FileVersion {
+    if (!moment.behind) return this.liveDoc?.path === path ? { state: "known", content: this.liveDoc.content } : { state: "unknown" };
+    return this.timeline.versionAt(path, moment.position);
+  }
+
+  /** Where the playhead is now. */
+  moment(): Moment {
+    const live = this.timeline.now();
+    return { behind: this.playback.behind, position: this.playback.position(live), behindMs: this.playback.behindMs(live) };
   }
 
   // ---- actions (UI and CLI) ----
@@ -406,11 +433,9 @@ export class PairController {
   submit(text: string, ctx: SubmitContext = {}): void {
     const t = text.trim();
     if (!t) return;
-    let viewing: ViewingContext | undefined;
-    if (this.playback.behind) {
-      viewing = this.viewingContext(ctx.viewing);
-      this.goLive();
-    }
+    const moment = ctx.moment ?? this.moment();
+    const viewing = moment.behind ? this.viewingContext(ctx.viewing, moment) : undefined;
+    if (this.playback.behind) this.goLive();
     const selections = ctx.selections ?? [];
     this.addTranscript("navigator", selections.length > 0 ? `${t} — with ${selections.map(chipLabel).join(", ")}` : t);
     this.timeline.record({ kind: "navigator", text: t });
@@ -457,17 +482,18 @@ export class PairController {
   }
 
   /** What the navigator sees at the playhead: the given file, or the agent's. */
-  private viewingContext(shown: SubmitContext["viewing"]): ViewingContext {
+  private viewingContext(shown: SubmitContext["viewing"], moment: Moment): ViewingContext {
     const live = this.timeline.now();
-    const agoMs = this.playback.behindMs(live);
-    const doc = shown ?? (this.view().doc ? { path: this.view().doc!.path, content: this.view().doc!.content, startLine: 1, endLine: lineCount(this.view().doc!.content) } : null);
+    const agoMs = moment.behindMs;
+    const past = this.timeline.docAt(moment.position);
+    const doc = shown ?? (past ? { path: past.path, content: past.content, startLine: 1, endLine: lineCount(past.content) } : null);
     if (!doc) return { path: null, startLine: 0, endLine: 0, agoMs, content: "", changed: false };
     const now = this.liveDoc?.path === doc.path ? this.liveDoc.content : this.timeline.fileAt(doc.path, live);
-    return { ...doc, agoMs, changed: now !== null && now !== doc.content };
+    return { ...doc, agoMs, changed: !doc.current && now !== null && now !== doc.content };
   }
 
   /** pair.say's selections: file and lines, read as the playhead shows them (else from disk). */
-  private async cliSelections(raw: unknown): Promise<SelectionChip[]> {
+  private async cliSelections(raw: unknown, moment: Moment): Promise<SelectionChip[]> {
     if (raw === undefined || raw === null || raw === "") return [];
     if (typeof raw === "string") {
       // From the CLI every value is text: the list arrives as JSON.
@@ -479,7 +505,6 @@ export class PairController {
     }
     if (!Array.isArray(raw)) throw new PairCliError("BAD_PARAMS", "selections must be a list of {path, start_line, end_line}.");
     const out: SelectionChip[] = [];
-    const agoMs = this.playback.behindMs(this.timeline.now());
     for (const [i, item] of raw.entries()) {
       const r = (item ?? {}) as Record<string, unknown>;
       const path = String(r.path ?? "").trim();
@@ -488,13 +513,17 @@ export class PairController {
       if (!path || !Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) {
         throw new PairCliError("BAD_PARAMS", "Each selection needs a path, and whole start_line <= end_line from 1.");
       }
-      let content = this.fileAtPlayhead(path);
+      const version = this.versionAtPlayhead(path, moment);
+      if (version.state === "absent") throw new PairCliError("BAD_PARAMS", `${path} did not exist at the playhead.`);
+      let content = version.state === "known" ? version.content : null;
       if (content === null) {
         const abs = `${this.deps.workspace.replace(/\/+$/, "")}/${path}`;
         content = (await this.deps.port.readFile(this.deps.workspace, abs).catch(() => null))?.content ?? null;
       }
       if (content === null) throw new PairCliError("BAD_PARAMS", `Cannot read ${path} for the selection.`);
-      out.push({ id: i + 1, path, startLine: start, endLine: end, text: sliceLines(content, start, end), agoMs });
+      // With no history for that file, the disk is today's version and says so.
+      const current = version.state === "unknown" && moment.behind;
+      out.push({ id: i + 1, path, startLine: start, endLine: end, text: sliceLines(content, start, end), agoMs: version.state === "known" ? moment.behindMs : 0, current });
     }
     return out;
   }
@@ -507,9 +536,9 @@ export class PairController {
     else this.pause();
   }
 
-  /** One beat back or forward; the player pauses there, like a frame step. */
-  step(dir: Direction): void {
-    this.playback.step(this.timeline, dir, this.timeline.now());
+  /** `n` beats back (negative) or forward, in one move; the player pauses there, like a frame step. */
+  step(n: number): void {
+    this.playback.step(this.timeline, n, this.timeline.now());
     this.afterSeek();
   }
 
@@ -721,7 +750,12 @@ export class PairController {
       case "pair.say": {
         const text = String(p.text ?? "").trim();
         if (!text) throw new PairCliError("BAD_PARAMS", "The text is empty.");
-        this.submit(text, { selections: await this.cliSelections(p.selections) });
+        // One playhead for the selections and the viewing block, captured now.
+        const moment = this.moment();
+        const connection = this.connection;
+        const selections = await this.cliSelections(p.selections, moment);
+        if (connection !== this.connection || this.disposed) throw new PairCliError("PAIR_CLOSED", "The Pair Pilot tile closed.");
+        this.submit(text, { selections, moment });
         break;
       }
       case "pair.pause":
@@ -733,9 +767,9 @@ export class PairController {
       case "pair.status":
         break;
       case "pair.seek": {
-        const beats = Number(p.beats);
-        if (!Number.isInteger(beats) || beats === 0) throw new PairCliError("BAD_PARAMS", "beats must be a non-zero whole number (negative steps back).");
-        for (let i = 0; i < Math.abs(beats); i++) this.step(beats < 0 ? -1 : 1);
+        const raw = typeof p.beats === "number" ? p.beats : /^\s*-?\d+\s*$/.test(String(p.beats ?? "")) ? Number(p.beats) : NaN;
+        if (!Number.isSafeInteger(raw) || raw === 0) throw new PairCliError("BAD_PARAMS", "beats must be a non-zero whole number (negative steps back).");
+        this.step(raw);
         break;
       }
       case "pair.live":
@@ -758,6 +792,7 @@ export class PairController {
   // ---- engine side ----
 
   private send(prompt: string): void {
+    if (this.disposed) return;
     const seq = ++this.turnSeq;
     this.stopped = false;
     this.turnActive = true;
@@ -851,7 +886,7 @@ export class PairController {
     const tl = this.timeline;
     switch (msg.type) {
       case "editor_open":
-        return tl.record({ kind: "open", path: msg.path, content: msg.content });
+        return tl.record(msg.original === undefined ? { kind: "open", path: msg.path, content: msg.content } : { kind: "open", path: msg.path, content: msg.content, original: msg.original });
       case "editor_saved":
         return tl.record({ kind: "saved", path: msg.path, content: msg.content });
       case "editor_rollback":

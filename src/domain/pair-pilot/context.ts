@@ -14,6 +14,8 @@ export interface SelectionChip {
   text: string;
   /** How far behind live the editor was when selected; 0 at live. */
   agoMs: number;
+  /** Selected while rewound in a file with no history: this is today's version. */
+  current?: boolean;
 }
 
 /** The file shown while rewound, as it was then. `path` null: no file was open at that moment. */
@@ -25,6 +27,8 @@ export interface ViewingContext {
   content: string;
   /** The live file differs from this version. */
   changed: boolean;
+  /** No history for that moment: this is today's version. */
+  current?: boolean;
 }
 
 export const CONTEXT_MARK = "\n\n[Navigator context]\n";
@@ -34,7 +38,7 @@ export function lineRange(start: number, end: number): string {
 }
 
 export function chipLabel(c: SelectionChip): string {
-  return `${c.path}:${lineRange(c.startLine, c.endLine)}${c.agoMs > 0 ? ` (${formatClock(c.agoMs)} ago)` : ""}`;
+  return `${c.path}:${lineRange(c.startLine, c.endLine)}${c.current ? " (now)" : c.agoMs > 0 ? ` (${formatClock(c.agoMs)} ago)` : ""}`;
 }
 
 /** How many lines `text` has (a trailing newline does not start one). */
@@ -57,13 +61,16 @@ export function withContext(words: string, ctx: { viewing?: ViewingContext; sele
   const v = ctx.viewing;
   if (v && v.path === null) parts.push(`They were looking at the pairing as it was ${formatClock(v.agoMs)} ago, before any file was open.`);
   else if (v && v.path !== null) {
+    const lines = `${v.startLine === v.endLine ? "line" : "lines"} ${lineRange(v.startLine, v.endLine)}`;
     parts.push(
-      `They were looking at ${v.path}, ${v.startLine === v.endLine ? "line" : "lines"} ${lineRange(v.startLine, v.endLine)}, as it was ${formatClock(v.agoMs)} ago${v.changed ? " (it has changed since)" : ""}. That version of the file:\n<<<VIEWING ${v.path}\n${chomp(v.content)}\nVIEWING>>>`,
+      v.current
+        ? `They were looking at the pairing as it was ${formatClock(v.agoMs)} ago, with ${v.path} open at ${lines}; no earlier version of it is known, so this is how it is now:\n<<<VIEWING ${v.path}\n${chomp(v.content)}\nVIEWING>>>`
+        : `They were looking at ${v.path}, ${lines}, as it was ${formatClock(v.agoMs)} ago${v.changed ? " (it has changed since)" : ""}. That version of the file:\n<<<VIEWING ${v.path}\n${chomp(v.content)}\nVIEWING>>>`,
     );
   }
   for (const s of ctx.selections ?? []) {
     const lines = s.startLine === s.endLine ? `line ${s.startLine}` : `lines ${lineRange(s.startLine, s.endLine)}`;
-    const ago = s.agoMs > 0 ? `, as it was ${formatClock(s.agoMs)} ago` : "";
+    const ago = s.current ? ", as it is now (no earlier version is known)" : s.agoMs > 0 ? `, as it was ${formatClock(s.agoMs)} ago` : "";
     parts.push(`They selected ${s.path} ${lines}${ago}:\n<<<SELECTION ${s.path}:${lineRange(s.startLine, s.endLine)}\n${chomp(s.text)}\nSELECTION>>>`);
   }
   return parts.length === 0 ? words : `${words}${CONTEXT_MARK}${parts.join("\n")}`;

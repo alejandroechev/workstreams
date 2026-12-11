@@ -14,7 +14,8 @@ import type { CommitOutcome, PairCommandResult, PairFile, PairSettings, PairStat
 
 /** What the tool host shows: editor, files mid-work, terminal and results. */
 export type PairUiEvent =
-  | { type: "editor_open"; path: string; content: string }
+  /** `original`: the file before the edit when it is not `content` (null: it did not exist). */
+  | { type: "editor_open"; path: string; content: string; original?: string | null }
   | { type: "editor_insert"; path: string; at: number; text: string }
   | { type: "editor_delete"; path: string; from: number; to: number }
   | { type: "editor_highlight"; path: string; from: number; to: number }
@@ -281,7 +282,7 @@ export class ToolHost {
         const { ui } = this.deps;
         ui.transcript("tool", `✎ typing ${rel}${mode === "append" ? " (append)" : ""}`);
         if (args.explanation?.trim()) ui.transcript("agent", args.explanation.trim());
-        ui.broadcast({ type: "editor_open", path: rel, content: base });
+        ui.broadcast(mode === "append" ? { type: "editor_open", path: rel, content: base } : { type: "editor_open", path: rel, content: base, original: before?.content ?? null });
         this.setWork(rel);
         ui.setStatus("typing");
         const speaking = this.speak(args.explanation ?? "", run.signal);

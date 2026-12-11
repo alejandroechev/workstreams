@@ -8,7 +8,9 @@
 import type { Clock } from "./pacing";
 
 export type TimelineInput =
-  | { kind: "open" | "saved" | "rollback"; path: string; content: string }
+  /** An edit starts: `content` is what it types over; `original` the file before it (null: it did not exist), when that differs. */
+  | { kind: "open"; path: string; content: string; original?: string | null }
+  | { kind: "saved" | "rollback"; path: string; content: string }
   | { kind: "insert"; path: string; at: number; text: string }
   | { kind: "delete"; path: string; from: number; to: number }
   | { kind: "highlight"; path: string; from: number; to: number }
@@ -31,6 +33,9 @@ export interface TimelineDoc {
   caret: number | null;
   highlight: { from: number; to: number } | null;
 }
+
+/** A file at a moment: a known version, known not to exist yet, or no history for it (never edited this lifetime). */
+export type FileVersion = { state: "known"; content: string } | { state: "absent" } | { state: "unknown" };
 
 export type SubtitleRole = "agent" | "navigator" | "question";
 export interface Subtitle {
@@ -87,6 +92,8 @@ export class Timeline {
   private readonly all: TimelineEvent[] = [];
   private readonly editor: EditorEvent[] = [];
   private readonly byPath = new Map<string, EditorEvent[]>();
+  /** Each file as it was before the agent first touched it (null: it did not exist). */
+  private readonly baselines = new Map<string, string | null>();
 
   constructor(private readonly clock: Clock) {
     this.origin = clock.now();
@@ -119,7 +126,10 @@ export class Timeline {
     if (isEditor(e)) {
       this.editor.push(e);
       let list = this.byPath.get(e.path);
-      if (!list) this.byPath.set(e.path, (list = []));
+      if (!list) {
+        this.byPath.set(e.path, (list = []));
+        if (e.kind === "open") this.baselines.set(e.path, e.original !== undefined ? e.original : e.content);
+      }
       list.push(e);
     }
     return e.t;
@@ -172,6 +182,15 @@ export class Timeline {
     return doc;
   }
 
+  /** `path` at `t`: before its first edit, what it was then (or that it did not exist); never touched: unknown. */
+  versionAt(path: string, t: number): FileVersion {
+    const doc = this.docAt(t, path);
+    if (doc) return { state: "known", content: doc.content };
+    if (!this.baselines.has(path)) return { state: "unknown" };
+    const before = this.baselines.get(path)!;
+    return before === null ? { state: "absent" } : { state: "known", content: before };
+  }
+
   fileAt(path: string, t: number): string | null {
     return this.docAt(t, path)?.content ?? null;
   }
@@ -181,15 +200,20 @@ export class Timeline {
     let sentence: Extract<TimelineEvent, { kind: "sentence" }> | null = null;
     let sentenceOver = false;
     let navigator: Extract<TimelineEvent, { kind: "navigator" }> | null = null;
+    // Scanning back, whichever is met first is the later event (times can tie while the clock stands still).
+    let navigatorLater = false;
     for (let i = end - 1; i >= 0; i--) {
       const e = this.all[i]!;
       if (e.kind === "question" && !navigator) return { role: "question", text: e.text };
-      if (e.kind === "navigator" && !navigator) navigator = e;
+      if (e.kind === "navigator" && !navigator) {
+        navigator = e;
+        navigatorLater = !sentence;
+      }
       if (e.kind === "sentence_end" && !sentence) sentenceOver = true;
       if (e.kind === "sentence" && !sentence) sentence = e;
       if (navigator && sentence) break;
     }
-    if (navigator && (!sentence || navigator.t >= sentence.t)) return { role: "navigator", text: navigator.text };
+    if (navigator && navigatorLater) return { role: "navigator", text: navigator.text };
     if (sentence && !sentenceOver) return { role: "agent", text: sentence.text };
     return null;
   }
@@ -274,16 +298,30 @@ export class Playback {
     else this.at = Math.max(0, t);
   }
 
-  /** One beat back or forward; forward past the last beat is live. */
-  step(timeline: Timeline, dir: Direction, live: number): void {
+  /**
+   * `n` beats back (negative) or forward, in one move: back past the first
+   * beat is the start, forward past the last is live.
+   */
+  step(timeline: Timeline, n: number, live: number): void {
+    if (n === 0 || (n > 0 && this.at === null)) return;
     const here = this.position(live);
     const beats = timeline.beats();
-    if (dir < 0) {
-      const prev = [...beats].reverse().find((b) => b < here);
-      this.seek(prev ?? 0, live);
-    } else if (this.at !== null) {
-      const next = beats.find((b) => b > here);
-      this.seek(next ?? live, live);
+    // Index of the first beat after `here` (binary search).
+    let lo = 0;
+    let hi = beats.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (beats[mid]! <= here) lo = mid + 1;
+      else hi = mid;
+    }
+    if (n < 0) {
+      // The last beat strictly before `here`.
+      const prev = beats[lo - 1] === here ? lo - 2 : lo - 1;
+      const target = prev + n + 1;
+      this.seek(target < 0 ? 0 : beats[target]!, live);
+    } else {
+      const target = lo + n - 1;
+      this.seek(target >= beats.length ? live : beats[target]!, live);
     }
   }
 
@@ -297,7 +335,7 @@ export class Playback {
 
   /** A speed and direction directly; forward at live stays live at 1x. */
   set(speed: PlaySpeed, dir: Direction, live: number): void {
-    if (speed === 1 || (dir > 0 && this.at === null)) return this.normal();
+    if (dir > 0 && this.at === null) return this.normal();
     if (this.at === null) this.at = live;
     this.speed = speed;
     this.direction = dir;

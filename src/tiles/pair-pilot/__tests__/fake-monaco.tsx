@@ -34,6 +34,9 @@ export class FakeModel {
     for (let i = 0; i < line - 1; i++) o += lines[i]!.length + 1;
     return o + column - 1;
   }
+  getOffsetAt(p: { lineNumber: number; column: number }) {
+    return this.offsetAt(p.lineNumber, p.column);
+  }
   getValueInRange(r: Range) {
     return this.value.slice(this.offsetAt(r.startLineNumber, r.startColumn), this.offsetAt(r.endLineNumber, r.endColumn));
   }
@@ -66,7 +69,8 @@ export function createFakeEditor() {
     visible: null as null | { top: number; height: number },
     options: {} as Record<string, unknown>,
     getModel: () => model,
-    deltaDecorations: (_old: string[], next: unknown[]) => next.map((_, i) => `d${i}`),
+    decorations: [] as Array<{ range: Range }>,
+    deltaDecorations: (_old: string[], next: Array<{ range: Range }>) => ((editor.decorations = next), next.map((_, i) => `d${i}`)),
     revealPositionInCenterIfOutsideViewport: () => {},
     getScrolledVisiblePosition: () => editor.visible,
     getVisibleRanges: () => [{ startLineNumber: 2, endLineNumber: 9 }],

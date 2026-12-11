@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { fakeMonaco, type FakeEditor } from "./fake-monaco";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AskBox, FileTabs, ModelSelect, Pane, PairEditor, Rail, SELECTION_SETTLE_MS, SettingsPane, StartScreen, TerminalPanel, ToolsPane, Transcript, minimalEdit } from "../PairPanels";
+import { AskBox, type EditorSelection, FileTabs, ModelSelect, Pane, PairEditor, Rail, SELECTION_SETTLE_MS, SettingsPane, StartScreen, TerminalPanel, ToolsPane, Transcript, minimalEdit } from "../PairPanels";
 import type { PairSnapshot } from "../../../domain/pair-pilot/controller";
 
 vi.mock("@monaco-editor/react", async () => ({ default: (await import("./fake-monaco")).FakeMonacoEditor }));
@@ -261,6 +261,68 @@ describe("PairEditor (v2)", () => {
         ed().handlers.selection!({ source: "mouse", selection: sel(2, 1, 2, 1) });
       });
       expect(onSelect.mock.calls.map((c) => c[0].text)).toEqual(["one\n", "three", "one"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("review #5: a selection is captured when made (text, path, playhead), not when its chip appears", () => {
+    vi.useFakeTimers();
+    try {
+      const onSelect = vi.fn();
+      let context = { path: "a.js", agoMs: 4000 };
+      const { rerender } = render(<PairEditor path="a.js" content={"one\ntwo\n"} live={null} onSelect={onSelect} selectionContext={() => context} />);
+      act(() => ed().select(1, 1, 1, 4));
+      // Within the settle window the agent edits, the file switches and the player moves.
+      context = { path: "b.js", agoMs: 0 };
+      rerender(<PairEditor path="a.js" content={"ONE\ntwo\n"} live={null} onSelect={onSelect} selectionContext={() => context} />);
+      act(() => {
+        vi.advanceTimersByTime(SELECTION_SETTLE_MS);
+      });
+      expect(onSelect).toHaveBeenCalledWith({ startLine: 1, endLine: 1, text: "one", path: "a.js", agoMs: 4000 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("review #5: a selection not yet published can be flushed at once (for a send)", () => {
+    vi.useFakeTimers();
+    try {
+      const onSelect = vi.fn();
+      const flush: { current: (() => EditorSelection | null) | null } = { current: null };
+      render(<PairEditor path="a.js" content={"one\ntwo\n"} live={null} onSelect={onSelect} selectionContext={() => ({ path: "a.js", agoMs: 0 })} flushSelectionRef={flush} />);
+      act(() => ed().select(2, 1, 2, 4));
+      expect(flush.current?.()).toEqual({ startLine: 2, endLine: 2, text: "two", path: "a.js", agoMs: 0 });
+      expect(flush.current?.()).toBeNull();
+      act(() => {
+        vi.advanceTimersByTime(SELECTION_SETTLE_MS);
+      });
+      expect(onSelect).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("review #6: a CRLF file shows without phantom lines, offsets translated, selections cut from the raw text", () => {
+    vi.useFakeTimers();
+    try {
+      const onSelect = vi.fn();
+      const live = (content: string, caret: number) => ({ path: "w.js", content, caret, highlight: { from: 0, to: 3 } });
+      const { rerender } = render(<PairEditor path="w.js" content={"ab\r\ncd\r\n"} live={live("ab\r\ncd\r\n", 6)} onSelect={onSelect} selectionContext={() => ({ path: "w.js", agoMs: 0 })} />);
+      expect(ed().model.getValue()).toBe("ab\ncd\n");
+      rerender(<PairEditor path="w.js" content={"ab\r\ncdX\r\n"} live={live("ab\r\ncdX\r\n", 7)} onSelect={onSelect} selectionContext={() => ({ path: "w.js", agoMs: 0 })} />);
+      expect(ed().model.getValue()).toBe("ab\ncdX\n");
+      expect(ed().model.edits.slice(-1)).toEqual([{ text: "X" }]);
+      // Caret after "cdX" (raw offset 7) is line 2, column 4; the highlight "ab\r" ends at line 1 column 3.
+      expect(ed().decorations.map((d) => d.range)).toEqual([
+        { startLineNumber: 2, startColumn: 4, endLineNumber: 2, endColumn: 4 },
+        { startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 3 },
+      ]);
+      act(() => {
+        ed().select(1, 1, 2, 1);
+        vi.advanceTimersByTime(SELECTION_SETTLE_MS);
+      });
+      expect(onSelect).toHaveBeenCalledWith({ startLine: 1, endLine: 1, text: "ab\r\n", path: "w.js", agoMs: 0 });
     } finally {
       vi.useRealTimers();
     }

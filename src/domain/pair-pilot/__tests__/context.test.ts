@@ -49,3 +49,14 @@ describe("withContext", () => {
     expect(stripContext("plain")).toBe("plain");
   });
 });
+
+describe("today's version while rewound (review #4)", () => {
+  it("labels a chip and a viewing block with no history as the current version", () => {
+    const now = chip({ startLine: 2, endLine: 2, text: "x", agoMs: 0, current: true });
+    expect(chipLabel(now)).toBe("fizzbuzz.js:2 (now)");
+    expect(withContext("hm", { selections: [now] })).toContain("They selected fizzbuzz.js line 2, as it is now (no earlier version is known):");
+    expect(withContext("hm", { viewing: { path: "n.md", startLine: 1, endLine: 2, agoMs: 5000, content: "N", changed: false, current: true } })).toContain(
+      "They were looking at the pairing as it was 0:05 ago, with n.md open at lines 1–2; no earlier version of it is known, so this is how it is now:\n<<<VIEWING n.md\nN\nVIEWING>>>",
+    );
+  });
+});

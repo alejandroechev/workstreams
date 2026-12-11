@@ -249,6 +249,47 @@ describe("PairPilotTile selections (ADR 052)", () => {
   });
 });
 
+describe("PairPilotTile review round 1", () => {
+  async function untilQuestion() {
+    fireEvent.change(await screen.findByTestId("pp-task"), { target: { value: "Build FizzBuzz" } });
+    fireEvent.click(screen.getByTestId("pp-start"));
+    await waitFor(() => expect(screen.getByTestId("pp-subtitle").getAttribute("data-role")).toBe("question"), { timeout: 5000 });
+    await waitFor(() => expect(fakeMonaco.editor?.model.getValue()).toBe(FAKE_FIZZBUZZ));
+  }
+
+  it("#5 a selection made just before Enter goes with that message", async () => {
+    const { backend } = setup(JSON.stringify({ pair: { speed: 0 } }));
+    await untilQuestion();
+    act(() => fakeMonaco.editor!.select(1, 1, 2, 1));
+    const ask = screen.getByTestId("pp-ask");
+    fireEvent.change(ask, { target: { value: "this?" } });
+    fireEvent.keyDown(ask, { key: "Enter" });
+    const log = (backend.pairPilot() as unknown as { log: Array<{ kind: string; name?: string; result?: string }> }).log;
+    await waitFor(() => expect(log.find((l) => l.kind === "tool_result" && l.name === "ask_navigator")?.result).toContain("<<<SELECTION fizzbuzz.js:1\nfunction fizzbuzz(n) {\nSELECTION>>>"), { timeout: 5000 });
+    await new Promise((r) => setTimeout(r, 400));
+    expect(screen.queryAllByTestId("pp-chip")).toHaveLength(0);
+  });
+
+  it("#4 rewound, a file is never shown as today's version in disguise", async () => {
+    setup(JSON.stringify({ pair: { speed: 0 } }), W, { "notes.md": "# Notes" });
+    await untilQuestion();
+    fireEvent.click(screen.getByTestId("pp-tabs-menu"));
+    fireEvent.click(await screen.findByText("notes.md"));
+    await waitFor(() => expect(screen.getByTestId("pp-editor-text").textContent).toBe("# Notes"));
+    fireEvent.click(screen.getAllByTestId("pp-tl-marker")[0]!);
+    expect(screen.getByTestId("pp-behind")).toBeTruthy();
+    // No history for notes.md: today's version, said so, and a chip says "now".
+    expect(screen.getByTestId("pp-history-note").textContent).toMatch(/No earlier version of notes\.md is known/);
+    await waitFor(() => expect(fakeMonaco.editor?.model.getValue()).toBe("# Notes"));
+    act(() => fakeMonaco.editor!.select(1, 1, 1, 4));
+    await waitFor(() => expect(screen.getAllByTestId("pp-chip").map((c) => c.getAttribute("data-label"))).toEqual(["notes.md:1 (now)"]), { timeout: 2000 });
+    // fizzbuzz.js did not exist yet at the start.
+    fireEvent.click(screen.getAllByTestId("pp-tab").find((t) => t.getAttribute("data-path") === "fizzbuzz.js")!);
+    expect(screen.getByTestId("pp-history-note").textContent).toMatch(/fizzbuzz\.js did not exist at this moment/);
+    expect(screen.getByTestId("pp-editor-text").textContent).toBe("");
+  });
+});
+
 describe("pair config helpers", () => {
   it("reads and writes the pair part, keeping other keys", () => {
     expect(readPairConfig("not json")).toEqual({});

@@ -930,6 +930,78 @@ describe("PairController playback (ADR 052)", () => {
     expect(traced.filter((e) => e.role === "navigator").map((e) => e.tau)).toEqual([0, 700]);
   });
 
+  it("review #8: pair.seek moves many beats in one step and refuses unsafe numbers", async () => {
+    const t = timed();
+    await sayAndType(t);
+    const cli = (params: Record<string, unknown>) => t.port.cli!({ requestId: "r", cmd: "pair.seek", params }) as Promise<ReturnType<PairController["cliStatus"]>>;
+    await cli({ beats: String(-Number.MAX_SAFE_INTEGER) });
+    expect(t.c.snapshot().playback.position).toBe(0);
+    await cli({ beats: Number.MAX_SAFE_INTEGER });
+    expect(t.c.snapshot().playback.behind).toBe(false);
+    await expect(cli({ beats: "9007199254740993" })).rejects.toThrow(/beats/);
+    await expect(cli({ beats: "1e400" })).rejects.toThrow(/beats/);
+    await expect(cli({ beats: "1.5" })).rejects.toThrow(/beats/);
+  });
+
+  it("review #10: pair.speed 1x reverse plays backwards", async () => {
+    const t = timed();
+    await sayAndType(t);
+    const st = (await t.port.cli!({ requestId: "r", cmd: "pair.speed", params: { value: "1", direction: "reverse" } })) as ReturnType<PairController["cliStatus"]>;
+    expect(st.playhead).toMatchObject({ speed: 1, direction: "reverse" });
+    const from = t.c.snapshot().playback.position;
+    await t.clock.advance(500);
+    expect(t.c.snapshot().playback.position).toBeLessThan(from);
+    expect(t.replayed).toEqual([]);
+  });
+
+  it("review #4: a file's version at the playhead is never today's disk", async () => {
+    const t = timed();
+    await sayAndType(t);
+    t.port.files.set("/ws/notes.md", "now\n");
+    t.c.seek(0);
+    expect(t.c.versionAtPlayhead("a.js")).toEqual({ state: "absent" });
+    expect(t.c.versionAtPlayhead("notes.md")).toEqual({ state: "unknown" });
+    const cli = (params: Record<string, unknown>) => t.port.cli!({ requestId: "r", cmd: "pair.say", params });
+    await expect(cli({ text: "x", selections: [{ path: "a.js", start_line: 1, end_line: 1 }] })).rejects.toThrow(/a\.js did not exist/);
+    t.port.handlers!.onEvent({ kind: "idle", aborted: false });
+    t.c.seek(0);
+    await cli({ text: "and this?", selections: [{ path: "notes.md", start_line: 1, end_line: 1 }] });
+    const prompt = t.port.sends.slice(-1)[0]!.prompt;
+    expect(prompt).toContain("They selected notes.md line 1, as it is now (no earlier version is known):\n<<<SELECTION notes.md:1\nnow\nSELECTION>>>");
+  });
+
+  it("review #7: pair.say never sends after the tile closed, and uses one playhead throughout", async () => {
+    const t = timed();
+    const secondEdit = await (async () => {
+      await sayAndType(t);
+      const second = t.port.handlers!.onToolCall({ callId: "3", name: "type_code", args: { path: "a.js", code: "const b = 2;\n", explanation: "" } });
+      await runUntil(t.clock, () => t.port.files.get("/ws/a.js") === "const b = 2;\n");
+      await second;
+      t.port.handlers!.onEvent({ kind: "idle", aborted: false });
+      return t.c.snapshot().playback.markers.filter((m) => m.kind === "edit")[1]!.t;
+    })();
+    t.port.files.set("/ws/notes.md", "n\n");
+    let release!: () => void;
+    const read = t.port.readFile.bind(t.port);
+    t.port.readFile = (root, p) => new Promise((r) => (release = () => r(read(root, p))));
+    const cli = (params: Record<string, unknown>) => t.port.cli!({ requestId: "r", cmd: "pair.say", params });
+    // One playhead: captured when the command arrives, even if the player moves meanwhile.
+    t.c.seek(secondEdit - 1);
+    const pending = cli({ text: "why?", selections: [{ path: "notes.md", start_line: 1, end_line: 1 }] });
+    t.c.goLive();
+    release();
+    await pending;
+    expect(t.port.sends.slice(-1)[0]!.prompt).toContain("<<<VIEWING a.js\nconst a = 1;\nVIEWING>>>");
+    // Closed while it reads: nothing is sent.
+    t.port.handlers!.onEvent({ kind: "idle", aborted: false });
+    const sends = t.port.sends.length;
+    const closing = cli({ text: "late", selections: [{ path: "notes.md", start_line: 1, end_line: 1 }] });
+    t.c.dispose();
+    release();
+    await expect(closing).rejects.toThrow(/closed/);
+    expect(t.port.sends.length).toBe(sends);
+  });
+
   it("mutes the replay voice with the live one", () => {
     const t = timed();
     t.c.setMuted(true);

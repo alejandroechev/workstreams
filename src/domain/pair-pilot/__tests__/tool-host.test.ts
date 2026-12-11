@@ -783,6 +783,18 @@ describe("ToolHost.runCommand never writes files (AT-5)", () => {
 });
 
 describe("ToolHost playback (ADR 052)", () => {
+  it("review #4: an overwrite says what the file was before it (or that it did not exist)", async () => {
+    const t = setup({ speed: 0, files: { "old.js": "OLD" } });
+    await t.run(t.host.typeCode({ path: "old.js", code: "new", explanation: "" }));
+    await t.run(t.host.typeCode({ path: "fresh.js", code: "x", explanation: "" }));
+    await t.run(t.host.typeCode({ path: "old.js", code: "+", explanation: "", mode: "append" }));
+    expect(t.ui.of("editor_open")).toEqual([
+      { type: "editor_open", path: "old.js", content: "", original: "OLD" },
+      { type: "editor_open", path: "fresh.js", content: "", original: null },
+      { type: "editor_open", path: "old.js", content: "new" },
+    ]);
+  });
+
   it("speaks sentence by sentence, marking where each starts and ends", async () => {
     const t = setup({ muted: false });
     const p = t.host.say({ text: "First one. Second one." });

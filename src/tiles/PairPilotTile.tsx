@@ -17,7 +17,7 @@ import { baseSpeed, fileListEntries, isNarrow, playerKey, playerStatus, readPane
 import { ConfigPersister } from "../domain/pair-pilot/persist";
 import { chipLabel, type SelectionChip } from "../domain/pair-pilot/context";
 import { getAppSettings } from "../domain/app-settings";
-import { AskBox, FileTabs, Pane, PairEditor, Rail, SettingsPane, StartScreen, ToolsPane, Transcript } from "./pair-pilot/PairPanels";
+import { AskBox, type EditorSelection, FileTabs, Pane, PairEditor, Rail, SettingsPane, StartScreen, ToolsPane, Transcript } from "./pair-pilot/PairPanels";
 import { BehindChip, PlayerBar, Subtitles } from "./pair-pilot/Player";
 import RepoExplorerTile from "./RepoExplorerTile";
 
@@ -209,7 +209,17 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     [agentDoc?.path, port, workspace, viewPath],
   );
   const shownPath = viewPath ?? agentDoc?.path ?? null;
-  const shownContent = viewPath === null ? agentDoc?.content ?? "" : controller.fileAtPlayhead(viewPath) ?? diskContent;
+  // A tab's file at the playhead: never today's version passed off as the past (review #4).
+  const behind = snapshot?.playback.behind ?? false;
+  const version = viewPath === null ? null : controller.versionAtPlayhead(viewPath);
+  const shownContent = viewPath === null ? agentDoc?.content ?? "" : version?.state === "known" ? version.content : version?.state === "absent" ? "" : diskContent;
+  const historical = viewPath === null || version?.state === "known";
+  const historyNote =
+    behind && viewPath !== null && version?.state === "absent"
+      ? `${viewPath} did not exist at this moment.`
+      : behind && viewPath !== null && version?.state === "unknown"
+        ? `No earlier version of ${viewPath} is known: this is how it is now.`
+        : null;
 
   // ---- layout ----
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -264,6 +274,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const [chips, setChips] = useState<SelectionChip[]>([]);
   const chipSeq = useRef(0);
   const visibleLines = useRef<(() => { start: number; end: number } | null) | null>(null);
+  const flushSelection = useRef<(() => EditorSelection | null) | null>(null);
+  const toChip = (sel: EditorSelection): SelectionChip => ({ id: ++chipSeq.current, path: sel.path ?? "", startLine: sel.startLine, endLine: sel.endLine, text: sel.text, agoMs: sel.agoMs ?? 0, current: sel.current });
 
   const [task, setTask] = useState(initial.current.task ?? "");
   if (!snapshot) return null;
@@ -349,12 +361,20 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
             scope={`pair-pilot/${tileId}`}
             obscuredBottom={subtitleHeight}
             visibleLinesRef={visibleLines}
-            onSelect={(sel) => {
-              if (!shownPath) return;
-              // Captured now: the text as shown, and how far behind live it was.
-              setChips((c) => [...c, { id: ++chipSeq.current, path: shownPath, ...sel, agoMs: snapshot.playback.behind ? snapshot.playback.behindMs : 0 }]);
-            }}
+            selectionContext={() =>
+              // Read as the selection is made: this file, and how far behind live (today's version: "now").
+              shownPath === null || version?.state === "absent"
+                ? null
+                : { path: shownPath, agoMs: behind && historical ? snapshot.playback.behindMs : 0, current: behind && !historical }
+            }
+            flushSelectionRef={flushSelection}
+            onSelect={(sel) => setChips((c) => [...c, toChip(sel)])}
           />
+          {historyNote && (
+            <div data-testid="pp-history-note" style={{ position: "absolute", top: 6, left: 10, zIndex: 4, background: "#45302b", color: "#fab387", borderRadius: 9, padding: "2px 8px", fontSize: 11 }}>
+              {historyNote}
+            </div>
+          )}
           {snapshot.playback.behind && <BehindChip behindMs={snapshot.playback.behindMs} onLive={() => controller.goLive()} />}
           <Subtitles ref={subtitlesRef} subtitle={snapshot.view.subtitle} command={snapshot.view.command} onCommand={() => openPane("tools")} />
         </div>
@@ -393,8 +413,10 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         onSubmit={(v) => {
           if (!v.trim()) return;
           const lines = visibleLines.current?.();
-          const viewing = shownPath && lines ? { path: shownPath, content: shownContent, startLine: lines.start, endLine: lines.end } : undefined;
-          controller.submit(v, { selections: chips, viewing });
+          const viewing = shownPath && lines && version?.state !== "absent" ? { path: shownPath, content: shownContent, startLine: lines.start, endLine: lines.end, current: !historical } : undefined;
+          // A selection still settling goes with this message, not the next.
+          const settling = flushSelection.current?.();
+          controller.submit(v, { selections: settling ? [...chips, toChip(settling)] : chips, viewing });
           setChips([]);
           setAsk("");
         }}

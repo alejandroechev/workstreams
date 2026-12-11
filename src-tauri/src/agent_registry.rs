@@ -3565,7 +3565,11 @@ fn pair_relay(
             validate_pair_selections(selections)?;
         }
     }
-    if cmd == "pair.seek" && !matches!(whole_number(params.get("beats")), Some(n) if n != 0) {
+    // The tile works in JavaScript numbers: beats must be a safe integer.
+    const MAX_SAFE: i64 = (1 << 53) - 1;
+    if cmd == "pair.seek"
+        && !matches!(whole_number(params.get("beats")), Some(n) if n != 0 && n.abs() <= MAX_SAFE)
+    {
         return Err(AgentError::new(
             "BAD_PARAMS",
             "pair.seek needs a non-zero whole number of beats",
@@ -8230,6 +8234,20 @@ mod tests {
         bad("pair.seek", serde_json::json!({}));
         bad("pair.seek", serde_json::json!({"beats": "0"}));
         bad("pair.seek", serde_json::json!({"beats": "back"}));
+        // Review #8: beats must be a safe integer for the tile (|n| < 2^53).
+        ok(
+            "pair.seek",
+            serde_json::json!({"beats": "-9007199254740991"}),
+        );
+        bad(
+            "pair.seek",
+            serde_json::json!({"beats": "9007199254740992"}),
+        );
+        bad(
+            "pair.seek",
+            serde_json::json!({"beats": "-99999999999999999999"}),
+        );
+        bad("pair.seek", serde_json::json!({"beats": 1.5}));
         ok(
             "pair.speed",
             serde_json::json!({"value": "4", "direction": "reverse"}),
