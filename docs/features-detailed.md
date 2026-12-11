@@ -745,9 +745,9 @@ tile; it works in the workstream's folder or worktree.
   exists on disk) and files an interruption left unfinished. Click another
   file to read it; click the agent's file to return to its live content.
   **Follow agent** makes the editor follow whatever file it works on.
-- **Pause, Resume, Stop.** Pause freezes typing and speech mid-step; Resume
-  continues from the same place. Stop ends the turn and rolls the in-flight
-  edit back.
+- **No buttons to hold or stop it.** Typing in the ask box is the only
+  control: after an interrupt the agent answers and carries on by itself. To
+  change course, say so.
 - **Layout.** Top bar, file list, a read-only Monaco editor with the agent's
   caret, the transcript (a **Transcript** drawer when the tile is narrow), and
   a terminal panel showing each command, its output and exit code. **Open in
@@ -755,7 +755,7 @@ tile; it works in the workstream's folder or worktree.
 - **After a restart** the tile shows the transcript, and the next thing you
   send continues the same Copilot session.
 - **Agents** drive it with `pair.start`, `pair.say`, `pair.pause`,
-  `pair.resume`, `pair.stop` and `pair.status` (the `pair-pilot` skill).
+  `pair.resume` and `pair.status` (the `pair-pilot` skill).
 
 The engine is the Rust Copilot SDK driving your installed Copilot CLI with
 your login; the first message takes about 10 s while it loads. macOS only, and

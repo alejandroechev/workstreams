@@ -450,25 +450,22 @@ test("AT-11: files mid-work — typing before it exists, other files read-only, 
   await expect.poll(() => editorPath(page)).toBe("fizzbuzz.js");
 });
 
-test("AT-12: Pause and Resume hold the place; Stop rolls the in-flight edit back", async ({ page }) => {
+test("AT-12: typing is the only control, and an interrupt resumes on its own", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 20 })] });
   await startPairing(page);
   await waitTyping(page);
-  await page.getByTestId("pp-pause").click();
+  await expect(page.getByTestId("pp-pause")).toHaveCount(0);
+  await expect(page.getByTestId("pp-stop")).toHaveCount(0);
+  await expect(page.getByTestId("pp-top-bar")).not.toContainText(/\b(Pause|Resume|Stop)\b/);
+  const ask = page.getByTestId("pp-ask");
+  await ask.pressSequentially("why fifteen?");
   await expect(page.getByTestId("pp-status")).toHaveText("Paused");
-  const held = await sample(page, () => editorLength(page), 1500);
-  expect(new Set(held).size).toBe(1);
-  await page.getByTestId("pp-pause").click();
-  await expect.poll(() => editorLength(page), { timeout: 10_000 }).toBeGreaterThan(held[0]!);
-  await expect(page.getByTestId("pp-status")).toHaveText("Waiting for you", { timeout: 30_000 });
-  await page.getByTestId("pp-ask").fill("yes");
-  await page.getByTestId("pp-ask").press("Enter");
-  // Stop during the next edit (the replacement).
-  await expect.poll(async () => (await editorText(page)) !== FIZZBUZZ, { timeout: 15_000, intervals: [50] }).toBe(true);
-  await page.getByTestId("pp-stop").click();
-  await expect(page.getByTestId("pp-status")).toHaveText("Idle");
-  await expect.poll(() => editorText(page)).toBe(FIZZBUZZ);
-  expect(await disk(page, "fizzbuzz.js")).toBe(FIZZBUZZ);
+  await ask.press("Enter");
+  await expect.poll(() => transcriptTexts(page, "agent"), { timeout: 20_000 }).toContainEqual(expect.stringContaining("why fifteen?"));
+  // Nothing else is pressed: the agent carries on typing by itself.
+  const after = await editorLength(page);
+  await expect.poll(() => editorLength(page), { timeout: 15_000 }).toBeGreaterThan(after);
+  await expect(page.getByTestId("pp-status")).not.toHaveText("Paused");
 });
 
 test("AT-13: terminal, transcript drawer when narrow, and Open in Repo Explorer", async ({ page }) => {
@@ -508,7 +505,7 @@ test("AT-14: a pairing resumes after a restart, in the same session", async ({ p
   await expect.poll(() => transcriptTexts(page, "agent"), { timeout: 15_000 }).toContainEqual(expect.stringContaining("PELICAN"));
 });
 
-test("AT-15: CLI parity — pair.start, status, pause, say, resume, stop", async ({ page }) => {
+test("AT-15: CLI parity — pair.start, status, pause, say, resume; no stop", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 20 })] });
   await expect(page.getByTestId("pp-start-screen")).toBeVisible();
   const call = (cmd: string, params: Record<string, unknown> = {}) =>
@@ -534,13 +531,14 @@ test("AT-15: CLI parity — pair.start, status, pause, say, resume, stop", async
   expect((await call("pair.status")).data.state).toBe("paused");
   const said = await call("pair.say", { text: "why fifteen?" });
   expect(said.ok).toBe(true);
-  expect((await call("pair.resume")).ok).toBe(true);
+  // pair.say resumes on its own, like Enter in the ask box.
+  expect(said.data.state).toBe("running");
+  await expect(page.getByTestId("pp-status")).not.toHaveText("Paused");
   await expect.poll(() => transcriptTexts(page, "agent"), { timeout: 20_000 }).toContainEqual(expect.stringContaining("why fifteen?"));
   expect(await transcriptTexts(page, "navigator")).toContain("You: why fifteen?");
-  const stopped = await call("pair.stop");
-  expect(stopped.ok).toBe(true);
-  expect(stopped.data.state).toBe("idle");
-  await expect(page.getByTestId("pp-status")).toHaveText("Idle");
+  expect((await call("pair.pause")).data.state).toBe("paused");
+  expect((await call("pair.resume")).data.state).toBe("running");
+  expect((await call("pair.stop")).ok).toBe(false);
   expect((await call("pair.say", {})).ok).toBe(false);
 });
 

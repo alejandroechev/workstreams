@@ -328,11 +328,14 @@ describe("PairController", () => {
     expect(await port.cli!({ requestId: "r", cmd: "pair.start", params: { task: "Build FizzBuzz", model: "gpt-6.2-sol" } })).toMatchObject({ state: "running", model: "gpt-6.2-sol" });
     expect(await port.cli!({ requestId: "r", cmd: "pair.pause", params: {} })).toMatchObject({ state: "paused" });
     expect(await port.cli!({ requestId: "r", cmd: "pair.resume", params: {} })).toMatchObject({ state: "running" });
-    const said = (await port.cli!({ requestId: "r", cmd: "pair.say", params: { text: "why fifteen?" } })) as { transcript: Array<{ role: string; text: string }> };
+    expect(await port.cli!({ requestId: "r", cmd: "pair.pause", params: {} })).toMatchObject({ state: "paused" });
+    // Interrupting resumes on its own, however the pause began.
+    const said = (await port.cli!({ requestId: "r", cmd: "pair.say", params: { text: "why fifteen?" } })) as { state: string; transcript: Array<{ role: string; text: string }> };
     expect(said.transcript).toContainEqual({ role: "navigator", text: "why fifteen?" });
+    expect(said.state).toBe("running");
     await expect(port.cli!({ requestId: "r", cmd: "pair.say", params: {} })).rejects.toThrow(/empty/);
-    expect(await port.cli!({ requestId: "r", cmd: "pair.stop", params: {} })).toMatchObject({ state: "idle" });
-    expect(await port.cli!({ requestId: "r", cmd: "pair.status", params: {} })).toMatchObject({ state: "idle", session_id: "sess-1" });
+    expect(await port.cli!({ requestId: "r", cmd: "pair.status", params: {} })).toMatchObject({ state: "running", session_id: "sess-1" });
+    await expect(port.cli!({ requestId: "r", cmd: "pair.stop", params: {} })).rejects.toThrow(PairCliError);
     await expect(port.cli!({ requestId: "r", cmd: "pair.dance", params: {} })).rejects.toThrow(PairCliError);
   });
 

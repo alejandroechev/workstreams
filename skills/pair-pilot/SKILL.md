@@ -1,6 +1,6 @@
 ---
 name: pair-pilot
-description: 'Drive the Pair Pilot tile of the Workstreams workstream you are running in: start a pairing, send it words exactly like its ask box, pause, resume, stop, and read its status. Uses the `workstreams agent` CLI over a local socket; no MCP, no secrets. Only works inside a Workstreams session tile, gated on $WORKSTREAMS_SOCKET. Trigger phrases - "/pair-pilot", "start a pairing", "ask the pair pilot", "pause the pair pilot", "what is the pair pilot doing".'
+description: 'Drive the Pair Pilot tile of the Workstreams workstream you are running in: start a pairing, send it words exactly like its ask box, pause, resume, and read its status. Uses the `workstreams agent` CLI over a local socket; no MCP, no secrets. Only works inside a Workstreams session tile, gated on $WORKSTREAMS_SOCKET. Trigger phrases - "/pair-pilot", "start a pairing", "ask the pair pilot", "pause the pair pilot", "what is the pair pilot doing".'
 ---
 
 # Pair Pilot (agent side)
@@ -45,16 +45,17 @@ Exactly what pressing Enter in the ask box does:
   the answer;
 - while it is idle, this starts a new turn in the same session.
 
-## Pause, resume, stop
+## Pause and resume
 
 ```sh
 workstreams agent call pair.pause
 workstreams agent call pair.resume
-workstreams agent call pair.stop
 ```
 
-Pause freezes typing and speech mid-step; resume continues from the same
-place. Stop ends the agent's turn and rolls its in-flight edit back.
+Pause freezes typing and speech mid-step, like typing into the ask box; resume
+continues from the same place, like clearing it. `pair.say` also resumes on its
+own: after an interrupt the agent answers and carries on. There is no stop —
+to change course, say so with `pair.say`.
 
 ## Read its status
 

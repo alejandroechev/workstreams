@@ -302,10 +302,8 @@ export class PairController {
     }
     const outcome = this.router.onUtterance(t);
     if (outcome === "queued") this.addTranscript("system", "Queued: the agent hears this before its next step.");
-    if (this.askHeld) {
-      this.askHeld = false;
-      this.resume();
-    }
+    // Interrupting always lifts the pause, however it began: playback resumes on its own.
+    this.resume();
   }
 
   /** The ask box's value changed: the first keystroke pauses, clearing it resumes. */
@@ -436,9 +434,6 @@ export class PairController {
         break;
       case "pair.resume":
         this.resume();
-        break;
-      case "pair.stop":
-        await this.stop();
         break;
       case "pair.status":
         break;

@@ -136,13 +136,13 @@ describe("TauriPairPilot edge cases", () => {
   it("fills in missing args and params, and refuses with a plain error", async () => {
     port.connect("t1", { onToolCall: async (c) => JSON.stringify(c.args), onEvent: () => {} });
     port.onCliRequest("t1", async (req) => {
-      if (req.cmd === "pair.stop") throw "nope";
+      if (req.cmd === "pair.pause") throw "nope";
       return req.params;
     });
     await flush();
     emit("pair-pilot-tool", { tileId: "t1", callId: "c1", name: "say" });
     emit("pair-pilot-cli", { requestId: "q1", tileId: "t1", cmd: "pair.status" });
-    emit("pair-pilot-cli", { requestId: "q2", tileId: "t1", cmd: "pair.stop", params: {} });
+    emit("pair-pilot-cli", { requestId: "q2", tileId: "t1", cmd: "pair.pause", params: {} });
     await flush();
     expect(invoke).toHaveBeenCalledWith("pair_tool_result", { tileId: "t1", mountId: "", callId: "c1", result: "{}" });
     expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q1", ok: true, data: {}, error: null });

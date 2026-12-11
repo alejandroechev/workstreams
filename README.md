@@ -176,8 +176,9 @@ instead of buried behind tabs.
   voice), while you *navigate*. Add tile → Pair Pilot, or **New pairing
   workstream** for a workstream that starts with one. Typing (or dictating)
   into the ask box pauses it; Enter interrupts — what it typed so far is kept,
-  it answers, then finishes from where it stopped. Pause, Resume, Stop, typing
-  speed, voice, rate and model are in the top bar; the file list marks files
+  it answers, then finishes from where it stopped, with no button to press.
+  Typing is the only control (no Pause or Stop); typing speed, voice, rate and
+  model are in the top bar; the file list marks files
   being typed or left unfinished; the transcript, terminal and Open in Repo
   Explorer sit beside the editor. The agent can only change things through its
   paced tools, and a pairing resumes after a restart. Agents drive it with

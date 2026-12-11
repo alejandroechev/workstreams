@@ -1547,6 +1547,7 @@ fn the_diagram_skill_documents_its_commands() {
         );
         assert!(workstreams_lib::agent_registry::find(command).is_some());
     }
+    assert!(!body.contains("pair.stop"), "there is no pair.stop");
     assert!(body.contains("$WORKSTREAMS_SOCKET"));
 }
 
@@ -1954,8 +1955,9 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
                 }
                 "pair.pause" => state = "paused",
                 "pair.resume" => state = "running",
-                "pair.stop" => state = "idle",
                 "pair.say" => {
+                    // Interrupting resumes on its own, like Enter in the ask box.
+                    state = "running";
                     transcript
                         .push(serde_json::json!({"role": "navigator", "text": params["text"]}));
                     transcript.push(serde_json::json!({"role": "agent", "text": "Because fifteen is divisible by both."}));
@@ -2022,21 +2024,21 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
     assert_eq!(status["data"]["state"], "paused");
     let (code, said) = run(&mine, &["pair.say", "text=why fifteen?"]);
     assert_eq!(code, Some(0));
+    assert_eq!(said["data"]["state"], "running");
     let lines = said["data"]["transcript"].as_array().unwrap();
     assert!(lines
         .iter()
         .any(|l| l["role"] == "navigator" && l["text"] == "why fifteen?"));
     assert!(lines.iter().any(|l| l["role"] == "agent"));
+    run(&mine, &["pair.pause"]);
     let (code, resumed) = run(&mine, &["pair.resume"]);
     assert_eq!(
         (code, resumed["data"]["state"].as_str()),
         (Some(0), Some("running"))
     );
-    let (code, stopped) = run(&mine, &["pair.stop"]);
-    assert_eq!(
-        (code, stopped["data"]["state"].as_str()),
-        (Some(0), Some("idle"))
-    );
+    // Typing is the only control: there is no pair.stop.
+    let (code, _) = run(&mine, &["pair.stop"]);
+    assert_ne!(code, Some(0));
 
     // Bad parameters and a workstream without a Pair Pilot tile fail clearly.
     let (code, missing) = run(&mine, &["pair.say"]);
@@ -2062,7 +2064,6 @@ fn the_pair_pilot_skill_documents_its_commands() {
         "pair.say",
         "pair.pause",
         "pair.resume",
-        "pair.stop",
         "pair.status",
     ] {
         assert!(
@@ -2071,5 +2072,6 @@ fn the_pair_pilot_skill_documents_its_commands() {
         );
         assert!(workstreams_lib::agent_registry::find(command).is_some());
     }
+    assert!(!body.contains("pair.stop"), "there is no pair.stop");
     assert!(body.contains("$WORKSTREAMS_SOCKET"));
 }

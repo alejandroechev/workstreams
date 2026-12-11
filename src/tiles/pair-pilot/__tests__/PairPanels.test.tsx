@@ -40,8 +40,6 @@ function topBar(over: Partial<TopBarProps> = {}) {
     canOpenExplorer: true,
     onSpeed: vi.fn(),
     onInstant: vi.fn(),
-    onPauseResume: vi.fn(),
-    onStop: vi.fn(),
     onMute: vi.fn(),
     onVoice: vi.fn(),
     onRate: vi.fn(),
@@ -62,8 +60,6 @@ describe("TopBar", () => {
     expect(p.onSpeed).toHaveBeenCalledWith(40);
     fireEvent.click(screen.getByTestId("pp-instant"));
     expect(p.onInstant).toHaveBeenCalledWith(true);
-    fireEvent.click(screen.getByTestId("pp-pause"));
-    fireEvent.click(screen.getByTestId("pp-stop"));
     fireEvent.click(screen.getByTestId("pp-mute"));
     expect(p.onMute).toHaveBeenCalledWith(true);
     fireEvent.change(screen.getByTestId("pp-voice"), { target: { value: "Samantha" } });
@@ -75,16 +71,20 @@ describe("TopBar", () => {
     fireEvent.change(screen.getByTestId("pp-model-bar"), { target: { value: "gpt-6.2-sol" } });
     expect(p.onModel).toHaveBeenCalledWith("gpt-6.2-sol");
     fireEvent.click(screen.getByTestId("pp-open-explorer"));
-    expect(p.onPauseResume).toHaveBeenCalled();
-    expect(p.onStop).toHaveBeenCalled();
     expect(p.onOpenExplorer).toHaveBeenCalled();
     expect(screen.queryByTestId("pp-transcript-toggle")).toBeNull();
   });
 
-  it("offers the transcript drawer when narrow, and Resume when paused", () => {
+  it("has no Pause, Resume or Stop button: typing in the ask box is the only control", () => {
+    topBar({ snapshot: snapshot({ paused: true }) });
+    expect(screen.queryByTestId("pp-pause")).toBeNull();
+    expect(screen.queryByTestId("pp-stop")).toBeNull();
+    expect(screen.getByTestId("pp-top-bar").textContent).not.toMatch(/\b(Pause|Resume|Stop)\b/);
+  });
+
+  it("offers the transcript drawer when narrow, and shows Paused", () => {
     const p = topBar({ narrow: true, snapshot: snapshot({ paused: true, settings: { speed: 0, muted: true } }), voices: [] });
     expect(screen.getByTestId("pp-status").textContent).toBe("Paused");
-    expect(screen.getByTestId("pp-pause").textContent).toContain("Resume");
     expect(screen.getByTestId("pp-mute").textContent).toContain("Muted");
     expect((screen.getByTestId("pp-speed") as HTMLInputElement).disabled).toBe(true);
     expect(screen.getByTestId("pp-voice").textContent).toBe("Default voice");

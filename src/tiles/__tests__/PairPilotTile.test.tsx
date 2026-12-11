@@ -153,13 +153,8 @@ describe("PairPilotTile", () => {
     expect(screen.getByTestId("pp-status").textContent).toBe("Paused");
     fireEvent.change(ask, { target: { value: "" } });
     expect(screen.getByTestId("pp-status").textContent).not.toBe("Paused");
-    fireEvent.click(screen.getByTestId("pp-pause"));
-    expect(screen.getByTestId("pp-pause").textContent).toContain("Resume");
-    fireEvent.click(screen.getByTestId("pp-pause"));
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("pp-stop"));
-    });
-    await waitFor(() => expect(screen.getByTestId("pp-status").textContent).toBe("Idle"));
+    expect(screen.queryByTestId("pp-pause")).toBeNull();
+    expect(screen.queryByTestId("pp-stop")).toBeNull();
   });
 });
 

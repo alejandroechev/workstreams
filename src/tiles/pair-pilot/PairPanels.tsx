@@ -9,12 +9,10 @@ import {
   ArrowTopRightOnSquareIcon,
   ChatBubbleLeftEllipsisIcon,
   EyeIcon,
-  PauseIcon,
   PencilIcon,
   PlayIcon,
   SpeakerWaveIcon,
   SpeakerXMarkIcon,
-  StopIcon,
   ExclamationTriangleIcon,
 } from "@heroicons/react/24/outline";
 import type { LiveDoc, PairSnapshot, TermRun } from "../../domain/pair-pilot/controller";
@@ -109,8 +107,6 @@ export interface TopBarProps {
   canOpenExplorer: boolean;
   onSpeed(speed: number): void;
   onInstant(instant: boolean): void;
-  onPauseResume(): void;
-  onStop(): void;
   onMute(muted: boolean): void;
   onVoice(voice: string): void;
   onRate(rate: number): void;
@@ -145,13 +141,6 @@ export function TopBar(p: TopBarProps) {
         <input data-testid="pp-instant" type="checkbox" checked={instant} onChange={(e) => p.onInstant(e.target.checked)} />
         Instant
       </label>
-      <button data-testid="pp-pause" style={btn} disabled={!s.turnActive} onClick={p.onPauseResume}>
-        {s.paused ? <PlayIcon style={icon} /> : <PauseIcon style={icon} />}
-        {s.paused ? "Resume" : "Pause"}
-      </button>
-      <button data-testid="pp-stop" style={btn} disabled={!s.turnActive} onClick={p.onStop}>
-        <StopIcon style={icon} /> Stop
-      </button>
       <button data-testid="pp-mute" aria-pressed={s.settings.muted} style={btn} onClick={() => p.onMute(!s.settings.muted)} title={s.settings.muted ? "Unmute" : "Mute"}>
         {s.settings.muted ? <SpeakerXMarkIcon style={icon} /> : <SpeakerWaveIcon style={icon} />}
         {s.settings.muted ? "Muted" : "Voice on"}

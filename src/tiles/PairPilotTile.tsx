@@ -254,8 +254,6 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         canOpenExplorer={shownPath !== null}
         onSpeed={(s) => controller.setSpeed(s)}
         onInstant={(on) => controller.setSpeed(on ? 0 : DEFAULT_SPEED)}
-        onPauseResume={() => (snapshot.paused ? controller.resume() : controller.pause())}
-        onStop={() => controller.stop()}
         onMute={(m) => controller.setMuted(m)}
         onVoice={(v) => {
           setVoice(v);

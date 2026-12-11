@@ -891,7 +891,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pair.pause",
         log_params: &[],
-        summary: "Pause the Pair Pilot agent's typing and speech",
+        summary: "Pause the Pair Pilot agent's typing and speech, like typing in its ask box (pair.say resumes on its own)",
         requires_identity: true,
         destructive: false,
         handler: pair_pause,
@@ -899,18 +899,10 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pair.resume",
         log_params: &[],
-        summary: "Resume the Pair Pilot agent from where it paused",
+        summary: "Resume the Pair Pilot agent from where it paused, like clearing its ask box",
         requires_identity: true,
         destructive: false,
         handler: pair_resume,
-    },
-    Command {
-        id: "pair.stop",
-        log_params: &[],
-        summary: "Stop the Pair Pilot agent's turn; its in-flight edit is rolled back",
-        requires_identity: true,
-        destructive: false,
-        handler: pair_stop,
     },
     Command {
         id: "pair.status",
@@ -3575,13 +3567,6 @@ fn pair_resume(
     params: &serde_json::Value,
 ) -> Result<CommandOutcome, AgentError> {
     pair_relay(context, "pair.resume", params)
-}
-
-fn pair_stop(
-    context: &CommandContext,
-    params: &serde_json::Value,
-) -> Result<CommandOutcome, AgentError> {
-    pair_relay(context, "pair.stop", params)
 }
 
 fn pair_status(
@@ -8035,11 +8020,13 @@ mod tests {
     fn pair_commands_target_the_callers_pair_pilot_tile() {
         let db = pair_fixture();
         let me = agent("tile-1", "w1");
-        for cmd in ["pair.status", "pair.pause", "pair.resume", "pair.stop"] {
+        for cmd in ["pair.status", "pair.pause", "pair.resume"] {
             let out = call(&db, &me, cmd, serde_json::json!({})).unwrap();
             assert_eq!(out.data["relay"]["tile_id"], "p1", "{cmd}");
             assert_eq!(out.data["relay"]["cmd"], cmd);
         }
+        // Typing is the only control: there is no Stop (user decision 2026-12-11).
+        assert!(call(&db, &me, "pair.stop", serde_json::json!({})).is_err());
         let start = call(
             &db,
             &me,

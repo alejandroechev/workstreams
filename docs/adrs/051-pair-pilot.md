@@ -187,7 +187,7 @@ the browser's own event, so a wedged engine cannot block other tiles. Sentence b
 each awaited on `end` **or** `error`; English voices
 without the novelty ones (Zarvox, Bells, …); rate clamped to 0.7–1.6; the
 sentence being spoken as a live caption. Mute reads silently: each step waits
-a reading-time delay. Pause pauses the synthesizer and the gate together.
+a reading-time delay. A pause holds the synthesizer and the gate together.
 
 ### The ask box drives the agent
 
@@ -195,9 +195,17 @@ The ask box keeps focus while the tile is focused, so an external dictation
 tool types into it. The first keystroke pauses typing and speech; clearing the
 box resumes; Enter interrupts, answers, or starts a turn (the router above).
 
+**Typing is the only control** (amended 2026-12-11). The tile has no Pause,
+Resume or Stop button: freezing is starting to type, backing out is clearing
+the box, and redirecting is saying so. Sending always lifts the pause, however
+it began, so after an interrupt the agent answers and carries on without being
+told to. Dropping Stop removes the clean abort (an edit rolled back); a
+"stop" said through the ask box is up to the model, and its unfinished edit
+stays saved and marked. Closing the tile still ends the turn and rolls back.
+
 ### The tile
 
-Top bar (status, speed + Instant, Pause/Resume, Stop, mute, voice, rate,
+Top bar (status, speed + Instant, mute, voice, rate,
 model, Open in Repo Explorer), file list with "typing" and "unfinished"
 markers (Heroicons, per the iconography rule) and Follow agent, a read-only
 Monaco editor showing the agent's caret and the lines it is about to replace,
@@ -212,8 +220,9 @@ workstream stops its turn and closes the native session.
 
 ### CLI parity
 
-`pair.start`, `pair.say` (exactly the ask box's Enter), `pair.pause`,
-`pair.resume`, `pair.stop` and `pair.status` act on the oldest Pair Pilot tile
+`pair.start`, `pair.say` (exactly the ask box's Enter, so it also resumes),
+`pair.pause` and `pair.resume` (typing in, and clearing, the ask box) and
+`pair.status` act on the oldest Pair Pilot tile
 of the caller's workstream. The pairing's state lives in the tile, so the
 registry only resolves which tile, under the database lock; the request is then
 relayed to the tile (`pair-pilot-cli` → `pair_cli_reply`) **after** the lock is
