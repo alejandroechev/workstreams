@@ -1971,6 +1971,15 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
                     transcript.push(serde_json::json!({"role": "navigator", "text": text}));
                     transcript.push(serde_json::json!({"role": "agent", "text": "Because fifteen is divisible by both."}));
                 }
+                "pair.seek" if params["beats"] == "-99" => {
+                    // A rewind the tile cannot start yet: it refuses with its own code.
+                    tile_relay.fail(
+                        request["requestId"].as_str().unwrap(),
+                        Some("PAIR_BUSY".to_string()),
+                        "A command is still running".to_string(),
+                    );
+                    continue;
+                }
                 "pair.seek" => {
                     let beats: i64 = params["beats"].as_str().unwrap().parse().unwrap();
                     behind_ms = (behind_ms - beats * 1000).max(0);
@@ -2099,6 +2108,11 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
         .unwrap()
         .iter()
         .any(|l| l["text"].as_str().unwrap().contains("fizzbuzz.js")));
+    // The tile's refusal keeps its own structured code (review round 3 #6).
+    let (code, busy) = run(&mine, &["pair.seek", "beats=-99"]);
+    assert_ne!(code, Some(0));
+    assert_eq!(busy["code"], "PAIR_BUSY", "{busy}");
+    assert_eq!(busy["message"], "A command is still running");
     // Bad player parameters fail before reaching the tile.
     let (code, bad) = run(&mine, &["pair.seek", "beats=0"]);
     assert_ne!(code, Some(0));

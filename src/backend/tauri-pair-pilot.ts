@@ -130,11 +130,12 @@ export class TauriPairPilot implements PairPilotPort {
     return subscribe<Tagged<PairCliRequest>>(PAIR_CLI_EVENT, (p) => {
       if (p.tileId !== tileId) return;
       void handler({ requestId: p.requestId, cmd: p.cmd, params: p.params ?? {} }).then(
-        (data) => invoke("pair_cli_reply", { requestId: p.requestId, ok: true, data, error: null }),
+        (data) => invoke("pair_cli_reply", { requestId: p.requestId, ok: true, data, error: null, code: null }),
         (e: unknown) => {
-          const code = (e as { code?: string })?.code;
+          // The refusal's code travels on its own, so the CLI reports it as the structured code.
+          const code = (e as { code?: string })?.code ?? null;
           const message = e instanceof Error ? e.message : String(e);
-          return invoke("pair_cli_reply", { requestId: p.requestId, ok: false, data: null, error: code ? `${code}: ${message}` : message });
+          return invoke("pair_cli_reply", { requestId: p.requestId, ok: false, data: null, error: message, code });
         },
       );
     });

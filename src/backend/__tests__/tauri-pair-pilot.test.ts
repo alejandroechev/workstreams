@@ -108,8 +108,9 @@ describe("TauriPairPilot", () => {
     emit("pair-pilot-cli", { requestId: "q2", tileId: "t1", cmd: "pair.start", params: {} });
     emit("pair-pilot-cli", { requestId: "q3", tileId: "t2", cmd: "pair.status", params: {} });
     await flush();
-    expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q1", ok: true, data: { state: "idle" }, error: null });
-    expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q2", ok: false, data: null, error: "PAIR_BUSY: busy" });
+    expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q1", ok: true, data: { state: "idle" }, error: null, code: null });
+    // The code travels on its own, so the CLI reports it as the structured code (review round 3 #6).
+    expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q2", ok: false, data: null, error: "busy", code: "PAIR_BUSY" });
     expect(invoke).toHaveBeenCalledTimes(2);
     off();
   });
@@ -145,8 +146,8 @@ describe("TauriPairPilot edge cases", () => {
     emit("pair-pilot-cli", { requestId: "q2", tileId: "t1", cmd: "pair.pause", params: {} });
     await flush();
     expect(invoke).toHaveBeenCalledWith("pair_tool_result", { tileId: "t1", mountId: "", callId: "c1", result: "{}" });
-    expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q1", ok: true, data: {}, error: null });
-    expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q2", ok: false, data: null, error: "nope" });
+    expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q1", ok: true, data: {}, error: null, code: null });
+    expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q2", ok: false, data: null, error: "nope", code: null });
     invoke.mockResolvedValueOnce("s");
     await port.send("t1", { mountId: "m1", cwd: "/w", model: "m", prompt: "p", sessionId: null });
     expect(invoke).toHaveBeenLastCalledWith("pair_send", { tileId: "t1", mountId: "m1", cwd: "/w", model: "m", prompt: "p", sessionId: null, cliCommand: null });

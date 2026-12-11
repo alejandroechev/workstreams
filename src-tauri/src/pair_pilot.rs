@@ -1833,7 +1833,24 @@ fn kill_group(pid: u32) {
 /// Carries `pair.*` agent-CLI requests to the tile and its replies back.
 pub struct CliRelay {
     emitter: Arc<dyn Emitter>,
-    pending: Mutex<HashMap<String, std::sync::mpsc::Sender<Result<Value, String>>>>,
+    pending: Mutex<HashMap<String, std::sync::mpsc::Sender<Result<Value, CliFailure>>>>,
+}
+
+/// A tile's refusal of a `pair.*` command: its own structured code (e.g.
+/// `PAIR_BUSY`), when it gave one, and its message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CliFailure {
+    pub code: Option<String>,
+    pub message: String,
+}
+
+impl From<String> for CliFailure {
+    fn from(message: String) -> Self {
+        Self {
+            code: None,
+            message,
+        }
+    }
 }
 
 impl CliRelay {
@@ -1851,7 +1868,7 @@ impl CliRelay {
         cmd: &str,
         params: &Value,
         timeout: std::time::Duration,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, CliFailure> {
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending.lock().unwrap().insert(request_id.clone(), tx);
@@ -1862,11 +1879,20 @@ impl CliRelay {
         let reply = rx.recv_timeout(timeout);
         self.pending.lock().unwrap().remove(&request_id);
         reply.unwrap_or_else(|_| {
-            Err("The Pair Pilot tile did not answer. Open its workstream so the tile is loaded, then retry.".to_string())
+            Err("The Pair Pilot tile did not answer. Open its workstream so the tile is loaded, then retry.".to_string().into())
         })
     }
 
     pub fn reply(&self, request_id: &str, result: Result<Value, String>) -> bool {
+        self.answer(request_id, result.map_err(CliFailure::from))
+    }
+
+    /// The tile refused, with its own structured code when it has one.
+    pub fn fail(&self, request_id: &str, code: Option<String>, message: String) -> bool {
+        self.answer(request_id, Err(CliFailure { code, message }))
+    }
+
+    fn answer(&self, request_id: &str, result: Result<Value, CliFailure>) -> bool {
         match self.pending.lock().unwrap().remove(request_id) {
             Some(tx) => tx.send(result).is_ok(),
             None => false,
@@ -1884,10 +1910,10 @@ impl crate::agent_registry::PairBridge for CliRelay {
         cmd: &str,
         params: &Value,
     ) -> Result<Value, crate::agent_protocol::AgentError> {
-        CliRelay::forward(self, tile_id, cmd, params, CLI_TIMEOUT).map_err(|message| {
+        CliRelay::forward(self, tile_id, cmd, params, CLI_TIMEOUT).map_err(|failure| {
             crate::agent_protocol::AgentError::new(
-                "PAIR",
-                message,
+                failure.code.unwrap_or_else(|| "PAIR".to_string()),
+                failure.message,
                 "Read pair.status, then retry; the tile shows the same state.",
             )
         })
@@ -2367,13 +2393,16 @@ pub fn pair_cli_reply(
     ok: bool,
     data: Value,
     error: Option<String>,
+    code: Option<String>,
 ) -> bool {
-    let result = if ok {
-        Ok(data)
-    } else {
-        Err(error.unwrap_or_else(|| "The Pair Pilot tile refused the command".to_string()))
-    };
-    state.cli.reply(&request_id, result)
+    if ok {
+        return state.cli.reply(&request_id, Ok(data));
+    }
+    let message = error.unwrap_or_else(|| "The Pair Pilot tile refused the command".to_string());
+    // The tile's own code (e.g. PAIR_BUSY) is kept apart from the message.
+    state
+        .cli
+        .fail(&request_id, code.filter(|c| !c.is_empty()), message)
 }
 
 #[cfg(test)]
@@ -3967,6 +3996,54 @@ mod tests {
                 std::time::Duration::from_millis(50),
             )
             .unwrap_err();
-        assert!(err.contains("did not answer"));
+        assert!(err.message.contains("did not answer"));
+        assert_eq!(err.code, None);
+    }
+
+    #[test]
+    fn a_tile_refusal_keeps_its_structured_code_through_the_relay() {
+        use crate::agent_registry::PairBridge;
+        let recorder = Arc::new(Recorder::default());
+        let relay = Arc::new(CliRelay::new(recorder.clone()));
+        let r = relay.clone();
+        let rec = recorder.clone();
+        std::thread::spawn(move || {
+            let mut answered = 0;
+            while answered < 2 {
+                let requests: Vec<Value> = rec
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(e, _)| e == CLI_EVENT)
+                    .map(|(_, p)| p.clone())
+                    .collect();
+                if let Some(request) = requests.get(answered) {
+                    let id = request["requestId"].as_str().unwrap();
+                    if answered == 0 {
+                        r.fail(
+                            id,
+                            Some("PAIR_BUSY".into()),
+                            "A command is still running".into(),
+                        );
+                    } else {
+                        r.reply(id, Err("nope".into()));
+                    }
+                    answered += 1;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let busy =
+            PairBridge::forward(&*relay, "t1", "pair.seek", &json!({"beats": "-1"})).unwrap_err();
+        assert_eq!(
+            (busy.code.as_str(), busy.message.as_str()),
+            ("PAIR_BUSY", "A command is still running")
+        );
+        let plain = PairBridge::forward(&*relay, "t1", "pair.status", &json!({})).unwrap_err();
+        assert_eq!(
+            (plain.code.as_str(), plain.message.as_str()),
+            ("PAIR", "nope")
+        );
     }
 }
