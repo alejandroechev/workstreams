@@ -10,6 +10,14 @@ type Range = { startLineNumber: number; startColumn: number; endLineNumber: numb
 export class FakeModel {
   constructor(public value: string) {}
   edits: Array<{ text: string }> = [];
+  /** Monaco's default end of line can be CRLF (Chromium off macOS); PairEditor must make it LF. */
+  eol = "\r\n";
+  getEOL() {
+    return this.eol;
+  }
+  setEOL(sequence: number) {
+    this.eol = sequence === 0 ? "\n" : "\r\n";
+  }
   getValue() {
     return this.value;
   }

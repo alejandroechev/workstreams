@@ -64,7 +64,7 @@ describe("Timeline clock", () => {
     await at(250);
     tl.freeze();
     await at(5000);
-    tl.record({ kind: "navigator", text: "hi" });
+    expect(tl.record({ kind: "navigator", text: "hi" })).toBe(250);
     expect(tl.events).toEqual([{ t: 250, kind: "navigator", text: "hi" }]);
   });
 });

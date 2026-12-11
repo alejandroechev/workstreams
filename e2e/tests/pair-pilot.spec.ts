@@ -4,231 +4,40 @@
  * server: the in-memory backend's files are the workspace, the fake pair
  * agent stands in for the Copilot SDK, and speechSynthesis is mocked.
  * AT-5 and AT-16 need the real Copilot (scripts/pair-pilot-smoke).
+ * Updated for v2's focus layout (ADR 052): the transcript is in the Chat
+ * pane, the terminal in Tools, the voice and speed in Settings, files in
+ * tabs, and the agent's question in the subtitles. v2's own ATs are in
+ * pair-pilot-v2.spec.ts.
  */
 import { test, expect, type Page } from "@playwright/test";
+import {
+  EXPLANATION_SENTENCES,
+  FIZZBUZZ,
+  MODELS,
+  ROOT,
+  WAITING,
+  disk,
+  editorLength,
+  editorPath,
+  editorText,
+  events,
+  openPane,
+  pairLog,
+  pairTile,
+  question,
+  reloadKeepingTiles,
+  sample,
+  spoken,
+  start,
+  startPairing,
+  tab,
+  tile,
+  trackPageErrors,
+  transcriptTexts,
+  waitTyping,
+} from "./pair-pilot-harness";
 
-const ROOT = "/work/demo";
-const FIZZBUZZ = `function fizzbuzz(n) {
-  const out = [];
-  for (let i = 1; i <= n; i++) {
-    if (i % 15 === 0) out.push("FizzBuzz");
-    else if (i % 3 === 0) out.push("Fizz");
-    else if (i % 5 === 0) out.push("Buzz");
-    else out.push(String(i));
-  }
-  return out;
-}
-
-module.exports = { fizzbuzz };
-`;
-const EXPLANATION_SENTENCES = [
-  "I'm writing the fizzbuzz function.",
-  "It loops from one to n and checks fifteen first, so FizzBuzz wins over Fizz and Buzz.",
-];
-const MODELS = ["claude-opus-5.5", "gpt-6.2-sol", "claude-sonnet-5.5"];
-
-let pageErrors: string[] = [];
-test.beforeEach(() => {
-  pageErrors = [];
-});
-test.afterEach(() => {
-  expect(pageErrors).toEqual([]);
-});
-test.describe.configure({ timeout: 120_000 });
-
-interface SeedTile {
-  type: string;
-  title: string;
-  config?: Record<string, unknown>;
-}
-
-interface StartOpts {
-  tiles?: SeedTile[];
-  files?: Record<string, string>;
-  /** ms the mocked voice takes per character. */
-  msPerChar?: number;
-  thinkMs?: number;
-  projects?: boolean;
-  /** A second loaded workstream to switch to. */
-  other?: boolean;
-}
-
-/** Seeds the app, unless a reload kept the previous tiles (see reloadKeepingTiles). */
-async function start(page: Page, opts: StartOpts = {}) {
-  page.on("pageerror", (e) => {
-    if (e.message !== "Canceled") pageErrors.push(e.message);
-  });
-  await page.addInitScript(
-    ({ root, tiles, files, msPerChar, thinkMs, models, projects, other }) => {
-      // speechSynthesis double: utterances take msPerChar each; cancel fires `error`.
-      type Utt = { text: string; rate: number; voice: { name: string } | null; onend?: () => void; onerror?: (e: { error: string }) => void };
-      const speech = { spoken: [] as Array<{ text: string; rate: number; voice: string | null; at: number }>, current: null as string | null, paused: false };
-      let queue: Utt[] = [];
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const next = () => {
-        const u = queue[0];
-        if (!u) {
-          speech.current = null;
-          return;
-        }
-        speech.current = u.text;
-        speech.spoken.push({ text: u.text, rate: u.rate, voice: u.voice?.name ?? null, at: Date.now() });
-        const finish = () => {
-          if (speech.paused) {
-            timer = setTimeout(finish, 50);
-            return;
-          }
-          queue.shift();
-          speech.current = null;
-          u.onend?.();
-          next();
-        };
-        timer = setTimeout(finish, 60 + u.text.length * msPerChar);
-      };
-      const voices = ["Samantha:en-US", "Daniel:en-GB", "Zarvox:en-US", "Bells:en-US"].map((v) => ({ name: v.split(":")[0], lang: v.split(":")[1], default: false, localService: true, voiceURI: v }));
-      const synth = {
-        getVoices: () => voices,
-        speak(u: Utt) {
-          queue.push(u);
-          if (queue.length === 1) next();
-        },
-        cancel() {
-          clearTimeout(timer);
-          const q = queue;
-          queue = [];
-          speech.current = null;
-          for (const u of q) u.onerror?.({ error: "canceled" });
-        },
-        pause() {
-          speech.paused = true;
-        },
-        resume() {
-          speech.paused = false;
-        },
-        addEventListener() {},
-        removeEventListener() {},
-      };
-      Object.defineProperty(window, "speechSynthesis", { value: synth, configurable: true });
-      (window as unknown as Record<string, unknown>).SpeechSynthesisUtterance = class {
-        rate = 1;
-        voice = null;
-        lang = "en-US";
-        constructor(public text: string) {}
-      };
-      const kept = sessionStorage.getItem("pp-e2e-tiles");
-      const backend = () => (window as unknown as { __WS_BACKEND__: { files: Map<string, string> } }).__WS_BACKEND__;
-      Object.assign(window, {
-        __speech: speech,
-        __WS_PAIR_FAKE_THINK_MS__: thinkMs,
-        __WS_PAIR_MODELS__: models,
-        __WS_INVOKE_HANDLERS__: {
-          get_setting: () => null,
-          set_setting: () => null,
-          read_text_file: (a: { path: string }) => ({ content: backend().files.get(a.path) ?? "", line_ending: "lf", has_trailing_newline: true }),
-          write_text_file: () => null,
-          canonicalize_path: ({ path }: { path: string }) => path,
-          watch_file_changes: () => null,
-          unwatch_file_changes: () => null,
-          watch_directory: () => null,
-          unwatch_directory: () => null,
-          list_git_hooks: () => [],
-          git_current_branch: () => "main",
-          cancel_searches: () => null,
-          search_files: () => [],
-          is_sqlite_file: () => false,
-          spawn_terminal: () => null,
-          write_to_pty: () => null,
-          resize_pty: () => null,
-          close_terminal: () => null,
-          load_scrollback: () => null,
-          save_scrollback: () => null,
-          watch_session: () => null,
-          unwatch_session: () => null,
-          derive_worktree_path: (a: { branchName: string }) => ({ path: `/work/worktrees/${a.branchName.replace(/[^a-z0-9-]/gi, "-")}`, exists: false }),
-          create_worktree: (a: { workstreamId: string; branchName: string }) => {
-            const path = `/work/worktrees/${a.branchName.replace(/[^a-z0-9-]/gi, "-")}`;
-            const w = window as unknown as { __WS_EMIT__?: (e: string, p?: unknown) => void };
-            setTimeout(() => w.__WS_EMIT__?.("worktree-progress", { workstreamId: a.workstreamId, op: "create", phase: "created", detail: path, status: "done" }), 0);
-            return null;
-          },
-        },
-        __WS_DEMO_SEED__: kept
-          ? JSON.parse(kept)
-          : {
-              projects: projects ? [{ name: "Demo", directory: root }] : [],
-              workstreams: [{ name: "Pair", directory: root, loaded: true, tiles }, ...(other ? [{ name: "Other", directory: "/work/other", loaded: true, tiles: [] }] : [])],
-              files: Object.entries(files).map(([path, content]) => ({ path: `${root}/${path}`, content })),
-            },
-      });
-    },
-    { root: ROOT, tiles: opts.tiles ?? [pairTile()], files: opts.files ?? {}, msPerChar: opts.msPerChar ?? 4, thinkMs: opts.thinkMs ?? 80, models: MODELS, projects: opts.projects ?? false, other: opts.other ?? false },
-  );
-  await page.goto("/");
-  await page.getByTestId("workstream-item").filter({ hasText: "Pair" }).first().click();
-}
-
-function pairTile(pair: Record<string, unknown> = {}, title = "Pair Pilot"): SeedTile {
-  return { type: "pair_pilot", title, config: { pair } };
-}
-
-/** Simulates an app restart: the tiles (with their saved config) and files survive, the page does not. */
-async function reloadKeepingTiles(page: Page) {
-  await page.waitForTimeout(600); // the tile saves its config after 400 ms
-  await page.evaluate(async (root) => {
-    type B = { listWorkstreams(): Promise<Array<{ id: string; name: string; directory: string }>>; listTiles(id: string): Promise<Array<{ tile_type: string; title: string; config_json: string }>>; files: Map<string, string> };
-    const b = (window as unknown as { __WS_BACKEND__: B }).__WS_BACKEND__;
-    const workstreams = [];
-    for (const ws of await b.listWorkstreams()) {
-      const tiles = (await b.listTiles(ws.id)).map((t) => ({ type: t.tile_type, title: t.title, config: JSON.parse(t.config_json || "{}") }));
-      workstreams.push({ name: ws.name, directory: ws.directory, loaded: true, tiles });
-    }
-    const files = [...b.files.entries()].filter(([p]) => p.startsWith(root)).map(([path, content]) => ({ path, content }));
-    sessionStorage.setItem("pp-e2e-tiles", JSON.stringify({ workstreams, files }));
-  }, ROOT);
-  await page.reload();
-  await page.getByTestId("workstream-item").filter({ hasText: "Pair" }).first().click();
-}
-
-const tile = (page: Page) => page.getByTestId("pp-tile");
-const editorLength = async (page: Page) => Number(await page.getByTestId("pp-editor").getAttribute("data-length"));
-const editorText = async (page: Page) => (await page.getByTestId("pp-editor-text").textContent()) ?? "";
-const editorPath = async (page: Page) => (await page.getByTestId("pp-editor").getAttribute("data-path")) ?? "";
-async function disk(page: Page, rel: string): Promise<string | null> {
-  return page.evaluate(async (path) => {
-    try {
-      return await (window as unknown as { __WS_BACKEND__: { readFile(p: string): Promise<string> } }).__WS_BACKEND__.readFile(path);
-    } catch {
-      return null;
-    }
-  }, `${ROOT}/${rel}`);
-}
-const spoken = (page: Page) => page.evaluate(() => (window as unknown as { __speech: { spoken: Array<{ text: string; rate: number; voice: string | null }> } }).__speech.spoken);
-const pairLog = (page: Page) => page.evaluate(() => (window as unknown as { __WS_PAIR_LOG__?: Array<Record<string, unknown>> }).__WS_PAIR_LOG__ ?? []);
-const events = (page: Page) => page.evaluate(() => (window as unknown as { __WS_PAIR_EVENTS__?: Array<Record<string, unknown>> }).__WS_PAIR_EVENTS__ ?? []);
-const transcriptTexts = async (page: Page, role?: string) =>
-  page.getByTestId("pp-entry").evaluateAll((els, r) => els.filter((e) => !r || e.getAttribute("data-role") === r).map((e) => e.textContent ?? ""), role);
-
-async function startPairing(page: Page, task = "Build FizzBuzz") {
-  await page.getByTestId("pp-task").fill(task);
-  await page.getByTestId("pp-start").click();
-  await expect(tile(page)).toBeVisible();
-}
-
-/** Samples a value every `everyMs` for `forMs`. */
-async function sample<T>(page: Page, read: () => Promise<T>, forMs: number, everyMs = 250): Promise<T[]> {
-  const out: T[] = [];
-  const end = Date.now() + forMs;
-  while (Date.now() < end) {
-    out.push(await read());
-    await page.waitForTimeout(everyMs);
-  }
-  return out;
-}
-
-async function waitTyping(page: Page, path = "fizzbuzz.js", minLength = 20) {
-  await expect.poll(() => editorPath(page), { timeout: 20_000 }).toBe(path);
-  await expect.poll(() => editorLength(page), { timeout: 20_000 }).toBeGreaterThan(minLength);
-}
+trackPageErrors();
 
 test("AT-1: Pair Pilot can be added next to a Copilot session tile, with no warning", async ({ page }) => {
   await start(page, { tiles: [{ type: "copilot_session", title: "Pair/1", config: { session_name: "Pair/1", cwd: ROOT } }] });
@@ -299,7 +108,7 @@ test("AT-4: code appears gradually, explained and spoken, and is saved when the 
   expect(typing.length).toBeGreaterThanOrEqual(4);
   for (let i = 1; i < typing.length; i++) expect(typing[i]).toBeGreaterThan(typing[i - 1]!);
   expect(samples[0]).toBeLessThan(FIZZBUZZ.length);
-  await expect(page.getByTestId("pp-question")).toBeVisible({ timeout: 30_000 });
+  await expect(question(page)).toBeVisible({ timeout: 30_000 });
   expect(await disk(page, "fizzbuzz.js")).toBe(FIZZBUZZ);
   expect(await editorText(page)).toBe(FIZZBUZZ);
   const agentLines = await transcriptTexts(page, "agent");
@@ -329,9 +138,10 @@ test("AT-6: parallel tool calls run one at a time, in order", async ({ page }) =
   expect(said).toBeGreaterThan(bSaved);
 });
 
-test("AT-7: the voice — picker without novelty voices, clamped rate, captions, and mute", async ({ page }) => {
+test("AT-7: the voice — picker without novelty voices, clamped rate, subtitles, and mute", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 30 })], msPerChar: 30 });
   await startPairing(page);
+  await openPane(page, "settings");
   const voice = page.getByTestId("pp-voice");
   await expect.poll(() => voice.locator("option").allTextContents()).toEqual(["Samantha", "Daniel"]);
   const rate = page.getByTestId("pp-rate");
@@ -342,12 +152,12 @@ test("AT-7: the voice — picker without novelty voices, clamped rate, captions,
     el.dispatchEvent(new Event("input", { bubbles: true }));
   });
   await voice.selectOption("Daniel");
-  // While speaking, the caption is the sentence being spoken.
+  // While speaking, the subtitle is the sentence being spoken.
   await expect
     .poll(
       async () => {
         const current = await page.evaluate(() => (window as unknown as { __speech: { current: string | null } }).__speech.current);
-        const caption = await page.getByTestId("pp-caption-text").textContent().catch(() => null);
+        const caption = await page.getByTestId("pp-subtitle").textContent({ timeout: 100 }).catch(() => null);
         return current !== null && current === caption && current.startsWith("I'm writing");
       },
       { timeout: 30_000, intervals: [50] },
@@ -359,11 +169,11 @@ test("AT-7: the voice — picker without novelty voices, clamped rate, captions,
   // Muted: nothing more is spoken, the text still shows, and the agent goes on after a reading delay.
   await page.getByTestId("pp-mute").click();
   const before = (await spoken(page)).length;
-  const question = "Should I add a little runner that prints the first fifteen values?";
-  await expect.poll(() => transcriptTexts(page, "agent"), { timeout: 30_000 }).toContain(`Agent: ${question}`);
+  const asked = "Should I add a little runner that prints the first fifteen values?";
+  await expect.poll(() => transcriptTexts(page, "agent"), { timeout: 30_000 }).toContain(`Agent: ${asked}`);
   const shownAt = Date.now();
-  await expect(page.getByTestId("pp-status")).toHaveText("Waiting for you", { timeout: 15_000 });
-  const readingMs = Math.max(400, Math.round((question.split(/\s+/).length / 200) * 60_000));
+  await expect(page.getByTestId("pp-status")).toHaveText(WAITING, { timeout: 15_000 });
+  const readingMs = Math.max(400, Math.round((asked.split(/\s+/).length / 200) * 60_000));
   expect(Date.now() - shownAt).toBeLessThanOrEqual(readingMs + 2000);
   expect((await spoken(page)).length).toBe(before);
 });
@@ -398,12 +208,12 @@ test("AT-9: Enter interrupts — the partial edit is saved, the agent answers, t
   expect(partial.length).toBeGreaterThan(0);
   expect(FIZZBUZZ.startsWith(partial)).toBe(true);
   expect(partial.length).toBeLessThan(FIZZBUZZ.length);
-  await expect(page.locator('[data-testid="pp-file"][data-path="fizzbuzz.js"]')).toHaveAttribute("data-marker", "unfinished");
+  await expect(tab(page, "fizzbuzz.js")).toHaveAttribute("data-marker", "unfinished");
   const lengths = await sample(page, () => editorLength(page), 1500, 100);
-  await expect(page.getByTestId("pp-question")).toBeVisible({ timeout: 30_000 });
+  await expect(question(page)).toBeVisible({ timeout: 30_000 });
   expect(lengths.every((n) => n > 0)).toBe(true);
   expect(await disk(page, "fizzbuzz.js")).toBe(FIZZBUZZ);
-  await expect(page.locator('[data-testid="pp-file"][data-path="fizzbuzz.js"]')).toHaveAttribute("data-marker", "");
+  await expect(tab(page, "fizzbuzz.js")).toHaveAttribute("data-marker", "");
   const ev = await events(page);
   const interrupt = ev.findIndex((e) => e.type === "transcript" && e.role === "interrupt");
   const answer = ev.findIndex((e, i) => i > interrupt && e.type === "transcript" && e.role === "agent" && String(e.text).includes("why check fifteen first?"));
@@ -417,24 +227,29 @@ test("AT-9: Enter interrupts — the partial edit is saved, the agent answers, t
 test("AT-10: answering the agent's question, then talking to it when idle", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 0 })] });
   await startPairing(page);
-  await expect(page.getByTestId("pp-status")).toHaveText("Waiting for you", { timeout: 30_000 });
+  await expect(page.getByTestId("pp-status")).toHaveText(WAITING, { timeout: 30_000 });
   await page.getByTestId("pp-ask").fill("yes please");
   await page.getByTestId("pp-ask").press("Enter");
-  await expect.poll(async () => (await pairLog(page)).find((l) => l.name === "ask_navigator")?.result, { timeout: 10_000 }).toBe('The navigator answered: "yes please"');
-  await expect(page.getByTestId("pp-status")).toHaveText("Idle", { timeout: 30_000 });
+  await expect.poll(async () => (await pairLog(page)).find((l) => l.kind === "tool_result" && l.name === "ask_navigator")?.result, { timeout: 10_000 }).toBe('The navigator answered: "yes please"');
+  await expect(page.getByTestId("pp-status")).toHaveText("1× · Idle", { timeout: 30_000 });
   await page.getByTestId("pp-ask").fill("what did we build?");
   await page.getByTestId("pp-ask").press("Enter");
   await expect.poll(async () => (await pairLog(page)).filter((l) => l.kind === "send").length).toBe(2);
   await expect.poll(() => transcriptTexts(page, "agent"), { timeout: 15_000 }).toContainEqual(expect.stringContaining("You said: what did we build?"));
 });
 
+async function openFromMenu(page: Page, path: string) {
+  await page.getByTestId("pp-tabs-menu").click();
+  await page.locator(`[data-testid="pp-open-file"][data-path="${path}"]`).click();
+}
+
 test("AT-11: files mid-work — typing before it exists, other files read-only, back to the live file, follow", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 15 })], files: { "notes.md": "# Notes\n" } });
   await startPairing(page);
-  const item = page.locator('[data-testid="pp-file"][data-path="fizzbuzz.js"]');
+  const item = tab(page, "fizzbuzz.js");
   await expect(item).toHaveAttribute("data-marker", "typing", { timeout: 20_000 });
   expect(await disk(page, "fizzbuzz.js")).toBeNull();
-  await page.locator('[data-testid="pp-file"][data-path="notes.md"]').click();
+  await openFromMenu(page, "notes.md");
   await expect.poll(() => editorText(page)).toBe("# Notes\n");
   expect(await editorPath(page)).toBe("notes.md");
   await item.click();
@@ -444,19 +259,19 @@ test("AT-11: files mid-work — typing before it exists, other files read-only, 
   await expect.poll(() => editorLength(page), { timeout: 10_000 }).toBeGreaterThan(first.length);
   expect(FIZZBUZZ.startsWith(await editorText(page))).toBe(true);
   // Follow agent: from another file, the editor goes back to the agent's.
-  await page.locator('[data-testid="pp-file"][data-path="notes.md"]').click();
-  await expect(page.getByTestId("pp-follow")).not.toBeChecked();
-  await page.getByTestId("pp-follow").check();
+  await tab(page, "notes.md").click();
+  await expect(page.getByTestId("pp-follow")).toHaveAttribute("aria-pressed", "false");
+  await page.getByTestId("pp-follow").click();
   await expect.poll(() => editorPath(page)).toBe("fizzbuzz.js");
 });
 
-test("AT-12: typing is the only control, and an interrupt resumes on its own", async ({ page }) => {
+test("AT-12: no Stop, and an interrupt resumes on its own", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 20 })] });
   await startPairing(page);
   await waitTyping(page);
   await expect(page.getByTestId("pp-pause")).toHaveCount(0);
   await expect(page.getByTestId("pp-stop")).toHaveCount(0);
-  await expect(page.getByTestId("pp-top-bar")).not.toContainText(/\b(Pause|Resume|Stop)\b/);
+  await expect(page.getByTestId("pp-top-bar")).toHaveCount(0);
   const ask = page.getByTestId("pp-ask");
   await ask.pressSequentially("why fifteen?");
   await expect(page.getByTestId("pp-status")).toHaveText("Paused");
@@ -468,22 +283,24 @@ test("AT-12: typing is the only control, and an interrupt resumes on its own", a
   await expect(page.getByTestId("pp-status")).not.toHaveText("Paused");
 });
 
-test("AT-13: terminal, transcript drawer when narrow, and Open in Repo Explorer", async ({ page }) => {
+test("AT-13: terminal in Tools, the transcript over a narrow tile, and Open in Repo Explorer", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 0 })] });
   await startPairing(page);
-  await expect(page.getByTestId("pp-status")).toHaveText("Waiting for you", { timeout: 30_000 });
+  await expect(page.getByTestId("pp-status")).toHaveText(WAITING, { timeout: 30_000 });
   await page.getByTestId("pp-ask").fill("yes");
   await page.getByTestId("pp-ask").press("Enter");
+  await openPane(page, "tools");
   const terminal = page.getByTestId("pp-terminal");
   await expect(terminal).toContainText("$ node fizzbuzz.js", { timeout: 20_000 });
   await expect(terminal).toContainText("FizzBuzz");
   await expect(terminal).toContainText("[exit 0]");
   await page.setViewportSize({ width: 900, height: 800 });
   await expect(tile(page)).toHaveAttribute("data-narrow", "true");
-  await page.getByTestId("pp-transcript-toggle").click();
-  const drawer = page.getByTestId("pp-transcript-drawer");
-  await expect(drawer).toBeVisible();
-  await expect(drawer.getByTestId("pp-entry").first()).toBeVisible();
+  await openPane(page, "chat");
+  await expect(page.getByTestId("pp-pane")).toHaveAttribute("data-overlay", "true");
+  await expect(page.getByTestId("pp-pane").getByTestId("pp-entry").first()).toBeVisible();
+  await page.getByTestId("pp-rail-chat").click();
+  await page.getByTestId("pp-tabs-menu").click();
   await page.getByTestId("pp-open-explorer").click();
   const overlay = page.getByTestId("pp-explorer-overlay");
   await expect(overlay).toBeVisible();
@@ -493,7 +310,7 @@ test("AT-13: terminal, transcript drawer when narrow, and Open in Repo Explorer"
 test("AT-14: a pairing resumes after a restart, in the same session", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 0 })] });
   await startPairing(page, "Remember this: the codeword is PELICAN");
-  await expect(page.getByTestId("pp-status")).toHaveText("Idle", { timeout: 20_000 });
+  await expect(page.getByTestId("pp-status")).toHaveText("1× · Idle", { timeout: 20_000 });
   const before = await transcriptTexts(page);
   const sessionId = (await pairLog(page)).find((l) => l.kind === "send")!.sessionId;
   await reloadKeepingTiles(page);
@@ -564,7 +381,7 @@ test("a pairing keeps working while its workstream is hidden (plan risk: hidden 
   await page.getByTestId("workstream-item").filter({ hasText: "Pair" }).first().click();
   await expect(tile(page)).toBeVisible();
   expect(await editorLength(page)).toBeGreaterThan(before);
-  await expect(page.getByTestId("pp-status")).toHaveText("Waiting for you", { timeout: 20_000 });
+  await expect(page.getByTestId("pp-status")).toHaveText(WAITING, { timeout: 20_000 });
 });
 
 test("an interruption retires queued parallel calls: they never run (f2)", async ({ page }) => {
@@ -596,5 +413,6 @@ test("AT-5 (offline): a command that writes files is refused, the file is typed,
   expect(results[1]).toMatchObject({ name: "type_code", args: { path: "notes.txt" } });
   expect(String(results[2].result)).toMatch(/WARNING: this command changed files in the workspace: fizzbuzz\.test\.js\.snapshot \(added\)/);
   // The terminal never ran the refused command.
+  await openPane(page, "tools");
   await expect(page.getByTestId("pp-terminal")).not.toContainText("touch notes.txt");
 });

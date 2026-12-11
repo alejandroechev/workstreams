@@ -178,6 +178,8 @@ describe("PairEditor (v2)", () => {
   it("applies the agent's typing as one minimal edit, so a selection survives it", () => {
     const { rerender } = render(<PairEditor path="a.js" content="abc" live={null} />);
     expect(ed().model.getValue()).toBe("abc");
+    // Offsets and selections are in "\n" text, whatever Monaco's default end of line.
+    expect(ed().model.getEOL()).toBe("\n");
     rerender(<PairEditor path="a.js" content="abXc" live={null} />);
     expect(ed().model.getValue()).toBe("abXc");
     expect(ed().model.edits).toEqual([{ text: "X" }]);
@@ -224,6 +226,41 @@ describe("PairEditor (v2)", () => {
         vi.advanceTimersByTime(SELECTION_SETTLE_MS);
       });
       expect(onSelect).toHaveBeenLastCalledWith({ startLine: 6, endLine: 6, text: "six" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a fresh click right after a drag keeps that drag's selection; a double or triple click does not", () => {
+    vi.useFakeTimers();
+    try {
+      const onSelect = vi.fn();
+      render(<PairEditor path="a.js" content={"one\ntwo\nthree\n"} live={null} onSelect={onSelect} />);
+      act(() => {
+        ed().handlers.mousedown!({ event: { detail: 1 } });
+        ed().handlers.selection!({ source: "mouse", selection: sel(1, 1, 2, 1) });
+        window.dispatchEvent(new MouseEvent("mouseup"));
+        // A new drag starts at once: the first selection is kept.
+        ed().handlers.mousedown!({ event: { detail: 1 } });
+      });
+      expect(onSelect).toHaveBeenCalledWith({ startLine: 1, endLine: 1, text: "one\n" });
+      act(() => {
+        ed().handlers.selection!({ source: "mouse", selection: sel(3, 1, 3, 4) });
+        window.dispatchEvent(new MouseEvent("mouseup"));
+        // The second click of a double click: the word it selects replaces nothing yet.
+        ed().handlers.mousedown!({ event: { detail: 2 } });
+        ed().handlers.selection!({ source: "mouse", selection: sel(3, 1, 3, 6) });
+        window.dispatchEvent(new MouseEvent("mouseup"));
+        vi.advanceTimersByTime(SELECTION_SETTLE_MS);
+      });
+      expect(onSelect.mock.calls.map((c) => c[0].text)).toEqual(["one\n", "three"]);
+      // Monaco may collapse the selection before reporting the mouse down: the drag's selection is kept too.
+      act(() => {
+        ed().handlers.selection!({ source: "mouse", selection: sel(1, 1, 1, 4) });
+        window.dispatchEvent(new MouseEvent("mouseup"));
+        ed().handlers.selection!({ source: "mouse", selection: sel(2, 1, 2, 1) });
+      });
+      expect(onSelect.mock.calls.map((c) => c[0].text)).toEqual(["one\n", "three", "one"]);
     } finally {
       vi.useRealTimers();
     }

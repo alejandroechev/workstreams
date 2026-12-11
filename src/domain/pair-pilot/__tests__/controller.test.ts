@@ -918,6 +918,18 @@ describe("PairController playback (ADR 052)", () => {
     await expect(cli({ text: "x", selections: [{ path: "missing.js", start_line: 1, end_line: 1 }] })).rejects.toThrow(/missing\.js/);
   });
 
+  it("traces each UI event with its timeline time, for E2E specs", async () => {
+    const port = new StubPort();
+    const clock = new ManualClock();
+    const traced: Array<{ type: string; role?: string; tau?: number }> = [];
+    const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: voice(), clock, rng: () => 0.5, trace: (e) => traced.push(e) });
+    c.connect();
+    c.start("x");
+    await clock.advance(700);
+    c.submit("hi");
+    expect(traced.filter((e) => e.role === "navigator").map((e) => e.tau)).toEqual([0, 700]);
+  });
+
   it("mutes the replay voice with the live one", () => {
     const t = timed();
     t.c.setMuted(true);

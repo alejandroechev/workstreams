@@ -197,8 +197,8 @@ export interface PairControllerDeps {
   onChange?(snapshot: PairSnapshot): void;
   /** `urgent`: write now (the session id), not after the usual delay. */
   onPersist?(config: PairTileConfig, urgent?: boolean): void;
-  /** Every UI event, for E2E assertions on ordering. */
-  trace?(event: PairUiEvent | { type: "transcript"; role: TranscriptRole; text: string }): void;
+  /** Every UI event, with its timeline time (`tau`), for E2E assertions. */
+  trace?(event: (PairUiEvent | { type: "transcript"; role: TranscriptRole; text: string }) & { tau: number }): void;
 }
 
 function newMountId(): string {
@@ -846,8 +846,8 @@ export class PairController {
     this.toolCalls = [...this.toolCalls, { id: ++this.toolSeq, ...entry }].slice(-TOOL_CALL_LIMIT);
   }
 
-  /** Every frame the tile shows goes on the timeline, so the player can replay it. */
-  private record(msg: PairUiEvent): void {
+  /** Every frame the tile shows goes on the timeline, so the player can replay it. Returns its time. */
+  private record(msg: PairUiEvent): number | undefined {
     const tl = this.timeline;
     switch (msg.type) {
       case "editor_open":
@@ -875,13 +875,15 @@ export class PairController {
       case "waiting_for_navigator":
         return tl.record({ kind: "question", text: msg.question });
       case "tool_result":
-        return this.addToolCall({ tool: msg.tool, target: msg.target, result: msg.result });
+        this.addToolCall({ tool: msg.tool, target: msg.target, result: msg.result });
+        return undefined;
     }
+    return undefined;
   }
 
   private onUi(msg: PairUiEvent): void {
-    this.deps.trace?.(msg);
-    this.record(msg);
+    const tau = this.record(msg) ?? this.timeline.now();
+    this.deps.trace?.({ ...msg, tau });
     switch (msg.type) {
       case "editor_open":
         this.liveDoc = { path: msg.path, content: msg.content, caret: msg.content.length, highlight: null };
@@ -957,7 +959,7 @@ export class PairController {
   }
 
   private addTranscript(role: TranscriptRole, text: string): void {
-    this.deps.trace?.({ type: "transcript", role, text });
+    this.deps.trace?.({ type: "transcript", role, text, tau: this.timeline.now() });
     this.transcript = [...this.transcript, { id: this.nextEntryId++, role, text, ts: Date.now() }].slice(-TRANSCRIPT_LIMIT);
     this.persistAndChange();
   }

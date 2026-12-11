@@ -127,12 +127,17 @@ describe("PairPilotTile", () => {
   });
 
   it("lists files, opens another read-only, and returns to the live file", async () => {
-    setup(JSON.stringify({ pair: { speed: 0, muted: true, transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }), W, { "notes.md": "# Notes" });
+    const { backend } = setup(JSON.stringify({ pair: { speed: 0, muted: true, transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }), W, { "notes.md": "# Notes" });
     fireEvent.click(await screen.findByTestId("pp-tabs-menu"));
     fireEvent.click(await screen.findByText("notes.md"));
     await waitFor(() => expect(screen.getByTestId("pp-editor-text").textContent).toBe("# Notes"));
     expect(screen.getByTestId("pp-follow").getAttribute("aria-pressed")).toBe("false");
     expect(screen.getAllByTestId("pp-tab").map((t) => t.getAttribute("data-path"))).toEqual(["notes.md"]);
+    // Clicking the shown tab again leaves it as it is (no reload, no flash).
+    const reads = vi.spyOn(backend.pairPilot(), "readFile");
+    fireEvent.click(screen.getAllByTestId("pp-tab")[0]!);
+    expect(reads).not.toHaveBeenCalled();
+    expect(screen.getByTestId("pp-editor-text").textContent).toBe("# Notes");
     fireEvent.click(screen.getByTestId("pp-tabs-menu"));
     fireEvent.click(screen.getByTestId("pp-open-explorer"));
     expect(screen.getByTestId("explorer").textContent).toContain(`${W}/notes.md`);

@@ -112,7 +112,8 @@ export class Timeline {
     return this.all;
   }
 
-  record(input: TimelineInput): void {
+  /** Records an event at the live edge; returns its time. */
+  record(input: TimelineInput): number {
     const e = { ...input, t: this.now() } as TimelineEvent;
     this.all.push(e);
     if (isEditor(e)) {
@@ -121,6 +122,7 @@ export class Timeline {
       if (!list) this.byPath.set(e.path, (list = []));
       list.push(e);
     }
+    return e.t;
   }
 
   /** Beat times: a sentence starts, an edit starts, a command ends. */

@@ -392,6 +392,8 @@ export function PairEditor({
     const m = editorRef.current;
     const model = m?.editor.getModel();
     if (!m || !model) return;
+    // Offsets (the caret, highlights) and selected text are in "\n" text; Monaco may default to CRLF.
+    if (model.getEOL() !== "\n") model.setEOL(0);
     const edit = minimalEdit(model.getValue(), content);
     if (edit) {
       const a = model.getPositionAt(edit.start);
@@ -430,25 +432,32 @@ export function PairEditor({
     let down = false;
     let pending: { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number; isEmpty(): boolean } | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const commit = () => {
+      clearTimeout(timer);
+      const sel = pending;
+      pending = null;
+      const model = editor.getModel();
+      if (!sel || sel.isEmpty() || !model) return;
+      const endLine = sel.endColumn === 1 && sel.endLineNumber > sel.startLineNumber ? sel.endLineNumber - 1 : sel.endLineNumber;
+      onSelectRef.current?.({ startLine: sel.startLineNumber, endLine, text: model.getValueInRange(sel) });
+    };
     const settle = () => {
       clearTimeout(timer);
-      timer = setTimeout(() => {
-        const sel = pending;
-        pending = null;
-        const model = editor.getModel();
-        if (!sel || sel.isEmpty() || !model) return;
-        const endLine = sel.endColumn === 1 && sel.endLineNumber > sel.startLineNumber ? sel.endLineNumber - 1 : sel.endLineNumber;
-        onSelectRef.current?.({ startLine: sel.startLineNumber, endLine, text: model.getValueInRange(sel) });
-      }, SELECTION_SETTLE_MS);
+      timer = setTimeout(commit, SELECTION_SETTLE_MS);
     };
     const subs = [
-      editor.onMouseDown(() => {
+      editor.onMouseDown((e) => {
         down = true;
-        clearTimeout(timer);
+        // A fresh click keeps the selection made before it; the 2nd or 3rd click of a
+        // double or triple click is still making the same selection.
+        if ((e as { event?: { detail?: number } }).event?.detail === 1) commit();
+        else clearTimeout(timer);
       }),
       editor.onDidChangeCursorSelection((e) => {
         // The agent's typing moves a selection; it is not a new one.
         if (e.source === "modelChange") return;
+        // A click that starts a new selection first collapses the old one: keep the old one.
+        if (e.selection.isEmpty() && pending && !pending.isEmpty()) commit();
         pending = e.selection;
         if (!down) settle();
       }),
@@ -466,6 +475,7 @@ export function PairEditor({
       for (const d of subs) d.dispose();
     };
     const model = editor.getModel();
+    if (model && model.getEOL() !== "\n") model.setEOL(0);
     if (model && model.getValue() !== content) model.setValue(content);
     editor.updateOptions({ padding: { bottom: obscuredRef.current } });
   };

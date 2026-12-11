@@ -197,6 +197,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         return;
       }
       setFollow(false);
+      // Already shown: keep it (and any selection in it) as it is.
+      if (rel === viewPath) return;
       setViewPath(rel);
       setDiskContent("");
       port
@@ -204,7 +206,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         .then((f) => setDiskContent(f?.content ?? ""))
         .catch((e: unknown) => setDiskContent(`Could not open ${rel}: ${e instanceof Error ? e.message : String(e)}`));
     },
-    [agentDoc?.path, port, workspace],
+    [agentDoc?.path, port, workspace, viewPath],
   );
   const shownPath = viewPath ?? agentDoc?.path ?? null;
   const shownContent = viewPath === null ? agentDoc?.content ?? "" : controller.fileAtPlayhead(viewPath) ?? diskContent;
