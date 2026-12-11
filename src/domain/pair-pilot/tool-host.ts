@@ -152,6 +152,9 @@ export class ToolHost {
   private readonly unfinished = new Set<string>();
   private termSeq = 0;
   private opSeq = 0;
+  /** Native commits under way: the player may not rewind past one (review #1). */
+  private inFlight = 0;
+  private settledWaiters: Array<() => void> = [];
 
   constructor(private readonly deps: ToolHostDeps) {}
 
@@ -167,6 +170,25 @@ export class ToolHost {
 
   get workspace(): string {
     return this.deps.workspace;
+  }
+
+  /** A native commit is under way: it may be about to change disk. */
+  get committing(): boolean {
+    return this.inFlight > 0;
+  }
+
+  /** Resolves once no native commit is under way. */
+  commitsSettled(): Promise<void> {
+    return this.inFlight === 0 ? Promise.resolve() : new Promise((r) => this.settledWaiters.push(r));
+  }
+
+  /**
+   * Waits until playback is live and playing (or `signal` aborts). The check
+   * and whatever the caller does next run in one synchronous step, so a
+   * rewind can never slip in between (review #1, #2).
+   */
+  private async whenLive(signal?: AbortSignal): Promise<void> {
+    while (this.deps.gate.paused && !signal?.aborted) await this.deps.gate.wait(signal);
   }
 
   say(args: { text: string }): Promise<string> {
@@ -198,13 +220,21 @@ export class ToolHost {
     await prev;
     try {
       // While the gate is held (paused, or the navigator is rewound), no new step starts…
-      await this.deps.gate.wait();
+      await this.whenLive();
       let result: string;
       if (this.epoch !== epoch && this.lastBreak) {
         result = this.lastBreak.kind === "abort" ? ABORTED_RESULT : skippedAfterInterruption(this.lastBreak.words);
-      } else result = await run();
+      } else {
+        try {
+          result = await run();
+        } catch (e) {
+          // A failure goes back like any result: as an ERROR, through the gate (review #3).
+          result = `ERROR: ${e instanceof Error ? e.message : String(e)}`;
+        }
+      }
       // …and a finished one does not return: the agent cannot get ahead of what was seen.
-      await this.deps.gate.wait();
+      // A Stop releases the gate, so a held call still ends.
+      await this.whenLive();
       this.deps.ui.broadcast({ type: "tool_result", tool, target, result });
       return result;
     } finally {
@@ -274,6 +304,8 @@ export class ToolHost {
       async (run) => {
         // Unreadable or non-text files throw: an ERROR, never "missing".
         const before = await this.deps.io.readFile(abs);
+        // Nothing shows (or starts) while held: the edit begins at live.
+        await this.whenLive(run.signal);
         if (run.signal.aborted) return "not started";
         const original = before?.content ?? "";
         const base = mode === "append" ? original : "";
@@ -342,6 +374,7 @@ export class ToolHost {
       (u) => (progress ? interruptedPartialEdit(u, progress) : interruptedEdit(u, rel)),
       async (run) => {
         const before = await this.deps.io.readFile(abs);
+        await this.whenLive(run.signal);
         if (run.signal.aborted) return "not started";
         if (before === null) return `ERROR: ${rel} does not exist. Use type_code to create it.`;
         const original = before.content;
@@ -432,7 +465,15 @@ export class ToolHost {
    */
   private async commit(run: ToolRun, abs: string, rel: string, live: LiveEdit, before: PairFile | null): Promise<CommitOutcome> {
     const { ui } = this.deps;
-    const outcome = await this.deps.io.commit(abs, live.current, before?.hash ?? null, run.opId);
+    // Disk changes only at live: the commit starts there, and a rewind waits for it to settle (review #1).
+    await this.whenLive(run.signal);
+    let outcome: CommitOutcome;
+    this.inFlight++;
+    try {
+      outcome = await this.deps.io.commit(abs, live.current, before?.hash ?? null, run.opId);
+    } finally {
+      if (--this.inFlight === 0) for (const w of this.settledWaiters.splice(0)) w();
+    }
     if (outcome === "committed") {
       ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
       ui.filesChanged();
@@ -465,13 +506,16 @@ export class ToolHost {
         ui.setStatus("speaking");
         await this.speak(args.explanation ?? "", run.signal);
         if (run.signal.aborted) return "aborted";
+        const before = await this.snapshot();
+        // It launches (and shows) only at live: nothing runs while held (review #2).
+        await this.whenLive(run.signal);
+        if (run.signal.aborted) return "aborted";
         started = true;
         const id = `t${++this.termSeq}`;
         ui.transcript("tool", `▶ ${command}`);
         ui.broadcast({ type: "term_start", id, command });
         ui.setStatus("running");
         const timeoutMs = this.deps.commandTimeoutMs ?? 120_000;
-        const before = await this.snapshot();
         const res = await this.deps.io.runCommand(command, run.signal, (data) => ui.broadcast({ type: "term_data", id, data }), timeoutMs);
         ui.broadcast({ type: "term_exit", id, code: res.code, timedOut: res.timedOut, killed: res.killed });
         ui.transcript("tool", `■ exit ${res.code ?? "?"}${res.timedOut ? " (timed out)" : ""}${res.killed ? " (killed)" : ""}`);

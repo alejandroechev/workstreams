@@ -821,17 +821,119 @@ describe("ToolHost playback (ADR 052)", () => {
     let firstResult: string | undefined;
     void first.then((r) => (firstResult = r));
     await settle();
-    // Typed, and its explanation ends just as the navigator rewinds.
+    // Typed, and its explanation ends just as the navigator rewinds: nothing reaches disk while held (review #1).
     t.gate.pause();
     t.pendingSpeech.shift()!();
     await t.clock.advance(5000);
     await settle();
-    expect(t.io.files.get(at("a.js"))).toBe("abc");
+    expect(t.io.files.has(at("a.js"))).toBe(false);
+    expect(t.host.committing).toBe(false);
     expect(firstResult).toBeUndefined();
     expect(t.ui.of("editor_open").map((m) => m.path)).toEqual(["a.js"]);
     t.gate.resume();
     expect(await t.run(first)).toBe("typed 3 chars into a.js");
+    expect(t.io.files.get(at("a.js"))).toBe("abc");
     expect(await t.run(second)).toBe("typed 3 chars into b.js");
     expect(t.ui.of("editor_open").map((m) => m.path)).toEqual(["a.js", "b.js"]);
+  });
+});
+
+describe("ToolHost review round 1", () => {
+  /** A promise the test resolves. */
+  function deferred<T = void>() {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => (resolve = r));
+    return { promise, resolve };
+  }
+
+  it("#1 a native commit in flight is visible, and settles before anything may rewind", async () => {
+    const t = setup({ speed: 0 });
+    const write = deferred();
+    const commit = t.io.commit.bind(t.io);
+    t.io.commit = async (...a) => {
+      await write.promise;
+      return commit(...a);
+    };
+    const p = t.host.typeCode({ path: "a.js", code: "abc", explanation: "" });
+    await settle();
+    expect(t.host.committing).toBe(true);
+    let settled = false;
+    void t.host.commitsSettled().then(() => (settled = true));
+    await settle();
+    expect(settled).toBe(false);
+    write.resolve();
+    await settle();
+    expect(settled).toBe(true);
+    expect(t.host.committing).toBe(false);
+    expect(await t.run(p)).toBe("typed 3 chars into a.js");
+  });
+
+  it("#2 an edit read while held publishes no frame until playback is live", async () => {
+    const t = setup({ speed: 0, files: { "a.js": "OLD" } });
+    const read = deferred();
+    const readFile = t.io.readFile.bind(t.io);
+    t.io.readFile = async (abs) => {
+      await read.promise;
+      return readFile(abs);
+    };
+    const p = t.host.replaceCode({ path: "a.js", find: "OLD", replace: "NEW", explanation: "" });
+    await settle();
+    t.gate.pause();
+    read.resolve();
+    await t.clock.advance(2000);
+    await settle();
+    expect(t.ui.of("editor_open")).toEqual([]);
+    t.gate.resume();
+    expect(await t.run(p)).toMatch(/^replaced/);
+    expect(t.ui.of("editor_open")).toHaveLength(1);
+  });
+
+  it("#2 a command prepared while held does not launch, or show, until playback is live", async () => {
+    const t = setup({ muted: true });
+    const snap = deferred();
+    const snapshot = t.io.snapshot.bind(t.io);
+    t.io.snapshot = async () => {
+      await snap.promise;
+      return snapshot();
+    };
+    const p = t.host.runCommand({ command: "echo hi", explanation: "" });
+    await settle();
+    t.gate.pause();
+    snap.resolve();
+    await t.clock.advance(2000);
+    await settle();
+    expect(t.io.ran).toEqual([]);
+    expect(t.ui.of("term_start")).toEqual([]);
+    t.gate.resume();
+    expect(await t.run(p)).toMatch(/exit code 0/);
+    expect(t.io.ran).toEqual(["echo hi"]);
+  });
+
+  it("#3 a failing tool returns an ERROR, and only through the gate", async () => {
+    const t = setup({ muted: false });
+    t.host = new ToolHost({
+      workspace: ws,
+      clock: t.clock,
+      gate: t.gate,
+      router: t.router,
+      speech: { speak: () => Promise.reject(new Error("voice broke")) },
+      ui: t.ui,
+      io: t.io,
+      settings: () => t.settings,
+    });
+    t.gate.pause();
+    let result: string | undefined;
+    let failed = false;
+    t.host.askNavigator({ question: "Shall I?" }).then(
+      (r) => (result = r),
+      () => (failed = true),
+    );
+    await t.clock.advance(2000);
+    await settle();
+    expect([result, failed]).toEqual([undefined, false]);
+    t.gate.resume();
+    await settle();
+    expect(failed).toBe(false);
+    expect(result).toBe("ERROR: voice broke");
   });
 });

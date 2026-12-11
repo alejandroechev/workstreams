@@ -268,6 +268,10 @@ export class PairController {
   /** The next replay tick speaks a sentence starting exactly at the playhead. */
   private replayInclusive = true;
   private toolCalls: ToolCallEntry[] = [];
+  /** Player moves waiting for a native commit to settle (review #1). */
+  private historyChain: Promise<void> = Promise.resolve();
+  private historyQueued = 0;
+  private historyEpoch = 0;
   /** Bumped by every connect and dispose: an async CLI request of an older connection does nothing. */
   private connection = 0;
   private toolSeq = 0;
@@ -537,31 +541,61 @@ export class PairController {
   }
 
   /** `n` beats back (negative) or forward, in one move; the player pauses there, like a frame step. */
-  step(n: number): void {
-    this.playback.step(this.timeline, n, this.timeline.now());
-    this.afterSeek();
+  step(n: number): Promise<void> {
+    return this.viaHistory(() => {
+      this.playback.step(this.timeline, n, this.timeline.now());
+      this.afterSeek();
+    });
   }
 
   /** Jumps to a timeline time (a marker); the player pauses there. */
-  seek(t: number): void {
-    this.playback.seek(t, this.timeline.now());
-    this.afterSeek();
+  seek(t: number): Promise<void> {
+    return this.viaHistory(() => {
+      this.playback.seek(t, this.timeline.now());
+      this.afterSeek();
+    });
   }
 
   /** ⏪ / ⏩ and Option+Shift+←/→: 2x, 4x, 8x in that direction. */
-  cycleSpeed(dir: Direction): void {
-    this.playback.cycle(dir, this.timeline.now());
-    this.play();
+  cycleSpeed(dir: Direction): Promise<void> {
+    return this.viaHistory(() => {
+      this.playback.cycle(dir, this.timeline.now());
+      this.play();
+    });
   }
 
   /** Sets a speed and direction directly (the CLI). */
-  setPlaybackSpeed(speed: PlaySpeed, dir: Direction): void {
-    this.playback.set(speed, dir, this.timeline.now());
-    this.play();
+  setPlaybackSpeed(speed: PlaySpeed, dir: Direction): Promise<void> {
+    return this.viaHistory(() => {
+      this.playback.set(speed, dir, this.timeline.now());
+      this.play();
+    });
+  }
+
+  /**
+   * Runs a player move, but never while a native commit is under way: disk
+   * only changes at live, so entering history waits for the write to settle
+   * (review #1). Moves run in order; going live drops those still waiting.
+   */
+  private viaHistory(action: () => void): Promise<void> {
+    const epoch = this.historyEpoch;
+    const attempt = (): void | Promise<void> => {
+      if (epoch !== this.historyEpoch || this.disposed) return;
+      if (this.tools.committing) return this.tools.commitsSettled().then(attempt);
+      action();
+    };
+    if (this.historyQueued === 0 && !this.tools.committing) {
+      action();
+      return Promise.resolve();
+    }
+    this.historyQueued++;
+    this.historyChain = this.historyChain.then(attempt).finally(() => this.historyQueued--);
+    return this.historyChain;
   }
 
   /** Back to live: the chip and Option+L. Plays, unless the ask box holds the pause. */
   goLive(): void {
+    this.historyEpoch++;
     this.playback.live();
     this.cancelReplay();
     if (!this.askHeld) this.userPaused = false;
@@ -769,7 +803,7 @@ export class PairController {
       case "pair.seek": {
         const raw = typeof p.beats === "number" ? p.beats : /^\s*-?\d+\s*$/.test(String(p.beats ?? "")) ? Number(p.beats) : NaN;
         if (!Number.isSafeInteger(raw) || raw === 0) throw new PairCliError("BAD_PARAMS", "beats must be a non-zero whole number (negative steps back).");
-        this.step(raw);
+        await this.step(raw);
         break;
       }
       case "pair.live":
@@ -780,7 +814,7 @@ export class PairController {
         if (![1, 2, 4, 8].includes(value)) throw new PairCliError("BAD_PARAMS", "value must be 1, 2, 4 or 8.");
         const direction = p.direction ?? "forward";
         if (direction !== "forward" && direction !== "reverse") throw new PairCliError("BAD_PARAMS", 'direction must be "forward" or "reverse".');
-        this.setPlaybackSpeed(value as PlaySpeed, direction === "forward" ? 1 : -1);
+        await this.setPlaybackSpeed(value as PlaySpeed, direction === "forward" ? 1 : -1);
         break;
       }
       default:

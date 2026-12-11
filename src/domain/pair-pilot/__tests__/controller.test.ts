@@ -1002,6 +1002,54 @@ describe("PairController playback (ADR 052)", () => {
     expect(t.port.sends.length).toBe(sends);
   });
 
+  it("review #1: a rewind waits for a native commit in flight; disk never changes while behind", async () => {
+    const t = timed();
+    t.c.start("x");
+    t.c.setSpeed(40);
+    let release!: () => void;
+    const commit = t.port.commitFile.bind(t.port);
+    t.port.commitFile = (...a) =>
+      new Promise((r) => {
+        release = () => r(commit(...a));
+      });
+    const behindWhenWritten: boolean[] = [];
+    const set = t.port.files.set.bind(t.port.files);
+    t.port.files.set = (k, v) => (behindWhenWritten.push(t.c.snapshot().playback.behind), set(k, v));
+    let result: string | undefined;
+    void t.port.handlers!.onToolCall({ callId: "1", name: "type_code", args: { path: "a.js", code: "abc", explanation: "" } }).then((r) => (result = r));
+    await runUntil(t.clock, () => t.c.tools.committing);
+    t.c.step(-1);
+    const seeking = t.port.cli!({ requestId: "r", cmd: "pair.seek", params: { beats: -1 } }) as Promise<ReturnType<PairController["cliStatus"]>>;
+    expect(t.c.snapshot().playback.behind).toBe(false);
+    release();
+    const st = await seeking;
+    expect(st.playhead.behind_ms).toBeGreaterThan(0);
+    expect(t.c.snapshot().playback.behind).toBe(true);
+    expect(behindWhenWritten).toEqual([false]);
+    expect(t.port.files.get("/ws/a.js")).toBe("abc");
+    // A result the gate may have caught is only given back at live.
+    if (result === undefined) {
+      t.c.goLive();
+      await runUntil(t.clock, () => result !== undefined);
+    }
+    expect(result).toBe("typed 3 chars into a.js");
+  });
+
+  it("review #3: Stop releases a step held while rewound", async () => {
+    const t = timed();
+    t.c.start("x");
+    t.c.setSpeed(10);
+    let result: string | undefined;
+    void t.port.handlers!.onToolCall({ callId: "1", name: "type_code", args: { path: "a.js", code: "abcdefghij".repeat(3), explanation: "" } }).then((r) => (result = r));
+    await runUntil(t.clock, () => (t.c.snapshot().liveDoc?.content.length ?? 0) > 5);
+    t.c.step(-1);
+    await runUntil(t.clock, () => false, 20);
+    expect(result).toBeUndefined();
+    void t.c.stop();
+    await runUntil(t.clock, () => result !== undefined);
+    expect(result).toMatch(/^ABORTED/);
+  });
+
   it("mutes the replay voice with the live one", () => {
     const t = timed();
     t.c.setMuted(true);
