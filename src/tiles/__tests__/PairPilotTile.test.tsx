@@ -6,7 +6,7 @@ import PairPilotTile, { readPairConfig, writePairConfig } from "../PairPilotTile
 import { FAKE_FIZZBUZZ } from "../../domain/pair-pilot/fake-agent";
 
 vi.mock("@monaco-editor/react", () => ({
-  default: ({ value }: { value: string }) => <div data-testid="monaco">{value}</div>,
+  default: ({ defaultValue }: { defaultValue: string }) => <div data-testid="monaco">{defaultValue}</div>,
 }));
 vi.mock("../RepoExplorerTile", () => ({
   default: ({ configJson }: { configJson: string }) => <div data-testid="explorer">{configJson}</div>,
@@ -102,7 +102,8 @@ describe("PairPilotTile", () => {
     fireEvent.click(screen.getByTestId("pp-start"));
     expect(await screen.findByTestId("pp-tile")).toBeTruthy();
     await waitFor(() => expect(screen.getByTestId("pp-editor").getAttribute("data-path")).toBe("fizzbuzz.js"), { timeout: 5000 });
-    await waitFor(() => expect(screen.getByTestId("pp-question").textContent).toMatch(/runner/), { timeout: 5000 });
+    await waitFor(() => expect(screen.getByTestId("pp-subtitle").getAttribute("data-role")).toBe("question"), { timeout: 5000 });
+    expect(screen.getByTestId("pp-subtitle").textContent).toMatch(/runner/);
     expect(await backend.readFile(`${W}/fizzbuzz.js`)).toBe(FAKE_FIZZBUZZ);
     // The focus view: no transcript or terminal until their panes open.
     expect(screen.queryByTestId("pp-transcript")).toBeNull();
@@ -117,6 +118,11 @@ describe("PairPilotTile", () => {
     fireEvent.keyDown(ask, { key: "Enter" });
     expect(ask.value).toBe("");
     await waitFor(() => expect(screen.getByTestId("pp-terminal").textContent).toContain("[exit 0]"), { timeout: 5000 });
+    expect(screen.getByTestId("pp-chip-command").textContent).toBe("node fizzbuzz.js → exit 0");
+    fireEvent.click(screen.getByTestId("pp-rail-tools"));
+    expect(screen.queryByTestId("pp-pane")).toBeNull();
+    fireEvent.click(screen.getByTestId("pp-chip-command"));
+    expect(screen.getByTestId("pp-pane").getAttribute("data-pane")).toBe("tools");
     expect(screen.getByTestId("pp-terminal").textContent).toContain("$ node fizzbuzz.js");
     await waitFor(() => expect(screen.getByTestId("pp-status").textContent).toBe("1× · Idle"), { timeout: 5000 });
   });

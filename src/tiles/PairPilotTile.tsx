@@ -17,6 +17,7 @@ import { baseSpeed, fileListEntries, isNarrow, playerStatus, readPane, togglePan
 import { ConfigPersister } from "../domain/pair-pilot/persist";
 import { getAppSettings } from "../domain/app-settings";
 import { AskBox, FileTabs, Pane, PairEditor, Rail, SettingsPane, StartScreen, ToolsPane, Transcript } from "./pair-pilot/PairPanels";
+import { Subtitles } from "./pair-pilot/Player";
 import RepoExplorerTile from "./RepoExplorerTile";
 
 interface Props {
@@ -221,6 +222,16 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const [pane, setPane] = useState<PaneId | null>(readPane(initial.current.pane));
   extras.current = { voice, rate, pane };
   const [explorerPath, setExplorerPath] = useState<string | null>(null);
+  // The subtitles' height: the editor keeps the agent's caret above it.
+  const subtitlesRef = useRef<HTMLDivElement | null>(null);
+  const [subtitleHeight, setSubtitleHeight] = useState(0);
+  useEffect(() => {
+    const el = subtitlesRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => setSubtitleHeight(Math.ceil((entries[0]?.contentRect.height ?? 0) + 14)));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [snapshot?.started]);
 
   // ---- the ask box keeps focus while the tile is focused ----
   const askRef = useRef<HTMLInputElement | null>(null);
@@ -259,6 +270,11 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   }
 
   const savePrefs = () => persister.save({ ...readPairConfig(latestConfig.current), ...controllerConfig(snapshot) });
+  const openPane = (next: PaneId | null) => {
+    setPane(next);
+    extras.current = { ...extras.current, pane: next };
+    savePrefs();
+  };
   const tabs = fileListEntries([...snapshot.files, ...opened], snapshot.editing, snapshot.unfinished);
   const paneBody =
     pane === "chat" ? (
@@ -306,7 +322,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       />
       <div style={{ flex: 1, display: "flex", minHeight: 0, position: "relative" }}>
         <div data-testid="pp-editor-area" style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, position: "relative" }}>
-          <PairEditor path={shownPath} content={shownContent} live={viewPath === null ? agentDoc : null} />
+          <PairEditor path={shownPath} content={shownContent} live={viewPath === null ? agentDoc : null} scope={`pair-pilot/${tileId}`} obscuredBottom={subtitleHeight} />
+          <Subtitles ref={subtitlesRef} subtitle={snapshot.view.subtitle} command={snapshot.view.command} onCommand={() => openPane("tools")} />
         </div>
         {pane && paneBody && (
           <Pane id={pane} overlay={narrow}>
@@ -315,12 +332,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         )}
         <Rail
           open={pane}
-          onToggle={(id) => {
-            const next = togglePane(pane, id);
-            setPane(next);
-            extras.current = { ...extras.current, pane: next };
-            savePrefs();
-          }}
+          onToggle={(id) => openPane(togglePane(pane, id))}
         />
       </div>
       <div data-testid="pp-player" style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 8px", borderTop: "1px solid #313244", background: "#181825", fontSize: 11, color: "#7f849c" }}>
@@ -331,7 +343,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       <AskBox
         ref={askRef}
         value={ask}
-        waiting={snapshot.waitingQuestion}
+        waiting={snapshot.waitingQuestion !== null}
         onChange={(v) => {
           setAsk(v);
           controller.askInput(v);

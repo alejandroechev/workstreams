@@ -332,19 +332,76 @@ export function ToolsPane({ runs, calls }: { runs: TermRun[]; calls: ToolCallEnt
 type MonacoEditor = Parameters<OnMount>[0];
 type Monaco = Parameters<OnMount>[1];
 
-/** The read-only editor; when showing the agent's file it marks its caret and highlight. */
-export function PairEditor({ path, content, live }: { path: string | null; content: string; live: LiveDoc | null }) {
+/** A selection in the editor: 1-based lines, the end line excluding a selection that stops at its column 1. */
+export interface EditorSelection {
+  startLine: number;
+  endLine: number;
+  text: string;
+}
+
+/** How long after the last selection change (a drag, a double or triple click, shift+arrows) it becomes a chip. */
+export const SELECTION_SETTLE_MS = 300;
+
+/** The smallest single edit turning `from` into `to`: common prefix and suffix kept. */
+export function minimalEdit(from: string, to: string): { start: number; end: number; text: string } | null {
+  if (from === to) return null;
+  let start = 0;
+  const max = Math.min(from.length, to.length);
+  while (start < max && from[start] === to[start]) start++;
+  let tail = 0;
+  while (tail < max - start && from[from.length - 1 - tail] === to[to.length - 1 - tail]) tail++;
+  return { start, end: from.length - tail, text: to.slice(start, to.length - tail) };
+}
+
+/**
+ * The read-only editor; when showing the agent's file it marks its caret and
+ * highlight. Content changes are applied as minimal model edits, so a
+ * selection survives the agent typing; the caret is kept clear of the
+ * `obscuredBottom` pixels the subtitles cover; settled non-empty selections
+ * are reported through `onSelect`.
+ */
+export function PairEditor({
+  path,
+  content,
+  live,
+  scope = "pair-pilot",
+  obscuredBottom = 0,
+  onSelect,
+}: {
+  path: string | null;
+  content: string;
+  live: LiveDoc | null;
+  scope?: string;
+  obscuredBottom?: number;
+  onSelect?(selection: EditorSelection): void;
+}) {
   const editorRef = useRef<{ editor: MonacoEditor; monaco: Monaco } | null>(null);
   const decorations = useRef<string[]>([]);
+  const onSelectRef = useRef(onSelect);
+  onSelectRef.current = onSelect;
+  const obscuredRef = useRef(obscuredBottom);
+  obscuredRef.current = obscuredBottom;
+  const cleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => cleanupRef.current?.(), []);
   useEffect(() => {
     const m = editorRef.current;
     const model = m?.editor.getModel();
     if (!m || !model) return;
+    const edit = minimalEdit(model.getValue(), content);
+    if (edit) {
+      const a = model.getPositionAt(edit.start);
+      const b = model.getPositionAt(edit.end);
+      model.applyEdits([{ range: new m.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column), text: edit.text, forceMoveMarkers: true }]);
+    }
     const next: Parameters<MonacoEditor["deltaDecorations"]>[1] = [];
     if (live && live.caret !== null && live.caret <= content.length) {
       const pos = model.getPositionAt(live.caret);
       next.push({ range: new m.monaco.Range(pos.lineNumber, pos.column, pos.lineNumber, pos.column), options: { beforeContentClassName: "pp-agent-caret" } });
       m.editor.revealPositionInCenterIfOutsideViewport(pos);
+      // Keep the caret above the subtitles.
+      const seen = m.editor.getScrolledVisiblePosition(pos);
+      const clear = m.editor.getLayoutInfo().height - obscuredRef.current;
+      if (seen && seen.top + seen.height > clear) m.editor.setScrollTop(m.editor.getScrollTop() + seen.top + seen.height - clear + 4);
     }
     if (live?.highlight) {
       const a = model.getPositionAt(live.highlight.from);
@@ -352,7 +409,54 @@ export function PairEditor({ path, content, live }: { path: string | null; conte
       next.push({ range: new m.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column), options: { className: "pp-agent-highlight" } });
     }
     decorations.current = m.editor.deltaDecorations(decorations.current, next);
-  }, [live, content]);
+  }, [live, content, path]);
+  useEffect(() => {
+    editorRef.current?.editor.updateOptions({ padding: { bottom: obscuredBottom } });
+  }, [obscuredBottom]);
+  const onMount: OnMount = (editor, monaco) => {
+    editorRef.current = { editor, monaco };
+    cleanupRef.current?.();
+    let down = false;
+    let pending: { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number; isEmpty(): boolean } | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const settle = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const sel = pending;
+        pending = null;
+        const model = editor.getModel();
+        if (!sel || sel.isEmpty() || !model) return;
+        const endLine = sel.endColumn === 1 && sel.endLineNumber > sel.startLineNumber ? sel.endLineNumber - 1 : sel.endLineNumber;
+        onSelectRef.current?.({ startLine: sel.startLineNumber, endLine, text: model.getValueInRange(sel) });
+      }, SELECTION_SETTLE_MS);
+    };
+    const subs = [
+      editor.onMouseDown(() => {
+        down = true;
+        clearTimeout(timer);
+      }),
+      editor.onDidChangeCursorSelection((e) => {
+        // The agent's typing moves a selection; it is not a new one.
+        if (e.source === "modelChange") return;
+        pending = e.selection;
+        if (!down) settle();
+      }),
+    ];
+    const up = () => {
+      if (!down) return;
+      down = false;
+      settle();
+    };
+    window.addEventListener("mouseup", up);
+    cleanupRef.current = () => {
+      clearTimeout(timer);
+      window.removeEventListener("mouseup", up);
+      for (const d of subs) d.dispose();
+    };
+    const model = editor.getModel();
+    if (model && model.getValue() !== content) model.setValue(content);
+    editor.updateOptions({ padding: { bottom: obscuredRef.current } });
+  };
   return (
     <div data-testid="pp-editor" data-path={path ?? ""} data-length={content.length} style={{ flex: 1, minHeight: 0, position: "relative" }}>
       <pre data-testid="pp-editor-text" hidden>
@@ -364,13 +468,11 @@ export function PairEditor({ path, content, live }: { path: string | null; conte
       ) : (
         <Editor
           height="100%"
-          path={`pair-pilot/${path}`}
+          path={`${scope}/${path}`}
           language={detectLanguage(path)}
-          value={content}
+          defaultValue={content}
           theme="vs-dark"
-          onMount={(editor, monaco) => {
-            editorRef.current = { editor, monaco };
-          }}
+          onMount={onMount}
           options={{ readOnly: true, minimap: { enabled: false }, fontSize: 12, scrollBeyondLastLine: false, wordWrap: "on", domReadOnly: true }}
         />
       )}
@@ -448,14 +550,10 @@ export function TerminalPanel({ runs }: { runs: TermRun[] }) {
   );
 }
 
-export const AskBox = forwardRef<HTMLInputElement, { value: string; waiting: string | null; onChange(v: string): void; onSubmit(v: string): void }>(function AskBox(p, ref) {
+/** The ask box; the agent's question shows as a subtitle, so here it only changes the hint. */
+export const AskBox = forwardRef<HTMLInputElement, { value: string; waiting: boolean; onChange(v: string): void; onSubmit(v: string): void }>(function AskBox(p, ref) {
   return (
     <div style={{ display: "flex", gap: 6, padding: 6, borderTop: "1px solid #313244", alignItems: "center" }}>
-      {p.waiting && (
-        <span data-testid="pp-question" style={{ fontSize: 11, color: "#f9e2af", maxWidth: "40%" }}>
-          {p.waiting}
-        </span>
-      )}
       <input
         ref={ref}
         data-testid="pp-ask"

@@ -1,11 +1,84 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AskBox, FileTabs, ModelSelect, Pane, PairEditor, Rail, SettingsPane, StartScreen, TerminalPanel, ToolsPane, Transcript } from "../PairPanels";
+import { AskBox, FileTabs, ModelSelect, Pane, PairEditor, Rail, SELECTION_SETTLE_MS, SettingsPane, StartScreen, TerminalPanel, ToolsPane, Transcript, minimalEdit } from "../PairPanels";
 import type { PairSnapshot } from "../../../domain/pair-pilot/controller";
 
-vi.mock("@monaco-editor/react", () => ({
-  default: ({ value, path }: { value: string; path: string }) => <div data-testid="monaco" data-path={path}>{value}</div>,
-}));
+/** A fake Monaco editor: enough model and editor for PairEditor's edits, caret and selections. */
+class FakeModel {
+  constructor(public value: string) {}
+  edits: Array<{ text: string }> = [];
+  getValue() {
+    return this.value;
+  }
+  setValue(v: string) {
+    this.value = v;
+  }
+  getPositionAt(offset: number) {
+    const before = this.value.slice(0, offset).split("\n");
+    return { lineNumber: before.length, column: before[before.length - 1]!.length + 1 };
+  }
+  offsetAt(line: number, column: number) {
+    const lines = this.value.split("\n");
+    let o = 0;
+    for (let i = 0; i < line - 1; i++) o += lines[i]!.length + 1;
+    return o + column - 1;
+  }
+  getValueInRange(r: { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number }) {
+    return this.value.slice(this.offsetAt(r.startLineNumber, r.startColumn), this.offsetAt(r.endLineNumber, r.endColumn));
+  }
+  applyEdits(edits: Array<{ range: { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number }; text: string }>) {
+    for (const e of edits) {
+      this.edits.push({ text: e.text });
+      const a = this.offsetAt(e.range.startLineNumber, e.range.startColumn);
+      const b = this.offsetAt(e.range.endLineNumber, e.range.endColumn);
+      this.value = this.value.slice(0, a) + e.text + this.value.slice(b);
+    }
+  }
+}
+const fake = vi.hoisted(() => ({ editor: null as null | Record<string, unknown> }));
+vi.mock("@monaco-editor/react", async () => {
+  const { useEffect } = await import("react");
+  class Range {
+    constructor(
+      public startLineNumber: number,
+      public startColumn: number,
+      public endLineNumber: number,
+      public endColumn: number,
+    ) {}
+  }
+  function FakeMonaco({ defaultValue, path, onMount }: { defaultValue: string; path: string; onMount?: (e: unknown, m: unknown) => void }) {
+      useEffect(() => {
+        const model = new FakeModel("");
+        const handlers: Record<string, (e: unknown) => void> = {};
+        const editor = {
+          model,
+          handlers,
+          scrollTop: 0,
+          visible: null as null | { top: number; height: number },
+          options: {} as Record<string, unknown>,
+          getModel: () => model,
+          deltaDecorations: (_old: string[], next: unknown[]) => next.map((_, i) => `d${i}`),
+          revealPositionInCenterIfOutsideViewport: () => {},
+          getScrolledVisiblePosition: () => editor.visible,
+          getLayoutInfo: () => ({ height: 300 }),
+          getScrollTop: () => editor.scrollTop,
+          setScrollTop: (v: number) => (editor.scrollTop = v),
+          updateOptions: (o: Record<string, unknown>) => Object.assign(editor.options, o),
+          onMouseDown: (fn: (e: unknown) => void) => ((handlers.mousedown = fn), { dispose: () => delete handlers.mousedown }),
+          onDidChangeCursorSelection: (fn: (e: unknown) => void) => ((handlers.selection = fn), { dispose: () => delete handlers.selection }),
+        };
+        fake.editor = editor;
+        onMount?.(editor, { Range });
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, []);
+      return (
+        <div data-testid="monaco" data-path={path}>
+          {defaultValue}
+        </div>
+      );
+  }
+  return { default: FakeMonaco };
+});
 
 afterEach(cleanup);
 
@@ -171,6 +244,73 @@ describe("Rail and panes", () => {
   });
 });
 
+describe("PairEditor (v2)", () => {
+  type FakeEditor = { model: FakeModel; handlers: Record<string, (e: unknown) => void>; scrollTop: number; visible: { top: number; height: number } | null; options: Record<string, unknown> };
+  const ed = () => fake.editor as unknown as FakeEditor;
+  const sel = (sl: number, sc: number, el: number, ec: number) => ({ startLineNumber: sl, startColumn: sc, endLineNumber: el, endColumn: ec, isEmpty: () => sl === el && sc === ec });
+
+  it("applies the agent's typing as one minimal edit, so a selection survives it", () => {
+    const { rerender } = render(<PairEditor path="a.js" content="abc" live={null} />);
+    expect(ed().model.getValue()).toBe("abc");
+    rerender(<PairEditor path="a.js" content="abXc" live={null} />);
+    expect(ed().model.getValue()).toBe("abXc");
+    expect(ed().model.edits).toEqual([{ text: "X" }]);
+  });
+
+  it("scrolls the agent's caret clear of the subtitles", () => {
+    const live = (content: string) => ({ path: "a.js", content, caret: content.length, highlight: null });
+    const { rerender } = render(<PairEditor path="a.js" content="ab" live={live("ab")} obscuredBottom={60} />);
+    expect(ed().options.padding).toEqual({ bottom: 60 });
+    ed().visible = { top: 280, height: 18 };
+    rerender(<PairEditor path="a.js" content="abc" live={live("abc")} obscuredBottom={60} />);
+    expect(ed().scrollTop).toBe(62);
+    ed().visible = { top: 100, height: 18 };
+    rerender(<PairEditor path="a.js" content="abcd" live={live("abcd")} obscuredBottom={60} />);
+    expect(ed().scrollTop).toBe(62);
+  });
+
+  it("reports a settled, non-empty selection with its lines and text; not the agent's typing", () => {
+    vi.useFakeTimers();
+    try {
+      const onSelect = vi.fn();
+      render(<PairEditor path="a.js" content={"l1\nl2\nl3\nfour\nfive\nsix\n"} live={null} onSelect={onSelect} />);
+      act(() => {
+        ed().handlers.mousedown!({});
+        ed().handlers.selection!({ source: "mouse", selection: sel(4, 1, 4, 3) });
+        ed().handlers.selection!({ source: "mouse", selection: sel(4, 1, 6, 1) });
+        vi.advanceTimersByTime(SELECTION_SETTLE_MS * 2);
+      });
+      expect(onSelect).not.toHaveBeenCalled();
+      act(() => {
+        window.dispatchEvent(new MouseEvent("mouseup"));
+        vi.advanceTimersByTime(SELECTION_SETTLE_MS);
+      });
+      expect(onSelect).toHaveBeenCalledWith({ startLine: 4, endLine: 5, text: "four\nfive\n" });
+      act(() => {
+        ed().handlers.selection!({ source: "modelChange", selection: sel(1, 1, 1, 3) });
+        ed().handlers.selection!({ source: "mouse", selection: sel(2, 2, 2, 2) });
+        window.dispatchEvent(new MouseEvent("mouseup"));
+        vi.advanceTimersByTime(SELECTION_SETTLE_MS);
+      });
+      expect(onSelect).toHaveBeenCalledTimes(1);
+      act(() => {
+        ed().handlers.selection!({ source: "keyboard", selection: sel(6, 1, 6, 4) });
+        vi.advanceTimersByTime(SELECTION_SETTLE_MS);
+      });
+      expect(onSelect).toHaveBeenLastCalledWith({ startLine: 6, endLine: 6, text: "six" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("finds the minimal edit between two texts", () => {
+    expect(minimalEdit("abc", "abc")).toBeNull();
+    expect(minimalEdit("abc", "abXc")).toEqual({ start: 2, end: 2, text: "X" });
+    expect(minimalEdit("aaa", "aa")).toEqual({ start: 2, end: 3, text: "" });
+    expect(minimalEdit("", "new")).toEqual({ start: 0, end: 0, text: "new" });
+  });
+});
+
 describe("PairEditor", () => {
   it("shows a placeholder until the agent opens a file, then the content", () => {
     const { rerender } = render(<PairEditor path={null} content="" live={null} />);
@@ -240,13 +380,13 @@ describe("StartScreen, ModelSelect and AskBox", () => {
     expect([...screen.getByTestId("m").querySelectorAll("option")].map((o) => o.textContent)).toEqual(["b", "a"]);
   });
 
-  it("submits on Enter and shows the agent's question", () => {
+  it("submits on Enter, hinting an answer while the agent waits", () => {
     const onSubmit = vi.fn();
-    render(<AskBox value="yes" waiting="Add a runner?" onChange={vi.fn()} onSubmit={onSubmit} />);
+    render(<AskBox value="yes" waiting onChange={vi.fn()} onSubmit={onSubmit} />);
     fireEvent.keyDown(screen.getByTestId("pp-ask"), { key: "Enter" });
     fireEvent.keyDown(screen.getByTestId("pp-ask"), { key: "a" });
     expect(onSubmit).toHaveBeenCalledWith("yes");
     expect(onSubmit).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("pp-question").textContent).toBe("Add a runner?");
+    expect(screen.getByTestId("pp-ask").getAttribute("placeholder")).toMatch(/answer/);
   });
 });
