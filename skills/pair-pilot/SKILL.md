@@ -91,7 +91,10 @@ the player is behind live **the agent holds**: its current step does not
 finish and no new one starts until playback reaches live again. Forward
 playback stops at live and drops to 1×. Speech plays only at 1× forward;
 faster or reversed playback shows subtitles only. `pair.seek` pauses the player
-where it lands, like a frame step.
+where it lands, like a frame step. A rewind waits for a running command or
+save to finish first; if that takes more than 10 s, `pair.seek` /
+`pair.speed` fail with `PAIR_BUSY` (nothing happens later) — retry when it
+has finished.
 
 ## Read its status
 

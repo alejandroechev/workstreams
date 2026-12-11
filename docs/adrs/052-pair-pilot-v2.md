@@ -81,14 +81,23 @@ since faster means catching up through the recording. The Speed slider and
 Instant are gone (a stored Instant of 0 still means instant, and the slider
 shows it as the fastest).
 
-**Nothing reaches disk or the agent while behind** (review round 1). The
-tool host checks the gate and starts each irreversible action in one
-synchronous step — an edit's first frame, a command's launch, a native
-commit — and re-checks after every asynchronous preparation (a file read, the
-pre-command snapshot). A rewind that arrives while a native commit is in
-flight waits for it to settle, so disk only changes at live. A failing call
-returns an `ERROR` through the same final gate as any result; Stop releases
-the gate, so held calls still end.
+**Live is one synchronous decision point** (review rounds 1–2). The pause
+gate grants *effect tokens*: every effect — an edit's frame, a sentence's
+subtitle and voice, a native write, a command's launch, a result or `ERROR`
+handed back to the engine — takes a token with `tryEnter()` in the same
+synchronous step as it acts, with no await between the check and the act; if
+the gate is held it waits and tries again. A write holds its token until the
+native commit (and its frames) are done; a command holds it from dispatch
+until the process has exited or been killed. A rewind (step back, a marker,
+reverse playback) requested while a token is held is *pending*: the gate is
+held at once, so nothing new starts, the status reads "Rewind after command
+finishes…" or "Rewind after save…", and the rewind begins when the tokens
+are released. Enter, Go Live, Stop, dispose and a CLI deadline (10 s, then
+`PAIR_BUSY`) cancel a pending rewind — it never runs later — and Stop
+releases the tokens of the run it cancels once its op is cancelled, so a
+stuck write cannot wedge the player. A Stop never authorises a write; an
+interrupted edit is saved, at live. So disk never changes, no command runs
+and nothing is handed to the agent while the playhead is behind.
 
 **Holding a step forever is safe.** The native relay waits for a tool's
 result with no deadline once the tile has acknowledged the call (only the
@@ -153,13 +162,17 @@ answer, or the `INTERRUPTED` result, wherever the router delivers it.
   Disk is never passed off as the past.
 - **Capture:** a selection's text, file and playhead are taken as it is made;
   only its chip waits for it to settle, and a send takes a selection still
-  settling. The editor keeps one newline form (LF) and translates the agent's
-  offsets, while a selection keeps the file's own newlines.
+  settling. Only the user's own selections count (not a tab's restored one).
+  The editor keeps one newline form (LF) and translates the agent's offsets,
+  while a selection keeps the file's own newlines; `pair.say` slices lines by
+  the same rules, and takes every in-memory version (and the viewing block)
+  at the moment it arrives, before reading any file from disk.
 
 ### CLI parity
 
 `pair.status` gains `playhead {behind_ms, speed, direction}`. New:
-`pair.seek beats=±n` (a safe integer, moved in one step and clamped),
+`pair.seek beats=±n` (a safe integer, moved in one step and clamped; it
+waits up to 10 s for a running save or command, then fails with `PAIR_BUSY`),
 `pair.live`, `pair.speed value=1|2|4|8 direction=forward|reverse` (1× reverse
 included). `pair.say` takes optional `selections`, a JSON
 list of `{path, start_line, end_line}` read as the player shows them. The

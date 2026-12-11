@@ -3568,7 +3568,7 @@ fn pair_relay(
     // The tile works in JavaScript numbers: beats must be a safe integer.
     const MAX_SAFE: i64 = (1 << 53) - 1;
     if cmd == "pair.seek"
-        && !matches!(whole_number(params.get("beats")), Some(n) if n != 0 && n.abs() <= MAX_SAFE)
+        && !matches!(whole_number(params.get("beats")), Some(n) if n != 0 && (-MAX_SAFE..=MAX_SAFE).contains(&n))
     {
         return Err(AgentError::new(
             "BAD_PARAMS",
@@ -8248,6 +8248,12 @@ mod tests {
             serde_json::json!({"beats": "-99999999999999999999"}),
         );
         bad("pair.seek", serde_json::json!({"beats": 1.5}));
+        // Round 2 #8: i64::MIN must not overflow the check.
+        bad(
+            "pair.seek",
+            serde_json::json!({"beats": i64::MIN.to_string()}),
+        );
+        bad("pair.seek", serde_json::json!({"beats": i64::MIN}));
         ok(
             "pair.speed",
             serde_json::json!({"value": "4", "direction": "reverse"}),
