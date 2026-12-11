@@ -28,10 +28,16 @@ const TILE = "smoke-v2";
 const QUESTION = "why is this here?";
 const HOLD_MS = 8000;
 
-/** Identifier-like words of a line, to see whether an answer refers to it. */
+/**
+ * Identifier-like words of a line (lowercased), to see whether an answer refers
+ * to it. Keywords are dropped unless the line has nothing else, so a selected
+ * `function main() {` or `for (…) {` line can still be matched.
+ */
 function words(text: string): string[] {
   const common = new Set(["const", "let", "var", "return", "function", "for", "if", "else", "the", "and", "module", "exports"]);
-  return [...new Set(text.match(/[A-Za-z_][A-Za-z0-9_]{2,}|\d+/g) ?? [])].filter((w) => !common.has(w));
+  const all = [...new Set((text.match(/[A-Za-z_][A-Za-z0-9_]{2,}|\d+/g) ?? []).map((w) => w.toLowerCase()))];
+  const specific = all.filter((w) => !common.has(w));
+  return specific.length > 0 ? specific : all;
 }
 
 test("AT-14: a real pairing — rewind, hold, select the past, ask, finish, node --test", async () => {
@@ -118,7 +124,7 @@ test("AT-14: a real pairing — rewind, hold, select the past, ask, finish, node
     const received = interrupted >= 0 ? port.tools[interrupted]!.result : "";
     const answer = port.tools.find((t, i) => i > interrupted && t.name === "say");
     const answerText = String(answer?.args.text ?? "");
-    const shared = words(chip.text).filter((w) => answerText.includes(w));
+    const shared = words(chip.text).filter((w) => answerText.toLowerCase().includes(w));
     const files = readdirSync(workspace);
     const verify = spawnSync("node", ["--test"], { cwd: workspace, encoding: "utf8" });
     const report = [
