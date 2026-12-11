@@ -308,6 +308,24 @@ describe("PairPilotTile review round 2", () => {
   });
 });
 
+describe("PairPilotTile review round 3", () => {
+  it("#5 a pinned tab shows the file as the agent left it, not a stale earlier read", async () => {
+    const { backend } = setup(JSON.stringify({ pair: { speed: 0, transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }), W, { "notes.md": "# Notes" });
+    const handlers = (backend.pairPilot() as unknown as { handlers: Map<string, { onToolCall(c: unknown): Promise<string> }> }).handlers;
+    fireEvent.click(await screen.findByTestId("pp-tabs-menu"));
+    fireEvent.click(await screen.findByText("notes.md"));
+    await waitFor(() => expect(screen.getByTestId("pp-editor-text").textContent).toBe("# Notes"));
+    // The agent rewrites notes.md, then moves on to another file.
+    await act(async () => {
+      await handlers.get("t1")!.onToolCall({ callId: "1", name: "type_code", args: { path: "notes.md", code: "# New", explanation: "" } });
+      await handlers.get("t1")!.onToolCall({ callId: "2", name: "type_code", args: { path: "other.md", code: "o", explanation: "" } });
+    });
+    expect(await backend.readFile(`${W}/notes.md`)).toBe("# New");
+    await waitFor(() => expect(screen.getByTestId("pp-editor").getAttribute("data-path")).toBe("notes.md"));
+    await waitFor(() => expect(screen.getByTestId("pp-editor-text").textContent).toBe("# New"));
+  });
+});
+
 describe("pair config helpers", () => {
   it("reads and writes the pair part, keeping other keys", () => {
     expect(readPairConfig("not json")).toEqual({});

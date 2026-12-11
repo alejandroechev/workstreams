@@ -186,7 +186,37 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const [viewPath, setViewPath] = useState<string | null>(null);
   // A tab's disk read, keyed by workspace and path: a slower, superseded read never lands under another tab.
   const [disk, setDisk] = useState<Record<string, string>>({});
-  const diskKey = (rel: string) => `${workspace}\u0000${rel}`;
+  const diskKey = useCallback((rel: string) => `${workspace}\u0000${rel}`, [workspace]);
+  // Each path's latest read request: an older read never overwrites a newer read or a saved frame.
+  const readSeq = useRef<Record<string, number>>({});
+  const readDisk = useCallback(
+    (rel: string) => {
+      const key = diskKey(rel);
+      const seq = (readSeq.current[key] ?? 0) + 1;
+      readSeq.current[key] = seq;
+      const land = (content: string) => readSeq.current[key] === seq && setDisk((d) => ({ ...d, [key]: content }));
+      port
+        .readFile(workspace, `${workspace.replace(/\/+$/, "")}/${rel}`)
+        .then((f) => land(f?.content ?? ""))
+        .catch((e: unknown) => land(`Could not open ${rel}: ${e instanceof Error ? e.message : String(e)}`));
+    },
+    [diskKey, port, workspace],
+  );
+  // When the workspace changes (a save, a command), every opened tab is read again (review round 3 #5).
+  const filesVersion = snapshot?.filesVersion ?? 0;
+  const openedRef = useRef(opened);
+  openedRef.current = opened;
+  useEffect(() => {
+    for (const rel of openedRef.current) readDisk(rel);
+  }, [filesVersion, readDisk]);
+  // A saved (or rolled back) agent file is what is on disk now: the cache takes it at once.
+  const savedDoc = snapshot?.liveDoc && snapshot.liveDoc.caret === null ? snapshot.liveDoc : null;
+  useEffect(() => {
+    if (!savedDoc) return;
+    const key = diskKey(savedDoc.path);
+    readSeq.current[key] = (readSeq.current[key] ?? 0) + 1;
+    setDisk((d) => (d[key] === savedDoc.content ? d : { ...d, [key]: savedDoc.content }));
+  }, [savedDoc, diskKey]);
   const agentDoc = snapshot?.view.doc ?? null;
   useEffect(() => {
     if (follow) setViewPath(null);
@@ -202,13 +232,9 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       // Already shown: keep it (and any selection in it) as it is.
       if (rel === viewPath) return;
       setViewPath(rel);
-
-      port
-        .readFile(workspace, `${workspace.replace(/\/+$/, "")}/${rel}`)
-        .then((f) => setDisk((d) => ({ ...d, [diskKey(rel)]: f?.content ?? "" })))
-        .catch((e: unknown) => setDisk((d) => ({ ...d, [diskKey(rel)]: `Could not open ${rel}: ${e instanceof Error ? e.message : String(e)}` })));
+      readDisk(rel);
     },
-    [agentDoc?.path, port, workspace, viewPath],
+    [agentDoc?.path, viewPath, readDisk],
   );
   const shownPath = viewPath ?? agentDoc?.path ?? null;
   // A tab's file at the playhead: never today's version passed off as the past (review #4).
