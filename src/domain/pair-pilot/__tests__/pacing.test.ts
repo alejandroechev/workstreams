@@ -246,3 +246,23 @@ describe("PauseGate effects (review round 2 #1)", () => {
     await expect(g.drained()).resolves.toBeUndefined();
   });
 });
+
+describe("instant paths take the gate too (review round 3 #7)", () => {
+  it("an instant insert or delete never lands while the gate is held", async () => {
+    const gate = new PauseGate();
+    const clock = new InstantClock();
+    const acted: boolean[] = [];
+    gate.pause();
+    const typing = typeOut("abc", { speed: () => 0, clock, gate, onChunk: () => acted.push(gate.paused) });
+    const deleting = backspaceOut(3, { speed: () => 0, clock, gate, onDelete: () => acted.push(gate.paused) });
+    await flush();
+    // The gate opens and a rewind holds it again before the waiting steps get to run.
+    gate.resume();
+    gate.pause();
+    await flush();
+    expect(acted).toEqual([]);
+    gate.resume();
+    await Promise.all([typing, deleting]);
+    expect(acted).toEqual([false, false]);
+  });
+});

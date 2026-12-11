@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { PauseGate, gatedSleep } from "../pacing";
 import { InterruptRouter } from "../router";
-import { ToolHost, type PairUiEvent, type SpeechPort, type UiPort, type WorkspaceIo } from "../tool-host";
+import { STOP_SETTLE_MS, ToolHost, type PairUiEvent, type SpeechPort, type UiPort, type WorkspaceIo } from "../tool-host";
 import { readingTimeMs } from "../sentences";
 import type { CommitOutcome, PairCommandResult, PairFile, PairSettings, PairStatus, TranscriptRole } from "../types";
-import { ManualClock } from "./fake-clock";
+import { HostileGate, ManualClock } from "./fake-clock";
 
 const ws = "/work/space";
 const at = (rel: string) => `${ws}/${rel}`;
@@ -537,9 +537,11 @@ describe("ToolHost commits (f6, f7, f8)", () => {
       await settle();
       await t.clock.advance(10);
     }
-    await t.host.cancelActive();
+    const stopping = t.host.cancelActive();
+    await settle();
     expect(t.io.cancelled.size).toBe(1);
     gate.resolve();
+    await stopping;
     expect(await t.run(p)).toMatch(/^ABORTED/);
     expect(t.io.files.get(at("a.js"))).toBe("let b = 2;\n");
     expect(t.ui.of("editor_rollback").slice(-1)[0]!.content).toBe("let b = 2;\n");
@@ -582,8 +584,9 @@ describe("ToolHost commits (f6, f7, f8)", () => {
       await settle();
       await t.clock.advance(10);
     }
-    await t.host.cancelActive();
+    const stopping = t.host.cancelActive();
     gate.resolve();
+    await stopping;
     const r = await t.run(p);
     expect(r).toMatch(/^ABORTED/);
     expect(r).toContain("a.js was fully typed and saved");
@@ -944,29 +947,6 @@ describe("ToolHost review round 1", () => {
   });
 });
 
-/**
- * A gate that "rewinds" right after anyone sees it open: a pause lands in the
- * next microtask (and lifts on the next macrotask). An effect that awaits
- * between its check and its act is caught acting while paused.
- */
-class HostileGate extends PauseGate {
-  hostile = true;
-  get paused(): boolean {
-    const p = super.paused;
-    if (!p && this.hostile)
-      queueMicrotask(() => {
-        if (super.paused) return;
-        this.pause();
-        setTimeout(() => this.resume(), 0);
-      });
-    return p;
-  }
-  /** The state, without provoking a rewind. */
-  get raw(): boolean {
-    return super.paused;
-  }
-}
-
 describe("ToolHost review round 2", () => {
   it("#1 every frame, write, launch and result happens at a live moment, even when a rewind lands right after each check", async () => {
     const gate = new HostileGate();
@@ -1071,6 +1051,73 @@ describe("ToolHost review round 2", () => {
     expect(t.gate.inFlight()).toEqual(["command"]);
     await t.host.cancelActive();
     await t.run(cmd);
+    expect(t.gate.busy).toBe(false);
+  });
+});
+
+describe("ToolHost review round 3", () => {
+  function deferred<T = void>() {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => (resolve = r));
+    return { promise, resolve };
+  }
+
+  it("#1 Stop cancels an edit queued while rewound: it never starts, writes nothing and returns ABORTED", async () => {
+    const t = setup({ speed: 0 });
+    // Rewound: the gate is held, and an edit is waiting to start.
+    t.gate.pause();
+    const p = t.host.typeCode({ path: "a.js", code: "abc", explanation: "" });
+    await t.clock.advance(500);
+    await settle();
+    // Stop: the controller cancels and goes live (resuming the gate) in one go.
+    const stopping = t.host.cancelActive();
+    t.gate.resume();
+    await stopping;
+    expect(await t.run(p)).toMatch(/^ABORTED/);
+    expect(t.io.files.has(at("a.js"))).toBe(false);
+    expect(t.ui.of("editor_open")).toEqual([]);
+  });
+
+  it("#3 after Stop with a stuck write, the next turn's tools run, and the old call's late completion shows nothing", async () => {
+    const t = setup({ speed: 0 });
+    const stuck = deferred();
+    const commit = t.io.commit.bind(t.io);
+    t.io.commit = async (...a) => {
+      await stuck.promise;
+      return commit(...a);
+    };
+    let oldResult: string | undefined;
+    void t.host.typeCode({ path: "a.js", code: "abc", explanation: "" }).then((r) => (oldResult = r));
+    for (let i = 0; i < 20 && !t.gate.busy; i++) await settle();
+    expect(t.gate.inFlight()).toEqual(["write"]);
+    const stopping = t.host.cancelActive();
+    // The write is stuck: Stop waits a bounded moment for it, then retires the turn.
+    await t.clock.advance(STOP_SETTLE_MS);
+    await stopping;
+    t.router.turnStarted();
+    const framesBefore = t.ui.messages.length;
+    expect(await t.run(t.host.say({ text: "Next turn." }))).toBe("said");
+    stuck.resolve();
+    await t.clock.advance(500);
+    await settle();
+    const late = t.ui.messages.slice(framesBefore).filter((m) => m.type !== "sentence_start" && m.type !== "sentence_end" && !(m.type === "tool_result" && m.tool === "say"));
+    expect(late).toEqual([]);
+    expect(oldResult === undefined || oldResult.startsWith("ABORTED")).toBe(true);
+  });
+
+  it("#2 a running command's token is kept after Stop until its process has actually ended", async () => {
+    const t = setup({ muted: true });
+    const exited = deferred<PairCommandResult>();
+    t.io.runCommand = () => exited.promise;
+    const p = t.host.runCommand({ command: "npm test", explanation: "" });
+    for (let i = 0; i < 20 && !t.gate.busy; i++) await settle();
+    expect(t.gate.inFlight()).toEqual(["command"]);
+    // Stop: the file-op cancellation settles at once; the process is still alive.
+    await t.host.cancelActive();
+    await settle();
+    expect(t.gate.inFlight()).toEqual(["command"]);
+    exited.resolve({ code: null, output: "", timedOut: false, killed: true });
+    await t.run(p);
     expect(t.gate.busy).toBe(false);
   });
 });

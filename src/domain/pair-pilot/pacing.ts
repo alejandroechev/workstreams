@@ -112,6 +112,18 @@ export class PauseGate {
   }
 }
 
+/** Runs `effect` only if the gate grants a token now (the check and the act in one step). */
+function act(gate: PauseGate, effect: () => void): boolean {
+  const release = gate.tryEnter("step");
+  if (!release) return false;
+  try {
+    effect();
+  } finally {
+    release();
+  }
+  return true;
+}
+
 /** Sleep `ms` of un-paused time (pausing stretches the wait). */
 export async function gatedSleep(clock: Clock, gate: PauseGate, ms: number, signal?: AbortSignal): Promise<void> {
   let remaining = ms;
@@ -158,7 +170,8 @@ export async function typeOut(text: string, opts: TypeOutOptions): Promise<numbe
     if (opts.signal?.aborted) return i;
     const speed = opts.speed();
     if (speed <= 0) {
-      opts.onChunk(text.slice(i), i);
+      // The whole text at once, but only in a live moment: checked and done in one step.
+      if (!act(opts.gate, () => opts.onChunk(text.slice(i), i))) continue;
       return text.length;
     }
     let delay = 0;
@@ -170,8 +183,8 @@ export async function typeOut(text: string, opts: TypeOutOptions): Promise<numbe
     }
     await opts.clock.sleep(delay, opts.signal);
     if (opts.signal?.aborted) return i;
-    if (opts.gate.paused) continue;
-    opts.onChunk(text.slice(i, j), i);
+    // Checked right before acting: a pause during the sleep holds this chunk.
+    if (!act(opts.gate, () => opts.onChunk(text.slice(i, j), i))) continue;
     i = j;
   }
   return i;
@@ -185,10 +198,11 @@ export async function backspaceOut(
   if (length === 0) return 0;
   const speed = opts.speed();
   if (speed <= 0) {
-    await opts.gate.wait(opts.signal);
-    if (opts.signal?.aborted) return 0;
-    opts.onDelete(length);
-    return length;
+    for (;;) {
+      await opts.gate.wait(opts.signal);
+      if (opts.signal?.aborted) return 0;
+      if (act(opts.gate, () => opts.onDelete(length))) return length;
+    }
   }
   const maxMs = opts.maxMs ?? 1200;
   const stepDelay = Math.max(8, Math.min(MIN_TICK_MS, 1000 / (speed * 4)));
@@ -201,9 +215,8 @@ export async function backspaceOut(
     await opts.clock.sleep(stepDelay, opts.signal);
     if (opts.signal?.aborted) return deleted;
     // Checked right before deleting: a pause during the sleep holds this step.
-    if (opts.gate.paused) continue;
     const n = Math.min(perStep, length - deleted);
-    opts.onDelete(n);
+    if (!act(opts.gate, () => opts.onDelete(n))) continue;
     deleted += n;
   }
   return deleted;

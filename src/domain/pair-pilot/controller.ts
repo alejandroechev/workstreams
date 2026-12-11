@@ -118,6 +118,9 @@ interface PendingNav {
   waiters: Array<(done: boolean) => void>;
 }
 
+/** How often a stopped command is killed again while its process has not ended. */
+export const KILL_RETRY_MS = 1_000;
+
 /** How long a CLI player move may wait for a save or command before it is refused. */
 export const NAV_CLI_TIMEOUT_MS = 10_000;
 
@@ -1093,9 +1096,23 @@ export class PairController {
         const runId = `r${++this.runSeq}`;
         // The run keeps the mount it started under, even if a failed Stop rotates it later.
         const mountId = this.mountId;
-        const kill = () => void port.killCommand(tileId, mountId, runId).catch(() => {});
+        // Stopped, the command is killed — and killed again until the run has ended: its token
+        // (which keeps the player from rewinding) is released only then (review round 3 #2).
+        let ended = false;
+        const clock = this.deps.clock ?? realClock;
+        const kill = () => {
+          void (async () => {
+            while (!ended) {
+              await port.killCommand(tileId, mountId, runId).catch(() => {});
+              await clock.sleep(KILL_RETRY_MS);
+            }
+          })();
+        };
         signal.addEventListener("abort", kill, { once: true });
-        return port.runCommand(tileId, { mountId, runId, cwd: workspace, command, timeoutMs }, onData).finally(() => signal.removeEventListener("abort", kill));
+        return port.runCommand(tileId, { mountId, runId, cwd: workspace, command, timeoutMs }, onData).finally(() => {
+          ended = true;
+          signal.removeEventListener("abort", kill);
+        });
       },
     };
   }

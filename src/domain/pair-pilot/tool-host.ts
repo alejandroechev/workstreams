@@ -94,14 +94,24 @@ class ToolRun implements Interruptible {
   /** Aborted by a Stop only: an interruption still saves (at live); a Stop never authorises native I/O. */
   readonly stopAc = new AbortController();
 
-  constructor(readonly opId: string) {}
+  constructor(
+    readonly opId: string,
+    /** The turn it belongs to: once a Stop retires that turn, nothing it does shows. */
+    readonly turn: number,
+  ) {}
 
   utterance: string | undefined;
   cancelReason: string | undefined;
   /** What this run wrote to disk, so a late Stop can say so. */
   committed: string | undefined;
-  /** Its long effect tokens: a Stop releases them once its op is cancelled, so a stuck write never wedges the player. */
+  /**
+   * Its write tokens: a Stop releases them once its op is cancelled (the write has then
+   * happened or never will), so a stuck write never wedges the player. A command's token
+   * is never released this way: only its process ending releases it.
+   */
   readonly holds: Array<() => void> = [];
+  /** Its native write, while one is under way. */
+  writing: Promise<unknown> | undefined;
 
   get signal(): AbortSignal {
     return this.ac.signal;
@@ -119,6 +129,9 @@ class ToolRun implements Interruptible {
     this.ac.abort();
   }
 }
+
+/** How long a Stop lets a write already under way report its outcome before retiring the turn. */
+export const STOP_SETTLE_MS = 2_000;
 
 export const ABORTED_RESULT = "ABORTED: the navigator pressed Stop. Do not continue; wait for further instructions.";
 
@@ -151,6 +164,10 @@ export function interruptedCommand(utterance: string, command: string, started: 
 export class ToolHost {
   private active: ToolRun | undefined;
   private chain: Promise<void> = Promise.resolve();
+  /** Bumped by a Stop: the stopped turn's queue is retired, and its late completions show nothing. */
+  private turn = 0;
+  private endTurn: () => void = () => {};
+  private turnEnded: Promise<void> = new Promise((r) => (this.endTurn = r));
   private epoch = 0;
   private lastBreak: { kind: "interrupt" | "abort"; words: string } | undefined;
   private editing: string | null = null;
@@ -195,7 +212,7 @@ export class ToolHost {
           throw e;
         }
         if (kind !== "step" && value instanceof Promise) {
-          owner?.holds.push(release);
+          if (kind === "write") owner?.holds.push(release);
           value.then(release, release);
         } else release();
         return { value };
@@ -227,36 +244,41 @@ export class ToolHost {
    */
   private serialized(tool: string, run: () => Promise<string>, target?: string): Promise<string> {
     const epoch = this.epoch;
+    const turn = this.turn;
+    const turnEnded = this.turnEnded;
     const prev = this.chain;
     let releaseChain!: () => void;
     this.chain = new Promise<void>((r) => (releaseChain = r));
+    /** Interrupted or stopped since it was requested: it must not start. */
+    const stale = () => (this.turn !== turn ? ABORTED_RESULT : this.epoch !== epoch && this.lastBreak ? (this.lastBreak.kind === "abort" ? ABORTED_RESULT : skippedAfterInterruption(this.lastBreak.words)) : null);
     return new Promise<string>((resolve) => {
       void (async () => {
         try {
-          await prev;
+          // A Stop retires the turn's queue: its calls stop waiting on a step that may never end.
+          await Promise.race([prev, turnEnded]);
           let result: string;
-          if (this.epoch !== epoch && this.lastBreak) {
-            result = this.lastBreak.kind === "abort" ? ABORTED_RESULT : skippedAfterInterruption(this.lastBreak.words);
-          } else {
-            // A step starts at live: its synchronous start runs with the token taken.
-            const started = await this.atLive("step", undefined, () => {
-              try {
-                return run();
-              } catch (e) {
-                return Promise.reject(e);
-              }
-            });
+          // A step starts at live: its synchronous start runs with the token taken, and checks —
+          // in that same step — that no interruption or Stop came while it waited (review round 3 #1).
+          const started = await this.atLive("step", undefined, () => {
+            const skip = stale();
+            if (skip !== null) return Promise.resolve(skip);
             try {
-              result = await started!.value;
+              return run();
             } catch (e) {
-              // A failure goes back like any result: as an ERROR (review round 1 #3).
-              result = `ERROR: ${e instanceof Error ? e.message : String(e)}`;
+              return Promise.reject(e);
             }
+          });
+          try {
+            result = await started!.value;
+          } catch (e) {
+            // A failure goes back like any result: as an ERROR (review round 1 #3).
+            result = `ERROR: ${e instanceof Error ? e.message : String(e)}`;
           }
           // Handed back at live, in the same step as the check: the agent never gets
-          // ahead of what was seen. A Stop releases the gate, so a held call still ends.
+          // ahead of what was seen. A Stop releases the gate, so a held call still ends;
+          // a call of a stopped turn shows nothing.
           await this.atLive("step", undefined, () => {
-            this.deps.ui.broadcast({ type: "tool_result", tool, target, result });
+            if (this.turn === turn) this.deps.ui.broadcast({ type: "tool_result", tool, target, result });
             resolve(result);
           });
         } finally {
@@ -276,18 +298,34 @@ export class ToolHost {
    * native commit is cancelled (or had already happened).
    */
   cancelActive(reason = "stopped"): Promise<void> {
+    // Queued calls see this when they would start, and never do (review round 3 #1).
     this.breakEpoch("abort");
     const run = this.active;
-    if (!run) return Promise.resolve();
+    if (!run) {
+      this.retireTurn();
+      return Promise.resolve();
+    }
     run.cancel(reason);
-    // Once the op is cancelled its write has happened or never will (and a command was told to die):
-    // its tokens no longer hold the player.
+    // Once the op is cancelled its write has happened or never will: its write tokens no longer
+    // hold the player. A command's token stays until its process has ended (review round 3 #2).
     return this.deps.io
       .cancel(run.opId)
       .catch(() => {})
-      .finally(() => {
+      .then(async () => {
         for (const release of run.holds) release();
+        // A write already under way reports its outcome (the editor's correction) in this turn,
+        // within a bound: a stuck one must not wedge the next turn.
+        if (run.writing) await Promise.race([run.writing.catch(() => {}), this.deps.clock.sleep(STOP_SETTLE_MS)]);
+        this.retireTurn();
       });
+  }
+
+  /** Ends the current turn: its queue is dropped (its waiting calls end ABORTED) and its late completions show nothing. */
+  private retireTurn(): void {
+    this.turn++;
+    this.endTurn();
+    this.turnEnded = new Promise((r) => (this.endTurn = r));
+    this.chain = Promise.resolve();
   }
 
   /** Speaks sentence by sentence, marking each one's start and end. */
@@ -310,7 +348,12 @@ export class ToolHost {
   }
 
   private newRun(): ToolRun {
-    return new ToolRun(`op${++this.opSeq}`);
+    return new ToolRun(`op${++this.opSeq}`, this.turn);
+  }
+
+  /** The run's turn is still current: it may show what it does. */
+  private current(run: ToolRun): boolean {
+    return run.turn === this.turn;
   }
 
   private async sayImpl(args: { text: string }): Promise<string> {
@@ -514,6 +557,8 @@ export class ToolHost {
     // never authorises the write.
     const writing = await this.atLive("write", run.stopAc.signal, () =>
       this.deps.io.commit(abs, live.current, before?.hash ?? null, run.opId).then(async (outcome) => {
+        // A late completion of a stopped turn shows nothing in the new one.
+        if (!this.current(run)) return outcome;
         if (outcome === "committed") {
           ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
           onCommitted();
@@ -528,6 +573,7 @@ export class ToolHost {
       rollback(live.rollback());
       return "cancelled";
     }
+    run.writing = writing.value;
     return writing.value;
   }
 
@@ -560,7 +606,8 @@ export class ToolHost {
           ui.broadcast({ type: "term_start", id, command });
           ui.setStatus("running");
           const timeoutMs = this.deps.commandTimeoutMs ?? 120_000;
-          return this.deps.io.runCommand(command, run.signal, (data) => ui.broadcast({ type: "term_data", id, data }), timeoutMs).then(async (res) => {
+          return this.deps.io.runCommand(command, run.signal, (data) => this.current(run) && ui.broadcast({ type: "term_data", id, data }), timeoutMs).then(async (res) => {
+            if (!this.current(run)) return ABORTED_RESULT;
             ui.broadcast({ type: "term_exit", id, code: res.code, timedOut: res.timedOut, killed: res.killed });
             ui.transcript("tool", `■ exit ${res.code ?? "?"}${res.timedOut ? " (timed out)" : ""}${res.killed ? " (killed)" : ""}`);
             ui.filesChanged();
@@ -643,7 +690,7 @@ export class ToolHost {
     } finally {
       this.deps.router.endTool(run);
       if (this.active === run) this.active = undefined;
-      this.deps.ui.setStatus("thinking");
+      if (this.current(run)) this.deps.ui.setStatus("thinking");
     }
   }
 }

@@ -1,4 +1,4 @@
-import type { Clock } from "../pacing";
+import { PauseGate, type Clock } from "../pacing";
 
 /** Virtual clock: sleeps resolve only when the test advances time. */
 export class ManualClock implements Clock {
@@ -72,3 +72,27 @@ export class InstantClock implements Clock {
 export async function flush(n = 20): Promise<void> {
   for (let i = 0; i < n; i++) await Promise.resolve();
 }
+
+/**
+ * A gate that "rewinds" right after anyone sees it open: a pause lands in the
+ * next microtask (and lifts on the next macrotask). An effect that awaits
+ * between its check and its act is caught acting while paused.
+ */
+export class HostileGate extends PauseGate {
+  hostile = true;
+  get paused(): boolean {
+    const p = super.paused;
+    if (!p && this.hostile)
+      queueMicrotask(() => {
+        if (super.paused) return;
+        this.pause();
+        setTimeout(() => this.resume(), 0);
+      });
+    return p;
+  }
+  /** The state, without provoking a rewind. */
+  get raw(): boolean {
+    return super.paused;
+  }
+}
+

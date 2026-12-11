@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { NAV_CLI_TIMEOUT_MS, PairController, PairCliError, STOP_TIMEOUT_MS, TERMINAL_CHAR_LIMIT, TERMINAL_LINE_LIMIT, capTerminal, navigatorPrompt, taskPrompt, type PairVoice } from "../controller";
+import { KILL_RETRY_MS, NAV_CLI_TIMEOUT_MS, PairController, PairCliError, STOP_TIMEOUT_MS, TERMINAL_CHAR_LIMIT, TERMINAL_LINE_LIMIT, capTerminal, navigatorPrompt, taskPrompt, type PairVoice } from "../controller";
 import type { CommitOutcome, PairAgentHandlers, PairCliRequest, PairCommandResult, PairPilotPort, PairSendRequest, PairTileConfig } from "../types";
 import { ManualClock, flush } from "./fake-clock";
 
@@ -302,7 +302,8 @@ describe("PairController", () => {
     await runUntil(clock, () => c.snapshot().terminal.some((r) => r.done));
     expect(await p).toMatch(/was killed/);
     // The run is identified by this mount and its run id (round 3 f6).
-    expect(port.killed).toEqual([`${port.sends[0].mountId}/r1`]);
+    // (It may be killed more than once until it has ended: review round 3 #2.)
+    expect([...new Set(port.killed)]).toEqual([`${port.sends[0].mountId}/r1`]);
   });
 
   it("a failed send ends the turn with a system note", async () => {
@@ -1115,8 +1116,11 @@ describe("PairController playback (ADR 052)", () => {
     void t.port.handlers!.onToolCall({ callId: "1", name: "type_code", args: { path: "a.js", code: "abc", explanation: "" } });
     await runUntil(t.clock, () => write.started);
     const waiting = t.c.step(-1);
-    await t.c.stop();
+    let stopped = false;
+    void t.c.stop().then(() => (stopped = true));
     expect(await waiting).toBe(false);
+    // The stuck write gets a bounded moment to report, then the turn is retired.
+    await runUntil(t.clock, () => stopped);
     await runUntil(t.clock, () => !t.c.gate.busy, 10);
     expect(t.c.gate.busy).toBe(false);
     // Navigation is not wedged by the write that never finished.
@@ -1185,6 +1189,31 @@ describe("PairController playback (ADR 052)", () => {
     expect(t.c.snapshot().paused).toBe(false);
     await t.clock.advance(300);
     expect(t.c.snapshot().playback.position).toBeGreaterThan(at);
+  });
+
+  it("round 3 #2: a stopped command is killed again until its process has ended; only then may the player rewind", async () => {
+    const t = timed();
+    t.c.start("x");
+    const cmd = holdNext(t, "runCommand");
+    void t.port.handlers!.onToolCall({ callId: "1", name: "run_command", args: { command: "npm test", explanation: "" } });
+    await runUntil(t.clock, () => cmd.started);
+    void t.c.stop();
+    await runUntil(t.clock, () => false, 2);
+    expect(t.port.killed.length).toBe(1);
+    // The process does not die at once: the kill is sent again, and the player still cannot rewind.
+    await t.clock.advance(KILL_RETRY_MS * 2 + 10);
+    await flush();
+    expect(t.port.killed.length).toBeGreaterThanOrEqual(3);
+    expect(t.c.gate.inFlight()).toEqual(["command"]);
+    let rewound: boolean | undefined;
+    void t.c.step(-1).then((ok) => (rewound = ok));
+    expect(t.c.snapshot().playback.pending).toBe("command");
+    cmd.release();
+    await runUntil(t.clock, () => rewound !== undefined);
+    const kills = t.port.killed.length;
+    await t.clock.advance(KILL_RETRY_MS * 3);
+    expect(t.port.killed.length).toBe(kills);
+    expect(rewound).toBe(true);
   });
 
   it("mutes the replay voice with the live one", () => {
