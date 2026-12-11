@@ -9,6 +9,7 @@ import Editor, { type OnMount } from "@monaco-editor/react";
 import {
   ArrowTopRightOnSquareIcon,
   ChatBubbleLeftRightIcon,
+  CodeBracketIcon,
   Cog6ToothIcon,
   CommandLineIcon,
   DocumentIcon,
@@ -19,6 +20,7 @@ import {
   SpeakerWaveIcon,
   SpeakerXMarkIcon,
   ExclamationTriangleIcon,
+  XMarkIcon,
 } from "@heroicons/react/24/outline";
 import type { LiveDoc, PairSnapshot, TermRun, ToolCallEntry } from "../../domain/pair-pilot/controller";
 import type { FileMarker, PaneId } from "../../domain/pair-pilot/view";
@@ -367,6 +369,7 @@ export function PairEditor({
   scope = "pair-pilot",
   obscuredBottom = 0,
   onSelect,
+  visibleLinesRef,
 }: {
   path: string | null;
   content: string;
@@ -374,6 +377,8 @@ export function PairEditor({
   scope?: string;
   obscuredBottom?: number;
   onSelect?(selection: EditorSelection): void;
+  /** Set to a reader of the visible line range, while mounted. */
+  visibleLinesRef?: { current: (() => { start: number; end: number } | null) | null };
 }) {
   const editorRef = useRef<{ editor: MonacoEditor; monaco: Monaco } | null>(null);
   const decorations = useRef<string[]>([]);
@@ -416,6 +421,12 @@ export function PairEditor({
   const onMount: OnMount = (editor, monaco) => {
     editorRef.current = { editor, monaco };
     cleanupRef.current?.();
+    if (visibleLinesRef) {
+      visibleLinesRef.current = () => {
+        const r = editor.getVisibleRanges()[0];
+        return r ? { start: r.startLineNumber, end: r.endLineNumber } : null;
+      };
+    }
     let down = false;
     let pending: { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number; isEmpty(): boolean } | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -449,6 +460,7 @@ export function PairEditor({
     };
     window.addEventListener("mouseup", up);
     cleanupRef.current = () => {
+      if (visibleLinesRef) visibleLinesRef.current = null;
       clearTimeout(timer);
       window.removeEventListener("mouseup", up);
       for (const d of subs) d.dispose();
@@ -550,10 +562,25 @@ export function TerminalPanel({ runs }: { runs: TermRun[] }) {
   );
 }
 
-/** The ask box; the agent's question shows as a subtitle, so here it only changes the hint. */
-export const AskBox = forwardRef<HTMLInputElement, { value: string; waiting: boolean; onChange(v: string): void; onSubmit(v: string): void }>(function AskBox(p, ref) {
+/**
+ * The ask box, with the selection chips that go with the next message. The
+ * agent's question shows as a subtitle, so here it only changes the hint.
+ */
+export const AskBox = forwardRef<
+  HTMLInputElement,
+  { value: string; waiting: boolean; chips?: Array<{ id: number; label: string }>; onRemoveChip?(id: number): void; onChange(v: string): void; onSubmit(v: string): void }
+>(function AskBox(p, ref) {
   return (
-    <div style={{ display: "flex", gap: 6, padding: 6, borderTop: "1px solid #313244", alignItems: "center" }}>
+    <div style={{ display: "flex", gap: 6, padding: 6, borderTop: "1px solid #313244", alignItems: "center", flexWrap: "wrap" }}>
+      {(p.chips ?? []).map((c) => (
+        <span key={c.id} data-testid="pp-chip" data-label={c.label} style={{ display: "inline-flex", alignItems: "center", gap: 4, background: "#313244", borderRadius: 9, padding: "1px 4px 1px 8px", color: "#cdd6f4", font: "11px ui-monospace, monospace" }}>
+          <CodeBracketIcon style={{ width: 11, height: 11, color: "#89b4fa" }} />
+          {c.label}
+          <button data-testid="pp-chip-remove" aria-label={`Remove ${c.label}`} onClick={() => p.onRemoveChip?.(c.id)} style={{ background: "transparent", border: "none", color: "#a6adc8", cursor: "pointer", padding: 0, display: "inline-flex" }}>
+            <XMarkIcon style={{ width: 11, height: 11 }} />
+          </button>
+        </span>
+      ))}
       <input
         ref={ref}
         data-testid="pp-ask"
@@ -567,7 +594,7 @@ export const AskBox = forwardRef<HTMLInputElement, { value: string; waiting: boo
             p.onSubmit(p.value);
           }
         }}
-        style={{ flex: 1, background: "#181825", color: "#cdd6f4", border: "1px solid #45475a", borderRadius: 4, padding: "4px 8px", fontSize: 12 }}
+        style={{ flex: 1, minWidth: 160, background: "#181825", color: "#cdd6f4", border: "1px solid #45475a", borderRadius: 4, padding: "4px 8px", fontSize: 12 }}
       />
     </div>
   );

@@ -4,10 +4,9 @@ import { BackendProvider } from "../../backend/context";
 import { MemoryBackend } from "../../backend/memory-backend";
 import PairPilotTile, { readPairConfig, writePairConfig } from "../PairPilotTile";
 import { FAKE_FIZZBUZZ } from "../../domain/pair-pilot/fake-agent";
+import { fakeMonaco } from "../pair-pilot/__tests__/fake-monaco";
 
-vi.mock("@monaco-editor/react", () => ({
-  default: ({ defaultValue }: { defaultValue: string }) => <div data-testid="monaco">{defaultValue}</div>,
-}));
+vi.mock("@monaco-editor/react", async () => ({ default: (await import("../pair-pilot/__tests__/fake-monaco")).FakeMonacoEditor }));
 vi.mock("../RepoExplorerTile", () => ({
   default: ({ configJson }: { configJson: string }) => <div data-testid="explorer">{configJson}</div>,
 }));
@@ -217,6 +216,31 @@ describe("PairPilotTile player (ADR 052)", () => {
     expect(screen.queryByTestId("pp-behind")).toBeNull();
     // Other Option keys are not the player's.
     fireEvent.keyDown(ask, { code: "KeyK", key: "˚", altKey: true });
+  });
+});
+
+describe("PairPilotTile selections (ADR 052)", () => {
+  it("a selection becomes a chip; ✕ drops one; sending takes them with the message", async () => {
+    const { backend } = setup(JSON.stringify({ pair: { speed: 0 } }));
+    fireEvent.change(await screen.findByTestId("pp-task"), { target: { value: "Build FizzBuzz" } });
+    fireEvent.click(screen.getByTestId("pp-start"));
+    await waitFor(() => expect(screen.getByTestId("pp-subtitle").getAttribute("data-role")).toBe("question"), { timeout: 5000 });
+    await waitFor(() => expect(fakeMonaco.editor?.model.getValue()).toBe(FAKE_FIZZBUZZ));
+    const ed = fakeMonaco.editor!;
+    act(() => ed.select(4, 1, 6, 1));
+    await waitFor(() => expect(screen.getAllByTestId("pp-chip")).toHaveLength(1), { timeout: 2000 });
+    act(() => ed.select(6, 5, 6, 9));
+    await waitFor(() => expect(screen.getAllByTestId("pp-chip")).toHaveLength(2), { timeout: 2000 });
+    expect(screen.getAllByTestId("pp-chip").map((c) => c.getAttribute("data-label"))).toEqual(["fizzbuzz.js:4–5", "fizzbuzz.js:6"]);
+    expect(screen.getByTestId("pp-status").textContent).not.toBe("Paused");
+    fireEvent.click(screen.getAllByTestId("pp-chip-remove")[1]!);
+    expect(screen.getAllByTestId("pp-chip")).toHaveLength(1);
+    const ask = screen.getByTestId("pp-ask");
+    fireEvent.change(ask, { target: { value: "is this right?" } });
+    fireEvent.keyDown(ask, { key: "Enter" });
+    expect(screen.queryAllByTestId("pp-chip")).toHaveLength(0);
+    const answer = (backend.pairPilot() as unknown as { log: Array<{ kind: string; name?: string; result?: string }> }).log;
+    await waitFor(() => expect(answer.find((l) => l.kind === "tool_result" && l.name === "ask_navigator")?.result).toContain(`<<<SELECTION fizzbuzz.js:4–5\n${FAKE_FIZZBUZZ.split("\n").slice(3, 5).join("\n")}\nSELECTION>>>`), { timeout: 5000 });
   });
 });
 

@@ -1,84 +1,10 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { fakeMonaco, type FakeEditor } from "./fake-monaco";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AskBox, FileTabs, ModelSelect, Pane, PairEditor, Rail, SELECTION_SETTLE_MS, SettingsPane, StartScreen, TerminalPanel, ToolsPane, Transcript, minimalEdit } from "../PairPanels";
 import type { PairSnapshot } from "../../../domain/pair-pilot/controller";
 
-/** A fake Monaco editor: enough model and editor for PairEditor's edits, caret and selections. */
-class FakeModel {
-  constructor(public value: string) {}
-  edits: Array<{ text: string }> = [];
-  getValue() {
-    return this.value;
-  }
-  setValue(v: string) {
-    this.value = v;
-  }
-  getPositionAt(offset: number) {
-    const before = this.value.slice(0, offset).split("\n");
-    return { lineNumber: before.length, column: before[before.length - 1]!.length + 1 };
-  }
-  offsetAt(line: number, column: number) {
-    const lines = this.value.split("\n");
-    let o = 0;
-    for (let i = 0; i < line - 1; i++) o += lines[i]!.length + 1;
-    return o + column - 1;
-  }
-  getValueInRange(r: { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number }) {
-    return this.value.slice(this.offsetAt(r.startLineNumber, r.startColumn), this.offsetAt(r.endLineNumber, r.endColumn));
-  }
-  applyEdits(edits: Array<{ range: { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number }; text: string }>) {
-    for (const e of edits) {
-      this.edits.push({ text: e.text });
-      const a = this.offsetAt(e.range.startLineNumber, e.range.startColumn);
-      const b = this.offsetAt(e.range.endLineNumber, e.range.endColumn);
-      this.value = this.value.slice(0, a) + e.text + this.value.slice(b);
-    }
-  }
-}
-const fake = vi.hoisted(() => ({ editor: null as null | Record<string, unknown> }));
-vi.mock("@monaco-editor/react", async () => {
-  const { useEffect } = await import("react");
-  class Range {
-    constructor(
-      public startLineNumber: number,
-      public startColumn: number,
-      public endLineNumber: number,
-      public endColumn: number,
-    ) {}
-  }
-  function FakeMonaco({ defaultValue, path, onMount }: { defaultValue: string; path: string; onMount?: (e: unknown, m: unknown) => void }) {
-      useEffect(() => {
-        const model = new FakeModel("");
-        const handlers: Record<string, (e: unknown) => void> = {};
-        const editor = {
-          model,
-          handlers,
-          scrollTop: 0,
-          visible: null as null | { top: number; height: number },
-          options: {} as Record<string, unknown>,
-          getModel: () => model,
-          deltaDecorations: (_old: string[], next: unknown[]) => next.map((_, i) => `d${i}`),
-          revealPositionInCenterIfOutsideViewport: () => {},
-          getScrolledVisiblePosition: () => editor.visible,
-          getLayoutInfo: () => ({ height: 300 }),
-          getScrollTop: () => editor.scrollTop,
-          setScrollTop: (v: number) => (editor.scrollTop = v),
-          updateOptions: (o: Record<string, unknown>) => Object.assign(editor.options, o),
-          onMouseDown: (fn: (e: unknown) => void) => ((handlers.mousedown = fn), { dispose: () => delete handlers.mousedown }),
-          onDidChangeCursorSelection: (fn: (e: unknown) => void) => ((handlers.selection = fn), { dispose: () => delete handlers.selection }),
-        };
-        fake.editor = editor;
-        onMount?.(editor, { Range });
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-      }, []);
-      return (
-        <div data-testid="monaco" data-path={path}>
-          {defaultValue}
-        </div>
-      );
-  }
-  return { default: FakeMonaco };
-});
+vi.mock("@monaco-editor/react", async () => ({ default: (await import("./fake-monaco")).FakeMonacoEditor }));
 
 afterEach(cleanup);
 
@@ -245,8 +171,7 @@ describe("Rail and panes", () => {
 });
 
 describe("PairEditor (v2)", () => {
-  type FakeEditor = { model: FakeModel; handlers: Record<string, (e: unknown) => void>; scrollTop: number; visible: { top: number; height: number } | null; options: Record<string, unknown> };
-  const ed = () => fake.editor as unknown as FakeEditor;
+  const ed = () => fakeMonaco.editor as FakeEditor;
   const sel = (sl: number, sc: number, el: number, ec: number) => ({ startLineNumber: sl, startColumn: sc, endLineNumber: el, endColumn: ec, isEmpty: () => sl === el && sc === ec });
 
   it("applies the agent's typing as one minimal edit, so a selection survives it", () => {
@@ -301,6 +226,14 @@ describe("PairEditor (v2)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("reads its visible lines while mounted", () => {
+    const visibleLines: { current: (() => { start: number; end: number } | null) | null } = { current: null };
+    const { unmount } = render(<PairEditor path="a.js" content="abc" live={null} visibleLinesRef={visibleLines} />);
+    expect(visibleLines.current?.()).toEqual({ start: 2, end: 9 });
+    unmount();
+    expect(visibleLines.current).toBeNull();
   });
 
   it("finds the minimal edit between two texts", () => {
@@ -378,6 +311,14 @@ describe("StartScreen, ModelSelect and AskBox", () => {
   it("keeps a model that is not in the list selectable", () => {
     render(<ModelSelect testId="m" models={["a"]} value="b" onChange={vi.fn()} />);
     expect([...screen.getByTestId("m").querySelectorAll("option")].map((o) => o.textContent)).toEqual(["b", "a"]);
+  });
+
+  it("shows selection chips, each removable", () => {
+    const onRemoveChip = vi.fn();
+    render(<AskBox value="" waiting={false} chips={[{ id: 1, label: "a.js:4–5" }, { id: 2, label: "b.js:6 (0:30 ago)" }]} onRemoveChip={onRemoveChip} onChange={vi.fn()} onSubmit={vi.fn()} />);
+    expect(screen.getAllByTestId("pp-chip").map((c) => c.getAttribute("data-label"))).toEqual(["a.js:4–5", "b.js:6 (0:30 ago)"]);
+    fireEvent.click(screen.getAllByTestId("pp-chip-remove")[1]!);
+    expect(onRemoveChip).toHaveBeenCalledWith(2);
   });
 
   it("submits on Enter, hinting an answer while the agent waits", () => {

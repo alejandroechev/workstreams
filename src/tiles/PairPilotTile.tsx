@@ -15,6 +15,7 @@ import { WebSpeaker, browserSpeechDeps, clampRate, DEFAULT_RATE } from "../domai
 import { DEFAULT_PAIR_MODEL, type PairTileConfig } from "../domain/pair-pilot/types";
 import { baseSpeed, fileListEntries, isNarrow, playerKey, playerStatus, readPane, togglePane, type PaneId } from "../domain/pair-pilot/view";
 import { ConfigPersister } from "../domain/pair-pilot/persist";
+import { chipLabel, type SelectionChip } from "../domain/pair-pilot/context";
 import { getAppSettings } from "../domain/app-settings";
 import { AskBox, FileTabs, Pane, PairEditor, Rail, SettingsPane, StartScreen, ToolsPane, Transcript } from "./pair-pilot/PairPanels";
 import { BehindChip, PlayerBar, Subtitles } from "./pair-pilot/Player";
@@ -257,6 +258,11 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     else if (action.kind === "live") controller.goLive();
   };
 
+  // Selections that go with the next message (ADR 052).
+  const [chips, setChips] = useState<SelectionChip[]>([]);
+  const chipSeq = useRef(0);
+  const visibleLines = useRef<(() => { start: number; end: number } | null) | null>(null);
+
   const [task, setTask] = useState(initial.current.task ?? "");
   if (!snapshot) return null;
 
@@ -334,7 +340,19 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       />
       <div style={{ flex: 1, display: "flex", minHeight: 0, position: "relative" }}>
         <div data-testid="pp-editor-area" style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, position: "relative" }}>
-          <PairEditor path={shownPath} content={shownContent} live={viewPath === null ? agentDoc : null} scope={`pair-pilot/${tileId}`} obscuredBottom={subtitleHeight} />
+          <PairEditor
+            path={shownPath}
+            content={shownContent}
+            live={viewPath === null ? agentDoc : null}
+            scope={`pair-pilot/${tileId}`}
+            obscuredBottom={subtitleHeight}
+            visibleLinesRef={visibleLines}
+            onSelect={(sel) => {
+              if (!shownPath) return;
+              // Captured now: the text as shown, and how far behind live it was.
+              setChips((c) => [...c, { id: ++chipSeq.current, path: shownPath, ...sel, agoMs: snapshot.playback.behind ? snapshot.playback.behindMs : 0 }]);
+            }}
+          />
           {snapshot.playback.behind && <BehindChip behindMs={snapshot.playback.behindMs} onLive={() => controller.goLive()} />}
           <Subtitles ref={subtitlesRef} subtitle={snapshot.view.subtitle} command={snapshot.view.command} onCommand={() => openPane("tools")} />
         </div>
@@ -364,13 +382,18 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         ref={askRef}
         value={ask}
         waiting={snapshot.waitingQuestion !== null}
+        chips={chips.map((c) => ({ id: c.id, label: chipLabel(c) }))}
+        onRemoveChip={(id) => setChips((c) => c.filter((x) => x.id !== id))}
         onChange={(v) => {
           setAsk(v);
           controller.askInput(v);
         }}
         onSubmit={(v) => {
           if (!v.trim()) return;
-          controller.submit(v);
+          const lines = visibleLines.current?.();
+          const viewing = shownPath && lines ? { path: shownPath, content: shownContent, startLine: lines.start, endLine: lines.end } : undefined;
+          controller.submit(v, { selections: chips, viewing });
+          setChips([]);
           setAsk("");
         }}
       />

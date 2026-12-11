@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { FAKE_FIZZBUZZ, FAKE_MAIN, FAKE_SNAPSHOT_COMMAND, FakePairAgent, continuation, interruptionWords, type FakeAgentHost } from "../fake-agent";
 import { navigatorPrompt, taskPrompt } from "../controller";
+import { withContext } from "../context";
 import type { PairAgentEvent } from "../types";
 
 /** A host that answers every tool call from a script of results. */
@@ -31,6 +32,10 @@ describe("interruptionWords / continuation", () => {
     expect(interruptionWords('INTERRUPTED by the navigator. Their words: "why?". The edit')).toBe("why?");
     expect(interruptionWords("typed 3 chars")).toBeUndefined();
   });
+  it("leaves the navigator's context block out of their words (ADR 052)", () => {
+    const words = withContext("why?", { selections: [{ id: 1, path: "a.js", startLine: 1, endLine: 1, text: 'x = "y".', agoMs: 0 }] });
+    expect(interruptionWords(`INTERRUPTED by the navigator. Their words: "${words}". The edit`)).toBe("why?");
+  });
   it("finishes a partly typed file by appending the remaining code", () => {
     const next = continuation('The edit to a.js was PARTLY applied and saved: 1 of 3.\n<<<REMAINING\nbc\nREMAINING>>>\n');
     expect(next).toEqual({ name: "type_code", args: { path: "a.js", code: "bc", explanation: "Picking up where I left off.", mode: "append" } });
@@ -42,6 +47,14 @@ describe("interruptionWords / continuation", () => {
   it("needs nothing more for a fully applied edit, and redoes a NOT applied one", () => {
     expect(continuation("The edit to a.js was fully typed and saved.")).toBe("done");
     expect(continuation("The edit to a.js was NOT applied.")).toBeUndefined();
+  });
+});
+
+describe("FakePairAgent replies (ADR 052)", () => {
+  it("answers the words of a message, not its context block", async () => {
+    const t = host(() => "said");
+    await agent().runTurn(navigatorPrompt(withContext("why this order?", { viewing: { path: "a.js", startLine: 1, endLine: 1, agoMs: 1000, content: "x", changed: true } })), t.h, "s1");
+    expect(t.calls[0]!.args.text).toBe("You said: why this order?. Got it, thanks.");
   });
 });
 

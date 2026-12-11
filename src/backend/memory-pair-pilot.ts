@@ -81,6 +81,8 @@ export const DEFAULT_FAKE_MODELS = ["claude-opus-5.5", "claude-sonnet-5.5", "gpt
 
 export type FakePairLogEntry =
   | { kind: "send"; tileId: string; sessionId: string; resumed: boolean; model: string; prompt: string }
+  /** A call reached the tile (it starts there; its result comes later). */
+  | { kind: "tool_call"; tileId: string; name: string; args: Record<string, unknown> }
   | { kind: "tool_result"; tileId: string; name: string; args: Record<string, unknown>; result: string };
 
 interface StorageLike {
@@ -185,6 +187,7 @@ export class MemoryPairPilot implements PairPilotPort {
           call: async (name, args) => {
             const result = await relay.call(async (generation) => {
               const h = handler();
+              if (h && !state.aborted) this.record({ kind: "tool_call", tileId, name, args });
               return h && !state.aborted ? h.onToolCall({ callId: `c${++this.seq}`, name, args, generation, mountId }) : "ABORTED: the tile closed.";
             });
             this.record({ kind: "tool_result", tileId, name, args, result });

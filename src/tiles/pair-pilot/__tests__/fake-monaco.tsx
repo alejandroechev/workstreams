@@ -1,0 +1,95 @@
+/**
+ * A fake Monaco for jsdom tests of Pair Pilot's editor: enough model and
+ * editor for PairEditor's minimal edits, caret clearance, visible lines and
+ * selections. `fakeMonaco.editor` is the last mounted editor.
+ */
+import { useEffect } from "react";
+
+type Range = { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number };
+
+export class FakeModel {
+  constructor(public value: string) {}
+  edits: Array<{ text: string }> = [];
+  getValue() {
+    return this.value;
+  }
+  setValue(v: string) {
+    this.value = v;
+  }
+  getPositionAt(offset: number) {
+    const before = this.value.slice(0, offset).split("\n");
+    return { lineNumber: before.length, column: before[before.length - 1]!.length + 1 };
+  }
+  offsetAt(line: number, column: number) {
+    const lines = this.value.split("\n");
+    let o = 0;
+    for (let i = 0; i < line - 1; i++) o += lines[i]!.length + 1;
+    return o + column - 1;
+  }
+  getValueInRange(r: Range) {
+    return this.value.slice(this.offsetAt(r.startLineNumber, r.startColumn), this.offsetAt(r.endLineNumber, r.endColumn));
+  }
+  applyEdits(edits: Array<{ range: Range; text: string }>) {
+    for (const e of edits) {
+      this.edits.push({ text: e.text });
+      const a = this.offsetAt(e.range.startLineNumber, e.range.startColumn);
+      const b = this.offsetAt(e.range.endLineNumber, e.range.endColumn);
+      this.value = this.value.slice(0, a) + e.text + this.value.slice(b);
+    }
+  }
+}
+
+class MonacoRange {
+  constructor(
+    public startLineNumber: number,
+    public startColumn: number,
+    public endLineNumber: number,
+    public endColumn: number,
+  ) {}
+}
+
+export function createFakeEditor() {
+  const model = new FakeModel("");
+  const handlers: Record<string, (e: unknown) => void> = {};
+  const editor = {
+    model,
+    handlers,
+    scrollTop: 0,
+    visible: null as null | { top: number; height: number },
+    options: {} as Record<string, unknown>,
+    getModel: () => model,
+    deltaDecorations: (_old: string[], next: unknown[]) => next.map((_, i) => `d${i}`),
+    revealPositionInCenterIfOutsideViewport: () => {},
+    getScrolledVisiblePosition: () => editor.visible,
+    getVisibleRanges: () => [{ startLineNumber: 2, endLineNumber: 9 }],
+    getLayoutInfo: () => ({ height: 300 }),
+    getScrollTop: () => editor.scrollTop,
+    setScrollTop: (v: number) => (editor.scrollTop = v),
+    updateOptions: (o: Record<string, unknown>) => Object.assign(editor.options, o),
+    onMouseDown: (fn: (e: unknown) => void) => ((handlers.mousedown = fn), { dispose: () => delete handlers.mousedown }),
+    onDidChangeCursorSelection: (fn: (e: unknown) => void) => ((handlers.selection = fn), { dispose: () => delete handlers.selection }),
+    /** Makes a selection the way the keyboard would. */
+    select(startLine: number, startColumn: number, endLine: number, endColumn: number) {
+      handlers.selection?.({ source: "keyboard", selection: { startLineNumber: startLine, startColumn, endLineNumber: endLine, endColumn, isEmpty: () => startLine === endLine && startColumn === endColumn } });
+    },
+  };
+  return editor;
+}
+
+export type FakeEditor = ReturnType<typeof createFakeEditor>;
+
+export const fakeMonaco: { editor: FakeEditor | null } = { editor: null };
+
+export function FakeMonacoEditor({ defaultValue, path, onMount }: { defaultValue: string; path?: string; onMount?: (e: unknown, m: unknown) => void }) {
+  useEffect(() => {
+    const editor = createFakeEditor();
+    fakeMonaco.editor = editor;
+    onMount?.(editor, { Range: MonacoRange });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return (
+    <div data-testid="monaco" data-path={path}>
+      {defaultValue}
+    </div>
+  );
+}

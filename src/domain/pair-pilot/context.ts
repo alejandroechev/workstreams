@@ -1,0 +1,80 @@
+/**
+ * What a navigator's message carries besides their words (ADR 052): the
+ * moment they were looking at while rewound, and the code they selected.
+ * Pure formatting; the controller attaches it to the message it routes.
+ */
+import { formatClock } from "./timeline";
+
+/** A selection in the ask box: its file, 1-based lines and the exact text when selected. */
+export interface SelectionChip {
+  id: number;
+  path: string;
+  startLine: number;
+  endLine: number;
+  text: string;
+  /** How far behind live the editor was when selected; 0 at live. */
+  agoMs: number;
+}
+
+/** The file shown while rewound, as it was then. `path` null: no file was open at that moment. */
+export interface ViewingContext {
+  path: string | null;
+  startLine: number;
+  endLine: number;
+  agoMs: number;
+  content: string;
+  /** The live file differs from this version. */
+  changed: boolean;
+}
+
+export const CONTEXT_MARK = "\n\n[Navigator context]\n";
+
+export function lineRange(start: number, end: number): string {
+  return start === end ? `${start}` : `${start}–${end}`;
+}
+
+export function chipLabel(c: SelectionChip): string {
+  return `${c.path}:${lineRange(c.startLine, c.endLine)}${c.agoMs > 0 ? ` (${formatClock(c.agoMs)} ago)` : ""}`;
+}
+
+/** How many lines `text` has (a trailing newline does not start one). */
+export function lineCount(text: string): number {
+  if (text === "") return 1;
+  return text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
+}
+
+/** Lines `start`..`end` (1-based, inclusive) of `text`, clamped to the file. */
+export function sliceLines(text: string, start: number, end: number): string {
+  return text
+    .split("\n")
+    .slice(Math.max(0, start - 1), Math.max(0, end))
+    .join("\n");
+}
+
+/** The navigator's words plus a structured block with what they were looking at and selected. */
+export function withContext(words: string, ctx: { viewing?: ViewingContext; selections?: readonly SelectionChip[] }): string {
+  const parts: string[] = [];
+  const v = ctx.viewing;
+  if (v && v.path === null) parts.push(`They were looking at the pairing as it was ${formatClock(v.agoMs)} ago, before any file was open.`);
+  else if (v && v.path !== null) {
+    parts.push(
+      `They were looking at ${v.path}, ${v.startLine === v.endLine ? "line" : "lines"} ${lineRange(v.startLine, v.endLine)}, as it was ${formatClock(v.agoMs)} ago${v.changed ? " (it has changed since)" : ""}. That version of the file:\n<<<VIEWING ${v.path}\n${chomp(v.content)}\nVIEWING>>>`,
+    );
+  }
+  for (const s of ctx.selections ?? []) {
+    const lines = s.startLine === s.endLine ? `line ${s.startLine}` : `lines ${lineRange(s.startLine, s.endLine)}`;
+    const ago = s.agoMs > 0 ? `, as it was ${formatClock(s.agoMs)} ago` : "";
+    parts.push(`They selected ${s.path} ${lines}${ago}:\n<<<SELECTION ${s.path}:${lineRange(s.startLine, s.endLine)}\n${chomp(s.text)}\nSELECTION>>>`);
+  }
+  return parts.length === 0 ? words : `${words}${CONTEXT_MARK}${parts.join("\n")}`;
+}
+
+function chomp(text: string): string {
+  return text.endsWith("\n") ? text.slice(0, -1) : text;
+}
+
+/** The words alone, without a context block. */
+export function stripContext(message: string): string {
+  const at = message.indexOf(CONTEXT_MARK);
+  return at < 0 ? message : message.slice(0, at);
+}

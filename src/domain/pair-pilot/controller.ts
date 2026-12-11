@@ -20,6 +20,7 @@ import {
   type TranscriptRole,
 } from "./types";
 import { DEFAULT_SPEED } from "./pacing";
+import { chipLabel, lineCount, sliceLines, withContext, type SelectionChip, type ViewingContext } from "./context";
 import { Playback, Timeline, type CommandState, type Direction, type PlaySpeed, type Subtitle, type TimelineMarker } from "./timeline";
 
 export const TRANSCRIPT_LIMIT = 200;
@@ -87,6 +88,13 @@ export interface PairView {
   doc: LiveDoc | null;
   subtitle: Subtitle | null;
   command: CommandState | null;
+}
+
+/** What a message carries besides the words (ADR 052). */
+export interface SubmitContext {
+  selections?: readonly SelectionChip[];
+  /** The file shown while rewound and its visible lines; by default the agent's file at the playhead, whole. */
+  viewing?: { path: string; content: string; startLine: number; endLine: number };
 }
 
 export interface TermRun {
@@ -390,19 +398,29 @@ export class PairController {
     this.send(taskPrompt(t));
   }
 
-  /** The ask box's Enter (and pair.say): answers, interrupts, queues or starts a turn. */
-  submit(text: string): void {
+  /**
+   * The ask box's Enter (and pair.say): answers, interrupts, queues or starts
+   * a turn. Sent while rewound, it carries what was on screen then and jumps
+   * to live; selections go with it (ADR 052).
+   */
+  submit(text: string, ctx: SubmitContext = {}): void {
     const t = text.trim();
     if (!t) return;
-    if (this.playback.behind) this.goLive();
-    this.addTranscript("navigator", t);
+    let viewing: ViewingContext | undefined;
+    if (this.playback.behind) {
+      viewing = this.viewingContext(ctx.viewing);
+      this.goLive();
+    }
+    const selections = ctx.selections ?? [];
+    this.addTranscript("navigator", selections.length > 0 ? `${t} — with ${selections.map(chipLabel).join(", ")}` : t);
     this.timeline.record({ kind: "navigator", text: t });
+    const message = withContext(t, { viewing, selections });
     if (this.stopping) {
-      this.afterStop.push(t);
+      this.afterStop.push(message);
       this.addTranscript("system", "Queued: sent once the Stop finishes.");
       return;
     }
-    const outcome = this.router.onUtterance(t);
+    const outcome = this.router.onUtterance(message);
     if (outcome === "queued") this.addTranscript("system", "Queued: the agent hears this before its next step.");
     // Interrupting always lifts the pause, however it began: playback resumes on its own.
     this.resume();
@@ -436,6 +454,41 @@ export class PairController {
     this.replayInclusive = true;
     this.applyGate();
     this.changed();
+  }
+
+  /** What the navigator sees at the playhead: the given file, or the agent's. */
+  private viewingContext(shown: SubmitContext["viewing"]): ViewingContext {
+    const live = this.timeline.now();
+    const agoMs = this.playback.behindMs(live);
+    const doc = shown ?? (this.view().doc ? { path: this.view().doc!.path, content: this.view().doc!.content, startLine: 1, endLine: lineCount(this.view().doc!.content) } : null);
+    if (!doc) return { path: null, startLine: 0, endLine: 0, agoMs, content: "", changed: false };
+    const now = this.liveDoc?.path === doc.path ? this.liveDoc.content : this.timeline.fileAt(doc.path, live);
+    return { ...doc, agoMs, changed: now !== null && now !== doc.content };
+  }
+
+  /** pair.say's selections: file and lines, read as the playhead shows them (else from disk). */
+  private async cliSelections(raw: unknown): Promise<SelectionChip[]> {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw)) throw new PairCliError("BAD_PARAMS", "selections must be a list of {path, start_line, end_line}.");
+    const out: SelectionChip[] = [];
+    const agoMs = this.playback.behindMs(this.timeline.now());
+    for (const [i, item] of raw.entries()) {
+      const r = (item ?? {}) as Record<string, unknown>;
+      const path = String(r.path ?? "").trim();
+      const start = Number(r.start_line);
+      const end = Number(r.end_line ?? r.start_line);
+      if (!path || !Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) {
+        throw new PairCliError("BAD_PARAMS", "Each selection needs a path, and whole start_line <= end_line from 1.");
+      }
+      let content = this.fileAtPlayhead(path);
+      if (content === null) {
+        const abs = `${this.deps.workspace.replace(/\/+$/, "")}/${path}`;
+        content = (await this.deps.port.readFile(this.deps.workspace, abs).catch(() => null))?.content ?? null;
+      }
+      if (content === null) throw new PairCliError("BAD_PARAMS", `Cannot read ${path} for the selection.`);
+      out.push({ id: i + 1, path, startLine: start, endLine: end, text: sliceLines(content, start, end), agoMs });
+    }
+    return out;
   }
 
   // ---- the player (ADR 052) ----
@@ -660,7 +713,7 @@ export class PairController {
       case "pair.say": {
         const text = String(p.text ?? "").trim();
         if (!text) throw new PairCliError("BAD_PARAMS", "The text is empty.");
-        this.submit(text);
+        this.submit(text, { selections: await this.cliSelections(p.selections) });
         break;
       }
       case "pair.pause":

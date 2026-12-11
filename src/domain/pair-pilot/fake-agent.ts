@@ -4,6 +4,7 @@
  * instructions as the real agent is told to, can issue parallel calls, and
  * remembers per-session facts so a resumed session "remembers".
  */
+import { stripContext } from "./context";
 import type { PairAgentEvent } from "./types";
 
 /** A test run that, as a side effect, writes a snapshot file (the memory port simulates it). */
@@ -55,7 +56,8 @@ export interface FakeAgentOptions {
 /** The navigator's words in an INTERRUPTED result. */
 export function interruptionWords(result: string): string | undefined {
   if (!result.startsWith("INTERRUPTED")) return undefined;
-  return /Their words: "([\s\S]*?)"\./.exec(result)?.[1] ?? "";
+  // The navigator's context block (ADR 052) follows their words; the fake answers the words.
+  return stripContext(/Their words: "([\s\S]*?)"\./.exec(result)?.[1] ?? "");
 }
 
 type Call = { name: string; args: Record<string, unknown> };
@@ -96,7 +98,7 @@ export class FakePairAgent {
       return;
     }
     const words = /^The navigator says: "([\s\S]*)"$/.exec(prompt)?.[1] ?? prompt;
-    await this.reply(host, words, sessionId);
+    await this.reply(host, stripContext(words), sessionId);
   }
 
   /** Runs a tool; on interruption answers briefly and finishes the step. False when aborted. */

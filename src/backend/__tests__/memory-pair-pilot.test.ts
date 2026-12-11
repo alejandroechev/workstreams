@@ -49,6 +49,10 @@ describe("MemoryPairPilot", () => {
     expect(events.slice(-1)[0]).toEqual({ kind: "idle", aborted: false, generation: 0, mountId: "m" });
     const log = port.log.filter((l) => l.kind === "tool_result");
     expect(log.map((l) => l.name)).toEqual(["say", "type_code", "ask_navigator", "replace_code", "run_command", "say"]);
+    // Each call is logged as it reaches the tile, before its result (ADR 052, AT-8).
+    const calls = port.log.filter((l) => l.kind === "tool_call");
+    expect(calls.map((l) => l.name)).toEqual(log.map((l) => l.name));
+    expect(port.log.findIndex((l) => l.kind === "tool_call" && l.name === "type_code")).toBeLessThan(port.log.findIndex((l) => l.kind === "tool_result" && l.name === "type_code"));
     expect(port.log[0]).toMatchObject({ kind: "send", sessionId, resumed: false, model: "m" });
     expect((window as unknown as { __WS_PAIR_LOG__: unknown[] }).__WS_PAIR_LOG__.length).toBe(port.log.length);
   });

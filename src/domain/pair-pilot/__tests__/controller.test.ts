@@ -848,6 +848,72 @@ describe("PairController playback (ADR 052)", () => {
     ]);
   });
 
+  async function twoEdits(t: ReturnType<typeof timed>) {
+    await sayAndType(t);
+    const second = t.port.handlers!.onToolCall({ callId: "3", name: "type_code", args: { path: "a.js", code: "const b = 2;\n", explanation: "" } });
+    await runUntil(t.clock, () => t.port.files.get("/ws/a.js") === "const b = 2;\n");
+    await second;
+    t.port.handlers!.onEvent({ kind: "idle", aborted: false });
+    const edits = t.c.snapshot().playback.markers.filter((m) => m.kind === "edit");
+    return edits[1]!.t;
+  }
+
+  it("a message sent while rewound carries that moment, then playback jumps to live", async () => {
+    const t = timed();
+    const secondEdit = await twoEdits(t);
+    t.c.seek(secondEdit - 1);
+    expect(t.c.snapshot().view.doc?.content).toBe("const a = 1;\n");
+    t.c.submit("why this order?");
+    expect(t.c.snapshot().playback.behind).toBe(false);
+    const prompt = t.port.sends.slice(-1)[0]!.prompt;
+    expect(prompt).toContain("why this order?");
+    expect(prompt).toMatch(/They were looking at a\.js, line 1, as it was 0:0\d ago \(it has changed since\)/);
+    expect(prompt).toContain("<<<VIEWING a.js\nconst a = 1;\nVIEWING>>>");
+    expect(prompt).not.toContain("const b = 2;");
+    expect(t.c.snapshot().transcript.slice(-1)[0]).toMatchObject({ role: "navigator", text: "why this order?" });
+    expect(t.c.snapshot().view.subtitle).toEqual({ role: "navigator", text: "why this order?" });
+  });
+
+  it("the shown file and its visible lines can be given; a moment with no file says so", async () => {
+    const t = timed();
+    const secondEdit = await twoEdits(t);
+    t.c.seek(secondEdit - 1);
+    t.c.submit("and this?", { viewing: { path: "a.js", content: "const a = 1;\n", startLine: 1, endLine: 1 } });
+    expect(t.port.sends.slice(-1)[0]!.prompt).toContain("a.js, line 1, as it was");
+    t.port.handlers!.onEvent({ kind: "idle", aborted: false });
+    t.c.seek(0);
+    t.c.submit("what now?");
+    expect(t.port.sends.slice(-1)[0]!.prompt).toContain("before any file was open");
+  });
+
+  it("selections go with the message, and the transcript names them", async () => {
+    const t = timed();
+    await twoEdits(t);
+    const chip = { id: 1, path: "a.js", startLine: 1, endLine: 1, text: "const a = 1;", agoMs: 4000 };
+    t.c.submit("what was this for?", { selections: [chip] });
+    const prompt = t.port.sends.slice(-1)[0]!.prompt;
+    expect(prompt).toContain("They selected a.js line 1, as it was 0:04 ago:\n<<<SELECTION a.js:1\nconst a = 1;\nSELECTION>>>");
+    expect(t.c.snapshot().transcript.slice(-1)[0]!.text).toBe("what was this for? — with a.js:1 (0:04 ago)");
+  });
+
+  it("pair.say takes selections by file and lines, read as the playhead shows them", async () => {
+    const t = timed();
+    const secondEdit = await twoEdits(t);
+    t.port.files.set("/ws/other.js", "x\ny\n");
+    t.c.seek(secondEdit - 1);
+    const cli = (params: Record<string, unknown>) => t.port.cli!({ requestId: "r", cmd: "pair.say", params });
+    await cli({ text: "why?", selections: [{ path: "a.js", start_line: 1, end_line: 1 }, { path: "other.js", start_line: 2, end_line: 2 }] });
+    const prompt = t.port.sends.slice(-1)[0]!.prompt;
+    expect(prompt).toContain("<<<SELECTION a.js:1\nconst a = 1;\nSELECTION>>>");
+    expect(prompt).toContain("<<<SELECTION other.js:2\ny\nSELECTION>>>");
+    t.port.handlers!.onEvent({ kind: "idle", aborted: false });
+    await cli({ text: "and now?", selections: [{ path: "a.js", start_line: 1, end_line: 1 }] });
+    expect(t.port.sends.slice(-1)[0]!.prompt).toContain("<<<SELECTION a.js:1\nconst b = 2;\nSELECTION>>>");
+    await expect(cli({ text: "x", selections: [{ path: "a.js", start_line: 2, end_line: 1 }] })).rejects.toThrow(/start_line/);
+    await expect(cli({ text: "x", selections: "a.js" })).rejects.toThrow(/selections/);
+    await expect(cli({ text: "x", selections: [{ path: "missing.js", start_line: 1, end_line: 1 }] })).rejects.toThrow(/missing\.js/);
+  });
+
   it("mutes the replay voice with the live one", () => {
     const t = timed();
     t.c.setMuted(true);
