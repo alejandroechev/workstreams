@@ -59,7 +59,9 @@ workstreams agent call pair.say text="are these two consistent?" \
 
 Like selection chips in the ask box: each selection's file, lines and exact
 text go with the words, read as the player shows them (the past version while
-rewound; otherwise the live file).
+rewound; otherwise the live file). While rewound, a file that did not exist
+yet is refused, and a file the agent never edited is sent as it is now and
+said to be so.
 
 ## Pause and resume
 

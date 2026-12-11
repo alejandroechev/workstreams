@@ -81,6 +81,15 @@ since faster means catching up through the recording. The Speed slider and
 Instant are gone (a stored Instant of 0 still means instant, and the slider
 shows it as the fastest).
 
+**Nothing reaches disk or the agent while behind** (review round 1). The
+tool host checks the gate and starts each irreversible action in one
+synchronous step — an edit's first frame, a command's launch, a native
+commit — and re-checks after every asynchronous preparation (a file read, the
+pre-command snapshot). A rewind that arrives while a native commit is in
+flight waits for it to settle, so disk only changes at live. A failing call
+returns an `ERROR` through the same final gate as any result; Stop releases
+the gate, so held calls still end.
+
 **Holding a step forever is safe.** The native relay waits for a tool's
 result with no deadline once the tile has acknowledged the call (only the
 acknowledgement is bounded, 15 s); `ask_navigator` already blocks
@@ -137,11 +146,22 @@ answer, or the `INTERRUPTED` result, wherever the router delivers it.
   drops one; clicking without selecting keeps them; sending consumes them.
   Selecting never pauses. The transcript names them ("— with fizzbuzz.js:4–5").
 
+- **Files in the past:** the first edit of a file records what it was before
+  (or that it did not exist). Rewound, a tab shows that version, or says the
+  file did not exist yet; a file the agent never touched has no history, so it
+  shows today's version labelled as such, and a chip from it reads "(now)".
+  Disk is never passed off as the past.
+- **Capture:** a selection's text, file and playhead are taken as it is made;
+  only its chip waits for it to settle, and a send takes a selection still
+  settling. The editor keeps one newline form (LF) and translates the agent's
+  offsets, while a selection keeps the file's own newlines.
+
 ### CLI parity
 
 `pair.status` gains `playhead {behind_ms, speed, direction}`. New:
-`pair.seek beats=±n`, `pair.live`, `pair.speed value=1|2|4|8
-direction=forward|reverse`. `pair.say` takes optional `selections`, a JSON
+`pair.seek beats=±n` (a safe integer, moved in one step and clamped),
+`pair.live`, `pair.speed value=1|2|4|8 direction=forward|reverse` (1× reverse
+included). `pair.say` takes optional `selections`, a JSON
 list of `{path, start_line, end_line}` read as the player shows them. The
 registry validates the parameters (CLI values arrive as text) and relays to
 the tile as ADR 051 does.
