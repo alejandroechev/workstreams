@@ -185,6 +185,41 @@ describe("PairPilotTile panes (ADR 052)", () => {
   });
 });
 
+describe("PairPilotTile player (ADR 052)", () => {
+  it("steps back with Option+←, shows the behind chip, and goes live with Option+L; Option+Space and ⏯ pause and play", async () => {
+    setup(JSON.stringify({ pair: { speed: 8, muted: true } }));
+    fireEvent.change(await screen.findByTestId("pp-task"), { target: { value: "Build FizzBuzz" } });
+    fireEvent.click(screen.getByTestId("pp-start"));
+    await waitFor(() => expect(Number(screen.getByTestId("pp-editor").getAttribute("data-length"))).toBeGreaterThan(3), { timeout: 5000 });
+    const ask = screen.getByTestId("pp-ask") as HTMLInputElement;
+    fireEvent.keyDown(ask, { code: "ArrowLeft", key: "ArrowLeft", altKey: true });
+    expect(screen.getByTestId("pp-behind").textContent).toMatch(/behind — back to live$/);
+    expect(screen.getByTestId("pp-status").textContent).toBe("Paused");
+    expect(screen.getAllByTestId("pp-tl-marker").map((m) => m.getAttribute("data-kind"))).toContain("edit");
+    fireEvent.keyDown(ask, { code: "KeyL", key: "¬", altKey: true });
+    expect(screen.queryByTestId("pp-behind")).toBeNull();
+    expect(screen.getByTestId("pp-status").textContent).toBe("1× · Typing");
+    fireEvent.keyDown(ask, { code: "Space", key: " ", altKey: true });
+    expect(screen.getByTestId("pp-status").textContent).toBe("Paused");
+    fireEvent.click(screen.getByTestId("pp-play"));
+    expect(screen.getByTestId("pp-status").textContent).not.toBe("Paused");
+    fireEvent.keyDown(ask, { code: "ArrowRight", key: "ArrowRight", altKey: true, shiftKey: true });
+    expect(screen.getByTestId("pp-status").textContent).toBe("1× · Typing");
+    fireEvent.click(screen.getByTestId("pp-rewind"));
+    expect(screen.getByTestId("pp-status").textContent).toBe("2× reverse · Replaying");
+    fireEvent.click(screen.getByTestId("pp-forward"));
+    expect(screen.getByTestId("pp-status").textContent).toBe("2× · Replaying");
+    fireEvent.click(screen.getByTestId("pp-step-back"));
+    fireEvent.click(screen.getByTestId("pp-step-forward"));
+    fireEvent.click(screen.getAllByTestId("pp-tl-marker")[0]!);
+    expect(screen.getByTestId("pp-behind")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("pp-behind"));
+    expect(screen.queryByTestId("pp-behind")).toBeNull();
+    // Other Option keys are not the player's.
+    fireEvent.keyDown(ask, { code: "KeyK", key: "˚", altKey: true });
+  });
+});
+
 describe("pair config helpers", () => {
   it("reads and writes the pair part, keeping other keys", () => {
     expect(readPairConfig("not json")).toEqual({});

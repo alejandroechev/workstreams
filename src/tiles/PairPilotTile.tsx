@@ -13,11 +13,11 @@ import { PairController, type PairSnapshot } from "../domain/pair-pilot/controll
 import { PauseGate, realClock } from "../domain/pair-pilot/pacing";
 import { WebSpeaker, browserSpeechDeps, clampRate, DEFAULT_RATE } from "../domain/pair-pilot/speech";
 import { DEFAULT_PAIR_MODEL, type PairTileConfig } from "../domain/pair-pilot/types";
-import { baseSpeed, fileListEntries, isNarrow, playerStatus, readPane, togglePane, type PaneId } from "../domain/pair-pilot/view";
+import { baseSpeed, fileListEntries, isNarrow, playerKey, playerStatus, readPane, togglePane, type PaneId } from "../domain/pair-pilot/view";
 import { ConfigPersister } from "../domain/pair-pilot/persist";
 import { getAppSettings } from "../domain/app-settings";
 import { AskBox, FileTabs, Pane, PairEditor, Rail, SettingsPane, StartScreen, ToolsPane, Transcript } from "./pair-pilot/PairPanels";
-import { Subtitles } from "./pair-pilot/Player";
+import { BehindChip, PlayerBar, Subtitles } from "./pair-pilot/Player";
 import RepoExplorerTile from "./RepoExplorerTile";
 
 interface Props {
@@ -245,6 +245,18 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     askRef.current?.focus();
   };
 
+  // The player's keys win over the ask box's word jumps (and the app's tile navigation) while the tile is focused.
+  const onPlayerKey = (e: React.KeyboardEvent) => {
+    const action = playerKey(e);
+    if (!action) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (action.kind === "step") controller.step(action.dir);
+    else if (action.kind === "speed") controller.cycleSpeed(action.dir);
+    else if (action.kind === "playPause") controller.playPause();
+    else if (action.kind === "live") controller.goLive();
+  };
+
   const [task, setTask] = useState(initial.current.task ?? "");
   if (!snapshot) return null;
 
@@ -309,7 +321,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       />
     ) : null;
   return (
-    <div ref={rootRef} data-testid="pp-tile" data-narrow={narrow ? "true" : "false"} onMouseUp={refocus} style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, position: "relative" }}>
+    <div ref={rootRef} data-testid="pp-tile" data-narrow={narrow ? "true" : "false"} onMouseUp={refocus} onKeyDownCapture={onPlayerKey} style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, position: "relative" }}>
       <FileTabs
         tabs={tabs}
         shown={shownPath}
@@ -323,6 +335,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       <div style={{ flex: 1, display: "flex", minHeight: 0, position: "relative" }}>
         <div data-testid="pp-editor-area" style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, position: "relative" }}>
           <PairEditor path={shownPath} content={shownContent} live={viewPath === null ? agentDoc : null} scope={`pair-pilot/${tileId}`} obscuredBottom={subtitleHeight} />
+          {snapshot.playback.behind && <BehindChip behindMs={snapshot.playback.behindMs} onLive={() => controller.goLive()} />}
           <Subtitles ref={subtitlesRef} subtitle={snapshot.view.subtitle} command={snapshot.view.command} onCommand={() => openPane("tools")} />
         </div>
         {pane && paneBody && (
@@ -335,11 +348,18 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
           onToggle={(id) => openPane(togglePane(pane, id))}
         />
       </div>
-      <div data-testid="pp-player" style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 8px", borderTop: "1px solid #313244", background: "#181825", fontSize: 11, color: "#7f849c" }}>
-        <span data-testid="pp-status" data-status={snapshot.stopping ? "stopping" : snapshot.paused ? "paused" : snapshot.status}>
-          {playerStatus({ ...snapshot, behind: snapshot.playback.behind, speed: snapshot.playback.speed, direction: snapshot.playback.direction })}
-        </span>
-      </div>
+      <PlayerBar
+        playback={snapshot.playback}
+        paused={snapshot.paused}
+        label={playerStatus({ ...snapshot, behind: snapshot.playback.behind, speed: snapshot.playback.speed, direction: snapshot.playback.direction })}
+        status={snapshot.stopping ? "stopping" : snapshot.paused ? "paused" : snapshot.status}
+        onRewind={() => controller.cycleSpeed(-1)}
+        onStepBack={() => controller.step(-1)}
+        onPlayPause={() => controller.playPause()}
+        onStepForward={() => controller.step(1)}
+        onForward={() => controller.cycleSpeed(1)}
+        onSeek={(t) => controller.seek(t)}
+      />
       <AskBox
         ref={askRef}
         value={ask}

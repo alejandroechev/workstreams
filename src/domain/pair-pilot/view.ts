@@ -64,3 +64,25 @@ export function baseSpeed(stored: number | undefined): number {
   if (stored <= 0) return MAX_SPEED;
   return Math.min(MAX_SPEED, Math.max(MIN_SPEED, stored));
 }
+
+export type PlayerKeyAction = { kind: "step"; dir: Direction } | { kind: "speed"; dir: Direction } | { kind: "playPause" } | { kind: "live" } | { kind: "none" };
+
+/**
+ * The player's keys while the tile is focused (they win over the ask box's
+ * word jumps): Option+←/→ step (held, they scrub), Option+Shift+←/→ cycle the
+ * speed, Option+Space plays or pauses, Option+L goes live. Matched on the
+ * physical key, since Option changes `key` on macOS. A held speed, play or
+ * live key is swallowed ("none"). Null: not a player key.
+ */
+export function playerKey(e: { code: string; altKey: boolean; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean; repeat: boolean }): PlayerKeyAction | null {
+  if (!e.altKey || e.metaKey || e.ctrlKey) return null;
+  let action: PlayerKeyAction;
+  if (e.code === "ArrowLeft" || e.code === "ArrowRight") {
+    const dir: Direction = e.code === "ArrowLeft" ? -1 : 1;
+    if (!e.shiftKey) return { kind: "step", dir };
+    action = { kind: "speed", dir };
+  } else if (e.code === "Space") action = { kind: "playPause" };
+  else if (e.code === "KeyL") action = { kind: "live" };
+  else return null;
+  return e.repeat ? { kind: "none" } : action;
+}

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fileListEntries, isNarrow, statusLabel, NARROW_WIDTH, togglePane, readPane, playerStatus, baseSpeed } from "../view";
+import { fileListEntries, isNarrow, statusLabel, NARROW_WIDTH, togglePane, readPane, playerStatus, baseSpeed, playerKey } from "../view";
 import { DEFAULT_SPEED, MAX_SPEED, MIN_SPEED } from "../pacing";
 
 describe("fileListEntries", () => {
@@ -75,5 +75,33 @@ describe("v2 view helpers (ADR 052)", () => {
     expect(baseSpeed(1)).toBe(MIN_SPEED);
     expect(baseSpeed(500)).toBe(MAX_SPEED);
     expect(baseSpeed(30)).toBe(30);
+  });
+});
+
+describe("playerKey (ADR 052)", () => {
+  const key = (code: string, over: Partial<Parameters<typeof playerKey>[0]> = {}) => playerKey({ code, altKey: true, shiftKey: false, metaKey: false, ctrlKey: false, repeat: false, ...over });
+
+  it("maps Option+←/→ to a step, holding repeats it (a scrub)", () => {
+    expect(key("ArrowLeft")).toEqual({ kind: "step", dir: -1 });
+    expect(key("ArrowRight", { repeat: true })).toEqual({ kind: "step", dir: 1 });
+  });
+
+  it("maps Option+Shift+←/→ to a speed, Option+Space to play/pause and Option+L to live", () => {
+    expect(key("ArrowLeft", { shiftKey: true })).toEqual({ kind: "speed", dir: -1 });
+    expect(key("ArrowRight", { shiftKey: true })).toEqual({ kind: "speed", dir: 1 });
+    expect(key("Space")).toEqual({ kind: "playPause" });
+    expect(key("KeyL")).toEqual({ kind: "live" });
+  });
+
+  it("swallows a held speed, play or live key instead of repeating it", () => {
+    expect(key("Space", { repeat: true })).toEqual({ kind: "none" });
+    expect(key("ArrowRight", { shiftKey: true, repeat: true })).toEqual({ kind: "none" });
+  });
+
+  it("leaves other keys alone", () => {
+    expect(key("ArrowLeft", { altKey: false })).toBeNull();
+    expect(key("ArrowLeft", { metaKey: true })).toBeNull();
+    expect(key("ArrowLeft", { ctrlKey: true })).toBeNull();
+    expect(key("KeyK")).toBeNull();
   });
 });
