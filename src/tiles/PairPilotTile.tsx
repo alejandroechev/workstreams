@@ -1,6 +1,8 @@
 /**
- * The Pair Pilot tile (ADR 051): a Copilot agent drives — typing code at
- * human pace and explaining it aloud — while you navigate from the ask box.
+ * The Pair Pilot tile (ADR 051, ADR 052): a Copilot agent drives — typing
+ * code at human pace and explaining it aloud — while you navigate from the
+ * ask box, follow the present through subtitles and a DVR-style player, and
+ * open Chat, Tools and Settings from the right rail.
  * The controller (domain) runs the tools here in the tile; the engine is the
  * backend's {@link PairPilotPort} (native SDK, or the fake pair agent).
  */
@@ -8,13 +10,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { XMarkIcon } from "@heroicons/react/24/outline";
 import { useBackend } from "../backend/context";
 import { PairController, type PairSnapshot } from "../domain/pair-pilot/controller";
-import { PauseGate, realClock, DEFAULT_SPEED } from "../domain/pair-pilot/pacing";
+import { PauseGate, realClock } from "../domain/pair-pilot/pacing";
 import { WebSpeaker, browserSpeechDeps, clampRate, DEFAULT_RATE } from "../domain/pair-pilot/speech";
 import { DEFAULT_PAIR_MODEL, type PairTileConfig } from "../domain/pair-pilot/types";
-import { isNarrow } from "../domain/pair-pilot/view";
+import { baseSpeed, fileListEntries, isNarrow, playerStatus, readPane, togglePane, type PaneId } from "../domain/pair-pilot/view";
 import { ConfigPersister } from "../domain/pair-pilot/persist";
 import { getAppSettings } from "../domain/app-settings";
-import { AskBox, FileList, PairEditor, StartScreen, TerminalPanel, TopBar, Transcript } from "./pair-pilot/PairPanels";
+import { AskBox, FileTabs, Pane, PairEditor, Rail, SettingsPane, StartScreen, ToolsPane, Transcript } from "./pair-pilot/PairPanels";
 import RepoExplorerTile from "./RepoExplorerTile";
 
 interface Props {
@@ -72,16 +74,14 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   latestConfig.current = configJson;
   const onConfigChangeRef = useRef(onConfigChange);
   onConfigChangeRef.current = onConfigChange;
-  const [caption, setCaption] = useState<string | null>(null);
   const [voice, setVoice] = useState<string | null>(initial.current.voice ?? null);
   const [rate, setRate] = useState<number>(clampRate(initial.current.rate ?? DEFAULT_RATE));
-  const extras = useRef({ voice, rate });
-  extras.current = { voice, rate };
+  const extras = useRef<{ voice: string | null; rate: number; pane: PaneId | null }>({ voice, rate, pane: readPane(initial.current.pane) });
 
   const persister = useMemo(
     () =>
       new ConfigPersister((cfg) => {
-        const next = writePairConfig(latestConfig.current, { ...cfg, voice: extras.current.voice, rate: extras.current.rate });
+        const next = writePairConfig(latestConfig.current, { ...cfg, voice: extras.current.voice, rate: extras.current.rate, pane: extras.current.pane });
         latestConfig.current = next;
         onConfigChangeRef.current?.(next);
       }, PERSIST_MS),
@@ -89,24 +89,29 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   );
 
   const [snapshot, setSnapshot] = useState<PairSnapshot | null>(null);
-  const { controller, speaker } = useMemo(() => {
+  const { controller, speaker, replaySpeaker } = useMemo(() => {
     const gate = new PauseGate();
-    const speaker = new WebSpeaker({ ...browserSpeechDeps(tileId), clock: realClock, gate, onCaption: setCaption });
-    speaker.setRate(rate);
-    speaker.setVoice(voice);
+    const speaker = new WebSpeaker({ ...browserSpeechDeps(tileId), clock: realClock, gate, onCaption: () => {} });
+    // Replayed sentences use their own channel: the live voice stays parked while rewound.
+    const replaySpeaker = new WebSpeaker({ ...browserSpeechDeps(`${tileId}#replay`), clock: realClock, gate: new PauseGate(), onCaption: () => {} });
+    for (const s of [speaker, replaySpeaker]) {
+      s.setRate(rate);
+      s.setVoice(voice);
+    }
     const controller = new PairController({
       tileId,
       workspace,
       port,
       voice: speaker,
+      replayVoice: replaySpeaker,
       gate,
-      initial: { speed: DEFAULT_SPEED, ...initial.current },
+      initial: initial.current,
       cliCommand: getAppSettings().copilotCommand,
       onChange: setSnapshot,
       onPersist: (cfg, urgent) => persister.save(cfg, urgent),
       trace: tracer(tileId),
     });
-    return { controller, speaker };
+    return { controller, speaker, replaySpeaker };
     // The controller lives as long as the tile; config echoes must not rebuild it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tileId, workspace, port]);
@@ -122,8 +127,15 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       persister.flush();
       controller.dispose();
       speaker.cancel();
+      replaySpeaker.cancel();
     };
-  }, [controller, speaker, tileId, persister]);
+  }, [controller, speaker, replaySpeaker, tileId, persister]);
+
+  // The live clock on the player keeps moving while nothing else changes.
+  useEffect(() => {
+    const t = setInterval(() => setSnapshot(controller.snapshot()), 1000);
+    return () => clearInterval(t);
+  }, [controller]);
 
   const [models, setModels] = useState<string[]>([]);
   const [modelsError, setModelsError] = useState<string | null>(null);
@@ -148,12 +160,14 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       if (!extras.current.voice && names[0]) {
         setVoice(names[0]);
         speaker.setVoice(names[0]);
+        replaySpeaker.setVoice(names[0]);
+        extras.current = { ...extras.current, voice: names[0] };
       }
     });
     return () => {
       live = false;
     };
-  }, [speaker]);
+  }, [speaker, replaySpeaker]);
 
   // ---- files and what the editor shows ----
   const [files, setFiles] = useState<string[]>([]);
@@ -166,30 +180,32 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   }, [port, workspace, snapshot?.filesVersion]);
 
   const [follow, setFollow] = useState(true);
+  const [opened, setOpened] = useState<string[]>([]);
   const [viewPath, setViewPath] = useState<string | null>(null);
-  const [viewContent, setViewContent] = useState("");
-  const live = snapshot?.liveDoc ?? null;
+  const [diskContent, setDiskContent] = useState("");
+  const agentDoc = snapshot?.view.doc ?? null;
   useEffect(() => {
     if (follow) setViewPath(null);
-  }, [follow, live?.path]);
+  }, [follow, agentDoc?.path]);
   const openFile = useCallback(
     (rel: string) => {
-      if (rel === live?.path) {
+      setOpened((o) => (o.includes(rel) ? o : [...o, rel]));
+      if (rel === agentDoc?.path) {
         setViewPath(null);
         return;
       }
       setFollow(false);
       setViewPath(rel);
-      setViewContent("");
+      setDiskContent("");
       port
         .readFile(workspace, `${workspace.replace(/\/+$/, "")}/${rel}`)
-        .then((f) => setViewContent(f?.content ?? ""))
-        .catch((e: unknown) => setViewContent(`Could not open ${rel}: ${e instanceof Error ? e.message : String(e)}`));
+        .then((f) => setDiskContent(f?.content ?? ""))
+        .catch((e: unknown) => setDiskContent(`Could not open ${rel}: ${e instanceof Error ? e.message : String(e)}`));
     },
-    [live?.path, port, workspace],
+    [agentDoc?.path, port, workspace],
   );
-  const shownPath = viewPath ?? live?.path ?? null;
-  const shownContent = viewPath === null ? live?.content ?? "" : viewContent;
+  const shownPath = viewPath ?? agentDoc?.path ?? null;
+  const shownContent = viewPath === null ? agentDoc?.content ?? "" : controller.fileAtPlayhead(viewPath) ?? diskContent;
 
   // ---- layout ----
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -202,7 +218,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     return () => ro.disconnect();
   }, [snapshot?.started]);
   const narrow = isNarrow(width);
-  const [drawer, setDrawer] = useState(false);
+  const [pane, setPane] = useState<PaneId | null>(readPane(initial.current.pane));
+  extras.current = { voice, rate, pane };
   const [explorerPath, setExplorerPath] = useState<string | null>(null);
 
   // ---- the ask box keeps focus while the tile is focused ----
@@ -241,42 +258,75 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     );
   }
 
-  const transcript = <Transcript entries={snapshot.transcript} caption={caption} />;
-  return (
-    <div ref={rootRef} data-testid="pp-tile" data-narrow={narrow ? "true" : "false"} onMouseUp={refocus} style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, position: "relative" }}>
-      <TopBar
+  const savePrefs = () => persister.save({ ...readPairConfig(latestConfig.current), ...controllerConfig(snapshot) });
+  const tabs = fileListEntries([...snapshot.files, ...opened], snapshot.editing, snapshot.unfinished);
+  const paneBody =
+    pane === "chat" ? (
+      <Transcript entries={snapshot.transcript} />
+    ) : pane === "tools" ? (
+      <ToolsPane runs={snapshot.terminal} calls={snapshot.toolCalls} />
+    ) : pane === "settings" ? (
+      <SettingsPane
         snapshot={snapshot}
         models={models}
         voices={voices}
         voice={voice}
         rate={rate}
-        narrow={narrow}
-        canOpenExplorer={shownPath !== null}
-        onSpeed={(s) => controller.setSpeed(s)}
-        onInstant={(on) => controller.setSpeed(on ? 0 : DEFAULT_SPEED)}
+        onSpeed={(sp) => controller.setSpeed(baseSpeed(sp))}
         onMute={(m) => controller.setMuted(m)}
         onVoice={(v) => {
           setVoice(v);
           speaker.setVoice(v);
-          persister.save({ ...readPairConfig(latestConfig.current), ...controllerConfig(snapshot) });
+          replaySpeaker.setVoice(v);
+          extras.current = { ...extras.current, voice: v };
+          savePrefs();
         }}
         onRate={(r) => {
           const c = clampRate(r);
           setRate(c);
           speaker.setRate(c);
-          persister.save({ ...readPairConfig(latestConfig.current), ...controllerConfig(snapshot) });
+          replaySpeaker.setRate(c);
+          extras.current = { ...extras.current, rate: c };
+          savePrefs();
         }}
         onModel={(m) => controller.setModel(m)}
-        onOpenExplorer={() => shownPath && setExplorerPath(`${workspace.replace(/\/+$/, "")}/${shownPath}`)}
-        onToggleTranscript={() => setDrawer((d) => !d)}
       />
-      <div style={{ flex: 1, display: "flex", minHeight: 0 }}>
-        <FileList files={files} editing={snapshot.editing} unfinished={snapshot.unfinished} shown={shownPath} follow={follow} onOpen={openFile} onFollow={setFollow} />
-        <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
-          <PairEditor path={shownPath} content={shownContent} live={viewPath === null ? live : null} />
-          <TerminalPanel runs={snapshot.terminal} />
+    ) : null;
+  return (
+    <div ref={rootRef} data-testid="pp-tile" data-narrow={narrow ? "true" : "false"} onMouseUp={refocus} style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, position: "relative" }}>
+      <FileTabs
+        tabs={tabs}
+        shown={shownPath}
+        follow={follow}
+        files={files}
+        canOpenExplorer={shownPath !== null}
+        onOpen={openFile}
+        onFollow={setFollow}
+        onOpenExplorer={() => shownPath && setExplorerPath(`${workspace.replace(/\/+$/, "")}/${shownPath}`)}
+      />
+      <div style={{ flex: 1, display: "flex", minHeight: 0, position: "relative" }}>
+        <div data-testid="pp-editor-area" style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, position: "relative" }}>
+          <PairEditor path={shownPath} content={shownContent} live={viewPath === null ? agentDoc : null} />
         </div>
-        {!narrow && <div style={{ width: 300, borderLeft: "1px solid #313244", minHeight: 0, flexShrink: 0 }}>{transcript}</div>}
+        {pane && paneBody && (
+          <Pane id={pane} overlay={narrow}>
+            {paneBody}
+          </Pane>
+        )}
+        <Rail
+          open={pane}
+          onToggle={(id) => {
+            const next = togglePane(pane, id);
+            setPane(next);
+            extras.current = { ...extras.current, pane: next };
+            savePrefs();
+          }}
+        />
+      </div>
+      <div data-testid="pp-player" style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 8px", borderTop: "1px solid #313244", background: "#181825", fontSize: 11, color: "#7f849c" }}>
+        <span data-testid="pp-status" data-status={snapshot.stopping ? "stopping" : snapshot.paused ? "paused" : snapshot.status}>
+          {playerStatus({ ...snapshot, behind: snapshot.playback.behind, speed: snapshot.playback.speed, direction: snapshot.playback.direction })}
+        </span>
       </div>
       <AskBox
         ref={askRef}
@@ -292,14 +342,6 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
           setAsk("");
         }}
       />
-      {narrow && drawer && (
-        <div data-testid="pp-transcript-drawer" style={{ position: "absolute", top: 30, right: 0, bottom: 44, width: "min(320px, 90%)", background: "#1e1e2e", borderLeft: "1px solid #45475a", zIndex: 5, display: "flex", flexDirection: "column" }}>
-          <button data-testid="pp-transcript-close" onClick={() => setDrawer(false)} style={{ alignSelf: "flex-end", background: "transparent", border: "none", color: "#a6adc8", cursor: "pointer" }} aria-label="Close transcript">
-            <XMarkIcon style={{ width: 14, height: 14 }} />
-          </button>
-          <div style={{ flex: 1, minHeight: 0 }}>{transcript}</div>
-        </div>
-      )}
       {explorerPath && (
         <div data-testid="pp-explorer-overlay" data-pp-keep-focus style={{ position: "absolute", inset: 0, background: "#1e1e2e", zIndex: 10, display: "flex", flexDirection: "column" }}>
           <div style={{ display: "flex", padding: "4px 8px", borderBottom: "1px solid #313244", fontSize: 11, color: "#a6adc8", alignItems: "center" }}>

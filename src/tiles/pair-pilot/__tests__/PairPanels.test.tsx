@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AskBox, FileList, ModelSelect, PairEditor, StartScreen, TerminalPanel, TopBar, Transcript, type TopBarProps } from "../PairPanels";
+import { AskBox, FileTabs, ModelSelect, Pane, PairEditor, Rail, SettingsPane, StartScreen, TerminalPanel, ToolsPane, Transcript } from "../PairPanels";
 import type { PairSnapshot } from "../../../domain/pair-pilot/controller";
 
 vi.mock("@monaco-editor/react", () => ({
@@ -26,88 +26,148 @@ const snapshot = (over: Partial<PairSnapshot> = {}): PairSnapshot => ({
   waitingQuestion: null,
   settings: { speed: 30, muted: false },
   filesVersion: 0,
+  files: [],
+  playback: { behind: false, behindMs: 0, position: 0, live: 0, speed: 1, direction: 1, markers: [] },
+  view: { doc: null, subtitle: null, command: null },
+  toolCalls: [],
   ...over,
 });
 
-function topBar(over: Partial<TopBarProps> = {}) {
-  const p: TopBarProps = {
-    snapshot: snapshot(),
-    models: ["claude-opus-5.5", "gpt-6.2-sol"],
-    voices: ["Samantha", "Daniel"],
-    voice: "Daniel",
-    rate: 1.2,
-    narrow: false,
-    canOpenExplorer: true,
-    onSpeed: vi.fn(),
-    onInstant: vi.fn(),
-    onMute: vi.fn(),
-    onVoice: vi.fn(),
-    onRate: vi.fn(),
-    onModel: vi.fn(),
-    onOpenExplorer: vi.fn(),
-    onToggleTranscript: vi.fn(),
-    ...over,
-  };
-  render(<TopBar {...p} />);
-  return p;
-}
+describe("FileTabs", () => {
+  function tabs(over: Partial<Parameters<typeof FileTabs>[0]> = {}) {
+    const p = {
+      tabs: [
+        { path: "a.js", marker: "unfinished" as const },
+        { path: "new.js", marker: "typing" as const },
+        { path: "b.js", marker: null },
+      ],
+      shown: "new.js",
+      follow: true,
+      files: ["a.js", "notes.md"],
+      canOpenExplorer: true,
+      onOpen: vi.fn(),
+      onFollow: vi.fn(),
+      onOpenExplorer: vi.fn(),
+      ...over,
+    };
+    render(<FileTabs {...p} />);
+    return p;
+  }
 
-describe("TopBar", () => {
-  it("shows the status and wires every control", () => {
-    const p = topBar();
-    expect(screen.getByTestId("pp-status").textContent).toBe("Typing");
-    fireEvent.change(screen.getByTestId("pp-speed"), { target: { value: "40" } });
-    expect(p.onSpeed).toHaveBeenCalledWith(40);
-    fireEvent.click(screen.getByTestId("pp-instant"));
-    expect(p.onInstant).toHaveBeenCalledWith(true);
-    fireEvent.click(screen.getByTestId("pp-mute"));
-    expect(p.onMute).toHaveBeenCalledWith(true);
+  it("marks the typing and unfinished files and the shown one, and opens a tab", () => {
+    const p = tabs();
+    const items = screen.getAllByTestId("pp-tab");
+    expect(items.map((i) => [i.getAttribute("data-path"), i.getAttribute("data-marker"), i.getAttribute("data-active")])).toEqual([
+      ["a.js", "unfinished", "false"],
+      ["new.js", "typing", "true"],
+      ["b.js", "", "false"],
+    ]);
+    expect(items[1]!.querySelector("svg")).not.toBeNull();
+    fireEvent.click(items[0]!);
+    expect(p.onOpen).toHaveBeenCalledWith("a.js");
+  });
+
+  it("pins Follow agent on the bar", () => {
+    const p = tabs({ follow: false });
+    expect(screen.getByTestId("pp-follow").getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(screen.getByTestId("pp-follow"));
+    expect(p.onFollow).toHaveBeenCalledWith(true);
+  });
+
+  it("has Open in Repo Explorer and the workspace's files in its ⋯ menu", () => {
+    const p = tabs();
+    expect(screen.queryByTestId("pp-menu")).toBeNull();
+    fireEvent.click(screen.getByTestId("pp-tabs-menu"));
+    fireEvent.click(screen.getByTestId("pp-open-explorer"));
+    expect(p.onOpenExplorer).toHaveBeenCalled();
+    expect(screen.queryByTestId("pp-menu")).toBeNull();
+    fireEvent.click(screen.getByTestId("pp-tabs-menu"));
+    const files = screen.getAllByTestId("pp-open-file");
+    expect(files.map((f) => f.getAttribute("data-path"))).toEqual(["a.js", "notes.md"]);
+    fireEvent.click(files[1]!);
+    expect(p.onOpen).toHaveBeenCalledWith("notes.md");
+  });
+
+  it("disables Open in Repo Explorer with nothing shown, and lists no files when there are none", () => {
+    tabs({ canOpenExplorer: false, files: [], tabs: [] });
+    fireEvent.click(screen.getByTestId("pp-tabs-menu"));
+    expect((screen.getByTestId("pp-open-explorer") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryAllByTestId("pp-open-file")).toHaveLength(0);
+  });
+});
+
+describe("Rail and panes", () => {
+  it("has Chat, Tools and Settings icons and marks the open one", () => {
+    const onToggle = vi.fn();
+    render(<Rail open="tools" onToggle={onToggle} />);
+    expect(["chat", "tools", "settings"].map((id) => screen.getByTestId(`pp-rail-${id}`).getAttribute("aria-pressed"))).toEqual(["false", "true", "false"]);
+    expect(screen.getByTestId("pp-rail-chat").querySelector("svg")).not.toBeNull();
+    fireEvent.click(screen.getByTestId("pp-rail-settings"));
+    expect(onToggle).toHaveBeenCalledWith("settings");
+  });
+
+  it("a pane sits in the row, or overlays the editor in a narrow tile", () => {
+    const { rerender } = render(<Pane id="chat" overlay={false}>body</Pane>);
+    const pane = () => screen.getByTestId("pp-pane");
+    expect([pane().getAttribute("data-pane"), pane().getAttribute("data-overlay"), pane().style.position]).toEqual(["chat", "false", ""]);
+    expect(pane().textContent).toContain("Chat");
+    rerender(<Pane id="tools" overlay>body</Pane>);
+    expect([pane().getAttribute("data-overlay"), pane().style.position]).toEqual(["true", "absolute"]);
+  });
+
+  it("Settings has voice, speech rate, mute, base typing speed and model", () => {
+    const p = {
+      snapshot: snapshot(),
+      models: ["claude-opus-5.5", "gpt-6.2-sol"],
+      voices: ["Samantha", "Daniel"],
+      voice: "Daniel",
+      rate: 1.2,
+      onSpeed: vi.fn(),
+      onMute: vi.fn(),
+      onVoice: vi.fn(),
+      onRate: vi.fn(),
+      onModel: vi.fn(),
+    };
+    render(<SettingsPane {...p} />);
     fireEvent.change(screen.getByTestId("pp-voice"), { target: { value: "Samantha" } });
     expect(p.onVoice).toHaveBeenCalledWith("Samantha");
     const rate = screen.getByTestId("pp-rate") as HTMLInputElement;
     expect([rate.min, rate.max]).toEqual(["0.7", "1.6"]);
     fireEvent.change(rate, { target: { value: "0.9" } });
     expect(p.onRate).toHaveBeenCalledWith(0.9);
-    fireEvent.change(screen.getByTestId("pp-model-bar"), { target: { value: "gpt-6.2-sol" } });
+    fireEvent.click(screen.getByTestId("pp-mute"));
+    expect(p.onMute).toHaveBeenCalledWith(true);
+    fireEvent.change(screen.getByTestId("pp-base-speed"), { target: { value: "40" } });
+    expect(p.onSpeed).toHaveBeenCalledWith(40);
+    expect(screen.getByTestId("pp-base-speed-value").textContent).toBe("30");
+    fireEvent.change(screen.getByTestId("pp-settings-model"), { target: { value: "gpt-6.2-sol" } });
     expect(p.onModel).toHaveBeenCalledWith("gpt-6.2-sol");
-    fireEvent.click(screen.getByTestId("pp-open-explorer"));
-    expect(p.onOpenExplorer).toHaveBeenCalled();
-    expect(screen.queryByTestId("pp-transcript-toggle")).toBeNull();
+    expect(screen.queryByTestId("pp-instant")).toBeNull();
+    expect(screen.queryByTestId("pp-speed")).toBeNull();
   });
 
-  it("has no Pause, Resume or Stop button: typing in the ask box is the only control", () => {
-    topBar({ snapshot: snapshot({ paused: true }) });
-    expect(screen.queryByTestId("pp-pause")).toBeNull();
-    expect(screen.queryByTestId("pp-stop")).toBeNull();
-    expect(screen.getByTestId("pp-top-bar").textContent).not.toMatch(/\b(Pause|Resume|Stop)\b/);
-  });
-
-  it("offers the transcript drawer when narrow, and shows Paused", () => {
-    const p = topBar({ narrow: true, snapshot: snapshot({ paused: true, settings: { speed: 0, muted: true } }), voices: [] });
-    expect(screen.getByTestId("pp-status").textContent).toBe("Paused");
+  it("Settings shows Muted and a default voice when there are none", () => {
+    render(<SettingsPane snapshot={snapshot({ settings: { speed: 0, muted: true } })} models={[]} voices={[]} voice={null} rate={1} onSpeed={vi.fn()} onMute={vi.fn()} onVoice={vi.fn()} onRate={vi.fn()} onModel={vi.fn()} />);
     expect(screen.getByTestId("pp-mute").textContent).toContain("Muted");
-    expect((screen.getByTestId("pp-speed") as HTMLInputElement).disabled).toBe(true);
     expect(screen.getByTestId("pp-voice").textContent).toBe("Default voice");
-    fireEvent.click(screen.getByTestId("pp-transcript-toggle"));
-    expect(p.onToggleTranscript).toHaveBeenCalled();
+    expect((screen.getByTestId("pp-base-speed") as HTMLInputElement).value).toBe("5");
   });
-});
 
-describe("FileList", () => {
-  it("marks typing and unfinished files and opens a file", () => {
-    const onOpen = vi.fn();
-    const onFollow = vi.fn();
-    render(<FileList files={["a.js"]} editing="new.js" unfinished={["a.js"]} shown="a.js" follow onOpen={onOpen} onFollow={onFollow} />);
-    const items = screen.getAllByTestId("pp-file");
-    expect(items.map((i) => [i.getAttribute("data-path"), i.getAttribute("data-marker")])).toEqual([
-      ["a.js", "unfinished"],
-      ["new.js", "typing"],
-    ]);
-    expect(items[1]!.textContent).toContain("typing");
-    fireEvent.click(items[1]!);
-    expect(onOpen).toHaveBeenCalledWith("new.js");
-    fireEvent.click(screen.getByTestId("pp-follow"));
-    expect(onFollow).toHaveBeenCalledWith(false);
+  it("Tools lists the terminal and the tool calls with their results", () => {
+    const { rerender } = render(<ToolsPane runs={[]} calls={[]} />);
+    expect(screen.getByTestId("pp-tools").textContent).toMatch(/tool calls show here/);
+    rerender(
+      <ToolsPane
+        runs={[{ id: "t1", command: "node f.js", output: "FizzBuzz\n", code: 0, done: true, timedOut: false, killed: false }]}
+        calls={[
+          { id: 1, tool: "type_code", target: "f.js", result: "typed 3 chars into f.js" },
+          { id: 2, tool: "run_command", target: "node f.js", result: "Command finished\nOutput" },
+          { id: 3, tool: "note", result: "view f.js" },
+        ]}
+      />,
+    );
+    expect(screen.getByTestId("pp-terminal").textContent).toContain("[exit 0]");
+    expect(screen.getAllByTestId("pp-tool-call").map((c) => c.textContent)).toEqual(["type_code f.js → typed 3 chars into f.js", "run_command node f.js → Command finished", "note → view f.js"]);
   });
 });
 
@@ -123,7 +183,7 @@ describe("PairEditor", () => {
 });
 
 describe("Transcript and terminal", () => {
-  it("labels who said what and shows the live caption", () => {
+  it("labels who said what", () => {
     render(
       <Transcript
         entries={[
@@ -131,17 +191,15 @@ describe("Transcript and terminal", () => {
           { id: 2, role: "agent", text: "On it.", ts: 2 },
           { id: 3, role: "tool", text: "✎ typing a.js", ts: 3 },
         ]}
-        caption="On it."
       />,
     );
     const entries = screen.getAllByTestId("pp-entry");
     expect(entries.map((e) => e.getAttribute("data-role"))).toEqual(["navigator", "agent", "tool"]);
     expect(entries[0]!.textContent).toBe("You: Build it");
-    expect(screen.getByTestId("pp-caption-text").textContent).toBe("On it.");
   });
 
   it("shows a warning as a chip with an icon (a refused command, files a command changed)", () => {
-    render(<Transcript entries={[{ id: 1, role: "warning", text: "The command changed files: a.js", ts: 1 }]} caption={null} />);
+    render(<Transcript entries={[{ id: 1, role: "warning", text: "The command changed files: a.js", ts: 1 }]} />);
     const chip = screen.getByTestId("pp-warning");
     expect(chip.textContent).toBe("The command changed files: a.js");
     expect(chip.querySelector("svg")).not.toBeNull();

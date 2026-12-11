@@ -140,4 +140,6 @@ export interface PairTileConfig {
   muted?: boolean;
   voice?: string | null;
   rate?: number;
+  /** The right rail's open pane (ADR 052). */
+  pane?: "chat" | "tools" | "settings" | null;
 }

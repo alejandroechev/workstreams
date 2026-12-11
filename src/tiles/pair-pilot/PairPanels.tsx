@@ -1,22 +1,27 @@
 /**
- * The Pair Pilot tile's panels (ADR 051): start screen, top bar, file list,
- * live editor, transcript, terminal and ask box. Presentational only; the
- * tile owns the controller and passes snapshots and callbacks in.
+ * The Pair Pilot tile's panels (ADR 051, ADR 052): start screen, file tabs,
+ * live editor, the right rail and its Chat / Tools / Settings panes, and the
+ * ask box. Presentational only; the tile owns the controller and passes
+ * snapshots and callbacks in.
  */
-import { forwardRef, useEffect, useRef } from "react";
+import { forwardRef, useEffect, useRef, useState } from "react";
 import Editor, { type OnMount } from "@monaco-editor/react";
 import {
   ArrowTopRightOnSquareIcon,
-  ChatBubbleLeftEllipsisIcon,
-  EyeIcon,
+  ChatBubbleLeftRightIcon,
+  Cog6ToothIcon,
+  CommandLineIcon,
+  DocumentIcon,
+  EllipsisHorizontalIcon,
+  MapPinIcon,
   PencilIcon,
   PlayIcon,
   SpeakerWaveIcon,
   SpeakerXMarkIcon,
   ExclamationTriangleIcon,
 } from "@heroicons/react/24/outline";
-import type { LiveDoc, PairSnapshot, TermRun } from "../../domain/pair-pilot/controller";
-import { fileListEntries, statusLabel } from "../../domain/pair-pilot/view";
+import type { LiveDoc, PairSnapshot, TermRun, ToolCallEntry } from "../../domain/pair-pilot/controller";
+import type { FileMarker, PaneId } from "../../domain/pair-pilot/view";
 import { MAX_RATE, MIN_RATE } from "../../domain/pair-pilot/speech";
 import { MAX_SPEED, MIN_SPEED } from "../../domain/pair-pilot/pacing";
 import type { TranscriptEntry } from "../../domain/pair-pilot/types";
@@ -97,129 +102,229 @@ export function StartScreen(props: {
   );
 }
 
-export interface TopBarProps {
-  snapshot: PairSnapshot;
-  models: string[];
-  voices: string[];
-  voice: string | null;
-  rate: number;
-  narrow: boolean;
+/** Tabs above the editor: the files the agent worked on (and ones you opened), Follow and the ⋯ menu. */
+export function FileTabs(p: {
+  tabs: Array<{ path: string; marker: FileMarker }>;
+  shown: string | null;
+  follow: boolean;
+  files: string[];
   canOpenExplorer: boolean;
-  onSpeed(speed: number): void;
-  onInstant(instant: boolean): void;
-  onMute(muted: boolean): void;
-  onVoice(voice: string): void;
-  onRate(rate: number): void;
-  onModel(model: string): void;
+  onOpen(path: string): void;
+  onFollow(follow: boolean): void;
   onOpenExplorer(): void;
-  onToggleTranscript(): void;
-}
-
-export function TopBar(p: TopBarProps) {
-  const s = p.snapshot;
-  const instant = s.settings.speed <= 0;
+}) {
+  const [menu, setMenu] = useState(false);
   return (
-    <div data-testid="pp-top-bar" style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", padding: "4px 8px", borderBottom: "1px solid #313244", fontSize: 11, color: "#a6adc8" }}>
-      <span data-testid="pp-status" data-status={s.stopping ? "stopping" : s.paused ? "paused" : s.status} style={{ color: s.paused ? "#f9e2af" : s.turnActive ? "#a6e3a1" : "#a6adc8", fontWeight: 600, minWidth: 90 }}>
-        {statusLabel(s.status, s.paused, s.stopping)}
-      </span>
-      <label style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
-        Speed
-        <input
-          data-testid="pp-speed"
-          aria-label="Typing speed"
-          type="range"
-          min={MIN_SPEED}
-          max={MAX_SPEED}
-          value={instant ? MAX_SPEED : s.settings.speed}
-          disabled={instant}
-          onChange={(e) => p.onSpeed(Number(e.target.value))}
-          style={{ width: 80 }}
-        />
-      </label>
-      <label style={{ display: "inline-flex", gap: 3, alignItems: "center" }}>
-        <input data-testid="pp-instant" type="checkbox" checked={instant} onChange={(e) => p.onInstant(e.target.checked)} />
-        Instant
-      </label>
-      <button data-testid="pp-mute" aria-pressed={s.settings.muted} style={btn} onClick={() => p.onMute(!s.settings.muted)} title={s.settings.muted ? "Unmute" : "Mute"}>
-        {s.settings.muted ? <SpeakerXMarkIcon style={icon} /> : <SpeakerWaveIcon style={icon} />}
-        {s.settings.muted ? "Muted" : "Voice on"}
-      </button>
-      <select data-testid="pp-voice" aria-label="Voice" value={p.voice ?? ""} onChange={(e) => p.onVoice(e.target.value)} style={select}>
-        {p.voices.length === 0 && <option value="">Default voice</option>}
-        {p.voices.map((v) => (
-          <option key={v} value={v}>
-            {v}
-          </option>
+    <div data-testid="pp-tabs" style={{ display: "flex", alignItems: "stretch", gap: 2, background: "#181825", borderBottom: "1px solid #313244", fontSize: 11, minHeight: 26, position: "relative", flexShrink: 0 }}>
+      <div style={{ display: "flex", gap: 2, overflowX: "auto", flex: 1, minWidth: 0 }}>
+        {p.tabs.map((t) => (
+          <button
+            key={t.path}
+            data-testid="pp-tab"
+            data-path={t.path}
+            data-marker={t.marker ?? ""}
+            data-active={t.path === p.shown ? "true" : "false"}
+            onClick={() => p.onOpen(t.path)}
+            title={t.path}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
+              padding: "4px 10px",
+              border: "none",
+              background: t.path === p.shown ? "#1e1e2e" : "transparent",
+              color: t.path === p.shown ? "#cdd6f4" : "#7f849c",
+              fontFamily: "ui-monospace, monospace",
+              fontSize: 11,
+              cursor: "pointer",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {t.path}
+            {t.marker === "typing" && <PencilIcon data-testid="pp-marker" aria-label="typing" style={{ width: 11, height: 11, color: "#89b4fa" }} />}
+            {t.marker === "unfinished" && <ExclamationTriangleIcon data-testid="pp-marker" aria-label="unfinished" style={{ width: 11, height: 11, color: "#f9e2af" }} />}
+          </button>
         ))}
-      </select>
-      <label style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
-        Rate
-        <input data-testid="pp-rate" aria-label="Speech rate" type="range" min={MIN_RATE} max={MAX_RATE} step={0.05} value={p.rate} onChange={(e) => p.onRate(Number(e.target.value))} style={{ width: 70 }} />
-      </label>
-      <ModelSelect testId="pp-model-bar" models={p.models} value={s.model} onChange={p.onModel} />
-      <button data-testid="pp-open-explorer" style={btn} disabled={!p.canOpenExplorer} onClick={p.onOpenExplorer}>
-        <ArrowTopRightOnSquareIcon style={icon} /> Open in Repo Explorer
+      </div>
+      <button
+        data-testid="pp-follow"
+        aria-pressed={p.follow}
+        title={p.follow ? "Following the agent" : "Follow the agent"}
+        onClick={() => p.onFollow(!p.follow)}
+        style={{ ...tabBtn, color: p.follow ? "#89b4fa" : "#7f849c" }}
+      >
+        <MapPinIcon style={icon} /> Follow
       </button>
-      {p.narrow && (
-        <button data-testid="pp-transcript-toggle" style={btn} onClick={p.onToggleTranscript}>
-          <ChatBubbleLeftEllipsisIcon style={icon} /> Transcript
-        </button>
+      <button data-testid="pp-tabs-menu" aria-label="More" aria-expanded={menu} onClick={() => setMenu((m) => !m)} style={tabBtn}>
+        <EllipsisHorizontalIcon style={icon} />
+      </button>
+      {menu && (
+        <div data-testid="pp-menu" data-pp-keep-focus style={{ position: "absolute", right: 4, top: "100%", zIndex: 8, background: "#1e1e2e", border: "1px solid #45475a", borderRadius: 4, padding: 4, minWidth: 200, maxHeight: 300, overflowY: "auto", display: "flex", flexDirection: "column" }}>
+          <button
+            data-testid="pp-open-explorer"
+            disabled={!p.canOpenExplorer}
+            onClick={() => {
+              setMenu(false);
+              p.onOpenExplorer();
+            }}
+            style={menuItem}
+          >
+            <ArrowTopRightOnSquareIcon style={icon} /> Open in Repo Explorer
+          </button>
+          {p.files.length > 0 && <div style={{ color: "#6c7086", padding: "4px 6px 2px", fontSize: 10 }}>Open file</div>}
+          {p.files.map((f) => (
+            <button
+              key={f}
+              data-testid="pp-open-file"
+              data-path={f}
+              onClick={() => {
+                setMenu(false);
+                p.onOpen(f);
+              }}
+              style={{ ...menuItem, fontFamily: "ui-monospace, monospace" }}
+            >
+              <DocumentIcon style={icon} /> {f}
+            </button>
+          ))}
+        </div>
       )}
     </div>
   );
 }
 
-export function FileList(p: {
-  files: string[];
-  editing: string | null;
-  unfinished: string[];
-  shown: string | null;
-  follow: boolean;
-  onOpen(path: string): void;
-  onFollow(follow: boolean): void;
-}) {
-  const entries = fileListEntries(p.files, p.editing, p.unfinished);
+const tabBtn: React.CSSProperties = { display: "inline-flex", alignItems: "center", gap: 4, padding: "0 8px", border: "none", background: "transparent", color: "#7f849c", cursor: "pointer", fontSize: 11 };
+const menuItem: React.CSSProperties = { display: "flex", alignItems: "center", gap: 6, padding: "4px 6px", border: "none", background: "transparent", color: "#cdd6f4", cursor: "pointer", fontSize: 11, textAlign: "left", whiteSpace: "nowrap" };
+
+const RAIL: Array<{ id: PaneId; label: string; Icon: typeof ChatBubbleLeftRightIcon }> = [
+  { id: "chat", label: "Chat", Icon: ChatBubbleLeftRightIcon },
+  { id: "tools", label: "Tools", Icon: CommandLineIcon },
+  { id: "settings", label: "Settings", Icon: Cog6ToothIcon },
+];
+
+/** The collapsed right rail: Chat, Tools and Settings. */
+export function Rail({ open, onToggle }: { open: PaneId | null; onToggle(pane: PaneId): void }) {
   return (
-    <div data-testid="pp-file-list" style={{ width: 180, borderRight: "1px solid #313244", overflowY: "auto", fontSize: 11, flexShrink: 0 }}>
-      <label style={{ display: "flex", gap: 4, alignItems: "center", padding: "4px 6px", color: "#a6adc8", borderBottom: "1px solid #313244" }}>
-        <input data-testid="pp-follow" type="checkbox" checked={p.follow} onChange={(e) => p.onFollow(e.target.checked)} />
-        <EyeIcon style={icon} /> Follow agent
-      </label>
-      {entries.map((e) => (
+    <div data-testid="pp-rail" style={{ width: 32, flexShrink: 0, borderLeft: "1px solid #313244", background: "#181825", display: "flex", flexDirection: "column", alignItems: "center", gap: 8, paddingTop: 8 }}>
+      {RAIL.map(({ id, label, Icon }) => (
         <button
-          key={e.path}
-          data-testid="pp-file"
-          data-path={e.path}
-          data-marker={e.marker ?? ""}
-          onClick={() => p.onOpen(e.path)}
-          style={{
-            display: "flex",
-            width: "100%",
-            gap: 4,
-            alignItems: "center",
-            background: e.path === p.shown ? "#313244" : "transparent",
-            border: "none",
-            color: "#cdd6f4",
-            textAlign: "left",
-            padding: "2px 6px",
-            cursor: "pointer",
-            fontSize: 11,
-          }}
+          key={id}
+          data-testid={`pp-rail-${id}`}
+          aria-label={label}
+          aria-pressed={open === id}
+          title={label}
+          onClick={() => onToggle(id)}
+          style={{ width: 24, height: 24, borderRadius: 4, border: "none", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", background: open === id ? "#45475a" : "#2a2b3d", color: open === id ? "#cdd6f4" : "#7f849c" }}
         >
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>{e.path}</span>
-          {e.marker === "typing" && (
-            <span data-testid="pp-marker" style={{ color: "#a6e3a1", display: "inline-flex", gap: 2 }}>
-              <PencilIcon style={{ width: 11, height: 11 }} /> typing
-            </span>
-          )}
-          {e.marker === "unfinished" && (
-            <span data-testid="pp-marker" style={{ color: "#f9e2af", display: "inline-flex", gap: 2 }}>
-              <ExclamationTriangleIcon style={{ width: 11, height: 11 }} /> unfinished
-            </span>
-          )}
+          <Icon style={{ width: 15, height: 15 }} />
         </button>
       ))}
+    </div>
+  );
+}
+
+/** The open pane: in the row (the editor narrows), or over the editor in a narrow tile. */
+export function Pane({ id, overlay, children }: { id: PaneId; overlay: boolean; children: React.ReactNode }) {
+  return (
+    <div
+      data-testid="pp-pane"
+      data-pane={id}
+      data-overlay={overlay ? "true" : "false"}
+      data-pp-keep-focus
+      style={{
+        width: overlay ? "min(300px, 85%)" : 300,
+        flexShrink: 0,
+        borderLeft: "1px solid #313244",
+        background: "#181825",
+        display: "flex",
+        flexDirection: "column",
+        minHeight: 0,
+        ...(overlay ? { position: "absolute", top: 0, bottom: 0, right: 32, zIndex: 6, boxShadow: "-6px 0 18px #000a" } : {}),
+      }}
+    >
+      <div style={{ padding: "6px 8px 4px", color: "#7f849c", fontSize: 10, letterSpacing: "0.1em", textTransform: "uppercase" }}>{RAIL.find((r) => r.id === id)?.label}</div>
+      <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>{children}</div>
+    </div>
+  );
+}
+
+export interface SettingsPaneProps {
+  snapshot: PairSnapshot;
+  models: string[];
+  voices: string[];
+  voice: string | null;
+  rate: number;
+  onSpeed(speed: number): void;
+  onMute(muted: boolean): void;
+  onVoice(voice: string): void;
+  onRate(rate: number): void;
+  onModel(model: string): void;
+}
+
+/** Voice, speech rate, mute, base typing speed (what 1× means) and model. */
+export function SettingsPane(p: SettingsPaneProps) {
+  const s = p.snapshot;
+  const row: React.CSSProperties = { display: "flex", flexDirection: "column", gap: 3, fontSize: 11, color: "#a6adc8" };
+  return (
+    <div data-testid="pp-settings" style={{ display: "flex", flexDirection: "column", gap: 12, padding: 8, overflowY: "auto" }}>
+      <label style={row}>
+        Voice
+        <select data-testid="pp-voice" aria-label="Voice" value={p.voice ?? ""} onChange={(e) => p.onVoice(e.target.value)} style={select}>
+          {p.voices.length === 0 && <option value="">Default voice</option>}
+          {p.voices.map((v) => (
+            <option key={v} value={v}>
+              {v}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label style={row}>
+        Speech rate
+        <input data-testid="pp-rate" aria-label="Speech rate" type="range" min={MIN_RATE} max={MAX_RATE} step={0.05} value={p.rate} onChange={(e) => p.onRate(Number(e.target.value))} />
+      </label>
+      <div style={row}>
+        Voice output
+        <button data-testid="pp-mute" aria-pressed={s.settings.muted} style={{ ...btn, alignSelf: "flex-start" }} onClick={() => p.onMute(!s.settings.muted)}>
+          {s.settings.muted ? <SpeakerXMarkIcon style={icon} /> : <SpeakerWaveIcon style={icon} />}
+          {s.settings.muted ? "Muted" : "Voice on"}
+        </button>
+      </div>
+      <label style={row}>
+        <span>
+          Base typing speed (1×): <span data-testid="pp-base-speed-value">{s.settings.speed}</span> chars/s
+        </span>
+        <input
+          data-testid="pp-base-speed"
+          aria-label="Base typing speed"
+          type="range"
+          min={MIN_SPEED}
+          max={MAX_SPEED}
+          value={Math.min(MAX_SPEED, Math.max(MIN_SPEED, s.settings.speed))}
+          onChange={(e) => p.onSpeed(Number(e.target.value))}
+        />
+      </label>
+      <label style={row}>
+        Model
+        <ModelSelect testId="pp-settings-model" models={p.models} value={s.model} onChange={p.onModel} />
+      </label>
+    </div>
+  );
+}
+
+/** The terminal's output and the tool calls so far, with their results. */
+export function ToolsPane({ runs, calls }: { runs: TermRun[]; calls: ToolCallEntry[] }) {
+  return (
+    <div data-testid="pp-tools" style={{ display: "flex", flexDirection: "column", minHeight: 0, flex: 1 }}>
+      <TerminalPanel runs={runs} />
+      <div style={{ padding: "6px 8px 2px", color: "#7f849c", fontSize: 10, letterSpacing: "0.1em" }}>TOOL CALLS</div>
+      <div style={{ flex: 1, overflowY: "auto", padding: "0 8px 8px", display: "flex", flexDirection: "column", gap: 3, fontSize: 11 }}>
+        {calls.length === 0 && <span style={{ color: "#6c7086" }}>The agent&apos;s tool calls show here.</span>}
+        {calls.map((c) => (
+          <div key={c.id} data-testid="pp-tool-call" data-tool={c.tool} title={c.result} style={{ color: "#a6adc8", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            <strong style={{ color: "#cdd6f4", fontFamily: "ui-monospace, monospace" }}>{c.tool}</strong>
+            {c.target ? ` ${c.target}` : ""} → {c.result.split("\n")[0]}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -292,7 +397,7 @@ const ROLE_LABELS: Record<TranscriptEntry["role"], string> = {
   warning: "",
 };
 
-export function Transcript({ entries, caption }: { entries: TranscriptEntry[]; caption: string | null }) {
+export function Transcript({ entries }: { entries: TranscriptEntry[] }) {
   const end = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     end.current?.scrollIntoView?.({ block: "end" });
@@ -319,12 +424,6 @@ export function Transcript({ entries, caption }: { entries: TranscriptEntry[]; c
         ))}
         <div ref={end} />
       </div>
-      {caption && (
-        <div data-testid="pp-caption" style={{ borderTop: "1px solid #313244", padding: 6, color: "#f5c2e7", fontStyle: "italic", display: "flex", gap: 4 }}>
-          <SpeakerWaveIcon style={icon} />
-          <span data-testid="pp-caption-text">{caption}</span>
-        </div>
-      )}
     </div>
   );
 }
@@ -335,7 +434,7 @@ export function TerminalPanel({ runs }: { runs: TermRun[] }) {
     end.current?.scrollIntoView?.({ block: "end" });
   }, [runs]);
   return (
-    <pre data-testid="pp-terminal" style={{ margin: 0, height: 120, overflow: "auto", background: "#11111b", color: "#a6e3a1", fontSize: 11, padding: 6, borderTop: "1px solid #313244", flexShrink: 0 }}>
+    <pre data-testid="pp-terminal" style={{ margin: 0, maxHeight: "50%", minHeight: 60, overflow: "auto", background: "#11111b", color: "#a6e3a1", fontSize: 11, padding: 6, borderTop: "1px solid #313244", flexShrink: 0 }}>
       {runs.length === 0 && <span style={{ color: "#6c7086" }}>Commands the agent runs show here.</span>}
       {runs.map((r) => (
         <span key={r.id}>

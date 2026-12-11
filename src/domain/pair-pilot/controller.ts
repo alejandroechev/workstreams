@@ -154,6 +154,8 @@ export interface PairSnapshot {
   waitingQuestion: string | null;
   settings: PairSettings;
   filesVersion: number;
+  /** The files the agent worked on this tile's lifetime. */
+  files: string[];
   playback: PairPlayback;
   view: PairView;
   toolCalls: ToolCallEntry[];
@@ -335,6 +337,7 @@ export class PairController {
       waitingQuestion: this.waitingQuestion,
       settings: { ...this.settings },
       filesVersion: this.filesVersion,
+      files: this.timeline.paths(),
       playback: this.playbackState(),
       view: this.view(),
       toolCalls: this.toolCalls,
