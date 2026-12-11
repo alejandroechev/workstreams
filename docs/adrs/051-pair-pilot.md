@@ -205,6 +205,11 @@ stays saved and marked. Closing the tile still ends the turn and rolls back.
 
 ### The tile
 
+> Amended by [ADR 052](052-pair-pilot-v2.md) (2026-12-11): the top bar, file
+> list, terminal panel, transcript column, caption and Speed/Instant are
+> replaced by a focus layout — file tabs, subtitles over the editor, a
+> DVR-style player bar, and Chat / Tools / Settings panes.
+
 Top bar (status, speed + Instant, mute, voice, rate,
 model, Open in Repo Explorer), file list with "typing" and "unfinished"
 markers (Heroicons, per the iconography rule) and Follow agent, a read-only

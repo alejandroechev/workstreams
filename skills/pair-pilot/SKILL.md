@@ -1,13 +1,14 @@
 ---
 name: pair-pilot
-description: 'Drive the Pair Pilot tile of the Workstreams workstream you are running in: start a pairing, send it words exactly like its ask box, pause, resume, and read its status. Uses the `workstreams agent` CLI over a local socket; no MCP, no secrets. Only works inside a Workstreams session tile, gated on $WORKSTREAMS_SOCKET. Trigger phrases - "/pair-pilot", "start a pairing", "ask the pair pilot", "pause the pair pilot", "what is the pair pilot doing".'
+description: 'Drive the Pair Pilot tile of the Workstreams workstream you are running in: start a pairing, send it words (and code selections) exactly like its ask box, pause, resume, step and scrub its player back and forth in time, and read its status. Uses the `workstreams agent` CLI over a local socket; no MCP, no secrets. Only works inside a Workstreams session tile, gated on $WORKSTREAMS_SOCKET. Trigger phrases - "/pair-pilot", "start a pairing", "ask the pair pilot", "pause the pair pilot", "rewind the pair pilot", "what is the pair pilot doing".'
 ---
 
 # Pair Pilot (agent side)
 
 A **Pair Pilot tile** is a pairing: a Copilot agent drives — it types code into
 a shared editor at human pace and explains each step aloud — and the human
-navigates from the tile's ask box (ADR 051). These commands do from a terminal
+navigates from the tile's ask box (ADR 051), following the present through
+subtitles and a DVR-style player (ADR 052). These commands do from a terminal
 exactly what the tile's controls do. They act on the Pair Pilot tile of the
 workstream you run in; if it has several, the oldest.
 
@@ -45,6 +46,21 @@ Exactly what pressing Enter in the ask box does:
   the answer;
 - while it is idle, this starts a new turn in the same session.
 
+Sent while the player is rewound, the message also carries that moment — the
+agent's file, its lines, how long ago and that version of the file — and the
+player jumps back to live, where the answer arrives.
+
+### With code selections
+
+```sh
+workstreams agent call pair.say text="are these two consistent?" \
+  selections='[{"path":"fizzbuzz.js","start_line":4,"end_line":5},{"path":"fizzbuzz.test.js","start_line":6,"end_line":6}]'
+```
+
+Like selection chips in the ask box: each selection's file, lines and exact
+text go with the words, read as the player shows them (the past version while
+rewound; otherwise the live file).
+
 ## Pause and resume
 
 ```sh
@@ -56,6 +72,24 @@ Pause freezes typing and speech mid-step, like typing into the ask box; resume
 continues from the same place, like clearing it. `pair.say` also resumes on its
 own: after an interrupt the agent answers and carries on. There is no stop —
 to change course, say so with `pair.say`.
+
+## The player: step, scrub, speed, live
+
+```sh
+workstreams agent call pair.seek beats=-2            # two beats back (Option+← twice)
+workstreams agent call pair.seek beats=1             # one beat forward (Option+→)
+workstreams agent call pair.speed value=4 direction=reverse   # rewind at 4×
+workstreams agent call pair.speed value=1            # play at 1× (like ⏯)
+workstreams agent call pair.live                     # back to live (Option+L)
+```
+
+A beat is one spoken sentence, one edit or one command with its output.
+Rewinding is **view-only** — the files on disk always stay at "now" — and while
+the player is behind live **the agent holds**: its current step does not
+finish and no new one starts until playback reaches live again. Forward
+playback stops at live and drops to 1×. Speech plays only at 1× forward;
+faster or reversed playback shows subtitles only. `pair.seek` pauses the player
+where it lands, like a frame step.
 
 ## Read its status
 
@@ -73,17 +107,23 @@ Every pair command returns the same status:
   "model": "claude-opus-5.5",
   "session_id": "…",
   "waiting_question": null,
-  "transcript": [{ "role": "navigator", "text": "Build FizzBuzz" }]
+  "transcript": [{ "role": "navigator", "text": "Build FizzBuzz" }],
+  "playhead": { "behind_ms": 0, "speed": 1, "direction": "forward" }
 }
 ```
 
 `state` is `running`, `paused` or `idle`; `transcript` holds the latest ten
-lines (`agent`, `navigator`, `tool`, `system`, `interrupt`, `note`).
+lines (`agent`, `navigator`, `tool`, `system`, `interrupt`, `note`, `warning`);
+`playhead` says how far behind live the player is, and at what speed and
+direction it plays.
 
 ## Errors
 
 - `NO_PAIR_TILE`: the workstream has no Pair Pilot tile. Ask the human to add
   one (Add tile → Pair Pilot).
-- `BAD_PARAMS`: `pair.start` needs `task`, `pair.say` needs `text`.
+- `BAD_PARAMS`: `pair.start` needs `task`, `pair.say` needs `text` (and
+  `selections` must be a JSON list of `{path, start_line, end_line}`),
+  `pair.seek` needs a non-zero whole `beats`, `pair.speed` needs `value` 1, 2,
+  4 or 8 and `direction` forward or reverse.
 - `PAIR`: the tile refused or did not answer (it must be loaded in the app;
   open its workstream). Read `pair.status` before retrying.

@@ -177,12 +177,17 @@ instead of buried behind tabs.
   workstream** for a workstream that starts with one. Typing (or dictating)
   into the ask box pauses it; Enter interrupts — what it typed so far is kept,
   it answers, then finishes from where it stopped, with no button to press.
-  Typing is the only control (no Pause or Stop); typing speed, voice, rate and
-  model are in the top bar; the file list marks files
-  being typed or left unfinished; the transcript, terminal and Open in Repo
-  Explorer sit beside the editor. The agent can only change things through its
-  paced tools, and a pairing resumes after a restart. Agents drive it with
-  `pair.*` ([ADR 051](docs/adrs/051-pair-pilot.md)).
+  No Stop button. The view is the present: file tabs (typing / unfinished),
+  the agent's speech as subtitles over the code, and a DVR-style player bar —
+  pause, step back through sentences, edits and commands (Option+←/→), scrub,
+  2×/4×/8× either way, jump to a timeline marker, back to live (Option+L);
+  rewinding is view-only and the agent waits until you catch up. Select code
+  to attach it to your next message; a question asked while rewound carries
+  that moment. Chat, Tools (terminal + tool calls) and Settings (voice, rate,
+  mute, base typing speed, model) open from a right rail. The agent can only
+  change things through its paced tools, and a pairing resumes after a
+  restart. Agents drive it with `pair.*`
+  ([ADR 051](docs/adrs/051-pair-pilot.md), [ADR 052](docs/adrs/052-pair-pilot-v2.md)).
 - **Live plan graph** — the Plan tile's Graph tab draws a plan's todos as an
   interactive graph (pan, zoom, fit) that updates as a run's agent works
   through them, with a one-minute refresh for interactive sessions. Click a

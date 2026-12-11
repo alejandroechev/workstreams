@@ -909,6 +909,10 @@ describe("PairController playback (ADR 052)", () => {
     t.port.handlers!.onEvent({ kind: "idle", aborted: false });
     await cli({ text: "and now?", selections: [{ path: "a.js", start_line: 1, end_line: 1 }] });
     expect(t.port.sends.slice(-1)[0]!.prompt).toContain("<<<SELECTION a.js:1\nconst b = 2;\nSELECTION>>>");
+    // From the CLI every value is text: the list arrives as JSON, the numbers as strings.
+    await cli({ text: "as text?", selections: JSON.stringify([{ path: "a.js", start_line: "1", end_line: "1" }]) });
+    expect(t.port.sends.slice(-1)[0]!.prompt).toContain("<<<SELECTION a.js:1\nconst b = 2;\nSELECTION>>>");
+    await expect(cli({ text: "x", selections: "not json" })).rejects.toThrow(/selections/);
     await expect(cli({ text: "x", selections: [{ path: "a.js", start_line: 2, end_line: 1 }] })).rejects.toThrow(/start_line/);
     await expect(cli({ text: "x", selections: "a.js" })).rejects.toThrow(/selections/);
     await expect(cli({ text: "x", selections: [{ path: "missing.js", start_line: 1, end_line: 1 }] })).rejects.toThrow(/missing\.js/);

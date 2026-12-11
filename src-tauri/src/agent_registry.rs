@@ -883,7 +883,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pair.say",
         log_params: &[],
-        summary: "Send text to the Pair Pilot tile exactly like its ask box: answers a question, interrupts the current step, or starts a new turn when idle (params: text)",
+        summary: "Send text to the Pair Pilot tile exactly like its ask box: answers a question, interrupts the current step, or starts a new turn when idle; sent while rewound it carries that moment and jumps to live (params: text, selections = optional JSON list of {path, start_line, end_line} sent with it as the playhead shows them)",
         requires_identity: true,
         destructive: false,
         handler: pair_say,
@@ -907,10 +907,34 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pair.status",
         log_params: &[],
-        summary: "Read the Pair Pilot tile's state (running, paused, idle), active file, model, session and latest transcript lines",
+        summary: "Read the Pair Pilot tile's state (running, paused, idle), active file, model, session, latest transcript lines and playhead {behind_ms, speed, direction}",
         requires_identity: true,
         destructive: false,
         handler: pair_status,
+    },
+    Command {
+        id: "pair.seek",
+        log_params: &["beats"],
+        summary: "Step the Pair Pilot player by beats (a sentence, an edit or a command), like Option+←/→: negative steps back in time (view-only; the agent holds while rewound), positive steps forward; the player pauses there (params: beats = non-zero whole number)",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_seek,
+    },
+    Command {
+        id: "pair.live",
+        log_params: &[],
+        summary: "Jump the Pair Pilot player back to live and play, like Option+L or the behind chip",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_live,
+    },
+    Command {
+        id: "pair.speed",
+        log_params: &["value", "direction"],
+        summary: "Play the Pair Pilot player at a speed, like fast forward / rewind: forward stops at live and drops to 1x; speech only at 1x forward (params: value = 1|2|4|8, direction = forward|reverse, default forward)",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_speed,
     },
     Command {
         id: "learning.check",
@@ -3536,6 +3560,34 @@ fn pair_relay(
             "Pass text=\"your words\".",
         ));
     }
+    if cmd == "pair.say" {
+        if let Some(selections) = params.get("selections") {
+            validate_pair_selections(selections)?;
+        }
+    }
+    if cmd == "pair.seek" && !matches!(whole_number(params.get("beats")), Some(n) if n != 0) {
+        return Err(AgentError::new(
+            "BAD_PARAMS",
+            "pair.seek needs a non-zero whole number of beats",
+            "Pass beats=-1 to step back one beat, beats=1 to step forward.",
+        ));
+    }
+    if cmd == "pair.speed" {
+        if !matches!(whole_number(params.get("value")), Some(1 | 2 | 4 | 8)) {
+            return Err(AgentError::new(
+                "BAD_PARAMS",
+                "pair.speed needs value = 1, 2, 4 or 8",
+                "Pass value=2 (and direction=reverse to rewind).",
+            ));
+        }
+        if !matches!(text("direction"), None | Some("forward" | "reverse")) {
+            return Err(AgentError::new(
+                "BAD_PARAMS",
+                "pair.speed's direction is forward or reverse",
+                "Pass direction=forward or direction=reverse.",
+            ));
+        }
+    }
     Ok(CommandOutcome::read(serde_json::json!({
         "relay": {"tile_id": tile_id, "cmd": cmd, "params": params}
     })))
@@ -3574,6 +3626,67 @@ fn pair_status(
     params: &serde_json::Value,
 ) -> Result<CommandOutcome, AgentError> {
     pair_relay(context, "pair.status", params)
+}
+
+fn pair_seek(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.seek", params)
+}
+
+fn pair_live(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.live", params)
+}
+
+fn pair_speed(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.speed", params)
+}
+
+/// A whole number given as a JSON number or, from the CLI, as a string.
+fn whole_number(value: Option<&serde_json::Value>) -> Option<i64> {
+    match value? {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// pair.say's selections: a JSON list (or its text, from the CLI) of
+/// `{path, start_line, end_line?}` with 1 <= start_line <= end_line.
+fn validate_pair_selections(value: &serde_json::Value) -> Result<(), AgentError> {
+    let bad = || {
+        AgentError::new(
+            "BAD_PARAMS",
+            "selections must be a JSON list of {path, start_line, end_line}",
+            "Pass selections='[{\"path\":\"fizzbuzz.js\",\"start_line\":4,\"end_line\":5}]'.",
+        )
+    };
+    let parsed;
+    let list = match value {
+        serde_json::Value::String(text) => {
+            parsed = serde_json::from_str::<serde_json::Value>(text).map_err(|_| bad())?;
+            &parsed
+        }
+        other => other,
+    };
+    let items = list.as_array().ok_or_else(bad)?;
+    for item in items {
+        let path = item.get("path").and_then(|p| p.as_str()).map(str::trim);
+        let start = whole_number(item.get("start_line"));
+        let end = whole_number(item.get("end_line")).or(start);
+        match (path, start, end) {
+            (Some(p), Some(a), Some(b)) if !p.is_empty() && a >= 1 && b >= a => {}
+            _ => return Err(bad()),
+        }
+    }
+    Ok(())
 }
 
 /// Finishes a `pair.*` command by asking the tile, once the lock is released.
@@ -8092,6 +8205,58 @@ mod tests {
         let other = CommandOutcome::read(serde_json::json!({"pong": true}));
         let passed = complete_pair_relay(Ok(other), None).unwrap();
         assert_eq!(passed.data["pong"], true);
+    }
+
+    #[test]
+    fn the_player_commands_relay_to_the_pair_tile_and_validate_their_parameters() {
+        let db = pair_fixture();
+        let me = agent("tile-1", "w1");
+        let ok = |cmd: &str, params: serde_json::Value| {
+            let out = call(&db, &me, cmd, params.clone()).unwrap();
+            assert_eq!(out.data["relay"]["tile_id"], "p1", "{cmd}");
+            assert_eq!(out.data["relay"]["cmd"], cmd);
+            assert_eq!(out.data["relay"]["params"], params);
+        };
+        let bad = |cmd: &str, params: serde_json::Value| {
+            assert_eq!(
+                call(&db, &me, cmd, params.clone()).unwrap_err().code,
+                "BAD_PARAMS",
+                "{cmd} {params}"
+            );
+        };
+        ok("pair.live", serde_json::json!({}));
+        ok("pair.seek", serde_json::json!({"beats": "-2"}));
+        ok("pair.seek", serde_json::json!({"beats": 3}));
+        bad("pair.seek", serde_json::json!({}));
+        bad("pair.seek", serde_json::json!({"beats": "0"}));
+        bad("pair.seek", serde_json::json!({"beats": "back"}));
+        ok(
+            "pair.speed",
+            serde_json::json!({"value": "4", "direction": "reverse"}),
+        );
+        ok("pair.speed", serde_json::json!({"value": 2}));
+        bad("pair.speed", serde_json::json!({"value": "3"}));
+        bad("pair.speed", serde_json::json!({}));
+        bad(
+            "pair.speed",
+            serde_json::json!({"value": "2", "direction": "up"}),
+        );
+        ok(
+            "pair.say",
+            serde_json::json!({"text": "why?", "selections": r#"[{"path":"a.js","start_line":4,"end_line":5}]"#}),
+        );
+        bad(
+            "pair.say",
+            serde_json::json!({"text": "why?", "selections": "a.js:4"}),
+        );
+        bad(
+            "pair.say",
+            serde_json::json!({"text": "why?", "selections": r#"[{"path":"","start_line":4}]"#}),
+        );
+        bad(
+            "pair.say",
+            serde_json::json!({"text": "why?", "selections": r#"[{"path":"a.js","start_line":0}]"#}),
+        );
     }
 
     fn diagram_fixture() -> Connection {

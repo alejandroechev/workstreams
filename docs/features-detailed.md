@@ -723,17 +723,22 @@ tile; it works in the workstream's folder or worktree.
   tools: `say`, `type_code` (create, overwrite or append), `replace_code` (an
   exact snippet, found once), `run_command` and `ask_navigator`; its built-in
   tools are read-only (view, glob, grep). Code types character by character at
-  the top bar's speed (or **Instant**), lines about to be replaced are
-  highlighted first, and each edit's explanation is spoken while it types and
-  shown in the transcript. A file is saved when its edit completes. Parallel
+  the **base typing speed** (Settings; this is what 1× means), lines about to
+  be replaced are highlighted first, and each edit's explanation is spoken
+  while it types, shown as subtitles and kept in the transcript. A file is saved when its edit completes. Parallel
   tool calls run one at a time, in order. `run_command` is only for running,
   testing and inspecting: a command that writes files (`touch`, `rm`, `>`,
   `sed -i`, …) is refused with a warning chip, and if a command changes files
   anyway (a test runner updating snapshots) a warning chip names them.
-- **The voice.** The WebView's own voice, sentence by sentence, with a live
-  caption. Pick an English voice (novelty voices such as Zarvox are hidden),
-  set the rate (0.7–1.6), or **Mute**: the text stays in the transcript and
-  each step waits a reading-time delay instead.
+- **The voice and subtitles.** The WebView's own voice, sentence by sentence.
+  What it says shows as **subtitles** centred over the bottom of the editor
+  (at most two lines, also when muted); your last message shows in blue until
+  the agent answers, and its question to you stays highlighted until you
+  answer. Commands show as a chip under the subtitle ("node fizzbuzz.js → exit
+  0"); clicking it opens Tools. The editor scrolls so the agent's caret is
+  never under the subtitles. In **Settings** pick an English voice (novelty
+  voices such as Zarvox are hidden), set the rate (0.7–1.6), or **Mute**: each
+  step then waits a reading-time delay instead.
 - **Interrupting.** The ask box keeps focus while the tile is focused, so a
   dictation tool types straight into it. The first keystroke pauses typing and
   speech; clearing the box resumes. **Enter** interrupts the current step:
@@ -741,21 +746,48 @@ tile; it works in the workstream's folder or worktree.
   agent answers your words, then finishes the file from where it stopped. When
   the agent asks you something, Enter sends your answer; when it is idle,
   Enter starts a new turn.
-- **Files mid-work.** The file list marks the file being typed (even before it
-  exists on disk) and files an interruption left unfinished. Click another
-  file to read it; click the agent's file to return to its live content.
-  **Follow agent** makes the editor follow whatever file it works on.
+- **Files mid-work.** File tabs above the editor show the files the agent
+  worked on, marking the one being typed (even before it exists on disk) and
+  files an interruption left unfinished. Click a tab to read it; the ⋯ menu
+  opens any workspace file and has **Open in Repo Explorer**. The **Follow**
+  pin makes the editor follow whatever file the agent works on.
+- **The player (ADR 052).** A bar under the editor plays the pairing like a
+  DVR on a live stream: fast rewind, step back, play/pause, step forward and
+  fast forward (no Stop), a status ("1× · Speaking", "Paused"), and a timeline
+  with the playhead, the live edge and time, and markers for edits, commands
+  and your messages (click one to jump there). A *beat* is a sentence, an edit
+  or a command. Keys while the tile is focused (they win over the ask box):
+  **Option+←/→** step a beat (hold to scrub), **Option+Shift+←/→** cycle
+  2×/4×/8× in that direction, **Option+Space** plays or pauses, **Option+L**
+  goes live (so does the "N behind — back to live" chip). While rewound the
+  editor shows the files as they were and follows the file being changed;
+  disk always stays at "now"; **the agent waits** — its current step does not
+  finish and no new one starts until playback reaches live. Speech plays only
+  at 1× forward (also when replaying); faster or reversed shows subtitles
+  only. The timeline lives for the tile's lifetime (a reload starts it empty;
+  the transcript is kept).
+- **Pointing at code.** Select lines in the editor and a chip
+  (`fizzbuzz.js:4–5`) joins the ask box; select more, in any file, for more
+  chips; ✕ drops one. Each chip keeps the text as it was when you selected it
+  ("(1:12 ago)" when rewound), and your next message sends them. Selecting
+  never pauses. A message sent while rewound also carries the file you were
+  looking at, its visible lines, how long ago and that version of it, then
+  the player jumps to live.
 - **No buttons to hold or stop it.** Typing in the ask box is the only
   control: after an interrupt the agent answers and carries on by itself. To
   change course, say so.
-- **Layout.** Top bar, file list, a read-only Monaco editor with the agent's
-  caret, the transcript (a **Transcript** drawer when the tile is narrow), and
-  a terminal panel showing each command, its output and exit code. **Open in
-  Repo Explorer** opens the current file there.
+- **Layout.** File tabs, a read-only Monaco editor with the agent's caret and
+  the subtitles, the player bar and the ask box. A right rail opens one pane
+  at a time — **Chat** (the full transcript), **Tools** (the terminal output
+  and the list of tool calls with their results) and **Settings** (voice,
+  speech rate, mute, base typing speed, model) — narrowing the editor, or over
+  it when the tile is under about 760 px. The tile remembers the open pane.
 - **After a restart** the tile shows the transcript, and the next thing you
   send continues the same Copilot session.
-- **Agents** drive it with `pair.start`, `pair.say`, `pair.pause`,
-  `pair.resume` and `pair.status` (the `pair-pilot` skill).
+- **Agents** drive it with `pair.start`, `pair.say` (with optional
+  `selections`), `pair.pause`, `pair.resume`, `pair.status` (with the
+  `playhead`), and the player's `pair.seek beats=±n`, `pair.live` and
+  `pair.speed value=… direction=…` (the `pair-pilot` skill).
 
 The engine is the Rust Copilot SDK driving your installed Copilot CLI with
 your login; the first message takes about 10 s while it loads. macOS only, and

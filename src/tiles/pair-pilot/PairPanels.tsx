@@ -23,7 +23,7 @@ import {
   XMarkIcon,
 } from "@heroicons/react/24/outline";
 import type { LiveDoc, PairSnapshot, TermRun, ToolCallEntry } from "../../domain/pair-pilot/controller";
-import type { FileMarker, PaneId } from "../../domain/pair-pilot/view";
+import { baseSpeed, type FileMarker, type PaneId } from "../../domain/pair-pilot/view";
 import { MAX_RATE, MIN_RATE } from "../../domain/pair-pilot/speech";
 import { MAX_SPEED, MIN_SPEED } from "../../domain/pair-pilot/pacing";
 import type { TranscriptEntry } from "../../domain/pair-pilot/types";
@@ -292,7 +292,7 @@ export function SettingsPane(p: SettingsPaneProps) {
       </div>
       <label style={row}>
         <span>
-          Base typing speed (1×): <span data-testid="pp-base-speed-value">{s.settings.speed}</span> chars/s
+          Base typing speed (1×): <span data-testid="pp-base-speed-value">{baseSpeed(s.settings.speed)}</span> chars/s
         </span>
         <input
           data-testid="pp-base-speed"
@@ -300,7 +300,7 @@ export function SettingsPane(p: SettingsPaneProps) {
           type="range"
           min={MIN_SPEED}
           max={MAX_SPEED}
-          value={Math.min(MAX_SPEED, Math.max(MIN_SPEED, s.settings.speed))}
+          value={baseSpeed(s.settings.speed)}
           onChange={(e) => p.onSpeed(Number(e.target.value))}
         />
       </label>

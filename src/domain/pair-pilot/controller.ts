@@ -468,7 +468,15 @@ export class PairController {
 
   /** pair.say's selections: file and lines, read as the playhead shows them (else from disk). */
   private async cliSelections(raw: unknown): Promise<SelectionChip[]> {
-    if (raw === undefined || raw === null) return [];
+    if (raw === undefined || raw === null || raw === "") return [];
+    if (typeof raw === "string") {
+      // From the CLI every value is text: the list arrives as JSON.
+      try {
+        raw = JSON.parse(raw);
+      } catch {
+        throw new PairCliError("BAD_PARAMS", "selections must be a JSON list of {path, start_line, end_line}.");
+      }
+    }
     if (!Array.isArray(raw)) throw new PairCliError("BAD_PARAMS", "selections must be a list of {path, start_line, end_line}.");
     const out: SelectionChip[] = [];
     const agoMs = this.playback.behindMs(this.timeline.now());

@@ -19,7 +19,7 @@ graph TB
             GrillAnswer["GrillAnswerView (ADR 034)<br/>domain/grill: parse + one-slot writers<br/>CAS write + 2s poll; sandboxed srcdoc prototypes<br/>assets only from grill-assets/"]
             CodeReview["CodeReviewTile — hidden by default (ADR 035)<br/>diff-first PR-style review (ADR 014)<br/>inline comments + in-place edit<br/>reviewer↔agent via session.db, no MCP<br/>manual Sync (no poll)"]
             DiagramTile["DiagramTile (ADR 043)<br/>Excalidraw boards, lazy-loaded<br/>Mermaid import + software palette<br/>Save to file / export / copy<br/>draws queued agent additions<br/>Prompt image: dialog, placeholders, swap-in (ADR 048)"]
-            PairPilotTile["PairPilotTile (ADR 051)<br/>start screen + model picker, top bar, file list (typing / unfinished)<br/>read-only Monaco with the agent's caret, transcript + live caption,<br/>terminal, Open in Repo Explorer; ask box: 1st key pauses, Enter interrupts<br/>src/domain/pair-pilot: controller, tool host (pacing, partial edits,<br/>rollback on Stop), router, WebSpeaker (speechSynthesis)"]
+            PairPilotTile["PairPilotTile (ADR 051, ADR 052)<br/>start screen + model picker; file tabs (typing / unfinished), Follow, ⋯ menu<br/>read-only Monaco with the agent's caret + subtitles; player bar (step, scrub,<br/>2×/4×/8×, markers, Option keys); Chat / Tools / Settings panes;<br/>ask box: 1st key pauses, Enter interrupts, selection chips<br/>src/domain/pair-pilot: controller, tool host (pacing, partial edits,<br/>rollback on Stop), router, timeline + playhead (holds the agent while rewound),<br/>context (selections, rewound moment), WebSpeaker live + replay voices"]
             LoopControl["LoopControlTile (ADR 021/022/023) — hidden by default (ADR 035)<br/>Definitions: shared YAML editor<br/>Run: catalog + controls/evidence<br/>human Approve/Revise/Reject"]
             InlineComments["Inline File Comments (ADR 009)<br/>view zones in FileEditorView + comments-toggle<br/>reviewer↔agent via session.db, no MCP<br/>requires a linked session"]
             TaskBoard["TaskBoard (ADR 020, sunset by ADR 028)<br/>hidden behind the tasks flag; code + data kept<br/>global board, not a tile<br/>7 columns + label swimlanes<br/>subtasks / labels / event feed"]
@@ -173,7 +173,7 @@ graph TB
     TileGrid --> PairPilotTile
     PairPilotTile -- "Tauri: pair_send / pair_tool_result / pair_abort / pair_run_command / pair_cli_reply<br/>events: pair-pilot-tool / -event / -term / -cli" --> PairPilotRS
     PairPilotRS -- "SDK over stdio (user's login)" --> CopilotCLI
-    AgentRegistryRS -- "pair.start/say/pause/resume/stop/status<br/>resolved under the lock, relayed after" --> PairPilotRS
+    AgentRegistryRS -- "pair.start/say/pause/resume/status/seek/live/speed<br/>resolved under the lock, relayed after" --> PairPilotRS
     PairPilotTile -- "config: session id, model, transcript" --> AppDB
     RepoExplorer -- ".excalidraw files as a canvas" --> DiagramTile
     DiagramTile -- "diagram_list/save_scene/additions" --> AppDB

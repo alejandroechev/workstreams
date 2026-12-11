@@ -149,7 +149,8 @@ describe("Rail and panes", () => {
     render(<SettingsPane snapshot={snapshot({ settings: { speed: 0, muted: true } })} models={[]} voices={[]} voice={null} rate={1} onSpeed={vi.fn()} onMute={vi.fn()} onVoice={vi.fn()} onRate={vi.fn()} onModel={vi.fn()} />);
     expect(screen.getByTestId("pp-mute").textContent).toContain("Muted");
     expect(screen.getByTestId("pp-voice").textContent).toBe("Default voice");
-    expect((screen.getByTestId("pp-base-speed") as HTMLInputElement).value).toBe("5");
+    // v1's Instant (0) shows as the fastest base speed.
+    expect((screen.getByTestId("pp-base-speed") as HTMLInputElement).value).toBe("80");
   });
 
   it("Tools lists the terminal and the tool calls with their results", () => {
