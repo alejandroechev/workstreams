@@ -301,7 +301,7 @@ function createBackend(): Backend {
     featureRunKillStage: vi.fn(),
     featureRunPhoneReply: vi.fn(),
     featureRunWorkspace: vi.fn(),
-    pairPilot: vi.fn(() => ({ onSwitchRequest: () => () => {}, release: async () => null })),
+    pairPilot: vi.fn(() => ({ onSwitchRequest: () => () => {}, release: async () => null }) as unknown as ReturnType<Backend["pairPilot"]>),
     diagramListBoards: vi.fn(async () => []),
     diagramCreateBoard: vi.fn(),
     diagramRenameBoard: vi.fn(),
