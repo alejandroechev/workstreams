@@ -306,6 +306,14 @@ export interface Backend {
   // Periodic Copilot sessions (ADR 044)
   /** How many turns the session's events file has started and ended, and whether the latest is open. */
   sessionTurnState(sessionId: string): Promise<{ starts: number; ends: number; open: boolean }>;
+  /**
+   * What switching a session between a session tile and Pair Pilot needs
+   * (ADR 053): whether a turn is in flight, the live processes still holding
+   * it (stale locks are cleared first), and the model it last ran with.
+   */
+  sessionHandoffState(sessionId: string): Promise<{ open: boolean; owners: number[]; model: string | null }>;
+  /** Switches a Copilot session tile to a Pair Pilot tile or back, in place (ADR 053). */
+  switchTileType(tileId: string, tileType: "pair_pilot" | "copilot_session", configJson: string): Promise<void>;
   /** Links a tile to another session: config, thread revocation and barring the old processes, atomically. */
   relinkTileSession(tileId: string, configJson: string, title?: string): Promise<void>;
   listSchedules(): Promise<PeriodicSchedule[]>;

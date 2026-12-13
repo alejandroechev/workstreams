@@ -14,6 +14,7 @@ import type {
   PairCommandResult,
   PairPilotPort,
   PairSendRequest,
+  PairSwitchRequest,
 } from "../domain/pair-pilot/types";
 
 export const PAIR_TOOL_EVENT = "pair-pilot-tool";
@@ -139,16 +140,36 @@ export class TauriPairPilot implements PairPilotPort {
 
   onCliRequest(tileId: string, handler: (req: PairCliRequest) => Promise<unknown>): () => void {
     return subscribe<Tagged<PairCliRequest>>(PAIR_CLI_EVENT, (p) => {
-      if (p.tileId !== tileId) return;
-      void handler({ requestId: p.requestId, cmd: p.cmd, params: p.params ?? {} }).then(
-        (data) => invoke("pair_cli_reply", { requestId: p.requestId, ok: true, data, error: null, code: null }),
-        (e: unknown) => {
-          // The refusal's code travels on its own, so the CLI reports it as the structured code.
-          const code = (e as { code?: string })?.code ?? null;
-          const message = e instanceof Error ? e.message : String(e);
-          return invoke("pair_cli_reply", { requestId: p.requestId, ok: false, data: null, error: message, code });
-        },
-      );
+      // pair.switch is the app's, not the tile's (ADR 053).
+      if (p.tileId !== tileId || p.cmd === SWITCH_CMD) return;
+      reply(p.requestId, handler({ requestId: p.requestId, cmd: p.cmd, params: p.params ?? {} }));
     });
   }
+
+  async release(tileId: string): Promise<string | null> {
+    return (await invoke<string | null>("pair_release", { tileId })) ?? null;
+  }
+
+  onSwitchRequest(handler: (req: PairSwitchRequest) => Promise<unknown>): () => void {
+    return subscribe<Tagged<PairCliRequest>>(PAIR_CLI_EVENT, (p) => {
+      if (p.cmd !== SWITCH_CMD) return;
+      const to = p.params?.to === "copilot" ? "copilot" : "pair";
+      reply(p.requestId, handler({ requestId: p.requestId, tileId: p.tileId, to }));
+    });
+  }
+}
+
+const SWITCH_CMD = "pair.switch";
+
+/** Sends a CLI request's answer back to the waiting command. */
+function reply(requestId: string, answer: Promise<unknown>): void {
+  void answer.then(
+    (data) => invoke("pair_cli_reply", { requestId, ok: true, data, error: null, code: null }),
+    (e: unknown) => {
+      // The refusal's code travels on its own, so the CLI reports it as the structured code.
+      const code = (e as { code?: string })?.code ?? null;
+      const message = e instanceof Error ? e.message : String(e);
+      return invoke("pair_cli_reply", { requestId, ok: false, data: null, error: message, code });
+    },
+  );
 }

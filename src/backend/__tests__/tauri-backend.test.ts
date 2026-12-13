@@ -94,6 +94,8 @@ describe("TauriBackend", () => {
     await backend.postAppInboxMessage("w", "t", "error", "Paused", "why");
     await backend.companionRevokeSession("t", "r1");
     await backend.sessionTurnState("sid");
+    await backend.sessionHandoffState("sid");
+    await backend.switchTileType("t", "pair_pilot", "{}");
     await backend.relinkTileSession("t", "{}", "New");
     await backend.updateSchedule("s", { paused: true }, undefined, { title: "T", body: "B" });
     expect(invoke.mock.calls).toEqual([
@@ -105,6 +107,8 @@ describe("TauriBackend", () => {
       ["inbox_post_app_message", { workstreamId: "w", tileId: "t", level: "error", title: "Paused", body: "why" }],
       ["companion_revoke_session", { tileId: "t", requestId: "r1" }],
       ["session_turn_state", { sessionId: "sid" }],
+      ["session_handoff_state", { sessionId: "sid" }],
+      ["switch_tile_type", { tileId: "t", tileType: "pair_pilot", configJson: "{}" }],
       ["relink_tile_session", { tileId: "t", configJson: "{}", title: "New" }],
       ["schedule_update", { id: "s", patch: { paused: true }, expectedRevision: null, alert: { title: "T", body: "B" } }],
     ]);

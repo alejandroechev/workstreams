@@ -161,6 +161,28 @@ describe("MemoryPairPilot", () => {
     off();
   });
 
+  it("relays pair.switch to the app's handler, and releases a tile's session whatever its mount (ADR 053)", async () => {
+    const { port } = setup();
+    const seen: unknown[] = [];
+    await expect(port.cliCall("w1", "pair.switch", { tile: "s1" })).rejects.toThrow(/not open/);
+    const off = port.onSwitchRequest(async (req) => (seen.push(req), { tile_id: req.tileId }));
+    expect(await port.cliCall("w1", "pair.switch", { tile: "s1", to: "pair" })).toEqual({ tile_id: "s1" });
+    // Without a tile, the workstream's Pair Pilot tile goes back.
+    expect(await port.cliCall("w1", "pair.switch", {})).toEqual({ tile_id: "t1" });
+    expect(seen).toMatchObject([{ tileId: "s1", to: "pair" }, { tileId: "t1", to: "copilot" }]);
+    await expect(port.cliCall("w2", "pair.switch", {})).rejects.toThrow(/No tile to switch/);
+    off();
+
+    port.connect("t1", { onToolCall: async () => "ok", onEvent: () => {} });
+    const { sessionId } = await port.send("t1", { mountId: "m", cwd: "/w", model: "m", prompt: taskPrompt("x"), sessionId: null });
+    expect(await port.release("t1")).toBe(sessionId);
+    expect(await port.release("t1")).toBeNull();
+    // The next send resumes the released session.
+    await until(() => !port["running"].has("t1"));
+    await port.send("t1", { mountId: "m2", cwd: "/w", model: "m", prompt: navigatorPrompt("hi"), sessionId });
+    expect(port.log.filter((l) => l.kind === "send").slice(-1)[0]).toMatchObject({ resumed: true, sessionId });
+  });
+
   it("remembers facts in storage across instances", async () => {
     const store = new Map<string, string>();
     const storage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) };

@@ -17,6 +17,7 @@ import { baseSpeed, fileListEntries, isNarrow, playerKey, playerStatus, readPane
 import { ConfigPersister } from "../domain/pair-pilot/persist";
 import { chipLabel, type SelectionChip } from "../domain/pair-pilot/context";
 import { getAppSettings } from "../domain/app-settings";
+import { pairActivity } from "../domain/session-switch";
 import { AskBox, type EditorSelection, FileTabs, Pane, PairEditor, Rail, SettingsPane, StartScreen, ToolsPane, Transcript } from "./pair-pilot/PairPanels";
 import { BehindChip, PlayerBar, Subtitles } from "./pair-pilot/Player";
 import RepoExplorerTile from "./RepoExplorerTile";
@@ -121,11 +122,14 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   useEffect(() => {
     controller.connect();
     setSnapshot(controller.snapshot());
+    // A switch back to a session tile is refused mid-turn (ADR 053).
+    const offActivity = pairActivity.register(tileId, () => controller.snapshot().turnActive);
     if (typeof window !== "undefined" && import.meta.env.VITE_E2E === "1") {
       const w = window as unknown as { __WS_PAIR_CONTROLLERS__?: Record<string, PairController> };
       (w.__WS_PAIR_CONTROLLERS__ ??= {})[tileId] = controller;
     }
     return () => {
+      offActivity();
       persister.flush();
       controller.dispose();
       speaker.cancel();
@@ -474,7 +478,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
 }
 
 function controllerConfig(s: PairSnapshot): PairTileConfig {
-  return { model: s.model, sessionId: s.sessionId, task: s.task, transcript: s.transcript, speed: s.settings.speed, muted: s.settings.muted };
+  return { model: s.model, sessionId: s.sessionId, task: s.task, transcript: s.transcript, speed: s.settings.speed, muted: s.settings.muted, switchedIn: s.switchedIn };
 }
 
 /** In E2E, every UI event is recorded so specs can assert on ordering. */

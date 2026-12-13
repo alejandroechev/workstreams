@@ -82,6 +82,13 @@ export interface PairCliRequest {
   params: Record<string, unknown>;
 }
 
+/** `pair.switch` (ADR 053): switch this tile to the other side. */
+export interface PairSwitchRequest {
+  requestId: string;
+  tileId: string;
+  to: "pair" | "copilot";
+}
+
 export interface PairPilotPort {
   listModels(cliCommand?: string | null): Promise<string[]>;
   /** Subscribes a tile to its tool calls and events. Returns the unsubscribe. */
@@ -117,6 +124,13 @@ export interface PairPilotPort {
   killCommand(tileId: string, mountId: string, runId: string): Promise<void>;
   /** Subscribes a tile to pair.* CLI requests; the handler's value is the reply. */
   onCliRequest(tileId: string, handler: (req: PairCliRequest) => Promise<unknown>): () => void;
+  /**
+   * Ends the tile's session whatever mount opened it, resolving only once its
+   * CLI process has stopped (ADR 053). The released session id, if any.
+   */
+  release(tileId: string): Promise<string | null>;
+  /** Subscribes the app to `pair.switch` CLI requests (for any tile); the handler's value is the reply. */
+  onSwitchRequest(handler: (req: PairSwitchRequest) => Promise<unknown>): () => void;
 }
 
 export type PairStatus = "idle" | "thinking" | "speaking" | "typing" | "running" | "waiting";
@@ -147,4 +161,9 @@ export interface PairTileConfig {
   rate?: number;
   /** The right rail's open pane (ADR 052). */
   pane?: "chat" | "tools" | "settings" | null;
+  /**
+   * Switched in from a Copilot session tile (ADR 053) and no message sent
+   * since: the next one tells the agent it is now the Pair Pilot driver.
+   */
+  switchedIn?: boolean;
 }

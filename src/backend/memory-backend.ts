@@ -3302,6 +3302,34 @@ export class MemoryBackend implements Backend {
     this.sessionTurns.set(sessionId, { starts, ends, open });
   }
 
+  private sessionOwners = new Map<string, number[]>();
+  private sessionModels = new Map<string, string>();
+
+  /** As session_handoff_state (ADR 053). */
+  async sessionHandoffState(sessionId: string): Promise<{ open: boolean; owners: number[]; model: string | null }> {
+    return { open: this.sessionTurns.get(sessionId)?.open ?? false, owners: [...(this.sessionOwners.get(sessionId) ?? [])], model: this.sessionModels.get(sessionId) ?? null };
+  }
+
+  /** E2E seam: live processes holding a session. */
+  setSessionOwnersForTests(sessionId: string, owners: number[]): void {
+    this.sessionOwners.set(sessionId, owners);
+  }
+
+  /** E2E seam: the model a session last ran with. */
+  setSessionModelForTests(sessionId: string, model: string): void {
+    this.sessionModels.set(sessionId, model);
+  }
+
+  /** As switch_tile_type (ADR 053): only between a session tile and a Pair Pilot tile. */
+  async switchTileType(tileId: string, tileType: "pair_pilot" | "copilot_session", configJson: string): Promise<void> {
+    const from = tileType === "pair_pilot" ? "copilot_session" : "pair_pilot";
+    const tile = this.tiles.get(tileId);
+    if (!tile || tile.tile_type !== from) throw new Error(`No ${from} tile ${tileId} to switch`);
+    tile.tile_type = tileType;
+    tile.config_json = configJson;
+    tile.updated_at = new Date().toISOString();
+  }
+
   /** As relink_tile_session: the link, the thread and the old process change together. */
   async relinkTileSession(tileId: string, configJson: string, title?: string): Promise<void> {
     const tile = this.tiles.get(tileId);

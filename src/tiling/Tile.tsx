@@ -1,5 +1,6 @@
 // @test-skip: Thin React wrapper; pure border logic in tile-border.ts is tested
 import { ReactNode, createElement, memo, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowsRightLeftIcon } from "@heroicons/react/24/outline";
 import TerminalTile from "../tiles/TerminalTile";
 import { sideBySideForClick, type SideBySideOrientation } from "../domain/tile-layout-mode";
 import CopilotSessionTile from "../tiles/CopilotSessionTile";
@@ -78,6 +79,8 @@ interface TileProps {
   onAutoLink?: (tileId: string, sessionId: string, summary?: string) => void;
   onRestart?: (tileId: string) => void;
   onUpdateTileConfig?: (tileId: string, configJson: string, title?: string) => void;
+  /** Switches a Copilot session tile to Pair Pilot or back, in place (ADR 053). */
+  onSwitchTile?: (tileId: string) => void;
   workstreamDir?: string;
   workstreamId?: string;
   alreadyRunning?: boolean;
@@ -112,6 +115,7 @@ function TileWrapperImpl({
   onAutoLink,
   onRestart,
   onUpdateTileConfig,
+  onSwitchTile,
   workstreamDir,
   workstreamId,
   alreadyRunning,
@@ -537,6 +541,20 @@ function TileWrapperImpl({
           </span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 4 }} onDoubleClick={(e) => e.stopPropagation()}>
+          {onSwitchTile && (isSessionTile || tile.tile_type === "pair_pilot") && (
+            <button
+              data-testid={`tile-switch-${tile.id}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSwitchTile(tile.id);
+              }}
+              style={{ background: "none", border: "none", color: "#585b70", cursor: "pointer", padding: "0 3px", lineHeight: 1, display: "flex" }}
+              title={isSessionTile ? "Switch to Pair Pilot (same Copilot session)" : "Switch to Copilot session (same conversation)"}
+              aria-label={isSessionTile ? "Switch to Pair Pilot" : "Switch to Copilot session"}
+            >
+              <ArrowsRightLeftIcon style={{ width: 13, height: 13 }} />
+            </button>
+          )}
           {isTermLike && (
             <>
               <button

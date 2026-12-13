@@ -40,6 +40,7 @@ interface Props {
   onAutoLink?: (tileId: string, sessionId: string, summary?: string) => void;
   onRestart?: (tileId: string) => void;
   onUpdateTileConfig?: (tileId: string, configJson: string) => void;
+  onSwitchTile?: (tileId: string) => void;
   workstreamDir?: string;
   workstreamId?: string;
   spawnedPtyIds?: Set<string>;
@@ -69,6 +70,7 @@ function TileGridImpl({
   onAutoLink,
   onRestart,
   onUpdateTileConfig,
+  onSwitchTile,
   workstreamDir,
   workstreamId,
   spawnedPtyIds,
@@ -236,6 +238,7 @@ function TileGridImpl({
             onAutoLink={onAutoLink}
             onRestart={onRestart}
             onUpdateTileConfig={onUpdateTileConfig}
+            onSwitchTile={onSwitchTile}
             workstreamDir={workstreamDir}
             workstreamId={workstreamId}
             alreadyRunning={spawnedPtyIds?.has(tile.id)}

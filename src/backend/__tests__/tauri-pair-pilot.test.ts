@@ -140,6 +140,44 @@ describe("TauriPairPilot", () => {
   });
 });
 
+describe("TauriPairPilot switching (ADR 053)", () => {
+  let port: TauriPairPilot;
+  beforeEach(() => {
+    invoke.mockReset();
+    invoke.mockResolvedValue(undefined);
+    listeners.clear();
+    port = new TauriPairPilot();
+  });
+
+  it("releases a tile's session through pair_release", async () => {
+    invoke.mockResolvedValueOnce("S1").mockResolvedValueOnce(undefined);
+    expect(await port.release("t1")).toBe("S1");
+    expect(invoke).toHaveBeenLastCalledWith("pair_release", { tileId: "t1" });
+    expect(await port.release("t2")).toBeNull();
+  });
+
+  it("answers pair.switch for any tile, and the tile's own pair.* handler never sees it", async () => {
+    const tileSaw: string[] = [];
+    port.onCliRequest("t1", async (req) => (tileSaw.push(req.cmd), {}));
+    const off = port.onSwitchRequest(async (req) => {
+      if (req.to === "copilot") throw Object.assign(new Error("mid-turn"), { code: "SWITCH_BUSY" });
+      return { tile_id: req.tileId, tile_type: "pair_pilot" };
+    });
+    await flush();
+    emit("pair-pilot-cli", { requestId: "q1", tileId: "s9", cmd: "pair.switch", params: { to: "pair" } });
+    emit("pair-pilot-cli", { requestId: "q2", tileId: "t1", cmd: "pair.switch", params: { to: "copilot" } });
+    emit("pair-pilot-cli", { requestId: "q3", tileId: "t1", cmd: "pair.status", params: {} });
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q1", ok: true, data: { tile_id: "s9", tile_type: "pair_pilot" }, error: null, code: null });
+    expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q2", ok: false, data: null, error: "mid-turn", code: "SWITCH_BUSY" });
+    expect(tileSaw).toEqual(["pair.status"]);
+    off();
+    emit("pair-pilot-cli", { requestId: "q4", tileId: "s9", cmd: "pair.switch", params: {} });
+    await flush();
+    expect(invoke.mock.calls.filter((c) => c[0] === "pair_cli_reply")).toHaveLength(3);
+  });
+});
+
 describe("TauriPairPilot edge cases", () => {
   let port: TauriPairPilot;
   beforeEach(() => {

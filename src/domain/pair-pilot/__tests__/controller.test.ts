@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { KILL_RETRY_MS, NAV_CLI_TIMEOUT_MS, PairController, PairCliError, STOP_TIMEOUT_MS, TERMINAL_CHAR_LIMIT, TERMINAL_LINE_LIMIT, capTerminal, navigatorPrompt, taskPrompt, type PairVoice } from "../controller";
 import type { CommitOutcome, PairAgentHandlers, PairCliRequest, PairCommandResult, PairPilotPort, PairSendRequest, PairTileConfig } from "../types";
 import { ManualClock, flush } from "./fake-clock";
+import { SWITCH_NOTE, SWITCH_PROMPT_NOTE } from "../../session-switch";
 
 /** A port the test drives by hand: it records sends and exposes the tile's handlers. */
 class StubPort implements PairPilotPort {
@@ -74,6 +75,12 @@ class StubPort implements PairPilotPort {
   onCliRequest(_t: string, h: (req: PairCliRequest) => Promise<unknown>) {
     this.cli = h;
     return () => (this.cli = null);
+  }
+  async release() {
+    return null;
+  }
+  onSwitchRequest() {
+    return () => {};
   }
 }
 
@@ -194,6 +201,21 @@ describe("PairController", () => {
     await flush();
     expect(port.sends[0]).toMatchObject({ prompt: navigatorPrompt("what was the codeword?"), sessionId: "old" });
     expect(c.snapshot().transcript.slice(-1)[0]).toMatchObject({ id: 8, role: "navigator" });
+  });
+
+  it("after a switch from a session tile, the first message tells the agent it now drives as Pair Pilot (ADR 053)", async () => {
+    const { c, port, persisted } = setup({ sessionId: "S1", switchedIn: true, transcript: [{ id: 1, role: "system", text: SWITCH_NOTE, ts: 1 }] });
+    expect(c.snapshot().started).toBe(true);
+    c.submit("now build it");
+    await flush();
+    expect(port.sends[0]!.sessionId).toBe("S1");
+    expect(port.sends[0]!.prompt).toBe(`${SWITCH_PROMPT_NOTE}\n\n${navigatorPrompt("now build it")}`);
+    expect(persisted.slice(-1)[0]!.switchedIn).toBe(false);
+    port.handlers!.onEvent({ kind: "idle", aborted: false });
+    await flush();
+    c.submit("and test it");
+    await flush();
+    expect(port.sends.slice(1).every((s) => !s.prompt.includes(SWITCH_PROMPT_NOTE))).toBe(true);
   });
 
   it("the first keystroke pauses, clearing resumes, Enter interrupts and resumes", async () => {

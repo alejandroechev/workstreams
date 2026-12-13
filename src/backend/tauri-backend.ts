@@ -605,6 +605,14 @@ export class TauriBackend implements Backend {
     return invoke<{ starts: number; ends: number; open: boolean }>("session_turn_state", { sessionId });
   }
 
+  async sessionHandoffState(sessionId: string): Promise<{ open: boolean; owners: number[]; model: string | null }> {
+    return invoke<{ open: boolean; owners: number[]; model: string | null }>("session_handoff_state", { sessionId });
+  }
+
+  async switchTileType(tileId: string, tileType: "pair_pilot" | "copilot_session", configJson: string): Promise<void> {
+    await invoke("switch_tile_type", { tileId, tileType, configJson });
+  }
+
   async relinkTileSession(tileId: string, configJson: string, title?: string): Promise<void> {
     await invoke("relink_tile_session", { tileId, configJson, title: title ?? null });
   }

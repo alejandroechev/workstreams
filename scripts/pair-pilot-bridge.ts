@@ -112,6 +112,10 @@ export class BridgePort implements PairPilotPort {
   onCliRequest(_t: string, _h: (req: PairCliRequest) => Promise<unknown>) {
     return () => {};
   }
+  release = (tileId: string) => this.call<string | null>("release", { tileId });
+  onSwitchRequest() {
+    return () => {};
+  }
 }
 
 /** No speakers in Node: "speaking" takes 15 ms per character, and is logged. */

@@ -16,6 +16,7 @@ const snapshot = (over: Partial<PairSnapshot> = {}): PairSnapshot => ({
   started: true,
   model: "claude-opus-5.5",
   sessionId: "s",
+  switchedIn: false,
   task: "t",
   transcript: [],
   editing: null,

@@ -61,6 +61,7 @@ import {
   terminalTileLabel,
 } from "./domain/platform";
 import { createWorkstreamFlow } from "./domain/workstream-create";
+import { SwitchRefused, switchTile, type SwitchResult } from "./domain/session-switch";
 import {
   applyWorktreeEvent,
   initialCreatingState,
@@ -847,6 +848,77 @@ export default function App() {
       }
     }
   }, [wsStates, backend, upsertTileLocally]);
+  /**
+   * Switches a Copilot session tile to Pair Pilot or back, in place, handing
+   * the same Copilot session over (ADR 053). Used by the tile's Switch button
+   * and by `pair.switch`; refusals are SwitchRefused with a code.
+   */
+  const switchTileSide = useCallback(
+    async (tileId: string): Promise<SwitchResult> => {
+      let found: { wsId: string; tile: Tile } | null = null;
+      for (const [wsId, state] of wsStatesRef.current) {
+        const tile = state.tiles.find((t) => t.id === tileId);
+        if (tile) found = { wsId, tile };
+      }
+      if (!found) throw new SwitchRefused("NOT_LOADED", "That tile's workstream isn't open in the app. Open it, then switch.");
+      const { wsId, tile } = found;
+      const workspace = workstreamsRef.current.find((w) => w.id === wsId)?.directory || defaultRootDir();
+      const command = commandForWsId(wsId);
+      const result = await switchTile(
+        {
+          handoffState: (sessionId) => backend.sessionHandoffState(sessionId),
+          closeTerminal: async (id) => {
+            spawnedPtys.current.delete(id);
+            await backend.closeTerminal(id);
+          },
+          releasePair: (id) => backend.pairPilot().release(id),
+          switchTileType: (id, type, configJson) => backend.switchTileType(id, type, configJson),
+          sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+          commandTemplate: command,
+          now: () => Date.now(),
+        },
+        tile,
+        { workspace },
+      );
+      upsertTileLocally({ ...tile, tile_type: result.tile_type, config_json: result.config_json });
+      if (result.tile_type === "copilot_session") {
+        // Started once the session tile has mounted, so it sees the CLI from its first frame.
+        await new Promise((r) => setTimeout(r, 300));
+        const cwd = (JSON.parse(result.config_json) as { cwd?: string }).cwd || workspace;
+        await backend.clearStaleSessionLocks(result.session_id).catch(() => 0);
+        spawnedPtys.current.add(tileId);
+        try {
+          await backend.spawnCopilotSession(tileId, cwd, result.session_id, 30, 120, command);
+          postTileNotice(tileId, "Continued from Pair Pilot");
+        } catch (e) {
+          spawnedPtys.current.delete(tileId);
+          throw e;
+        }
+      }
+      return result;
+    },
+    [backend, commandForWsId, upsertTileLocally],
+  );
+  const onSwitchTileClick = useCallback(
+    (tileId: string) => {
+      switchTileSide(tileId).catch((e: unknown) => {
+        window.alert(e instanceof Error ? e.message : String(e));
+      });
+    },
+    [switchTileSide],
+  );
+  // `pair.switch` from the agent CLI does exactly what the Switch button does.
+  useEffect(
+    () =>
+      backend.pairPilot().onSwitchRequest(async (req) => {
+        const tile = [...wsStatesRef.current.values()].flatMap((st) => st.tiles).find((t) => t.id === req.tileId);
+        const want = req.to === "pair" ? "copilot_session" : "pair_pilot";
+        if (tile && tile.tile_type !== want) throw new SwitchRefused("BAD_TILE", `Tile ${req.tileId} is already a ${tile.tile_type} tile.`);
+        const result = await switchTileSide(req.tileId);
+        return { tile_id: result.tile_id, tile_type: result.tile_type, session_id: result.session_id };
+      }),
+    [backend, switchTileSide],
+  );
   // An agent added or removed a Periodic session tile: bring loaded workstreams in line with the store.
   useEffect(() => {
     if (periodicTileSync === 0) return;
@@ -3019,6 +3091,7 @@ export default function App() {
                         }
                       : undefined
                   }
+                  onSwitchTile={isActive ? onSwitchTileClick : undefined}
                   onUpdateTileConfig={async (tileId, configJson) => {
                     // Hidden workstreams keep saving too: a Pair Pilot works on
                     // while you look elsewhere (ADR 051).

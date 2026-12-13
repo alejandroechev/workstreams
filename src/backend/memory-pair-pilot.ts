@@ -14,6 +14,7 @@ import type {
   PairCommandResult,
   PairPilotPort,
   PairSendRequest,
+  PairSwitchRequest,
 } from "../domain/pair-pilot/types";
 
 /** What a sibling of an interrupted call returns, as the native relay does. */
@@ -131,6 +132,7 @@ export class MemoryPairPilot implements PairPilotPort {
   readonly log: FakePairLogEntry[] = [];
   private readonly handlers = new Map<string, PairAgentHandlers>();
   private readonly cli = new Map<string, (req: PairCliRequest) => Promise<unknown>>();
+  private switcher: ((req: PairSwitchRequest) => Promise<unknown>) | null = null;
   private readonly running = new Map<string, { aborted: boolean; ended: Promise<void> }>();
   private readonly relays = new Map<string, FakeRelay>();
   private readonly cancelledOps = new Set<string>();
@@ -322,8 +324,33 @@ export class MemoryPairPilot implements PairPilotPort {
     };
   }
 
+  async release(tileId: string): Promise<string | null> {
+    const owner = this.mounts.get(tileId);
+    const id = this.open.get(tileId) ?? null;
+    if (owner !== undefined) await this.abort(tileId, owner);
+    this.open.delete(tileId);
+    this.mounts.delete(tileId);
+    return id;
+  }
+
+  onSwitchRequest(handler: (req: PairSwitchRequest) => Promise<unknown>): () => void {
+    this.switcher = handler;
+    return () => {
+      if (this.switcher === handler) this.switcher = null;
+    };
+  }
+
   /** What `workstreams agent call pair.*` does against the native registry. */
   async cliCall(workstreamId: string, cmd: string, params: Record<string, unknown>): Promise<unknown> {
+    if (cmd === "pair.switch") {
+      // Simplified resolution: a named tile, or the workstream's Pair Pilot tile back to a session tile.
+      const named = typeof params.tile === "string" ? params.tile : null;
+      const tileId = named ?? this.deps.findPairTile(workstreamId);
+      if (!tileId) throw new Error("No tile to switch in this workstream.");
+      if (!this.switcher) throw new Error("The app is not open.");
+      const to = params.to === "pair" || params.to === "copilot" ? params.to : named ? "pair" : "copilot";
+      return this.switcher({ requestId: `cli-${++this.seq}`, tileId, to });
+    }
     const tileId = this.deps.findPairTile(workstreamId);
     if (!tileId) throw new Error("No Pair Pilot tile in this workstream.");
     const handler = this.cli.get(tileId);

@@ -22,6 +22,7 @@ import {
 import { DEFAULT_SPEED } from "./pacing";
 import { chipLabel, lineCount, sliceLines, withContext, type SelectionChip, type ViewingContext } from "./context";
 import { Playback, Timeline, type CommandState, type Direction, type FileVersion, type PlaySpeed, type Subtitle, type TimelineMarker } from "./timeline";
+import { SWITCH_PROMPT_NOTE } from "../session-switch";
 
 export const TRANSCRIPT_LIMIT = 200;
 export const COMMAND_TIMEOUT_MS = 120_000;
@@ -180,6 +181,8 @@ export interface PairSnapshot {
   started: boolean;
   model: string;
   sessionId: string | null;
+  /** Switched in from a session tile, no message sent since (ADR 053). */
+  switchedIn: boolean;
   task: string;
   transcript: TranscriptEntry[];
   editing: string | null;
@@ -258,6 +261,8 @@ export class PairController {
   private nextEntryId: number;
   private model: string;
   private sessionId: string | null;
+  /** Switched in from a session tile; the next message says so (ADR 053). */
+  private switchedIn: boolean;
   private task: string;
   private settings: PairSettings;
   private editing: string | null = null;
@@ -299,6 +304,7 @@ export class PairController {
     this.nextEntryId = this.transcript.reduce((m, e) => Math.max(m, e.id), 0) + 1;
     this.model = init.model || DEFAULT_PAIR_MODEL;
     this.sessionId = init.sessionId ?? null;
+    this.switchedIn = init.switchedIn === true;
     this.task = init.task ?? "";
     this.settings = { speed: init.speed ?? DEFAULT_SPEED, muted: init.muted ?? false };
     deps.voice.setMuted(this.settings.muted);
@@ -371,6 +377,7 @@ export class PairController {
       started: this.transcript.length > 0 || this.sessionId !== null,
       model: this.model,
       sessionId: this.sessionId,
+      switchedIn: this.switchedIn,
       task: this.task,
       transcript: this.transcript,
       editing: this.editing,
@@ -907,8 +914,13 @@ export class PairController {
 
   // ---- engine side ----
 
-  private send(prompt: string): void {
+  private send(message: string): void {
     if (this.disposed) return;
+    const prompt = this.switchedIn ? `${SWITCH_PROMPT_NOTE}\n\n${message}` : message;
+    if (this.switchedIn) {
+      this.switchedIn = false;
+      this.persistAndChange(true);
+    }
     const seq = ++this.turnSeq;
     this.stopped = false;
     this.turnActive = true;
@@ -1137,6 +1149,7 @@ export class PairController {
       transcript: this.transcript,
       speed: this.settings.speed,
       muted: this.settings.muted,
+      switchedIn: this.switchedIn,
     }, urgent);
     this.changed();
   }

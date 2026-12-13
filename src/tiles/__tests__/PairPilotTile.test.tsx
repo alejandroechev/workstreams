@@ -161,6 +161,22 @@ describe("PairPilotTile", () => {
     await waitFor(() => expect(readPairConfig(changes.slice(-1)[0])).toMatchObject({ muted: false, speed: 60, rate: 1.4, voice: "Samantha", pane: "settings", sessionId: "fake-1" }));
   });
 
+  it("opens straight into a session switched in from a session tile, and says whether it is mid-turn (ADR 053)", async () => {
+    const { pairActivity, SWITCH_NOTE } = await import("../../domain/session-switch");
+    const { unmount } = setup(JSON.stringify({ pair: { sessionId: "S1", switchedIn: true, speed: 0, transcript: [{ id: 1, role: "system", text: SWITCH_NOTE, ts: 1 }] } }));
+    expect(await screen.findByTestId("pp-tile")).toBeTruthy();
+    expect(screen.queryByTestId("pp-start")).toBeNull();
+    fireEvent.click(screen.getByTestId("pp-rail-chat"));
+    expect(screen.getByText(SWITCH_NOTE)).toBeTruthy();
+    expect(pairActivity.busy("t1")).toBe(false);
+    const ask = screen.getByTestId("pp-ask") as HTMLInputElement;
+    fireEvent.change(ask, { target: { value: "what was the codeword?" } });
+    fireEvent.keyDown(ask, { key: "Enter" });
+    expect(pairActivity.busy("t1")).toBe(true);
+    unmount();
+    expect(pairActivity.busy("t1")).toBe(false);
+  });
+
   it("pauses on the first keystroke and resumes when the box is cleared", async () => {
     setup(JSON.stringify({ pair: { speed: 5 } }));
     fireEvent.change(await screen.findByTestId("pp-task"), { target: { value: "Build FizzBuzz" } });
