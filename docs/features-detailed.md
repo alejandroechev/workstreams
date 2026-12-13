@@ -784,17 +784,38 @@ tile; it works in the workstream's folder or worktree.
   it when the tile is under about 760 px. The tile remembers the open pane.
 - **After a restart** the tile shows the transcript, and the next thing you
   send continues the same Copilot session.
+- **Switching with a Copilot session tile (ADR 053).** The **Switch** button
+  (⇄) in a Copilot session tile's header turns it into a Pair Pilot tile, in
+  the same place, that continues the **same Copilot session**. Plan or design
+  in the CLI, then implement in Pair Pilot with the whole conversation
+  behind it.
+  - It opens straight into the session, with "Continued from a Copilot
+    session" in Chat and the session's model selected. Your first message
+    tells the agent it now drives as Pair Pilot.
+  - The Pair Pilot tile's **Switch** button goes back: the session tile
+    resumes the session with `--resume=<id>` and shows "Continued from Pair
+    Pilot". It keeps its earlier name and folder, and Pair Pilot's voice,
+    rate and model are remembered for the next switch.
+  - The switch is refused while the session is mid-turn. Wait or stop it.
+  - The app stops one side's process and waits until nothing holds the
+    session before the other side resumes it.
+  - A session tile that has no linked session yet can't switch.
+  - Each switch's first turn costs a prompt-cache rebuild. Right after
+    switching back, the CLI model may try a Pair Pilot tool once and recover.
+  - Agents use `pair.switch tile=<id> to=pair|copilot`.
 - **Agents** drive it with `pair.start`, `pair.say` (with optional
   `selections`), `pair.pause`, `pair.resume`, `pair.status` (with the
   `playhead`), and the player's `pair.seek beats=±n`, `pair.live` and
-  `pair.speed value=… direction=…` (the `pair-pilot` skill).
+  `pair.speed value=… direction=…`, and `pair.switch` (the `pair-pilot` skill).
 
 The engine is the Rust Copilot SDK driving your installed Copilot CLI with
 your login; the first message takes about 10 s while it loads. macOS only, and
 no voice input (dictate with an external tool). `npm run smoke:pair` runs real
 pairings headless: an interruption ([transcript](pair-pilot/smoke-run.md)) and
 the player — rewind, hold, select the past, ask
-([transcript](pair-pilot/smoke-run-v2.md)).
+([transcript](pair-pilot/smoke-run-v2.md)) — and a session switched from the
+Copilot CLI to Pair Pilot and back, recalling across both switches
+([transcript](pair-pilot/smoke-switch.md)).
 
 ## Diagram tile
 

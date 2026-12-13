@@ -52,7 +52,7 @@ graph TB
             SchedulesRS["periodic_schedules.rs (ADR 044/046)<br/>periodic_schedules: one per Periodic session tile + its session id<br/>validates presets (at least 5 min); archive pauses; one-time migration"]
             ImageRS["diagram_image.rs (ADR 048)<br/>Prompt image: headless copilot -p via periodic_runner<br/>temp folder, 3-min timeout, ≤3 per tile, cancel by PID<br/>ok / not_available / blocked / timed_out / error<br/>PNG ≤ 1024 (image crate)"]
             FeatureRunsRS["feature_runs.rs + feature_run_engine.rs (ADR 049)<br/>one headless session per run, a turn per stage (no time limit)<br/>gates, NEEDS INPUT, retry once → failure gate, Kill stage by PID<br/>event prompts + chains; worktree + child workstream<br/>Inbox needs-you always, phone per run; restart → failure gate<br/>todo status history: session todos re-read per tool call (ADR 050)"]
-            PairPilotRS["pair_pilot.rs (ADR 051)<br/>copilot-sdk 2.0.11, installed Copilot CLI over stdio<br/>one session per tile, each with its own CLI client; explicit model, resume by id<br/>view/glob/grep + 5 custom tools relayed to the tile,<br/>serialized per tile (FIFO); run_command by process group + PID kill<br/>pair.* CLI relay to the tile after the DB lock"]
+            PairPilotRS["pair_pilot.rs (ADR 051)<br/>copilot-sdk 2.0.11, installed Copilot CLI over stdio<br/>one session per tile, each with its own CLI client; explicit model, resume by id<br/>view/glob/grep + 5 custom tools relayed to the tile,<br/>serialized per tile (FIFO); run_command by process group + PID kill<br/>pair.* CLI relay to the tile after the DB lock<br/>release (ADR 053): returns once the session's CLI has stopped"]
             RunnerRS["periodic_runner.rs + periodic_runs.rs (ADR 046)<br/>headless copilot -p child process, JSONL parser<br/>ok / failed / timed_out (60 min, kill process group) / needs_input<br/>run log: newest 50 per tile + events files"]
             DiffOrderRS["diff_order.rs (ADR 032)<br/>exact-file-set check<br/>file-set + content fingerprints<br/>freshness: current / content / files"]
             WorkLanesRS["work_lanes + lane_id<br/>named folders for related workstreams<br/>unique names, ON DELETE SET NULL"]
@@ -173,8 +173,9 @@ graph TB
     TileGrid --> PairPilotTile
     PairPilotTile -- "Tauri: pair_send / pair_tool_result / pair_abort / pair_run_command / pair_cli_reply<br/>events: pair-pilot-tool / -gate / -event / -term / -cli" --> PairPilotRS
     PairPilotRS -- "SDK over stdio (user's login)" --> CopilotCLI
-    AgentRegistryRS -- "pair.start/say/pause/resume/status/seek/live/speed<br/>resolved under the lock, relayed after" --> PairPilotRS
+    AgentRegistryRS -- "pair.start/say/pause/resume/status/seek/live/speed/switch<br/>resolved under the lock, relayed after" --> PairPilotRS
     PairPilotTile -- "config: session id, model, transcript" --> AppDB
+    TileGrid -- "Switch ⇄ (ADR 053): session_handoff_state, close_terminal / pair_release,<br/>switch_tile_type, then resume the same Copilot session on the other side" --> PairPilotRS
     RepoExplorer -- ".excalidraw files as a canvas" --> DiagramTile
     DiagramTile -- "diagram_list/save_scene/additions" --> AppDB
     AgentRegistryRS -- "diagram.list/get/add (queue Mermaid)<br/>diagram.prompt_image / add_image" --> AppDB
