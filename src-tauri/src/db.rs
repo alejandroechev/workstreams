@@ -950,6 +950,33 @@ fn migrate_pr_inbox_events(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Switches a Copilot session tile to a Pair Pilot tile or back, in place:
+/// same id and position, new type and config (ADR 053).
+pub fn switch_tile_type(
+    conn: &Connection,
+    tile_id: &str,
+    to: &str,
+    config_json: &str,
+    now: &str,
+) -> Result<(), String> {
+    let from = match to {
+        "pair_pilot" => "copilot_session",
+        "copilot_session" => "pair_pilot",
+        other => return Err(format!("A tile can't be switched to {other}")),
+    };
+    let changed = conn
+        .execute(
+            "UPDATE tiles SET tile_type = ?1, config_json = ?2, updated_at = ?3
+             WHERE id = ?4 AND tile_type = ?5",
+            (to, config_json, now, tile_id, from),
+        )
+        .map_err(|e| format!("DB error: {e}"))?;
+    if changed == 0 {
+        return Err(format!("No {from} tile {tile_id} to switch"));
+    }
+    Ok(())
+}
+
 pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
@@ -1677,5 +1704,35 @@ mod tests {
             })
             .unwrap();
         assert_eq!(val, "v2");
+    }
+
+    #[test]
+    fn a_session_tile_and_a_pair_pilot_tile_switch_types_in_place() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workstreams (id, name, created_at, updated_at) VALUES ('w1','W','t','t');
+             INSERT INTO tiles (id, workstream_id, tile_type, title, config_json, created_at, updated_at)
+               VALUES ('a','w1','copilot_session','S','{}','t','t'), ('b','w1','terminal','T','{}','t','t');",
+        )
+        .unwrap();
+        switch_tile_type(&conn, "a", "pair_pilot", r#"{"pair":{}}"#, "t2").unwrap();
+        let row: (String, String, String) = conn
+            .query_row(
+                "SELECT tile_type, config_json, updated_at FROM tiles WHERE id = 'a'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            ("pair_pilot".into(), r#"{"pair":{}}"#.into(), "t2".into())
+        );
+        switch_tile_type(&conn, "a", "copilot_session", "{}", "t3").unwrap();
+        // Only those two types switch, only into each other, and only existing tiles.
+        assert!(switch_tile_type(&conn, "a", "copilot_session", "{}", "t").is_err());
+        assert!(switch_tile_type(&conn, "b", "pair_pilot", "{}", "t").is_err());
+        assert!(switch_tile_type(&conn, "a", "terminal", "{}", "t").is_err());
+        assert!(switch_tile_type(&conn, "zz", "pair_pilot", "{}", "t").is_err());
     }
 }

@@ -885,6 +885,22 @@ impl PairEngine {
         &self.relay
     }
 
+    /// Hands the tile's session over to another owner (ADR 053): fences the
+    /// tile, discards its session whatever mount opened it, and — unlike
+    /// [`close`](Self::close) — returns only once the session is torn down
+    /// and its CLI process stopped, so nothing of it can still write to the
+    /// session when the next owner resumes it. Returns the released id.
+    pub async fn release(&self, tile_id: &str) -> Option<String> {
+        self.relay.begin_abort(tile_id);
+        // A send still opening a session finishes first (it won't start its turn).
+        let lock = self.tile_lock(tile_id);
+        let _op = lock.lock().await;
+        let id = self.discard(tile_id);
+        self.await_teardowns(tile_id).await;
+        self.relay.end_abort(tile_id);
+        id
+    }
+
     /// The open session's key (tests).
     pub fn session_key(&self, tile_id: &str) -> Option<u64> {
         self.sessions
@@ -1947,6 +1963,16 @@ impl CliRelay {
 /// How long a `pair.*` command waits for the tile.
 pub const CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// How long `cmd` waits for the app: a `pair.switch` waits for one side's
+/// process to stop before the other starts (ADR 053).
+pub fn cli_timeout(cmd: &str) -> std::time::Duration {
+    if cmd == "pair.switch" {
+        std::time::Duration::from_secs(60)
+    } else {
+        CLI_TIMEOUT
+    }
+}
+
 impl crate::agent_registry::PairBridge for CliRelay {
     fn forward(
         &self,
@@ -1954,7 +1980,7 @@ impl crate::agent_registry::PairBridge for CliRelay {
         cmd: &str,
         params: &Value,
     ) -> Result<Value, crate::agent_protocol::AgentError> {
-        CliRelay::forward(self, tile_id, cmd, params, CLI_TIMEOUT).map_err(|failure| {
+        CliRelay::forward(self, tile_id, cmd, params, cli_timeout(cmd)).map_err(|failure| {
             crate::agent_protocol::AgentError::new(
                 failure.code.unwrap_or_else(|| "PAIR".to_string()),
                 failure.message,
@@ -2368,6 +2394,13 @@ pub async fn pair_close(
         state.commands.kill_mount(&tile_id, &mount_id);
     }
     Ok(())
+}
+
+/// Hands the tile's Copilot session to a session tile (ADR 053): returns once
+/// the engine's CLI process for it has stopped. The released id, if any.
+#[tauri::command]
+pub async fn pair_release(state: PairState<'_>, tile_id: String) -> Result<Option<String>, String> {
+    Ok(state.engine.release(&tile_id).await)
 }
 
 #[tauri::command]
@@ -3037,6 +3070,62 @@ mod tests {
             .filter(|(e, p)| e == AGENT_EVENT && p["kind"] == "idle")
             .count();
         assert_eq!(idles, 0);
+    }
+
+    #[test]
+    fn a_switch_waits_longer_for_the_app_than_the_other_pair_commands() {
+        assert_eq!(cli_timeout("pair.status"), CLI_TIMEOUT);
+        assert!(cli_timeout("pair.switch") > CLI_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn a_release_returns_only_once_the_session_is_shut_down() {
+        let runtime = Arc::new(FakeRuntime {
+            disconnect_ms: 150,
+            ..Default::default()
+        });
+        let engine = engine(runtime.clone());
+        let id = engine
+            .send("t1", "m", "/w", "m1", None, "a", None)
+            .await
+            .unwrap();
+        assert_eq!(engine.release("t1").await, Some(id.clone()));
+        // Not left to the background: the CLI process is gone when it returns.
+        assert!(runtime
+            .log
+            .lock()
+            .unwrap()
+            .contains(&format!("shutdown {id}#1")));
+        assert!(engine.session_key("t1").is_none());
+        // Nothing to release any more, and a later send resumes it afresh.
+        assert_eq!(engine.release("t1").await, None);
+        engine
+            .send("t1", "m", "/w", "m1", Some(id.clone()), "b", None)
+            .await
+            .unwrap();
+        assert_eq!(runtime.opened.lock().unwrap()[1].2, Some(id));
+    }
+
+    #[tokio::test]
+    async fn a_release_is_bounded_when_the_session_hangs() {
+        let runtime = Arc::new(FakeRuntime {
+            hang_abort: true,
+            ..Default::default()
+        });
+        let engine = engine(runtime.clone());
+        engine
+            .send("t1", "m", "/w", "m1", None, "a", None)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert!(engine.release("t1").await.is_some());
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        assert!(runtime
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("shutdown")));
     }
 
     #[tokio::test]

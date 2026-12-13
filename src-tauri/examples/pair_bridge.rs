@@ -110,6 +110,7 @@ fn main() {
                         .close(&s(&args, "tileId"), &s(&args, "mountId"))
                         .await
                 )),
+                "release" => Ok(json!(engine.release(&s(&args, "tileId")).await)),
                 "read_file" => read_file(&s(&args, "root"), &s(&args, "path")).map(|r| json!(r)),
                 "commit_file" => commit_file(
                     &s(&args, "root"),

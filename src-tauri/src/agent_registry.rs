@@ -937,6 +937,14 @@ pub const COMMANDS: &[Command] = &[
         handler: pair_speed,
     },
     Command {
+        id: "pair.switch",
+        log_params: &["tile", "to"],
+        summary: "Switch a Copilot session tile to a Pair Pilot tile continuing the same conversation, or a Pair Pilot tile back to a Copilot session tile, in place, like the tile's Switch button (params: tile = tile id, optional when the workstream has one such tile besides yours; to = pair|copilot, optional). Refused while that session is mid-turn; never your own tile",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_switch,
+    },
+    Command {
         id: "learning.check",
         log_params: &[],
         summary: "Queue a Rust Pocket check on this Mac (params: request = JSON {card_id, card_version, harness {before, after, cases|tests, constraints, serde}, source, toolchain?}; request=@- reads stdin). Returns the job; read its result with learning.jobs",
@@ -3651,6 +3659,135 @@ fn pair_speed(
     params: &serde_json::Value,
 ) -> Result<CommandOutcome, AgentError> {
     pair_relay(context, "pair.speed", params)
+}
+
+/// `pair.switch` (ADR 053): resolves which tile of the caller's workstream
+/// to switch and in which direction; the app's UI does the switch, because it
+/// owns the tile's process and its place in the layout.
+fn pair_switch(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let workstream_id = own_workstream(context)?;
+    let own_tile = match context.caller()? {
+        Caller::Agent { tile_id, .. } => Some(tile_id.clone()),
+        Caller::Human => None,
+    };
+    let text = |key: &str| {
+        params
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let bad = |message: String| {
+        AgentError::new(
+            "BAD_PARAMS",
+            message,
+            "Pass tile=<id> (a Copilot session or Pair Pilot tile of this workstream) and optionally to=pair|copilot.",
+        )
+    };
+    let to = text("to");
+    if !matches!(to, None | Some("pair" | "copilot")) {
+        return Err(bad("pair.switch's to is pair or copilot".to_string()));
+    }
+    let type_for = |to: &str| {
+        if to == "pair" {
+            "copilot_session"
+        } else {
+            "pair_pilot"
+        }
+    };
+    let db_error = |e: rusqlite::Error| AgentError::new("DB", e.to_string(), "Retry in a moment.");
+    let tile_id = match text("tile") {
+        Some(id) => {
+            let tile_type: Option<String> = context
+                .db
+                .query_row(
+                    "SELECT tile_type FROM tiles WHERE id = ?1 AND workstream_id = ?2",
+                    [id, workstream_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_error)?;
+            let tile_type = tile_type.ok_or_else(|| {
+                AgentError::new(
+                    "NO_TILE",
+                    format!("This workstream has no tile {id}"),
+                    "Pass the id of one of this workstream's Copilot session or Pair Pilot tiles.",
+                )
+            })?;
+            if !matches!(tile_type.as_str(), "copilot_session" | "pair_pilot") {
+                return Err(bad(format!(
+                    "Tile {id} is a {tile_type} tile: only Copilot session and Pair Pilot tiles switch"
+                )));
+            }
+            if let Some(to) = to {
+                if tile_type != type_for(to) {
+                    return Err(bad(format!("Tile {id} is already a {tile_type} tile")));
+                }
+            }
+            id.to_string()
+        }
+        None => {
+            let mut statement = context
+                .db
+                .prepare(
+                    "SELECT id, tile_type FROM tiles WHERE workstream_id = ?1
+                     AND tile_type IN ('copilot_session', 'pair_pilot') ORDER BY created_at, id",
+                )
+                .map_err(db_error)?;
+            let candidates: Vec<(String, String)> = statement
+                .query_map([&workstream_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(db_error)?
+                .filter_map(Result::ok)
+                .filter(|(id, tile_type)| {
+                    Some(id) != own_tile.as_ref() && to.is_none_or(|to| tile_type == type_for(to))
+                })
+                .collect();
+            match candidates.as_slice() {
+                [] => return Err(AgentError::new(
+                    "NO_SWITCH_TILE",
+                    "This workstream has no other Copilot session or Pair Pilot tile to switch",
+                    "Your own session can't switch itself; the human can use its Switch button.",
+                )),
+                [(id, _)] => id.clone(),
+                several => {
+                    let ids: Vec<String> = several
+                        .iter()
+                        .map(|(id, tile_type)| format!("{id} ({tile_type})"))
+                        .collect();
+                    return Err(bad(format!(
+                        "Several tiles could switch: {}",
+                        ids.join(", ")
+                    )));
+                }
+            }
+        }
+    };
+    if Some(&tile_id) == own_tile.as_ref() {
+        return Err(AgentError::new(
+            "SWITCH_SELF",
+            "A session can't switch its own tile: it is mid-turn running this command",
+            "Ask the human to use the tile's Switch button once your turn is over.",
+        ));
+    }
+    let tile_type: String = context
+        .db
+        .query_row(
+            "SELECT tile_type FROM tiles WHERE id = ?1",
+            [&tile_id],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    let to = if tile_type == "pair_pilot" {
+        "copilot"
+    } else {
+        "pair"
+    };
+    Ok(CommandOutcome::read(serde_json::json!({
+        "relay": {"tile_id": tile_id, "cmd": "pair.switch", "params": {"to": to}}
+    })))
 }
 
 /// A whole number given as a JSON number or, from the CLI, as a string.
@@ -8209,6 +8346,56 @@ mod tests {
         let other = CommandOutcome::read(serde_json::json!({"pong": true}));
         let passed = complete_pair_relay(Ok(other), None).unwrap();
         assert_eq!(passed.data["pong"], true);
+    }
+
+    #[test]
+    fn pair_switch_resolves_the_tile_to_switch_and_never_the_callers_own() {
+        let db = pair_fixture();
+        db.execute_batch(
+            "INSERT INTO tiles (id, workstream_id, tile_type, title, created_at, updated_at) VALUES
+               ('tile-1','w1','copilot_session','Me','t','t'),
+               ('s2','w1','copilot_session','Other','t','t'),
+               ('x9','w2','copilot_session','Elsewhere','t','t'),
+               ('term','w1','terminal','Shell','t','t');",
+        )
+        .unwrap();
+        let me = agent("tile-1", "w1");
+        let relay = |params: serde_json::Value| {
+            call(&db, &me, "pair.switch", params).map(|out| out.data["relay"].clone())
+        };
+        let code = |params: serde_json::Value| relay(params).unwrap_err().code;
+        // The workstream's one Pair Pilot tile goes back to a session tile …
+        let back = relay(serde_json::json!({"to": "copilot"})).unwrap();
+        assert_eq!(back["tile_id"], "p1");
+        assert_eq!(back["cmd"], "pair.switch");
+        assert_eq!(back["params"]["to"], "copilot");
+        // … and the one session tile that isn't the caller's becomes Pair Pilot.
+        let forth = relay(serde_json::json!({"to": "pair"})).unwrap();
+        assert_eq!(forth["tile_id"], "s2");
+        assert_eq!(forth["params"]["to"], "pair");
+        // A named tile: its direction follows from its type.
+        assert_eq!(
+            relay(serde_json::json!({"tile": "p1"})).unwrap()["params"]["to"],
+            "copilot"
+        );
+        // The caller's own session is mid-turn running this very command.
+        assert_eq!(code(serde_json::json!({"tile": "tile-1"})), "SWITCH_SELF");
+        // Not a switchable tile, not in this workstream, a wrong direction, or ambiguous.
+        assert_eq!(code(serde_json::json!({"tile": "term"})), "BAD_PARAMS");
+        assert_eq!(code(serde_json::json!({"tile": "x9"})), "NO_TILE");
+        assert_eq!(
+            code(serde_json::json!({"tile": "p1", "to": "pair"})),
+            "BAD_PARAMS"
+        );
+        assert_eq!(code(serde_json::json!({"to": "sideways"})), "BAD_PARAMS");
+        assert_eq!(code(serde_json::json!({})), "BAD_PARAMS");
+        let other = agent("x9", "w2");
+        assert_eq!(
+            call(&db, &other, "pair.switch", serde_json::json!({}))
+                .unwrap_err()
+                .code,
+            "NO_SWITCH_TILE"
+        );
     }
 
     #[test]

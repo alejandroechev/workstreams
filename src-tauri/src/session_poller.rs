@@ -639,6 +639,56 @@ pub fn clear_stale_locks(session_dir: &std::path::Path) -> usize {
         .count()
 }
 
+/// What switching a session between a session tile and Pair Pilot needs to
+/// know (ADR 053): whether a turn is in flight, which live processes still
+/// hold it, and the model it last ran with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HandoffState {
+    pub open: bool,
+    pub owners: Vec<u32>,
+    pub model: Option<String>,
+}
+
+/// Reads a session folder for a hand-off, first removing locks dead
+/// processes left (so `owners` are live processes only).
+pub fn handoff_state(session_dir: &std::path::Path) -> HandoffState {
+    use std::io::BufRead;
+    clear_stale_locks(session_dir);
+    let mut owners: Vec<u32> = std::fs::read_dir(session_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.ends_with(".lock").then(|| lock_pid(&name)).flatten()
+        })
+        .filter(|pid| is_pid_alive(*pid))
+        .collect();
+    owners.sort_unstable();
+    owners.dedup();
+    let mut model = None;
+    if let Ok(file) = std::fs::File::open(session_dir.join("events.jsonl")) {
+        for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+            let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            let key = match event.get("type").and_then(|v| v.as_str()) {
+                Some("session.start" | "session.resume") => "selectedModel",
+                Some("session.model_change") => "newModel",
+                _ => continue,
+            };
+            if let Some(m) = event["data"].get(key).and_then(|v| v.as_str()) {
+                model = Some(m.to_string());
+            }
+        }
+    }
+    HandoffState {
+        open: turn_cursor(session_dir).open,
+        owners,
+        model,
+    }
+}
+
 /// `~/.copilot/session-state/<id>`, refusing ids that could name another folder.
 pub fn session_state_dir(session_id: &str) -> Result<std::path::PathBuf, String> {
     let valid = !session_id.is_empty()
@@ -1197,6 +1247,49 @@ mod tests {
         );
         assert_eq!(clear_stale_locks(&tmp.join("missing")), 0);
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn a_handoff_reads_the_turn_the_live_owners_and_the_model() {
+        let tmp = std::env::temp_dir().join(format!("ws_handoff_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).ok();
+        let me = std::process::id();
+        std::fs::write(tmp.join("inuse.99999999.lock"), "").unwrap();
+        std::fs::write(tmp.join(format!("inuse.{me}.lock")), "").unwrap();
+        std::fs::write(
+            tmp.join("events.jsonl"),
+            [
+                r#"{"type":"session.start","data":{"selectedModel":"claude-sonnet-5.5"}}"#,
+                r#"{"type":"assistant.turn_start","data":{}}"#,
+                r#"{"type":"assistant.turn_end","data":{}}"#,
+                r#"{"type":"session.model_change","data":{"newModel":"gpt-6.2-sol"}}"#,
+                r#"{"type":"session.resume","data":{"selectedModel":"claude-opus-5.5"}}"#,
+                r#"{"type":"assistant.turn_start","data":{}}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let state = handoff_state(&tmp);
+        assert!(state.open, "the last turn has not ended");
+        assert_eq!(state.owners, vec![me]);
+        assert_eq!(state.model.as_deref(), Some("claude-opus-5.5"));
+        // The dead process's lock is gone; the live one stays.
+        assert!(!tmp.join("inuse.99999999.lock").exists());
+        assert!(tmp.join(format!("inuse.{me}.lock")).exists());
+
+        std::fs::remove_file(tmp.join(format!("inuse.{me}.lock"))).unwrap();
+        std::fs::write(
+            tmp.join("events.jsonl"),
+            r#"{"type":"session.model_change","data":{"newModel":"gpt-6.2-sol"}}"#,
+        )
+        .unwrap();
+        let state = handoff_state(&tmp);
+        assert!(!state.open);
+        assert!(state.owners.is_empty());
+        assert_eq!(state.model.as_deref(), Some("gpt-6.2-sol"));
+        std::fs::remove_dir_all(&tmp).ok();
+        let missing = handoff_state(&tmp);
+        assert!(!missing.open && missing.owners.is_empty() && missing.model.is_none());
     }
 
     #[test]

@@ -2133,6 +2133,130 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Switching a session between a session tile and Pair Pilot (ADR 053)
+/// through the real binary: the registry picks the tile, and the app (a small
+/// stand-in for the UI's switch here) switches it and answers. The real switch
+/// is driven by the Playwright spec and the real-CLI smoke run.
+#[test]
+fn a_session_tile_is_switched_to_pair_pilot_and_back_through_the_cli() {
+    use std::sync::Arc;
+    use workstreams_lib::pair_pilot::CliRelay;
+
+    let dir = scratch_dir("pair-switch");
+    let path = socket_path_in(&dir, 23);
+    let db_path = dir.join("ws.db");
+    let db = workstreams_lib::db::open_db(&db_path).unwrap();
+    db.execute_batch(
+        "INSERT INTO workstreams (id, name, created_at, updated_at) VALUES ('w1','Mine','t','t');
+         INSERT INTO tiles (id, workstream_id, tile_type, title, config_json, created_at, updated_at) VALUES
+           ('me','w1','copilot_session','Me','{}','t','t'),
+           ('plan','w1','copilot_session','Planning','{\"copilot_session_id\":\"S1\"}','t','t');",
+    )
+    .unwrap();
+    drop(db);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let relay = Arc::new(CliRelay::new(Arc::new(ChannelEmitter(
+        std::sync::Mutex::new(tx),
+    ))));
+    let app_relay = relay.clone();
+    let app_db = db_path.clone();
+    std::thread::spawn(move || {
+        let mut busy_once = true;
+        while let Ok(request) = rx.recv() {
+            assert_eq!(request["cmd"], "pair.switch");
+            let id = request["requestId"].as_str().unwrap().to_string();
+            let tile = request["tileId"].as_str().unwrap().to_string();
+            if busy_once {
+                busy_once = false;
+                app_relay.fail(
+                    &id,
+                    Some("SWITCH_BUSY".to_string()),
+                    "Copilot is mid-turn".to_string(),
+                );
+                continue;
+            }
+            let to = if request["params"]["to"] == "pair" {
+                "pair_pilot"
+            } else {
+                "copilot_session"
+            };
+            let db = workstreams_lib::db::open_db(&app_db).unwrap();
+            workstreams_lib::db::switch_tile_type(&db, &tile, to, "{}", "t2").unwrap();
+            app_relay.reply(
+                &id,
+                Ok(serde_json::json!({"tile_id": tile, "tile_type": to, "session_id": "S1"})),
+            );
+        }
+    });
+
+    let identities = Arc::new(IdentityRegistry::new());
+    let mine = identities.issue("me", "w1");
+    let serve_relay = relay.clone();
+    let serve_db = db_path.clone();
+    let server = AgentSocketServer::start(path.clone(), move |request: AgentRequest| {
+        let prepared = workstreams_lib::agent_registry::prepare(&request);
+        let db = workstreams_lib::db::open_db(&serve_db).expect("db");
+        let caller = identities.resolve(request.token.as_deref()).ok();
+        let result = workstreams_lib::agent_registry::dispatch(
+            &request,
+            &CommandContext {
+                db: &db,
+                caller: caller.as_ref(),
+                provisioner: None,
+                pipelines: None,
+                planning: None,
+                prepared: Some(&prepared),
+            },
+        );
+        drop(db);
+        workstreams_lib::agent_registry::respond(
+            workstreams_lib::agent_registry::complete_pair_relay(result, Some(&*serve_relay)),
+        )
+    })
+    .unwrap();
+    let run = |args: &[&str]| {
+        let output = cli()
+            .args(["agent", "call"])
+            .args(args)
+            .env(SOCKET_ENV_VAR, &path)
+            .env(TOKEN_ENV_VAR, &mine)
+            .output()
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), json)
+    };
+    let tile_type = || -> String {
+        let db = workstreams_lib::db::open_db(&db_path).unwrap();
+        db.query_row("SELECT tile_type FROM tiles WHERE id = 'plan'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+
+    // Mid-turn: the app refuses with its own code, and nothing changes.
+    let (code, busy) = run(&["pair.switch", "to=pair"]);
+    assert_ne!(code, Some(0));
+    assert_eq!(busy["code"], "SWITCH_BUSY", "{busy}");
+    assert_eq!(tile_type(), "copilot_session");
+    // The other session tile becomes Pair Pilot, then switches back.
+    let (code, forth) = run(&["pair.switch", "to=pair"]);
+    assert_eq!(code, Some(0), "{forth}");
+    assert_eq!(forth["data"]["tile_id"], "plan");
+    assert_eq!(forth["data"]["session_id"], "S1");
+    assert_eq!(tile_type(), "pair_pilot");
+    let (code, back) = run(&["pair.switch", "tile=plan"]);
+    assert_eq!(code, Some(0), "{back}");
+    assert_eq!(back["data"]["tile_type"], "copilot_session");
+    assert_eq!(tile_type(), "copilot_session");
+    // The caller's own tile never switches under it.
+    let (code, own) = run(&["pair.switch", "tile=me"]);
+    assert_ne!(code, Some(0));
+    assert_eq!(own["code"], "SWITCH_SELF");
+    drop(server);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The Pair Pilot skill (ADR 051) must teach every pair.* command it exists
 /// for, so a rename breaks here rather than in an agent's terminal.
 #[test]
@@ -2150,6 +2274,7 @@ fn the_pair_pilot_skill_documents_its_commands() {
         "pair.seek",
         "pair.live",
         "pair.speed",
+        "pair.switch",
     ] {
         assert!(
             body.contains(&format!("workstreams agent call {command}")),

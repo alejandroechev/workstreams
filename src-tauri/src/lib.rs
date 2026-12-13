@@ -2943,6 +2943,26 @@ fn clear_stale_session_locks(session_id: String) -> Result<usize, String> {
     Ok(session_poller::clear_stale_locks(&dir))
 }
 
+/// What switching a session between a session tile and Pair Pilot needs
+/// (ADR 053): whether a turn is in flight, its live owners, its last model.
+#[tauri::command]
+fn session_handoff_state(session_id: String) -> Result<session_poller::HandoffState, String> {
+    let dir = session_poller::session_state_dir(&session_id)?;
+    Ok(session_poller::handoff_state(&dir))
+}
+
+/// Switches a Copilot session tile to a Pair Pilot tile or back, in place (ADR 053).
+#[tauri::command]
+fn switch_tile_type(
+    state: State<'_, AppState>,
+    tile_id: String,
+    tile_type: String,
+    config_json: String,
+) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db::switch_tile_type(&db, &tile_id, &tile_type, &config_json, &now())
+}
+
 /// Turns a Copilot session has started and ended (ADR 044: a periodic run's
 /// own turn is the first one after the cursor read before launching it).
 #[tauri::command]
@@ -7828,6 +7848,7 @@ pub fn run() {
             pair_pilot::pair_tool_ack,
             pair_pilot::pair_abort,
             pair_pilot::pair_close,
+            pair_pilot::pair_release,
             pair_pilot::pair_read_file,
             pair_pilot::pair_commit_file,
             pair_pilot::pair_cancel_op,
@@ -7975,6 +7996,8 @@ pub fn run() {
             companion_prune_sessions,
             schedule_list,
             session_turn_state,
+            session_handoff_state,
+            switch_tile_type,
             relink_tile_session,
             schedule_create,
             schedule_update,

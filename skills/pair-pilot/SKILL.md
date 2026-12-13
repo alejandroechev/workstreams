@@ -1,6 +1,6 @@
 ---
 name: pair-pilot
-description: 'Drive the Pair Pilot tile of the Workstreams workstream you are running in: start a pairing, send it words (and code selections) exactly like its ask box, pause, resume, step and scrub its player back and forth in time, and read its status. Uses the `workstreams agent` CLI over a local socket; no MCP, no secrets. Only works inside a Workstreams session tile, gated on $WORKSTREAMS_SOCKET. Trigger phrases - "/pair-pilot", "start a pairing", "ask the pair pilot", "pause the pair pilot", "rewind the pair pilot", "what is the pair pilot doing".'
+description: 'Drive the Pair Pilot tile of the Workstreams workstream you are running in: start a pairing, send it words (and code selections) exactly like its ask box, pause, resume, step and scrub its player back and forth in time, and read its status, or switch a Copilot session tile to Pair Pilot and back. Uses the `workstreams agent` CLI over a local socket; no MCP, no secrets. Only works inside a Workstreams session tile, gated on $WORKSTREAMS_SOCKET. Trigger phrases - "/pair-pilot", "start a pairing", "ask the pair pilot", "pause the pair pilot", "rewind the pair pilot", "what is the pair pilot doing", "switch to pair pilot".'
 ---
 
 # Pair Pilot (agent side)
@@ -96,6 +96,33 @@ save to finish first; if that takes more than 10 s, `pair.seek` /
 `pair.speed` fail with `PAIR_BUSY` (nothing happens later) — retry when it
 has finished.
 
+## Switch a session tile to Pair Pilot, and back
+
+```sh
+workstreams agent call pair.switch to=pair            # the other Copilot session tile → Pair Pilot
+workstreams agent call pair.switch to=copilot         # the Pair Pilot tile → Copilot session tile
+workstreams agent call pair.switch tile=<tile id>     # a named tile; the direction follows its type
+```
+
+Like a tile's **Switch** button (ADR 053). The tile is switched in place, and
+the **same Copilot session** continues on the other side with its whole
+conversation:
+
+- A session tile becomes a Pair Pilot tile that opens straight into that
+  session. Its next message resumes it with Pair Pilot's instructions and
+  tools.
+- A Pair Pilot tile becomes a session tile running `copilot --resume=<id>`.
+
+The app stops one side's process before it starts the other, so only one
+process ever writes the session. The switch is refused (`SWITCH_BUSY`) while
+that session is mid-turn: wait for its turn to end, or stop it, then retry.
+
+Your own tile never switches, because you are mid-turn running the command
+(`SWITCH_SELF`): ask the human to use its Switch button. Without `tile`, the
+command picks the workstream's only matching tile other than yours.
+
+It returns `{tile_id, tile_type, session_id}`.
+
 ## Read its status
 
 ```sh
@@ -130,5 +157,10 @@ direction it plays.
   `selections` must be a JSON list of `{path, start_line, end_line}`),
   `pair.seek` needs a non-zero whole `beats`, `pair.speed` needs `value` 1, 2,
   4 or 8 and `direction` forward or reverse.
+- `SWITCH_BUSY` / `NO_SESSION` / `SESSION_IN_USE` / `NOT_LOADED`
+  (`pair.switch`): the session is mid-turn, the session tile has no linked
+  Copilot session yet, another process still holds it, or the tile's
+  workstream isn't open in the app. `NO_SWITCH_TILE` / `SWITCH_SELF`: no
+  other tile to switch, or you named your own.
 - `PAIR`: the tile refused or did not answer (it must be loaded in the app;
   open its workstream). Read `pair.status` before retrying.
