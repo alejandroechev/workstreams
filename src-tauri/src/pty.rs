@@ -267,6 +267,87 @@ fn needs_term_repair(inherited: Option<&str>) -> bool {
     }
 }
 
+/// The locale advertised to a spawned shell when the launcher supplied none.
+///
+/// `en_US.UTF-8` is present on every macOS install; the encoding is what
+/// matters here, not the language.
+#[cfg(unix)]
+const DEFAULT_LOCALE: &str = "en_US.UTF-8";
+
+/// The locale variables inherited from the launching process.
+///
+/// Grouped into a struct so the repair decision can be unit-tested without
+/// mutating process-global environment state, matching how `TERM` is handled.
+#[cfg(unix)]
+#[derive(Debug, Default, Clone)]
+pub struct LocaleEnv {
+    pub lang: Option<String>,
+    pub lc_all: Option<String>,
+    pub lc_ctype: Option<String>,
+}
+
+#[cfg(unix)]
+impl LocaleEnv {
+    fn from_process() -> Self {
+        Self {
+            lang: std::env::var("LANG").ok(),
+            lc_all: std::env::var("LC_ALL").ok(),
+            lc_ctype: std::env::var("LC_CTYPE").ok(),
+        }
+    }
+}
+
+/// The locale variable to set so a shell measures text by display width, or
+/// `None` when the inherited locale already does.
+///
+/// A GUI launch (Dock/Finder/Spotlight on macOS) inherits launchd's
+/// environment, which carries no locale at all. Without a UTF-8 `LC_CTYPE`,
+/// zsh counts a multi-byte character as one column *per byte*: a prompt
+/// containing `➜` and `✗` (three bytes each) measures 34 columns instead of
+/// 30. Its line editor then believes the right margin arrives four columns
+/// early, and the in-place redraw it performs at the wrap erases the line the
+/// user is typing — the text visibly disappears mid-line.
+///
+/// Precedence follows POSIX: `LC_ALL` overrides `LC_CTYPE`, which overrides
+/// `LANG`, and an empty variable counts as unset. The first one that is set
+/// decides, and that is also the one repaired: setting a lower-precedence
+/// `LANG` under a non-UTF-8 `LC_CTYPE` or `LC_ALL` would change nothing.
+#[cfg(unix)]
+fn locale_repair(locale: &LocaleEnv) -> Option<&'static str> {
+    fn set(value: &Option<String>) -> Option<&str> {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+    let effective = [
+        ("LC_ALL", set(&locale.lc_all)),
+        ("LC_CTYPE", set(&locale.lc_ctype)),
+        ("LANG", set(&locale.lang)),
+    ]
+    .into_iter()
+    .find_map(|(name, value)| value.map(|value| (name, value)));
+    match effective {
+        // Nothing set at all: the launchd case.
+        None => Some("LANG"),
+        // Only UTF-8 encodings measure width correctly.
+        Some((name, value)) => (!is_utf8_locale(value)).then_some(name),
+    }
+}
+
+/// Whether a locale string selects the UTF-8 encoding.
+#[cfg(unix)]
+fn is_utf8_locale(value: &str) -> bool {
+    value
+        .rsplit('.')
+        .next()
+        .map(|encoding| {
+            let normalised = encoding.replace(['-', '_'], "").to_ascii_lowercase();
+            normalised == "utf8"
+        })
+        .unwrap_or(false)
+}
+
 /// Build the environment overrides applied to a spawned PTY.
 ///
 /// Caller-supplied workstream vars are layered *on top of* the repaired
@@ -277,7 +358,41 @@ fn spawn_env_overrides(
     caller_env: Option<HashMap<String, String>>,
     resolved_path: Option<String>,
 ) -> HashMap<String, String> {
-    spawn_env_overrides_with(caller_env, resolved_path, std::env::var("TERM").ok())
+    #[cfg(unix)]
+    {
+        spawn_env_overrides_with_locale(
+            caller_env,
+            resolved_path,
+            std::env::var("TERM").ok(),
+            LocaleEnv::from_process(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        spawn_env_overrides_with(caller_env, resolved_path, std::env::var("TERM").ok())
+    }
+}
+
+/// [`spawn_env_overrides`] with the inherited `TERM` and locale injected, so
+/// both repair rules are testable without mutating process-global state.
+#[cfg(unix)]
+fn spawn_env_overrides_with_locale(
+    caller_env: Option<HashMap<String, String>>,
+    resolved_path: Option<String>,
+    inherited_term: Option<String>,
+    locale: LocaleEnv,
+) -> HashMap<String, String> {
+    let mut out = spawn_env_overrides_with(None, resolved_path, inherited_term);
+    if let Some(name) = locale_repair(&locale) {
+        out.insert(name.to_string(), DEFAULT_LOCALE.to_string());
+    }
+    // Caller values land last so an explicit choice always wins.
+    if let Some(env_vars) = caller_env {
+        for (k, v) in env_vars {
+            out.insert(k, v);
+        }
+    }
+    out
 }
 
 /// [`spawn_env_overrides`] with the inherited `TERM` injected, so the repair
@@ -682,6 +797,172 @@ mod tests {
         caller.insert("TERM".to_string(), "vt100".to_string());
         let out = spawn_env_overrides(Some(caller), None);
         assert_eq!(out.get("TERM").map(String::as_str), Some("vt100"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_env_sets_a_utf8_locale_when_the_launcher_provided_none() {
+        // A GUI launch inherits launchd's environment, which carries no locale
+        // at all. Without one zsh measures multi-byte prompt glyphs by their
+        // *byte* length, so a prompt containing `➜` and `✗` (3 bytes each)
+        // measures 34 columns instead of 30. ZLE then wraps four columns early
+        // and its in-place redraw erases the line the user is typing.
+        let out = spawn_env_overrides_with_locale(None, None, None, LocaleEnv::default());
+        assert_eq!(out.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_env_keeps_an_inherited_utf8_locale() {
+        // Launched from a terminal: the user's own locale is already correct
+        // and may encode a language choice we must not override. Like PATH, the
+        // repair injects nothing so the child inherits the value verbatim.
+        let out = spawn_env_overrides_with_locale(
+            None,
+            None,
+            None,
+            LocaleEnv {
+                lang: Some("de_DE.UTF-8".to_string()),
+                lc_all: None,
+                lc_ctype: None,
+            },
+        );
+        assert!(
+            !out.contains_key("LANG"),
+            "an inherited UTF-8 locale must pass through untouched: {out:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_env_repairs_a_non_utf8_locale() {
+        // `LANG=C` (or POSIX) has the same effect as none: byte counting.
+        for value in ["C", "POSIX", "en_US.ISO8859-1"] {
+            let out = spawn_env_overrides_with_locale(
+                None,
+                None,
+                None,
+                LocaleEnv {
+                    lang: Some(value.to_string()),
+                    lc_all: None,
+                    lc_ctype: None,
+                },
+            );
+            assert_eq!(
+                out.get("LANG").map(String::as_str),
+                Some("en_US.UTF-8"),
+                "{value} should have been repaired"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_utf8_lc_all_is_enough_on_its_own() {
+        // LC_ALL outranks LANG, so a UTF-8 LC_ALL already gives correct width
+        // measurement and we must not add a conflicting LANG.
+        let out = spawn_env_overrides_with_locale(
+            None,
+            None,
+            None,
+            LocaleEnv {
+                lang: None,
+                lc_all: Some("fr_FR.UTF-8".to_string()),
+                lc_ctype: None,
+            },
+        );
+        assert!(!out.contains_key("LANG"), "should not inject LANG: {out:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_utf8_lc_ctype_is_enough_on_its_own() {
+        // LC_CTYPE is the category that actually governs character width.
+        let out = spawn_env_overrides_with_locale(
+            None,
+            None,
+            None,
+            LocaleEnv {
+                lang: None,
+                lc_all: None,
+                lc_ctype: Some("C.UTF-8".to_string()),
+            },
+        );
+        assert!(!out.contains_key("LANG"), "should not inject LANG: {out:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_lc_ctype_or_lc_all_is_overridden_where_it_takes_effect() {
+        // LANG has the lowest precedence: setting it under a non-UTF-8
+        // LC_CTYPE or LC_ALL would leave zsh counting bytes. Repair the
+        // variable that actually decides the encoding.
+        let ctype = spawn_env_overrides_with_locale(
+            None,
+            None,
+            None,
+            LocaleEnv {
+                lang: Some("de_DE.UTF-8".to_string()),
+                lc_all: None,
+                lc_ctype: Some("C".to_string()),
+            },
+        );
+        assert_eq!(
+            ctype.get("LC_CTYPE").map(String::as_str),
+            Some("en_US.UTF-8")
+        );
+        assert!(
+            !ctype.contains_key("LANG"),
+            "LANG must be left alone: {ctype:?}"
+        );
+
+        let all = spawn_env_overrides_with_locale(
+            None,
+            None,
+            None,
+            LocaleEnv {
+                lang: None,
+                lc_all: Some("C".to_string()),
+                lc_ctype: Some("en_US.UTF-8".to_string()),
+            },
+        );
+        assert_eq!(all.get("LC_ALL").map(String::as_str), Some("en_US.UTF-8"));
+        assert!(
+            !all.contains_key("LC_CTYPE") && !all.contains_key("LANG"),
+            "{all:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_locale_variable_counts_as_unset() {
+        // POSIX treats an empty LC_* as unset, so the UTF-8 LANG below it
+        // decides, and the user's language choice is kept.
+        let out = spawn_env_overrides_with_locale(
+            None,
+            None,
+            None,
+            LocaleEnv {
+                lang: Some("de_DE.UTF-8".to_string()),
+                lc_all: Some(String::new()),
+                lc_ctype: Some("  ".to_string()),
+            },
+        );
+        assert!(
+            !out.contains_key("LANG")
+                && !out.contains_key("LC_ALL")
+                && !out.contains_key("LC_CTYPE"),
+            "nothing to repair: {out:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_env_lets_caller_override_locale() {
+        let mut caller = HashMap::new();
+        caller.insert("LANG".to_string(), "ja_JP.UTF-8".to_string());
+        let out = spawn_env_overrides_with_locale(Some(caller), None, None, LocaleEnv::default());
+        assert_eq!(out.get("LANG").map(String::as_str), Some("ja_JP.UTF-8"));
     }
 
     #[test]
