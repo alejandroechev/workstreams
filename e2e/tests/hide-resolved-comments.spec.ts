@@ -56,14 +56,21 @@ test("no code line is left overlapping where the hidden zone used to be", async 
   await page.locator('[data-testid="hide-resolved-toggle"]').click();
   await expect(page.locator('[data-testid="comment-entry-done1"]')).toHaveCount(0);
 
-  const overlaps = await page.evaluate(() => {
-    const zone = document.querySelector('[data-testid="comment-zone-open1"]');
-    if (!zone) return ["<no-zone>"];
-    const z = zone.getBoundingClientRect();
-    return [...document.querySelectorAll(".view-line")]
-      .map((l) => ({ t: (l.textContent || "").trim(), r: l.getBoundingClientRect() }))
-      .filter((l) => l.t && l.r.height > 0 && l.r.top < z.bottom - 1 && l.r.bottom > z.top + 1)
-      .map((l) => l.t);
-  });
-  expect(overlaps).toEqual([]);
+  // Monaco re-lays out view zones asynchronously: poll until nothing overlaps
+  // rather than measuring once (it flaked on slower CI runners).
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const zone = document.querySelector('[data-testid="comment-zone-open1"]');
+          if (!zone) return ["<no-zone>"];
+          const z = zone.getBoundingClientRect();
+          return [...document.querySelectorAll(".view-line")]
+            .map((l) => ({ t: (l.textContent || "").trim(), r: l.getBoundingClientRect() }))
+            .filter((l) => l.t && l.r.height > 0 && l.r.top < z.bottom - 1 && l.r.bottom > z.top + 1)
+            .map((l) => l.t);
+        }),
+      { timeout: 5000 },
+    )
+    .toEqual([]);
 });
