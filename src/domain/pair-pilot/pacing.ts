@@ -179,6 +179,10 @@ export async function typeOut(text: string, opts: TypeOutOptions): Promise<numbe
     while (j < text.length && (j === i || delay < MIN_TICK_MS)) {
       delay += charDelay(j > 0 ? text[j - 1] : undefined, speed, rng);
       j++;
+      // A chunk never ends inside a surrogate pair (review #1): an interruption saves whole characters.
+      if (j < text.length && isHighSurrogate(text.charCodeAt(j - 1))) j++;
+      // Nor between a CR and its LF (review addendum d).
+      if (text[j - 1] === "\r" && text[j] === "\n") j++;
       if (text[j - 1] === "\n") break;
     }
     await opts.clock.sleep(delay, opts.signal);
@@ -191,9 +195,12 @@ export async function typeOut(text: string, opts: TypeOutOptions): Promise<numbe
 }
 
 /** Visibly deletes `length` chars (fast backspace), capped at about `maxMs` in total. */
+const isHighSurrogate = (c: number) => c >= 0xd800 && c <= 0xdbff;
+
 export async function backspaceOut(
   length: number,
-  opts: Omit<TypeOutOptions, "onChunk" | "rng"> & { onDelete: (count: number) => void; maxMs?: number },
+  /** `text`: what is being deleted, so a step never splits a surrogate pair (review #1). */
+  opts: Omit<TypeOutOptions, "onChunk" | "rng"> & { onDelete: (count: number) => void; maxMs?: number; text?: string },
 ): Promise<number> {
   if (length === 0) return 0;
   const speed = opts.speed();
@@ -215,7 +222,10 @@ export async function backspaceOut(
     await opts.clock.sleep(stepDelay, opts.signal);
     if (opts.signal?.aborted) return deleted;
     // Checked right before deleting: a pause during the sleep holds this step.
-    const n = Math.min(perStep, length - deleted);
+    let n = Math.min(perStep, length - deleted);
+    // Deleting from the end: what remains must not end with half of a surrogate pair.
+    const rest = length - deleted - n;
+    if (opts.text !== undefined && rest > 0 && (isHighSurrogate(opts.text.charCodeAt(rest - 1)) || (opts.text[rest - 1] === "\r" && opts.text[rest] === "\n"))) n++;
     if (!act(opts.gate, () => opts.onDelete(n))) continue;
     deleted += n;
   }

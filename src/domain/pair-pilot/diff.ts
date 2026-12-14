@@ -10,6 +10,8 @@ export interface LineHunk {
   oldCount: number;
   newStart: number;
   newCount: number;
+  /** Too big to diff further: applied in one go, never deleted and retyped (review #4). */
+  atomic?: boolean;
 }
 
 /** One animated edit: at `at` (an offset in the old text) remove `remove` chars, then type `insert`. */
@@ -17,6 +19,8 @@ export interface EditStep {
   at: number;
   remove: number;
   insert: string;
+  /** Applied in one go (a region too big to diff), not animated (review #4). */
+  atomic?: boolean;
 }
 
 /** A change mark, in the current text's 1-based lines. A deletion sits before `startLine` (`endLine` = `startLine` − 1). */
@@ -51,23 +55,57 @@ export function lineHunks(a: string, b: string): LineHunk[] {
 }
 
 function hunksOf(x: string[], y: string[]): LineHunk[] {
-  let pre = 0;
-  while (pre < x.length && pre < y.length && x[pre] === y[pre]) pre++;
-  let suf = 0;
-  while (suf < x.length - pre && suf < y.length - pre && x[x.length - 1 - suf] === y[y.length - 1 - suf]) suf++;
-  const n = x.length - pre - suf;
-  const m = y.length - pre - suf;
-  if (n === 0 && m === 0) return [];
-  if (n === 0 || m === 0 || n * m > LCS_LIMIT) return [{ oldStart: pre, oldCount: n, newStart: pre, newCount: m }];
-  // lcs[i][j]: the LCS length of x[pre+i..] and y[pre+j..], flattened.
+  const out: LineHunk[] = [];
+  diffRange(x, 0, x.length, y, 0, y.length, out);
+  return out;
+}
+
+/**
+ * The hunks between x[xs..xe) and y[ys..ye). Common ends are trimmed; a
+ * middle too big for the LCS is split at the lines that occur exactly once on
+ * both sides, in order (patience-style anchors); a region still too big is one
+ * atomic hunk (review #4).
+ */
+function diffRange(x: string[], xs: number, xe: number, y: string[], ys: number, ye: number, out: LineHunk[]): void {
+  while (xs < xe && ys < ye && x[xs] === y[ys]) {
+    xs++;
+    ys++;
+  }
+  while (xe > xs && ye > ys && x[xe - 1] === y[ye - 1]) {
+    xe--;
+    ye--;
+  }
+  const n = xe - xs;
+  const m = ye - ys;
+  if (n === 0 && m === 0) return;
+  if (n === 0 || m === 0) {
+    out.push({ oldStart: xs, oldCount: n, newStart: ys, newCount: m });
+    return;
+  }
+  if (n * m > LCS_LIMIT) {
+    const anchors = uniqueAnchors(x, xs, xe, y, ys, ye);
+    if (anchors.length === 0) {
+      out.push({ oldStart: xs, oldCount: n, newStart: ys, newCount: m, atomic: true });
+      return;
+    }
+    let px = xs;
+    let py = ys;
+    for (const [ax, ay] of anchors) {
+      diffRange(x, px, ax, y, py, ay, out);
+      px = ax + 1;
+      py = ay + 1;
+    }
+    diffRange(x, px, xe, y, py, ye, out);
+    return;
+  }
+  // lcs[i][j]: the LCS length of x[xs+i..xe) and y[ys+j..ye), flattened.
   const w = m + 1;
   const lcs = new Uint32Array((n + 1) * w);
   for (let i = n - 1; i >= 0; i--) {
     for (let j = m - 1; j >= 0; j--) {
-      lcs[i * w + j] = x[pre + i] === y[pre + j] ? lcs[(i + 1) * w + j + 1]! + 1 : Math.max(lcs[(i + 1) * w + j]!, lcs[i * w + j + 1]!);
+      lcs[i * w + j] = x[xs + i] === y[ys + j] ? lcs[(i + 1) * w + j + 1]! + 1 : Math.max(lcs[(i + 1) * w + j]!, lcs[i * w + j + 1]!);
     }
   }
-  const out: LineHunk[] = [];
   let i = 0;
   let j = 0;
   let open: LineHunk | null = null;
@@ -76,12 +114,12 @@ function hunksOf(x: string[], y: string[]): LineHunk[] {
     open = null;
   };
   while (i < n || j < m) {
-    if (i < n && j < m && x[pre + i] === y[pre + j]) {
+    if (i < n && j < m && x[xs + i] === y[ys + j]) {
       close();
       i++;
       j++;
     } else {
-      open ??= { oldStart: pre + i, oldCount: 0, newStart: pre + j, newCount: 0 };
+      open ??= { oldStart: xs + i, oldCount: 0, newStart: ys + j, newCount: 0 };
       if (j < m && (i === n || lcs[i * w + j + 1]! >= lcs[(i + 1) * w + j]!)) {
         open.newCount++;
         j++;
@@ -92,8 +130,46 @@ function hunksOf(x: string[], y: string[]): LineHunk[] {
     }
   }
   close();
-  return out;
 }
+
+/** Lines that occur once in each range, paired in increasing order on both sides (the longest such chain). */
+function uniqueAnchors(x: string[], xs: number, xe: number, y: string[], ys: number, ye: number): Array<[number, number]> {
+  const seen = new Map<string, { cx: number; px: number; cy: number; py: number }>();
+  for (let i = xs; i < xe; i++) {
+    const e = seen.get(x[i]!);
+    if (e) e.cx++;
+    else seen.set(x[i]!, { cx: 1, px: i, cy: 0, py: -1 });
+  }
+  for (let j = ys; j < ye; j++) {
+    const e = seen.get(y[j]!);
+    if (!e) continue;
+    e.cy++;
+    e.py = j;
+  }
+  const pairs: Array<[number, number]> = [];
+  for (const e of seen.values()) if (e.cx === 1 && e.cy === 1) pairs.push([e.px, e.py]);
+  pairs.sort((p, q) => p[0] - q[0]);
+  // Longest increasing subsequence of the y positions (patience sorting).
+  const tails: number[] = [];
+  const prev = new Array<number>(pairs.length).fill(-1);
+  for (let k = 0; k < pairs.length; k++) {
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (pairs[tails[mid]!]![1] < pairs[k]![1]) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) prev[k] = tails[lo - 1]!;
+    tails[lo] = k;
+  }
+  const chain: Array<[number, number]> = [];
+  for (let k = tails.length ? tails[tails.length - 1]! : -1; k >= 0; k = prev[k]!) chain.push(pairs[k]!);
+  return chain.reverse();
+}
+
+const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
+const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
 
 /** The step turning `a` into `b` at offset `at`, trimmed to what differs. */
 function trimmed(a: string, b: string, at: number): EditStep | null {
@@ -101,8 +177,15 @@ function trimmed(a: string, b: string, at: number): EditStep | null {
   let p = 0;
   const max = Math.min(a.length, b.length);
   while (p < max && a[p] === b[p]) p++;
+  // On code points (review #1): never keep half of a surrogate pair as common.
+  if (p > 0 && isHigh(a.charCodeAt(p - 1))) p--;
+  // Nor half of a CRLF (review addendum d).
+  if (p > 0 && a[p - 1] === "\r" && (a[p] === "\n" || b[p] === "\n")) p--;
   let s = 0;
   while (s < max - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+  if (s > 0 && isLow(a.charCodeAt(a.length - s))) s--;
+  const splitsCrlf = (t: string) => t[t.length - s] === "\n" && t[t.length - s - 1] === "\r";
+  if (s > 0 && (splitsCrlf(a) || splitsCrlf(b))) s--;
   return { at: at + p, remove: a.length - p - s, insert: b.slice(p, b.length - s) };
 }
 
@@ -123,7 +206,10 @@ export function editSteps(a: string, b: string): EditStep[] {
     const at = offsets[h.oldStart]!;
     const oldLines = x.slice(h.oldStart, h.oldStart + h.oldCount);
     const newLines = y.slice(h.newStart, h.newStart + h.newCount);
-    if (h.oldCount === h.newCount) {
+    if (h.atomic) {
+      const step = trimmed(oldLines.join(""), newLines.join(""), at);
+      if (step) steps.push({ ...step, atomic: true });
+    } else if (h.oldCount === h.newCount) {
       // Line by line: only the characters that differ in each.
       let off = at;
       for (let k = 0; k < oldLines.length; k++) {

@@ -266,3 +266,66 @@ describe("instant paths take the gate too (review round 3 #7)", () => {
     expect(acted).toEqual([false, false]);
   });
 });
+
+describe("surrogate pairs (review #1)", () => {
+  const LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+  it("typeOut never ends a chunk inside a surrogate pair, at any speed", async () => {
+    for (const speed of [10, 33, 80]) {
+      const clock = new InstantClock();
+      const chunks: string[] = [];
+      await typeOut("a😀b😁😂c", { speed: () => speed, clock, gate: new PauseGate(), rng: fixed, onChunk: (c) => chunks.push(c) });
+      expect(chunks.join("")).toBe("a😀b😁😂c");
+      for (const c of chunks) expect(c, `speed ${speed}: ${JSON.stringify(chunks)}`).not.toMatch(LONE);
+    }
+  });
+
+  it("backspaceOut never deletes half of a surrogate pair", async () => {
+    const text = "😀x😁😂";
+    const deletes: number[] = [];
+    let left = text;
+    await backspaceOut(text.length, {
+      speed: () => 80,
+      clock: new InstantClock(),
+      gate: new PauseGate(),
+      maxMs: 1000,
+      text,
+      onDelete: (n) => {
+        deletes.push(n);
+        left = left.slice(0, left.length - n);
+        expect(left).not.toMatch(LONE);
+      },
+    });
+    expect(left).toBe("");
+    expect(deletes.reduce((a, b) => a + b, 0)).toBe(text.length);
+  });
+});
+
+describe("CRLF pairs (review addendum d)", () => {
+  it("typeOut never ends a chunk between a CR and its LF", async () => {
+    for (const speed of [10, 33, 80]) {
+      const chunks: string[] = [];
+      const text = "ab\r\ncd\r\n\r\nefgh\r\n";
+      await typeOut(text, { speed: () => speed, clock: new InstantClock(), gate: new PauseGate(), rng: fixed, onChunk: (c) => chunks.push(c) });
+      expect(chunks.join("")).toBe(text);
+      for (const c of chunks) expect(c.endsWith("\r"), `speed ${speed}: ${JSON.stringify(chunks)}`).toBe(false);
+    }
+  });
+
+  it("backspaceOut never deletes an LF and leaves its CR", async () => {
+    const text = "a\r\nb\r\n\r\nc";
+    let left = text;
+    await backspaceOut(text.length, {
+      speed: () => 80,
+      clock: new InstantClock(),
+      gate: new PauseGate(),
+      maxMs: 1000,
+      text,
+      onDelete: (n) => {
+        left = left.slice(0, left.length - n);
+        expect(left.endsWith("\r"), JSON.stringify(left)).toBe(false);
+      },
+    });
+    expect(left).toBe("");
+  });
+});

@@ -142,3 +142,72 @@ describe("statOf", () => {
     }
   });
 });
+
+/** A UTF-16 string with a lone surrogate cannot cross into Rust as a String. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+describe("review round 1 (ADR 054)", () => {
+  it("#1 trims on code points, never splitting a surrogate pair", () => {
+    const steps = editSteps("x😀y\n", "x😁y\n");
+    expect(steps).toEqual([{ at: 1, remove: 2, insert: "😁" }]);
+    // Removing it, or typing it, never leaves half an emoji.
+    const s = steps[0]!;
+    expect("x😀y\n".slice(0, s.at)).not.toMatch(LONE_SURROGATE);
+    expect("x😀y\n".slice(s.at + s.remove)).not.toMatch(LONE_SURROGATE);
+    for (const [a, b] of [
+      ["😀😀\n", "😀😁\n"],
+      ["a😀\n", "b😀\n"],
+      ["🎉x🎉\n", "🎉y🎉\n"],
+      ["😀\n", "😁😀\n"],
+    ] as const) {
+      for (const st of editSteps(a, b)) {
+        expect(a.slice(0, st.at), `${a}→${b}`).not.toMatch(LONE_SURROGATE);
+        expect(a.slice(st.at + st.remove), `${a}→${b}`).not.toMatch(LONE_SURROGATE);
+        expect(st.insert, `${a}→${b}`).not.toMatch(LONE_SURROGATE);
+      }
+      expect(applySteps(a, editSteps(a, b))).toBe(b);
+    }
+  });
+
+  it("#4 a big file with changes at both ends and one in the middle types only those lines", () => {
+    const lines = Array.from({ length: 2100 }, (_, i) => `  const value${i} = compute(${i}); // line ${i}\n`);
+    const a = lines.join("");
+    const b = ["// first\n", ...lines.slice(1, 1050), "  inserted();\n", ...lines.slice(1050, 2099), "// last\n"].join("");
+    const steps = editSteps(a, b);
+    expect(applySteps(a, steps)).toBe(b);
+    const cost = steps.reduce((n, s) => n + s.remove + s.insert.length, 0);
+    expect(cost).toBeLessThan(200);
+    expect(steps.every((s) => !s.atomic)).toBe(true);
+  });
+
+  it("#4 a region still over the budget is one atomic step, never a delete-then-retype of untouched lines", () => {
+    const body = "a\nb\n".repeat(1100);
+    const a = `Z\n${body}Z\n`;
+    const b = `Y\n${"a\nb\n".repeat(550)}c\n${"a\nb\n".repeat(550)}Y\n`;
+    const steps = editSteps(a, b);
+    expect(applySteps(a, steps)).toBe(b);
+    const big = steps.filter((s) => s.remove + s.insert.length > 1000);
+    expect(big.length).toBeGreaterThan(0);
+    expect(big.every((s) => s.atomic === true)).toBe(true);
+  });
+});
+
+describe("CRLF (review addendum d)", () => {
+  it("never keeps or removes half of a CRLF pair", () => {
+    for (const [a, b] of [
+      ["ab\r", "ab\r\nc"],
+      ["x\r\ny", "x\ry"],
+      ["one\r\ntwo\r\n", "one\r\n2\r\n"],
+      ["a\r\n", "a\n"],
+    ] as const) {
+      const steps = editSteps(a, b);
+      expect(applySteps(a, steps)).toBe(b);
+      for (const s of steps) {
+        const head = a.slice(0, s.at);
+        const tail = a.slice(s.at + s.remove);
+        expect(head.endsWith("\r") && (tail.startsWith("\n") || s.insert.startsWith("\n")), `${JSON.stringify(a)}→${JSON.stringify(b)}`).toBe(false);
+        expect(s.insert.endsWith("\r") && tail.startsWith("\n"), `${JSON.stringify(a)}→${JSON.stringify(b)}`).toBe(false);
+      }
+    }
+  });
+});
