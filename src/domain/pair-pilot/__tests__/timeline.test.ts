@@ -362,6 +362,18 @@ describe("Timeline chapters (ADR 054)", () => {
     expect(tl.editStageAt(500)).toBeNull();
   });
 
+  it("at the very start of a chapter, its card shows even if stamped a moment later", async () => {
+    const { tl, at } = setup();
+    await at(100);
+    tl.record({ kind: "chapter", file: "c.js", title: "C", mode: "new", startLine: 1, endLine: 1, switched: false, previous: null, explanation: "" });
+    await at(101);
+    tl.record({ kind: "phase", phase: "card", ms: 1200 });
+    expect(tl.editStageAt(100)).toMatchObject({ phase: "card", since: 101, ms: 1200, chapter: { index: 1 } });
+    await at(200);
+    tl.record({ kind: "chapter", file: "d.js", title: "D", mode: "new", startLine: 1, endLine: 1, switched: true, previous: "c.js", explanation: "" });
+    expect(tl.editStageAt(200)).toBeNull();
+  });
+
   it("an edit still typing counts its lines so far", async () => {
     const { tl, at } = setup();
     await at(100);

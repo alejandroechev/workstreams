@@ -44,6 +44,11 @@ describe("ChangesPane (ADR 054)", () => {
     expect(screen.getAllByTestId("pp-changes-file-toggle")[0]!.getAttribute("aria-expanded")).toBe("false");
   });
 
+  it("shows no diff for the current edit before it has changed anything", () => {
+    render(<ChangesPane chapters={[ch(1, "a.js", 0, 0, { before: "x\n", after: "x\n" })]} current={1} onChapter={vi.fn()} />);
+    expect(screen.queryByTestId("pp-change-diff")).toBeNull();
+  });
+
   it("says where edits will show before there are any", () => {
     render(<ChangesPane chapters={[]} current={null} onChapter={vi.fn()} />);
     expect(screen.getByTestId("pp-changes").textContent).toContain("grouped by file");

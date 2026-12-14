@@ -258,7 +258,16 @@ export class Timeline {
     const end = upTo(this.all, t);
     for (let i = end - 1; i >= 0; i--) {
       const e = this.all[i]!;
-      if (e.kind === "chapter") return null;
+      if (e.kind === "chapter") {
+        // At the very start of a chapter its card may be stamped a moment later: it shows already.
+        for (let k = i + 1; k < this.all.length && this.all[k]!.kind !== "chapter"; k++) {
+          const p = this.all[k]!;
+          if (p.kind !== "phase") continue;
+          const chapter = this.chapterAt(e.t);
+          return p.phase === "card" && chapter ? { chapter, phase: "card", since: p.t, ms: p.ms ?? 0 } : null;
+        }
+        return null;
+      }
       if (e.kind !== "phase") continue;
       if (e.phase === "type") return null;
       const chapter = this.chapterAt(t);

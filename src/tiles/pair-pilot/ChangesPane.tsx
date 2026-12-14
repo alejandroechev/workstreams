@@ -55,6 +55,7 @@ export function ChangesPane({ chapters, current, onChapter }: { chapters: readon
               {!closed &&
                 g.chapters.map((c) => {
                   const here = c.index === current;
+                  const diff = here ? miniDiff(c.before, c.after, 4) : [];
                   return (
                     <button
                       key={c.index}
@@ -81,9 +82,9 @@ export function ChangesPane({ chapters, current, onChapter }: { chapters: readon
                       <div style={{ color: "#7f849c", fontSize: 10 }}>
                         {formatClock(c.t)} · <span style={{ color: "#a6e3a1" }}>+{c.added}</span> <span style={{ color: "#f38ba8" }}>−{c.removed}</span>
                       </div>
-                      {here && (
+                      {diff.length > 0 && (
                         <pre data-testid="pp-change-diff" style={{ margin: "4px 0 0", background: "#181825", borderRadius: 4, padding: "3px 6px", fontSize: 10, overflow: "hidden", whiteSpace: "pre", textOverflow: "ellipsis" }}>
-                          {miniDiff(c.before, c.after, 4).map((l, i) => (
+                          {diff.map((l, i) => (
                             <div key={i} style={{ color: SIGN_COLORS[l.sign], overflow: "hidden", textOverflow: "ellipsis" }}>
                               {l.sign} {l.text}
                             </div>

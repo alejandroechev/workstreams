@@ -73,18 +73,18 @@ export function FileHeader(p: FileHeaderProps) {
   return (
     <div data-testid="pp-file-header" data-path={p.path ?? ""} style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, padding: "4px 8px", background: "#181825", borderBottom: "1px solid #313244", fontSize: 11, flexShrink: 0, minHeight: 28 }}>
       <div style={{ display: "flex", alignItems: "baseline", gap: 6, minWidth: 0, flex: "1 1 220px", overflow: "hidden" }}>
-        <span data-testid="pp-file-path" title={p.path ?? undefined} style={{ color: "#cdd6f4", fontFamily: "ui-monospace, monospace", fontSize: 12, fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+        <span data-testid="pp-file-path" title={p.path ?? undefined} style={{ color: "#cdd6f4", fontFamily: "ui-monospace, monospace", fontSize: 12, fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", flexShrink: 0, maxWidth: "60%" }}>
           {p.path ?? "No file yet"}
         </span>
         {p.marker === "typing" && <PencilIcon data-testid="pp-marker" aria-label="typing" style={{ width: 11, height: 11, color: "#89b4fa", flexShrink: 0 }} />}
         {p.marker === "unfinished" && <ExclamationTriangleIcon data-testid="pp-marker" aria-label="unfinished" style={{ width: 11, height: 11, color: "#f9e2af", flexShrink: 0 }} />}
         {p.chapter && (
-          <span data-testid="pp-file-edit" style={{ color: "#7f849c", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+          <span data-testid="pp-file-edit" title={p.chapter.title} style={{ color: "#7f849c", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", minWidth: 0 }}>
             · edit {p.chapter.index} of {p.total} · <span style={{ color: "#bac2de" }}>{p.chapter.title}</span>
           </span>
         )}
         {p.stat && p.marks !== "off" && (
-          <span data-testid="pp-file-stat" style={{ color: "#7f849c", whiteSpace: "nowrap" }}>
+          <span data-testid="pp-file-stat" style={{ color: "#7f849c", whiteSpace: "nowrap", flexShrink: 0 }}>
             · <span style={{ color: "#a6e3a1" }}>+{p.stat.added - p.stat.modified}</span> <span style={{ color: "#f38ba8" }}>−{p.stat.removed - p.stat.modified}</span> <span style={{ color: "#f9e2af" }}>~{p.stat.modified}</span> {baselineLabel}
           </span>
         )}
