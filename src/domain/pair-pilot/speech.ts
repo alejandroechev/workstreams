@@ -48,8 +48,8 @@ export interface UtteranceLike {
   lang: string;
   onend?: ((e: SpeechSynthesisEvent) => void) | null;
   onerror?: ((e: SpeechSynthesisErrorEvent) => void) | null;
-  /** Ours, not the DOM's: called when the coordinator starts playing it (again, after a park). */
-  onplay?: (() => void) | null;
+  /** Ours, not the DOM's: called when the coordinator starts playing it (again, after a park); false: do not play it. */
+  onplay?: (() => void | boolean) | null;
   /** Ours: called when the coordinator parks it (its tile paused); it replays later. */
   onpark?: (() => void) | null;
 }
@@ -139,7 +139,13 @@ export class SharedSpeech {
     };
     play.onend = (e) => finish(() => item.onend?.(e));
     play.onerror = (e) => finish(() => item.onerror?.(e));
-    item.onplay?.();
+    // Its owner may refuse to play it now (a speed above the voice's, review #6).
+    if (item.onplay?.() === false) {
+      this.current = null;
+      item.onerror?.({ error: "canceled" } as SpeechSynthesisErrorEvent);
+      this.pump();
+      return;
+    }
     this.real.speak(play);
   }
 
@@ -208,6 +214,8 @@ export class WebSpeaker {
   private rate = DEFAULT_RATE;
   /** The player's speed (ADR 054): it scales the rate up to {@link VOICE_MAX_SPEED}; above, the voice is silent. */
   private playSpeed = 1;
+  /** Bumped when the speed crosses above 1.5×: a sentence cut by it is read silently. */
+  private silencedEpoch = 0;
   private muted = false;
   private voiceName: string | null = null;
   private voices: SpeechSynthesisVoice[] = [];
@@ -257,7 +265,13 @@ export class WebSpeaker {
 
   /** The player's speed (ADR 054): the rate follows it up to 1.5×; faster reads silently, scaled. */
   setPlaybackSpeed(speed: number): void {
+    const wasSilent = this.silentForSpeed;
     this.playSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1;
+    // Crossing above 1.5×: what is playing, queued or parked stops; its time is kept silently (review #6).
+    if (!wasSilent && this.silentForSpeed) {
+      this.silencedEpoch++;
+      this.synth?.cancel();
+    }
   }
 
   private get silentForSpeed(): boolean {
@@ -300,7 +314,9 @@ export class WebSpeaker {
           await gatedSleep(this.deps.clock, this.deps.gate, readingTimeMs(sentence) / this.playSpeed, signal);
           continue;
         }
+        const epoch = this.silencedEpoch;
         await this.speakSentence(sentence, signal);
+        if (epoch !== this.silencedEpoch && !signal.aborted) await gatedSleep(this.deps.clock, this.deps.gate, readingTimeMs(sentence) / this.playSpeed, signal);
       }
     } finally {
       this.deps.onCaption(null);
@@ -339,6 +355,7 @@ export class WebSpeaker {
       // replay), not while the sentence waits for another tile's voice.
       u.onplay = () => {
         if (settled) return;
+        if (this.silentForSpeed) return false;
         this.deps.onCaption(sentence);
         watchdog?.abort();
         const mine = new AbortController();

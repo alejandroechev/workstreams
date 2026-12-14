@@ -20,8 +20,8 @@ export class TauriNativeSpeech implements NativeSpeechPort {
     await invoke("speech_speak", { utterance: req.utterance, text: req.text, voiceId: req.voiceId, rate: req.rate });
   }
 
-  async stop(): Promise<void> {
-    await invoke("speech_stop");
+  async stop(utterances?: string[]): Promise<void> {
+    await invoke("speech_stop", { utterances: utterances ?? null });
   }
 
   async pause(): Promise<void> {

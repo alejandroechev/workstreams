@@ -357,7 +357,7 @@ describe("SharedSpeech playback slots (round 2 f9)", () => {
     const a = s.channel("a");
     const b = s.channel("b");
     const played: string[] = [];
-    const mk = (text: string) => ({ text, rate: 1, voice: null, lang: "en-US", onplay: () => played.push(text), onend: () => played.push(`end:${text}`) }) as UtteranceLike;
+    const mk = (text: string) => ({ text, rate: 1, voice: null, lang: "en-US", onplay: () => void played.push(text), onend: () => played.push(`end:${text}`) }) as UtteranceLike;
     a.speak(mk("a one"));
     b.speak(mk("b one"));
     a.pause();
@@ -439,7 +439,7 @@ describe("SharedSpeech cancel and watchdogs (round 3 f8)", () => {
     const b = s.channel("b");
     const log: string[] = [];
     a.speak({ text: "a", rate: 1, voice: null, lang: "en-US", onerror: (e) => log.push(`a:${e.error}`) });
-    b.speak({ text: "b", rate: 1, voice: null, lang: "en-US", onplay: () => log.push("b:play") });
+    b.speak({ text: "b", rate: 1, voice: null, lang: "en-US", onplay: () => void log.push("b:play") });
     a.cancel();
     expect(log).toEqual(["a:canceled", "b:play"]);
   });
@@ -518,5 +518,65 @@ describe("WebSpeaker and the player's speed (ADR 054)", () => {
     void t.speaker.speak("Hi.", new AbortController().signal);
     await flush();
     expect(t.synth.spoken[0]!.voice).toBe("Ava (Premium)");
+  });
+});
+
+describe("crossing 1.5× silences what is already playing, queued or parked (review #6)", () => {
+  async function two() {
+    const { SharedSpeech } = await import("../speech");
+    const real = new FakeSynth();
+    const shared = new SharedSpeech(real);
+    const clock = new ManualClock();
+    const mk = (tile: string, gate = new PauseGate()) =>
+      new WebSpeaker({ synth: shared.channel(tile), makeUtterance: (text) => ({ text, rate: 1, voice: null, lang: "en-US" }), clock, gate, onCaption: () => {} });
+    return { real, clock, mk };
+  }
+
+  it("a sentence playing when the speed crosses 1.5× stops, and its time is kept silently", async () => {
+    const { real, clock, mk } = await two();
+    const s = mk("a");
+    let done = false;
+    // Five words: 1.5 s of reading, 0.75 s at 2×.
+    void s.speak("A short sentence to read.", new AbortController().signal).then(() => (done = true));
+    await flush();
+    expect(real.spoken.map((x) => x.text)).toEqual(["A short sentence to read."]);
+    s.setPlaybackSpeed(2);
+    await flush();
+    expect(real.cancels).toBeGreaterThan(0);
+    expect(done).toBe(false);
+    await clock.advance(800);
+    expect(done).toBe(true);
+    expect(real.spoken).toHaveLength(1);
+  });
+
+  it("a sentence queued behind another tile never plays after the crossing", async () => {
+    const { real, clock, mk } = await two();
+    const a = mk("a");
+    const b = mk("b");
+    void a.speak("Tile a speaks.", new AbortController().signal);
+    await flush();
+    void b.speak("Tile b waits.", new AbortController().signal);
+    await flush();
+    b.setPlaybackSpeed(3);
+    await flush();
+    real.finishCurrent();
+    await flush();
+    await clock.advance(2000);
+    expect(real.spoken.map((x) => x.text)).toEqual(["Tile a speaks."]);
+  });
+
+  it("a parked sentence does not replay aloud if the speed crossed while it was parked", async () => {
+    const { real, clock, mk } = await two();
+    const gate = new PauseGate();
+    const a = mk("a", gate);
+    void a.speak("Parked sentence here.", new AbortController().signal);
+    await flush();
+    a.pause();
+    await flush();
+    a.setPlaybackSpeed(4);
+    a.resume();
+    await flush();
+    await clock.advance(2000);
+    expect(real.spoken.map((x) => x.text)).toEqual(["Parked sentence here."]);
   });
 });

@@ -68,6 +68,16 @@ pub fn sort_voices(voices: &mut [NativeVoice]) {
     });
 }
 
+/// Whether a stop for `requested` may stop the synthesizer, given the
+/// utterances still queued or speaking (review #2): only if one of them is
+/// pending, so a late stop never cuts a newer sentence. `None` stops all.
+pub fn should_stop(pending: &[String], requested: Option<&[String]>) -> bool {
+    match requested {
+        None => !pending.is_empty(),
+        Some(ids) => ids.iter().any(|id| pending.contains(id)),
+    }
+}
+
 /// Maps the WebView-style rate (1 = normal) to `AVSpeechUtterance`'s range:
 /// 1 is the default rate, 0.5 half of it, and above 1 the rest of the way to
 /// the maximum by 2; clamped to `[min, max]`.
@@ -246,12 +256,24 @@ pub mod mac {
             self.prune();
         }
 
-        /// Stops at once; every queued utterance is cancelled (and says so).
-        pub fn stop(&self) {
-            unsafe {
-                self.synth
-                    .stopSpeakingAtBoundary(AVSpeechBoundary::Immediate)
-            };
+        /// Stops at once (every queued utterance is cancelled, and says so),
+        /// but only if one of `only` is still pending: a stale stop is a no-op.
+        pub fn stop(&self, only: Option<&[String]>) {
+            let pending: Vec<String> = self
+                .delegate
+                .ivars()
+                .ids
+                .lock()
+                .unwrap()
+                .values()
+                .cloned()
+                .collect();
+            if super::should_stop(&pending, only) {
+                unsafe {
+                    self.synth
+                        .stopSpeakingAtBoundary(AVSpeechBoundary::Immediate)
+                };
+            }
             self.prune();
         }
 
@@ -363,15 +385,19 @@ pub async fn speech_speak(
     }
 }
 
+/// Stops `utterances` if one is still pending (none given: whatever is speaking).
 #[tauri::command]
-pub async fn speech_stop(app: tauri::AppHandle) -> Result<(), String> {
+pub async fn speech_stop(
+    app: tauri::AppHandle,
+    utterances: Option<Vec<String>>,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        on_engine(app, |e| e.stop()).await
+        on_engine(app, move |e| e.stop(utterances.as_deref())).await
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = app;
+        let _ = (app, utterances);
         Err(UNSUPPORTED.to_string())
     }
 }
@@ -445,6 +471,18 @@ mod tests {
                 "Samantha"
             ]
         );
+    }
+
+    #[test]
+    fn a_stop_only_reaches_utterances_still_pending() {
+        let pending = vec!["n2".to_string()];
+        assert!(!should_stop(&pending, Some(&["n1".to_string()])));
+        assert!(should_stop(
+            &pending,
+            Some(&["n1".to_string(), "n2".to_string()])
+        ));
+        assert!(should_stop(&pending, None));
+        assert!(!should_stop(&[], None));
     }
 
     #[test]

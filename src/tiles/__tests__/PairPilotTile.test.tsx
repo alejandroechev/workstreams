@@ -429,3 +429,51 @@ describe("pair config helpers", () => {
     expect(writePairConfig("bad", { model: "m" })).toBe('{"pair":{"model":"m"}}');
   });
 });
+
+describe("the voice lab never holds the driver (review addendum a)", () => {
+  it("samples play on their own channel; a second sample replaces the first; a blank one strands nothing", async () => {
+    const backend = new MemoryBackend();
+    const sent: string[] = [];
+    const listeners: Array<(e: { utterance: string; kind: "start" | "finish" | "cancel" }) => void> = [];
+    backend.nativeSpeech = () => ({
+      listVoices: async () => [
+        { id: "ava", name: "Ava (Premium)", language: "en-US", quality: "premium" as const },
+        { id: "zoe", name: "Zoe (Enhanced)", language: "en-US", quality: "enhanced" as const },
+      ],
+      // The engine never finishes: only a cancel (or the watchdog) ends a sample.
+      speak: async (req) => void sent.push(`${req.voiceId}:${req.text}`),
+      stop: async (ids) => {
+        for (const id of ids ?? []) listeners.forEach((l) => l({ utterance: id, kind: "cancel" }));
+      },
+      pause: async () => {},
+      resume: async () => {},
+      onEvent: (cb) => {
+        listeners.push(cb);
+        return () => {};
+      },
+    });
+    render(
+      <BackendProvider backend={backend}>
+        <PairPilotTile tileId="t1" workstreamDir={W} isFocused configJson={JSON.stringify({ pair: { speed: 0, transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } })} />
+      </BackendProvider>,
+    );
+    fireEvent.click(await screen.findByTestId("pp-rail-settings"));
+    await waitFor(() => expect(screen.getAllByTestId("pp-lab-play")).toHaveLength(2));
+    const playing = () => screen.getAllByTestId("pp-lab-voice").map((v) => v.querySelector("[data-testid=pp-lab-play]")!.getAttribute("style")?.includes("rgb(137, 180, 250)"));
+    fireEvent.click(screen.getAllByTestId("pp-lab-play")[0]!);
+    await waitFor(() => expect(sent).toHaveLength(1));
+    fireEvent.click(screen.getAllByTestId("pp-lab-play")[1]!);
+    await waitFor(() => expect(sent).toHaveLength(2));
+    // The first sample's cancel did not end the second.
+    await new Promise((r) => setTimeout(r, 50));
+    expect(playing()).toEqual([false, true]);
+    // The driver was never paused by the lab.
+    expect(screen.getByTestId("pp-status").textContent).not.toBe("Paused");
+    // A blank sample ends at once.
+    fireEvent.click(screen.getByTestId("pp-lab-stop"));
+    fireEvent.change(screen.getByTestId("pp-lab-text"), { target: { value: "   " } });
+    fireEvent.click(screen.getAllByTestId("pp-lab-play")[0]!);
+    await waitFor(() => expect(playing()).toEqual([false, false]));
+    expect(sent).toHaveLength(2);
+  });
+});

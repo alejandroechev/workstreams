@@ -27,13 +27,15 @@ describe("TauriNativeSpeech (ADR 054)", () => {
     invoke.mockResolvedValueOnce([{ id: "a", name: "Ava (Premium)", language: "en-US", quality: "premium" }]);
     expect(await port.listVoices()).toHaveLength(1);
     await port.speak({ utterance: "n1", text: "Hi.", voiceId: "a", rate: 1.2 });
+    await port.stop(["n1"]);
     await port.stop();
     await port.pause();
     await port.resume();
     expect(invoke.mock.calls).toEqual([
       ["speech_list_voices"],
       ["speech_speak", { utterance: "n1", text: "Hi.", voiceId: "a", rate: 1.2 }],
-      ["speech_stop"],
+      ["speech_stop", { utterances: ["n1"] }],
+      ["speech_stop", { utterances: null }],
       ["speech_pause"],
       ["speech_resume"],
     ]);

@@ -28,7 +28,8 @@ export interface NativeSpeechPort {
   listVoices(): Promise<NativeVoice[]>;
   /** Queues one sentence as `utterance`; its start and its finish (or cancel) come as events. */
   speak(req: { utterance: string; text: string; voiceId: string | null; rate: number }): Promise<void>;
-  stop(): Promise<void>;
+  /** Stops these utterances if one of them is still queued or speaking (never a newer one). */
+  stop(utterances?: string[]): Promise<void>;
   pause(): Promise<void>;
   resume(): Promise<void>;
   onEvent(cb: (e: NativeSpeechEvent) => void): () => void;
@@ -51,6 +52,10 @@ export class NativeSynth implements SynthLike {
   private voices: SpeechSynthesisVoice[] = [];
   private readonly listeners = new Set<Listener>();
   private readonly live = new Map<string, UtteranceLike>();
+  /** Utterances sent to the engine that have not ended. */
+  private readonly sent = new Set<string>();
+  /** Every command reaches the engine in order, one at a time (review #2). */
+  private chain: Promise<void> = Promise.resolve();
   private seq = 0;
   private failed = false;
 
@@ -87,14 +92,26 @@ export class NativeSynth implements SynthLike {
     return this.failed ? (this.fallback?.synth.getVoices() ?? []) : this.voices;
   }
 
+  private enqueue(op: () => Promise<void>): void {
+    this.chain = this.chain.then(op).catch(() => {});
+  }
+
   speak(u: UtteranceLike): void {
     if (this.failed) return this.viaFallback(u);
     const id = `n${++this.seq}`;
     this.live.set(id, u);
-    this.port.speak({ utterance: id, text: u.text, voiceId: u.voice?.voiceURI ?? null, rate: u.rate }).catch(() => {
-      if (!this.live.delete(id)) return;
-      this.fail();
-      this.viaFallback(u);
+    this.enqueue(async () => {
+      // Cancelled before it was sent: it never is.
+      if (!this.live.has(id)) return;
+      this.sent.add(id);
+      try {
+        await this.port.speak({ utterance: id, text: u.text, voiceId: u.voice?.voiceURI ?? null, rate: u.rate });
+      } catch {
+        this.sent.delete(id);
+        if (!this.live.delete(id)) return;
+        this.fail();
+        this.viaFallback(u);
+      }
     });
   }
 
@@ -118,6 +135,7 @@ export class NativeSynth implements SynthLike {
 
   private onEvent(e: NativeSpeechEvent): void {
     if (e.kind === "start") return;
+    this.sent.delete(e.utterance);
     const u = this.live.get(e.utterance);
     if (!u) return;
     this.live.delete(e.utterance);
@@ -131,19 +149,21 @@ export class NativeSynth implements SynthLike {
       return;
     }
     const playing = [...this.live.values()];
+    const sent = [...this.live.keys()].filter((id) => this.sent.has(id));
     this.live.clear();
-    void this.port.stop().catch(() => {});
+    // Only what was sent, and only after it was sent: a stop never reaches a newer sentence.
+    if (sent.length > 0) this.enqueue(() => this.port.stop(sent));
     for (const u of playing) u.onerror?.({ error: "canceled" } as SpeechSynthesisErrorEvent);
   }
 
   pause(): void {
     if (this.failed) this.fallback?.synth.pause();
-    else void this.port.pause().catch(() => {});
+    else this.enqueue(() => this.port.pause());
   }
 
   resume(): void {
     if (this.failed) this.fallback?.synth.resume();
-    else void this.port.resume().catch(() => {});
+    else this.enqueue(() => this.port.resume());
   }
 
   addEventListener(_type: "voiceschanged", fn: Listener): void {

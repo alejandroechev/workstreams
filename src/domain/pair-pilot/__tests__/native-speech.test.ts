@@ -111,6 +111,7 @@ describe("NativeSynth", () => {
     const synth = new NativeSynth(port);
     const u = utterance("One.");
     synth.speak(u);
+    await flush();
     synth.cancel();
     expect(u.errors).toEqual(["canceled"]);
     await flush();
@@ -261,5 +262,75 @@ describe("NativeSynth controls and fallback", () => {
       delete w.speechSynthesis;
       delete w.SpeechSynthesisUtterance;
     }
+  });
+});
+
+describe("native commands are serialized and a stop targets its utterances (review #2)", () => {
+  /** A port whose commands complete only when the test says so, logging the order they reach the engine. */
+  class SlowPort extends FakePort {
+    order: string[] = [];
+    gates: Array<() => void> = [];
+    private hold(label: string) {
+      this.order.push(label);
+      return new Promise<void>((r) => this.gates.push(r));
+    }
+    override async speak(req: { utterance: string; text: string; voiceId: string | null; rate: number }) {
+      this.spoken.push(req);
+      await this.hold(`speak:${req.utterance}`);
+    }
+    override async stop(utterances?: string[]) {
+      this.stops++;
+      await this.hold(`stop:${(utterances ?? ["*"]).join(",")}`);
+    }
+    override async pause() {
+      await this.hold("pause");
+    }
+    async release() {
+      while (this.gates.length) {
+        this.gates.shift()!();
+        await flush();
+      }
+    }
+  }
+
+  it("a cancel's stop reaches the engine before the next sentence, and stops only the cancelled one", async () => {
+    const port = new SlowPort();
+    const synth = new NativeSynth(port);
+    await flush();
+    const first = utterance("One.");
+    synth.speak(first);
+    await flush();
+    synth.cancel();
+    const second = utterance("Two.");
+    synth.speak(second);
+    await flush();
+    // Nothing else is sent while the first command is in flight.
+    expect(port.order).toEqual(["speak:n1"]);
+    await port.release();
+    expect(port.order).toEqual(["speak:n1", "stop:n1", "speak:n2"]);
+    expect(first.errors).toEqual(["canceled"]);
+  });
+
+  it("a sentence cancelled before it was sent is never sent", async () => {
+    const port = new SlowPort();
+    const synth = new NativeSynth(port);
+    await flush();
+    synth.pause();
+    const u = utterance("Never.");
+    synth.speak(u);
+    synth.cancel();
+    await port.release();
+    expect(port.order).toEqual(["pause"]);
+    expect(port.spoken).toEqual([]);
+    expect(u.errors).toEqual(["canceled"]);
+  });
+
+  it("a cancel with nothing in flight sends no stop", async () => {
+    const port = new SlowPort();
+    const synth = new NativeSynth(port);
+    await flush();
+    synth.cancel();
+    await port.release();
+    expect(port.stops).toBe(0);
   });
 });

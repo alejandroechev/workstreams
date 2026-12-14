@@ -89,13 +89,15 @@ export async function start(page: Page, opts: StartOpts = {}) {
               );
               return null;
             },
-            speech_stop: () => {
+            speech_stop: (a: { utterances?: string[] | null }) => {
               native.stops++;
-              for (const [id, t] of native.timers) {
+              // Only the utterances named, if still pending (review #2).
+              for (const [id, t] of [...native.timers]) {
+                if (a.utterances && !a.utterances.includes(id)) continue;
                 clearTimeout(t);
+                native.timers.delete(id);
                 emit({ utterance: id, kind: "cancel" });
               }
-              native.timers.clear();
               return null;
             },
             speech_pause: () => null,
