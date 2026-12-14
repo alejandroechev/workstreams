@@ -105,7 +105,11 @@ overwrite as well.
 
 ### 5 · Simpler controls
 
-Play/Pause; a **−/+ speed stepper** over 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4;
+Play/Pause; a **−/+ speed stepper** over 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16
+(the top raised from 4× to 16× after round 1: at 16× the card and pause beats
+shrink by 16, the voice is silent — subtitles only — and typing batches bigger
+chunks per 30 ms tick rather than ticking faster, so the UI and the throttled
+live marks keep their frame budget);
 **↺ Start of this edit** (pressed again within 1.5 s: the previous edit); **next
 edit** (after the last one: live); the chapter timeline; the **live** chip or
 "N behind · Back to live". Reverse playback and the fast rewind/forward and

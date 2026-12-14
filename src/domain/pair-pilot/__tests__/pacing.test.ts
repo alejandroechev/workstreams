@@ -329,3 +329,18 @@ describe("CRLF pairs (review addendum d)", () => {
     expect(left).toBe("");
   });
 });
+
+describe("very fast typing (16×)", () => {
+  it("batches into chunks no more often than one per tick, so the UI is not flooded", async () => {
+    const clock = new InstantClock();
+    const chunks: string[] = [];
+    // The fastest base speed (80) at 16×.
+    await typeOut("x".repeat(5000), { speed: () => 80 * 16, clock, gate: new PauseGate(), rng: fixed, onChunk: (c) => chunks.push(c) });
+    expect(chunks.join("")).toHaveLength(5000);
+    // Every chunk but the last (the remainder) waits at least one tick.
+    for (const d of clock.sleeps.slice(0, -1)) expect(d).toBeGreaterThanOrEqual(MIN_TICK_MS);
+    expect(chunks.length).toBeLessThanOrEqual(Math.ceil(clock.now() / MIN_TICK_MS) + 1);
+    // About 3.9 s of typing, in about 130 frames.
+    expect(clock.now()).toBeLessThan(4_500);
+  });
+});

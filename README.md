@@ -184,7 +184,7 @@ instead of buried behind tabs.
   bars, deletions with their text, an inline diff) since the session, your
   last message or this edit. A **Changes** pane lists the edits by file; the
   player's timeline is the chapters (hover for a preview); play/pause, a −/+
-  speed stepper (0.5×–4×, the voice up to 1.5×), ↺ start of this edit (twice:
+  speed stepper (0.5×–16×, the voice up to 1.5×), ↺ start of this edit (twice:
   the previous one), next edit and back to live, with Option keys; moving back
   is view-only and the agent waits until you catch up. A thinking card shows
   while it thinks. Select code to attach it to your next message; a question

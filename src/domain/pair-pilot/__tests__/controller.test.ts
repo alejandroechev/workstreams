@@ -861,7 +861,9 @@ describe("PairController playback (ADR 052)", () => {
     expect(st.playhead.behind_ms).toBe(0);
     await expect(cli("pair.seek", { beats: 0 })).rejects.toThrow(/beats/);
     await expect(cli("pair.seek", {})).rejects.toThrow(/one of/);
-    await expect(cli("pair.speed", { value: 8 })).rejects.toThrow(/0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4/);
+    st = await cli("pair.speed", { value: "16" });
+    expect(st.playhead.speed).toBe(16);
+    await expect(cli("pair.speed", { value: 32 })).rejects.toThrow(/0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16/);
     await expect(cli("pair.speed", { value: 2, direction: "reverse" })).rejects.toThrow(/Reverse playback was removed/);
   });
 
@@ -1485,5 +1487,27 @@ describe("PairController: Follow file and Follow scroll", () => {
     await expect(cli({ follow_scroll: "sometimes" })).rejects.toThrow(/follow_scroll/);
     const restored = new PairController({ tileId: "t2", workspace: "/ws", port: new StubPort(), voice: voice(), clock: new ManualClock(), initial: { followFile: false, followScroll: false } });
     expect(restored.snapshot().settings).toMatchObject({ followFile: false, followScroll: false });
+  });
+});
+
+describe("PairController at 16×", () => {
+  it("shrinks the edit's card, keeps the voice silent (subtitles only), and types at 16× the base speed", async () => {
+    const port = new StubPort();
+    const clock = new ManualClock();
+    const v = voice();
+    const speeds: number[] = [];
+    v.setPlaybackSpeed = (s) => speeds.push(s);
+    const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: v, clock, rng: () => 0.5, initial: { pauseMs: 1200, playSpeed: 16, speed: 20 } });
+    c.connect();
+    c.start("x");
+    expect(speeds.slice(-1)).toEqual([16]);
+    const code = "x".repeat(640);
+    void port.handlers!.onToolCall({ callId: "1", name: "type_code", args: { path: "a.js", code, explanation: "Typing it." } });
+    await flush();
+    expect(c.snapshot().view.stage).toMatchObject({ phase: "card", ms: 75 });
+    const started = clock.now();
+    await runUntil(clock, () => port.files.get("/ws/a.js") === code, 400);
+    // 640 chars at 20 × 16 = 320 chars/s: about 2 s, not the 32 s of 1×.
+    expect(clock.now() - started).toBeLessThan(4_000);
   });
 });

@@ -105,3 +105,25 @@ describe("LiveMarks clock", () => {
     expect(m.update({ key: "k", baseText: "a\n", content: "b\n", typing: true, enabled: true })).toEqual(lineChanges("a\n", "b\n"));
   });
 });
+
+describe("LiveMarks at 16×", () => {
+  it("a long edit typed at 16× (a big chunk per frame) stays within the frame budget", () => {
+    const old = Array.from({ length: 1750 }, (_, i) => `  line(${i}); // ${"x".repeat(20)}\n`).join("");
+    const m = new LiveMarks();
+    m.update(input("", 0, { baseText: old }));
+    let typed = "";
+    let worst = 0;
+    const started = performance.now();
+    const frames = 150;
+    for (let i = 0; i < frames; i++) {
+      // About 38 chars per 30 ms frame at 1,280 chars/s: about one new line per frame, several here.
+      for (let k = 0; k < 4; k++) typed += `  fresh(${i}_${k}); // ${"y".repeat(20)}\n`;
+      const t0 = performance.now();
+      m.update(input(typed, i * 30, { baseText: old }));
+      worst = Math.max(worst, performance.now() - t0);
+    }
+    expect((performance.now() - started) / frames).toBeLessThan(5);
+    expect(worst).toBeLessThan(30);
+    expect(m.computes).toBeLessThanOrEqual(Math.ceil((frames * 30) / LIVE_MARKS_THROTTLE_MS) + 2);
+  });
+});

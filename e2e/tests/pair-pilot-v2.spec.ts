@@ -329,16 +329,16 @@ test("AT-9: speeds, the live edge, and speech only up to 1.5× (ADR 054: no reve
   await expect(behindChip(page)).toBeVisible();
   await expect(status(page)).toHaveText("Paused");
   const labels: string[] = [];
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 9; i++) {
     await page.getByTestId("pp-faster").click();
     labels.push((await page.getByTestId("pp-speed-value").textContent()) ?? "");
   }
-  expect(labels).toEqual(["1.25×", "1.5×", "2×", "3×", "4×"]);
+  expect(labels).toEqual(["1.25×", "1.5×", "2×", "3×", "4×", "6×", "8×", "12×", "16×"]);
   await expect(page.getByTestId("pp-faster")).toBeDisabled();
   for (const gone of ["pp-rewind", "pp-forward", "pp-step-back", "pp-step-forward"]) await expect(page.getByTestId(gone)).toHaveCount(0);
   const spokenBefore = (await spoken(page)).length;
   await page.getByTestId("pp-play").click();
-  await expect(status(page)).toHaveText("4× · Replaying");
+  await expect(status(page)).toHaveText("16× · Replaying");
   const subs = new Set<string>();
   const end = Date.now() + 15_000;
   while (Date.now() < end && (await behindChip(page).count()) > 0) {
@@ -348,13 +348,13 @@ test("AT-9: speeds, the live edge, and speech only up to 1.5× (ADR 054: no reve
   }
   await expect(behindChip(page)).toHaveCount(0);
   // Live keeps the chosen speed.
-  await expect(status(page)).toHaveText(/^4× · /);
+  await expect(status(page)).toHaveText(/^16× · /);
   expect(await atLiveEdge(page)).toBe(true);
   expect(subs.size).toBeGreaterThanOrEqual(2);
   // Above 1.5× nothing was spoken.
   expect((await spoken(page)).length).toBe(spokenBefore);
   // At 1.5× past sentences are spoken again, the voice's rate following.
-  for (let i = 0; i < 3; i++) await page.getByTestId("pp-slower").click();
+  for (let i = 0; i < 7; i++) await page.getByTestId("pp-slower").click();
   await expect(page.getByTestId("pp-speed-value")).toHaveText("1.5×");
   await markers(page).first().click();
   await expect(status(page)).toHaveText("1.5× · Replaying");

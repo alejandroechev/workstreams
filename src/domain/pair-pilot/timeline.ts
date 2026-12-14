@@ -477,7 +477,7 @@ export function applyEditor(doc: TimelineDoc, e: EditorInput): TimelineDoc {
 }
 
 /** The player's speeds (ADR 054): the −/+ stepper walks this list. */
-export const PLAY_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4] as const;
+export const PLAY_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16] as const;
 export type PlaySpeed = (typeof PLAY_SPEEDS)[number];
 
 /**

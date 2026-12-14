@@ -2152,7 +2152,11 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
     let (code, bad) = run(&mine, &["pair.seek", "beats=0"]);
     assert_ne!(code, Some(0));
     assert_eq!(bad["code"], "BAD_PARAMS");
-    let (_, bad) = run(&mine, &["pair.speed", "value=8"]);
+    let (code, fast) = run(&mine, &["pair.speed", "value=16"]);
+    assert_eq!(code, Some(0), "{fast}");
+    assert_eq!(fast["data"]["playhead"]["speed"], 16.0);
+    run(&mine, &["pair.speed", "value=1.5"]);
+    let (_, bad) = run(&mine, &["pair.speed", "value=32"]);
     assert_eq!(bad["code"], "BAD_PARAMS");
     // Reverse playback was removed (ADR 054).
     let (_, bad) = run(&mine, &["pair.speed", "value=2", "direction=reverse"]);

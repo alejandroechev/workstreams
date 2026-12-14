@@ -931,7 +931,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pair.speed",
         log_params: &["value", "direction"],
-        summary: "Set the Pair Pilot player's speed, like its −/+ stepper: it paces the live agent and replays alike; the voice follows up to 1.5×, above that only subtitles (params: value = 0.5|0.75|1|1.25|1.5|2|3|4). Reverse playback was removed",
+        summary: "Set the Pair Pilot player's speed, like its −/+ stepper: it paces the live agent and replays alike; the voice follows up to 1.5×, above that only subtitles (params: value = 0.5|0.75|1|1.25|1.5|2|3|4|6|8|12|16). Reverse playback was removed",
         requires_identity: true,
         destructive: false,
         handler: pair_speed,
@@ -3593,7 +3593,7 @@ fn pair_relay(
         if !value.is_some_and(|v| PAIR_SPEEDS.contains(&v)) {
             return Err(AgentError::new(
                 "BAD_PARAMS",
-                "pair.speed needs value = 0.5, 0.75, 1, 1.25, 1.5, 2, 3 or 4",
+                "pair.speed needs value = 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12 or 16",
                 "Pass value=1.5 (the −/+ stepper's speeds).",
             ));
         }
@@ -3633,7 +3633,9 @@ fn pair_relay(
 }
 
 /// The player's speeds (ADR 054): the −/+ stepper's.
-const PAIR_SPEEDS: [f64; 8] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+const PAIR_SPEEDS: [f64; 12] = [
+    0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0,
+];
 
 /// `pair.seek` takes exactly one of beats, edit, chapter or to (ADR 054).
 fn validate_pair_seek(params: &serde_json::Value) -> Result<(), AgentError> {
@@ -8541,7 +8543,10 @@ mod tests {
             "pair.speed",
             serde_json::json!({"value": "0.5", "direction": "forward"}),
         );
-        bad("pair.speed", serde_json::json!({"value": "8"}));
+        ok("pair.speed", serde_json::json!({"value": "8"}));
+        ok("pair.speed", serde_json::json!({"value": 16}));
+        bad("pair.speed", serde_json::json!({"value": "32"}));
+        bad("pair.speed", serde_json::json!({"value": "5"}));
         bad("pair.speed", serde_json::json!({}));
         bad(
             "pair.speed",

@@ -123,8 +123,11 @@ describe("PlayerBar (ADR 054)", () => {
     expect((screen.getByTestId("pp-restart") as HTMLButtonElement).disabled).toBe(true);
     cleanup();
     bar({ playback: playback({ speed: 4 }) });
+    expect((screen.getByTestId("pp-faster") as HTMLButtonElement).disabled).toBe(false);
+    cleanup();
+    bar({ playback: playback({ speed: 16 }) });
     expect((screen.getByTestId("pp-faster") as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByTestId("pp-speed-value").textContent).toBe("4×");
+    expect(screen.getByTestId("pp-speed-value").textContent).toBe("16×");
   });
 
   it("splits the timeline into chapter segments, the current one raised; a click on one seeks where it lands", () => {

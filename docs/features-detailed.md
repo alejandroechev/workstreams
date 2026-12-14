@@ -796,7 +796,7 @@ tile; it works in the workstream's folder or worktree.
   diff. Click an edit to jump to the start of that chapter; collapse a file.
 - **The player (ADR 052, ADR 054).** A bar under the editor plays the
   pairing like a live stream: **Play/Pause**, a **−/+ speed stepper** (0.5,
-  0.75, 1, 1.25, 1.5, 2, 3, 4×), **↺ start of this edit** (press it twice
+  0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16×), **↺ start of this edit** (press it twice
   quickly for the previous edit), **next edit**, a status ("1× · Typing",
   "Paused"), and a timeline split into the edits as **chapters**, YouTube-style
   (hover one for its time, title, file, +/− and a code preview; click anywhere
@@ -856,7 +856,7 @@ tile; it works in the workstream's folder or worktree.
   `selections`), `pair.pause`, `pair.resume`, `pair.status` (with the
   `playhead`, the edit `settings` and the `chapters`), the player's `pair.seek
   edit=±n | to=edit-start | chapter=n | beats=±n`, `pair.live` and `pair.speed
-  value=0.5…4`, `pair.settings pause_ms=… narrate_first=…`, and `pair.switch`
+  value=0.5…16`, `pair.settings pause_ms=… narrate_first=…`, and `pair.switch`
   (the `pair-pilot` skill).
 
 The engine is the Rust Copilot SDK driving your installed Copilot CLI with

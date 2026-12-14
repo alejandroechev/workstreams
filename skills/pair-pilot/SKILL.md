@@ -84,7 +84,7 @@ workstreams agent call pair.seek to=edit-start       # the start of the current 
 workstreams agent call pair.seek edit=1              # the next edit (Option+→); past the last one is live
 workstreams agent call pair.seek chapter=3           # edit 3, like its chapter on the timeline or in Changes
 workstreams agent call pair.seek beats=-2            # two beats back (a sentence, an edit or a command); pauses there
-workstreams agent call pair.speed value=1.5          # the −/+ stepper: 0.5, 0.75, 1, 1.25, 1.5, 2, 3 or 4
+workstreams agent call pair.speed value=1.5          # the −/+ stepper: 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12 or 16
 workstreams agent call pair.live                     # back to live (Option+L)
 ```
 
@@ -182,7 +182,7 @@ title, time and lines added and removed.
   `selections` must be a JSON list of `{path, start_line, end_line}`),
   `pair.seek` needs exactly one of `edit` (non-zero), `to=edit-start`,
   `chapter` (from 1) or `beats` (non-zero), `pair.speed` needs a `value` from
-  0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4 (reverse playback was removed), and
+  0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16 (reverse playback was removed), and
   `pair.settings` takes `pause_ms` 0–3000 and `narrate_first` true or false.
 - `SWITCH_BUSY` / `NO_SESSION` / `SESSION_IN_USE` / `NOT_LOADED`
   (`pair.switch`): the session is mid-turn, the session tile has no linked

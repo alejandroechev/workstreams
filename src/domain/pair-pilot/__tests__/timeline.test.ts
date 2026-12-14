@@ -206,25 +206,27 @@ describe("Playback", () => {
     expect(p.behindMs(1000)).toBe(0);
   });
 
-  it("steps its speed through 0.5, 0.75, 1, 1.25, 1.5, 2, 3 and 4, clamped at both ends", () => {
+  it("steps its speed through 0.5× … 16×, clamped at both ends", () => {
     const p = new Playback();
     expect(p.speed).toBe(1);
     const up: number[] = [];
-    for (let i = 0; i < 6; i++) up.push(p.stepSpeed(1));
-    expect(up).toEqual([1.25, 1.5, 2, 3, 4, 4]);
+    for (let i = 0; i < 10; i++) up.push(p.stepSpeed(1));
+    expect(up).toEqual([1.25, 1.5, 2, 3, 4, 6, 8, 12, 16, 16]);
     const down: number[] = [];
-    for (let i = 0; i < 9; i++) down.push(p.stepSpeed(-1));
-    expect(down).toEqual([3, 2, 1.5, 1.25, 1, 0.75, 0.5, 0.5, 0.5]);
-    expect(PLAY_SPEEDS).toEqual([0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4]);
+    for (let i = 0; i < 13; i++) down.push(p.stepSpeed(-1));
+    expect(down).toEqual([12, 8, 6, 4, 3, 2, 1.5, 1.25, 1, 0.75, 0.5, 0.5, 0.5]);
+    expect(PLAY_SPEEDS).toEqual([0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16]);
   });
 
   it("sets a speed from the list and refuses others", () => {
     const p = new Playback();
     expect(p.setSpeed(3)).toBe(true);
     expect(p.speed).toBe(3);
-    expect(p.setSpeed(8)).toBe(false);
+    expect(p.setSpeed(16)).toBe(true);
+    expect(p.setSpeed(32)).toBe(false);
+    expect(p.setSpeed(5)).toBe(false);
     expect(p.setSpeed(-1)).toBe(false);
-    expect(p.speed).toBe(3);
+    expect(p.speed).toBe(16);
   });
 
   it("advances at its speed and stops at the live edge, keeping its speed", () => {
