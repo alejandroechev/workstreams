@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { PLAY_SPEEDS, Playback, Timeline, formatClock } from "../timeline";
+import { describe, expect, it, vi } from "vitest";
+import { BaselineMemo, PLAY_SPEEDS, Playback, Timeline, formatClock } from "../timeline";
 import { ManualClock } from "./fake-clock";
 
 function setup() {
@@ -108,7 +108,8 @@ describe("Timeline files", () => {
     await at(40);
     tl.record({ kind: "rollback", path: "b.js", content: "abcdef" });
     expect(tl.docAt(10)).toEqual({ path: "b.js", content: "abcdef", caret: 6, highlight: { from: 1, to: 3 } });
-    expect(tl.docAt(20)).toEqual({ path: "b.js", content: "abdef", caret: 2, highlight: { from: 1, to: 3 } });
+    // A delete clears the highlight, live and replayed alike (review #8).
+    expect(tl.docAt(20)).toEqual({ path: "b.js", content: "abdef", caret: 2, highlight: null });
     expect(tl.docAt(30)?.path).toBe("c.js");
     expect(tl.fileAt("b.js", 30)).toBe("abdef");
     expect(tl.fileAt("b.js", 40)).toBe("abcdef");
@@ -427,5 +428,118 @@ describe("Timeline change baselines (ADR 054)", () => {
     expect(tl.baselineFor("a.js", 450, "edit")).toBe("v1\n");
     expect(tl.baselineFor("new.js", 450, "edit")).toBe("");
     expect(tl.baselineFor("a.js", 50, "edit")).toBeNull();
+  });
+});
+
+describe("Timeline review round 1 (ADR 054)", () => {
+  it("#8 a replayed delete clears the target highlight, as live does", async () => {
+    const { tl, at } = setup();
+    tl.record({ kind: "open", path: "a.js", content: "abc\n" });
+    tl.record({ kind: "highlight", path: "a.js", from: 0, to: 3 });
+    expect(tl.docAt(0)?.highlight).toEqual({ from: 0, to: 3 });
+    await at(10);
+    tl.record({ kind: "delete", path: "a.js", from: 2, to: 3 });
+    expect(tl.docAt(10)).toEqual({ path: "a.js", content: "ab\n", caret: 2, highlight: null });
+  });
+
+  const opening = (tl: Timeline, phase: "card" | "narrate") => {
+    tl.record({ kind: "chapter", file: "a.js", title: "A", mode: "replace", startLine: 1, endLine: 1, switched: true, previous: "b.js", explanation: "x" });
+    tl.record({ kind: "open", path: "a.js", content: "old\n" });
+    tl.record({ kind: "phase", phase: "card", ms: 1200 });
+    if (phase === "narrate") tl.record({ kind: "phase", phase: "narrate", ms: 900 });
+  };
+
+  for (const phase of ["card", "narrate"] as const) {
+    it(`#3 an edit rolled back during its ${phase} ends its stage (live and replayed)`, async () => {
+      const { tl, at } = setup();
+      await at(100);
+      opening(tl, phase);
+      await at(200);
+      expect(tl.editStageAt(150)).toMatchObject({ phase });
+      tl.record({ kind: "rollback", path: "a.js", content: "old\n" });
+      await at(300);
+      expect(tl.editStageAt(tl.now())).toBeNull();
+      expect(tl.editStageAt(250)).toBeNull();
+      // Replaying the moment before the rollback still shows it.
+      expect(tl.editStageAt(150)).toMatchObject({ phase });
+    });
+
+    it(`#3 an explicit end phase also ends a ${phase}`, async () => {
+      const { tl, at } = setup();
+      await at(100);
+      opening(tl, phase);
+      await at(200);
+      tl.record({ kind: "phase", phase: "end" });
+      expect(tl.editStageAt(tl.now())).toBeNull();
+    });
+  }
+
+  it("#5 frames of a long edit stay cheap: the chapter's doc is kept incrementally", async () => {
+    const { tl } = setup();
+    const big = Array.from({ length: 1750 }, (_, i) => `  line(${i}); // ${"x".repeat(20)}\n`).join("");
+    tl.record({ kind: "chapter", file: "big.js", title: "Big", mode: "replace", startLine: 1, endLine: 1750, switched: false, previous: null, explanation: "" });
+    tl.record({ kind: "open", path: "big.js", content: big });
+    // A replacement of the whole file, typed line by line: nothing in common with the old lines.
+    tl.record({ kind: "delete", path: "big.js", from: 0, to: big.length });
+    const typed = Array.from({ length: 1500 }, (_, i) => `  fresh(${i}); // ${"y".repeat(20)}\n`).join("");
+    tl.record({ kind: "insert", path: "big.js", at: 0, text: typed });
+    let at = typed.length;
+    const started = performance.now();
+    for (let i = 0; i < 100; i++) {
+      const line = `  more(${i});\n`;
+      tl.record({ kind: "insert", path: "big.js", at, text: line });
+      at += line.length;
+      tl.chapters();
+      tl.editStageAt(tl.now());
+    }
+    const perFrame = (performance.now() - started) / 100;
+    expect(perFrame).toBeLessThan(5);
+    // Exact stats once it settles.
+    const after = tl.chapters()[0]!.after;
+    expect(after.length).toBe(at);
+    tl.record({ kind: "saved", path: "big.js", content: after });
+    expect(tl.chapters()[0]).toMatchObject({ added: 1600, removed: 1750 });
+  });
+});
+
+describe("change baselines at the exact playhead (review #7)", () => {
+  it("an edit starting at 75 ms is the baseline at 85 ms, and the lookup is cached by the event it resolves to", async () => {
+    const { tl, at } = setup();
+    await at(75);
+    tl.record({ kind: "chapter", file: "a.js", title: "A", mode: "replace", startLine: 1, endLine: 1, switched: false, previous: null, explanation: "" });
+    tl.record({ kind: "open", path: "a.js", content: "v0\n", original: "v0\n" });
+    tl.record({ kind: "saved", path: "a.js", content: "v1\n" });
+    await at(300);
+    const memo = new BaselineMemo();
+    expect(memo.get(tl, "a.js", 85, "edit")).toBe("v0\n");
+    expect(memo.get(tl, "a.js", 60, "edit")).toBeNull();
+    expect(tl.baselineKey("a.js", 85, "edit")).toBe(tl.baselineKey("a.js", 290, "edit"));
+    const spy = vi.spyOn(tl, "baselineFor");
+    memo.get(tl, "a.js", 200, "edit");
+    memo.get(tl, "a.js", 250, "edit");
+    expect(spy).toHaveBeenCalledTimes(1);
+    // A message sets the "message" baseline from its moment on.
+    await at(400);
+    tl.record({ kind: "navigator", text: "hm" });
+    await at(500);
+    expect(memo.get(tl, "a.js", 399, "message")).toBe("v0\n");
+    expect(memo.get(tl, "a.js", 400, "message")).toBe("v1\n");
+    expect(tl.baselineKey("a.js", 399, "message")).not.toBe(tl.baselineKey("a.js", 450, "message"));
+  });
+});
+
+describe("the session-start baseline is set once (review addendum c)", () => {
+  it("a later open never overwrites it, and a file created this session keeps its null", async () => {
+    const { tl, at } = setup();
+    tl.record({ kind: "open", path: "a.js", content: "", original: "v0\n" });
+    tl.record({ kind: "saved", path: "a.js", content: "v1\n" });
+    tl.record({ kind: "open", path: "new.js", content: "", original: null });
+    tl.record({ kind: "saved", path: "new.js", content: "n\n" });
+    await at(10);
+    tl.record({ kind: "open", path: "a.js", content: "v1\n", original: "v1\n" });
+    tl.record({ kind: "open", path: "new.js", content: "n\n", original: "n\n" });
+    expect(tl.baselineFor("a.js", 20, "session")).toBe("v0\n");
+    expect(tl.baselineFor("new.js", 20, "session")).toBe("");
+    expect(tl.versionAt("new.js", -1)).toEqual({ state: "absent" });
   });
 });

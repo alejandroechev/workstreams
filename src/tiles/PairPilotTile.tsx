@@ -17,7 +17,7 @@ import { nativeSpeechDeps } from "../domain/pair-pilot/native-speech";
 import { DEFAULT_PAIR_MODEL, type PairTileConfig } from "../domain/pair-pilot/types";
 import { baseSpeed, fileListEntries, isNarrow, playerKey, playerStatus, quickOpenKey, readPane, togglePane, type PaneId } from "../domain/pair-pilot/view";
 import { lineChanges, statOf, type LineChange } from "../domain/pair-pilot/diff";
-import type { ChangeBaseline } from "../domain/pair-pilot/timeline";
+import { BaselineMemo, type ChangeBaseline } from "../domain/pair-pilot/timeline";
 import { ConfigPersister } from "../domain/pair-pilot/persist";
 import { chipLabel, type SelectionChip } from "../domain/pair-pilot/context";
 import { getAppSettings } from "../domain/app-settings";
@@ -329,15 +329,10 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   }, [snapshot?.started]);
 
   // ---- the agent's change marks (ADR 054) ----
-  const timelineLength = controller.timeline.events.length;
+  // At the exact playhead, cached by the event it resolves to (review #7).
+  const baselineMemo = useMemo(() => new BaselineMemo(), []);
   const position = snapshot?.playback.position ?? 0;
-  const positionStep = Math.floor(position / 250);
-  const baseText = useMemo(
-    () => (shownPath === null ? null : controller.timeline.baselineFor(shownPath, positionStep * 250, baseline)),
-    // The baseline only moves with the timeline, the playhead, the file and the mode.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [controller, shownPath, baseline, timelineLength, positionStep],
-  );
+  const baseText = shownPath === null ? null : baselineMemo.get(controller.timeline, shownPath, position, baseline);
   // Recomputed when the file settles (saved, or not being typed); while the agent types, Monaco moves the marks.
   const typing = viewPath === null && agentDoc?.caret != null;
   const settled = useRef<{ path: string | null; baseline: ChangeBaseline; baseText: string | null; content: string; changes: LineChange[] | null } | null>(null);

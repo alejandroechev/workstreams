@@ -449,8 +449,18 @@ export class ToolHost {
       ui.broadcast({ type: "edit_phase", phase: "card", ms: pauseMs });
     });
     if (!opened) return null;
+    try {
+      return await this.openingBeats(run, chapter.explanation, pauseMs, narrateFirst);
+    } catch (e) {
+      // A failure ends the stage too (review #3).
+      ui.broadcast({ type: "edit_phase", phase: "end" });
+      throw e;
+    }
+  }
+
+  private async openingBeats(run: ToolRun, text: string, pauseMs: number, narrateFirst: boolean): Promise<{ speaking: Promise<void> }> {
+    const { ui } = this.deps;
     if (pauseMs > 0) await gatedSleep(this.deps.clock, this.deps.gate, pauseMs, run.signal);
-    const text = chapter.explanation;
     if (narrateFirst && text.trim()) {
       const narrating = await this.atLive("step", run.signal, () => {
         ui.broadcast({ type: "edit_phase", phase: "narrate", ms: readingTimeMs(text) });
@@ -464,6 +474,8 @@ export class ToolHost {
       ui.setStatus("typing");
       return narrateFirst ? Promise.resolve() : this.speak(text, run.signal);
     });
+    // Left before typing (Enter, Stop): the card or narration ends here, so no overlay stays up (review #3).
+    if (!typing) ui.broadcast({ type: "edit_phase", phase: "end" });
     return { speaking: typing ? typing.value : Promise.resolve() };
   }
 
@@ -478,10 +490,24 @@ export class ToolHost {
     let inserted = 0;
     for (const step of steps) {
       if (run.signal.aborted) return { removed, inserted, complete: false };
+      if (step.atomic) {
+        // Too big to diff (review #4): the whole region in one live step, never half erased.
+        const done = await this.atLive("step", run.signal, () => {
+          live.delete(step.at, step.at + step.remove);
+          if (step.remove > 0) ui.broadcast({ type: "editor_delete", path: rel, from: step.at, to: step.at + step.remove });
+          live.insert(step.at, step.insert);
+          if (step.insert) ui.broadcast({ type: "editor_insert", path: rel, at: step.at, text: step.insert });
+        });
+        if (!done) return { removed, inserted, complete: false };
+        removed += step.remove;
+        inserted += step.insert.length;
+        continue;
+      }
       if (step.remove > 0) {
         let end = step.at + step.remove;
         const n = await backspaceOut(step.remove, {
           ...opts,
+          text: live.current.slice(step.at, step.at + step.remove),
           onDelete: (k) => {
             live.delete(end - k, end);
             ui.broadcast({ type: "editor_delete", path: rel, from: end - k, to: end });

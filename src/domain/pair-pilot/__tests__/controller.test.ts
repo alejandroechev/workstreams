@@ -1399,3 +1399,66 @@ describe("PairController feedback round 1 (ADR 054)", () => {
     expect(c.snapshot().playback.speed).toBe(0.75);
   });
 });
+
+describe("PairController review round 1 (ADR 054)", () => {
+  it("#8 the live document and its replay agree frame by frame, highlight included", async () => {
+    const port = new StubPort();
+    const clock = new ManualClock();
+    port.files.set("/ws/a.js", "one\ntwo\nthree\n");
+    const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: voice(), clock, rng: () => 0.5, initial: { pauseMs: 300 } });
+    c.connect();
+    c.start("x");
+    c.setSpeed(20);
+    const seen: Array<[string, string]> = [];
+    const p = port.handlers!.onToolCall({ callId: "1", name: "replace_code", args: { path: "a.js", find: "two\n", replace: "TWO!\n", explanation: "" } });
+    for (let i = 0; i < 200 && !port.files.get("/ws/a.js")!.includes("TWO!"); i++) {
+      await flush();
+      await clock.advance(25);
+      const live = c.snapshot().liveDoc;
+      const replay = c.timeline.docAt(c.timeline.now());
+      seen.push([JSON.stringify(live), JSON.stringify(replay)]);
+    }
+    await p;
+    expect(seen.length).toBeGreaterThan(3);
+    for (const [live, replay] of seen) expect(replay).toBe(live);
+  });
+});
+
+describe("PairController: an edit left during its card or narration (review #3)", () => {
+  for (const how of ["Enter", "Stop"] as const) {
+    for (const phase of ["card", "narrate"] as const) {
+      it(`${how} during the ${phase} ends the stage, live and when replayed`, async () => {
+        const port = new StubPort();
+        const clock = new ManualClock();
+        const v = voice();
+        // Narration takes time, so it can be interrupted.
+        v.speak = async function (text, signal) {
+          if (text.trim()) await clock.sleep(3000, signal);
+        };
+        port.files.set("/ws/b.js", "b\n");
+        const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: v, clock, rng: () => 0.5, initial: { pauseMs: 1000 } });
+        c.connect();
+        c.start("x");
+        // A previous edit in another file: this one's card is a file switch.
+        const first = port.handlers!.onToolCall({ callId: "0", name: "type_code", args: { path: "b.js", code: "b2\n", explanation: "", mode: "overwrite" } });
+        await runUntil(clock, () => port.files.get("/ws/b.js") === "b2\n");
+        await first;
+        const p = port.handlers!.onToolCall({ callId: "1", name: "type_code", args: { path: "a.js", code: "a\n", explanation: "Writing a." } });
+        await runUntil(clock, () => c.snapshot().view.stage?.phase === phase);
+        expect(c.snapshot().view.stage).toMatchObject({ phase, chapter: { switched: true } });
+        const during = c.snapshot().view.stage!.since;
+        await clock.advance(100);
+        if (how === "Enter") c.submit("wait");
+        else void c.stop();
+        await runUntil(clock, () => false, 10);
+        await p;
+        expect(c.snapshot().view.stage).toBeNull();
+        expect(port.files.has("/ws/a.js")).toBe(false);
+        // Replayed: the beat shows at its moment, and ends where it ended.
+        expect(c.timeline.editStageAt(during)).toMatchObject({ phase });
+        expect(c.timeline.editStageAt(c.timeline.now())).toBeNull();
+        expect(c.timeline.events.some((e) => e.kind === "phase" && e.phase === "end")).toBe(true);
+      });
+    }
+  }
+});

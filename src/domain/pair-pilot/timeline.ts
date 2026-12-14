@@ -27,7 +27,8 @@ export type TimelineInput =
   /** The edit's beat: its card (the pause), its narration, then its typing. `ms`: the beat's expected length. */
   | { kind: "phase"; phase: EditPhase; ms?: number };
 
-export type EditPhase = "card" | "narrate" | "type";
+/** "end": the edit stopped before typing (an interruption, a Stop, an error). */
+export type EditPhase = "card" | "narrate" | "type" | "end";
 /** What the change marks compare against (ADR 054). */
 export type ChangeBaseline = "session" | "message" | "edit";
 export type EditMode = "replace" | "new" | "overwrite" | "append";
@@ -73,6 +74,8 @@ export interface EditStage {
 export type TimelineEvent = TimelineInput & { t: number };
 
 type EditorEvent = Extract<TimelineEvent, { path: string }>;
+/** An editor event, with or without its time. */
+export type EditorInput = Extract<TimelineInput, { path: string }>;
 
 export interface TimelineDoc {
   path: string;
@@ -142,10 +145,14 @@ export class Timeline {
   private readonly byPath = new Map<string, EditorEvent[]>();
   /** Each file as it was before the agent first touched it (null: it did not exist). */
   private readonly baselines = new Map<string, string | null>();
+  /** The navigator's messages: their times and indexes in `all`. */
+  private readonly navigators: Array<{ t: number; i: number }> = [];
   /** Where each chapter event is in `all`. */
   private readonly chapterAt_: number[] = [];
-  /** Built chapters, keyed by the event range they were built from. */
-  private readonly chapterCache = new Map<number, { endIndex: number; chapter: Chapter }>();
+  /** Chapters that have ended (a later one started), built once. */
+  private readonly finished: Chapter[] = [];
+  /** The last chapter, kept up to date frame by frame (review #5). */
+  private active: ActiveChapter | null = null;
 
   constructor(private readonly clock: Clock) {
     this.origin = clock.now();
@@ -174,8 +181,20 @@ export class Timeline {
   /** Records an event at the live edge; returns its time. */
   record(input: TimelineInput): number {
     const e = { ...input, t: this.now() } as TimelineEvent;
-    if (e.kind === "chapter") this.chapterAt_.push(this.all.length);
+    if (e.kind === "chapter") {
+      this.chapterAt_.push(this.all.length);
+      if (this.active) this.finished.push(this.chapterOf(this.active, e.t, true));
+      this.active = { head: e, index: this.chapterAt_.length, before: null, doc: null, stat: null, statAt: -Infinity, dirty: true, cached: null, cachedLength: -1 };
+    }
+    if (e.kind === "navigator") this.navigators.push({ t: e.t, i: this.all.length });
     this.all.push(e);
+    const a = this.active;
+    if (a && isEditor(e) && e.path === a.head.file) {
+      if (a.doc === null && e.kind === "open") a.before = e.content;
+      if (a.doc !== null || e.kind === "open") a.doc = applyEditor(a.doc ?? { path: e.path, content: "", caret: null, highlight: null }, e);
+      // A settled file gets exact stats at once.
+      if (e.kind === "saved" || e.kind === "rollback") a.dirty = true;
+    }
     if (isEditor(e)) {
       this.editor.push(e);
       let list = this.byPath.get(e.path);
@@ -212,34 +231,32 @@ export class Timeline {
 
   /** Every edit as a chapter (ADR 054), in order. */
   chapters(): Chapter[] {
-    return this.chapterAt_.map((at, i) => {
-      const next = this.chapterAt_[i + 1];
-      const endIndex = next ?? this.all.length;
-      const cached = this.chapterCache.get(at);
-      if (cached && cached.endIndex === endIndex) return cached.chapter;
-      const chapter = this.buildChapter(i, at, endIndex, next === undefined ? null : this.all[next]!.t);
-      this.chapterCache.set(at, { endIndex, chapter });
-      return chapter;
-    });
+    const a = this.active;
+    if (!a) return [...this.finished];
+    if (a.cachedLength !== this.all.length || !a.cached) {
+      a.cached = this.chapterOf(a, null, false);
+      a.cachedLength = this.all.length;
+    }
+    return [...this.finished, a.cached];
   }
 
-  private buildChapter(i: number, at: number, endIndex: number, end: number | null): Chapter {
-    const head = this.all[at] as Extract<TimelineEvent, { kind: "chapter" }>;
-    let doc: TimelineDoc | null = null;
-    let before = "";
-    for (let k = at + 1; k < endIndex; k++) {
-      const e = this.all[k]!;
-      if (!isEditor(e) || e.path !== head.file) continue;
-      if (!doc) {
-        if (e.kind !== "open") continue;
-        before = e.content;
-      }
-      doc = applyEditor(doc ?? { path: e.path, content: "", caret: null, highlight: null }, e);
+  /**
+   * A chapter from its running state. Its +/− lines are exact when it ends or
+   * its file settles; while it is typed they are refreshed at most every
+   * {@link STATS_THROTTLE_MS} (a full line diff per frame is too slow, review #5).
+   */
+  private chapterOf(a: ActiveChapter, end: number | null, final: boolean): Chapter {
+    const before = a.before ?? "";
+    const after = a.doc?.content ?? before;
+    const now = this.clock.now();
+    if (final || a.dirty || a.stat === null || now - a.statAt >= STATS_THROTTLE_MS) {
+      const stat = diffStat(before, after);
+      a.stat = { added: stat.added, removed: stat.removed };
+      a.statAt = now;
+      a.dirty = false;
     }
-    const after = doc?.content ?? before;
-    const { kind: _kind, t, ...info } = head;
-    const stat = diffStat(before, after);
-    return { ...info, index: i + 1, t, end, before, after, added: stat.added, removed: stat.removed };
+    const { kind: _kind, t, ...info } = a.head;
+    return { ...info, index: a.index, t, end, before, after, added: a.stat.added, removed: a.stat.removed };
   }
 
   /** The chapter the playhead is in: the latest one starting at or before `t`. */
@@ -258,6 +275,8 @@ export class Timeline {
     const end = upTo(this.all, t);
     for (let i = end - 1; i >= 0; i--) {
       const e = this.all[i]!;
+      // An edit that was rolled back or saved before typing (Enter, Stop) has ended its stage (review #3).
+      if (e.kind === "rollback" || e.kind === "saved") return null;
       if (e.kind === "chapter") {
         // At the very start of a chapter its card may be stamped a moment later: it shows already.
         for (let k = i + 1; k < this.all.length && this.all[k]!.kind !== "chapter"; k++) {
@@ -269,7 +288,7 @@ export class Timeline {
         return null;
       }
       if (e.kind !== "phase") continue;
-      if (e.phase === "type") return null;
+      if (e.phase === "type" || e.phase === "end") return null;
       const chapter = this.chapterAt(t);
       return chapter ? { chapter, phase: e.phase, since: e.t, ms: e.ms ?? 0 } : null;
     }
@@ -304,6 +323,26 @@ export class Timeline {
       if (c.file === path) found = c;
     }
     return found ? found.before : null;
+  }
+
+  /**
+   * Which event `baselineFor(path, t, mode)` resolves to, as a key: the same
+   * key means the same baseline (review #7), so it can be cached by it rather
+   * than by a time bucket.
+   */
+  baselineKey(path: string, t: number, mode: ChangeBaseline): string {
+    const session = `session:${path}:${this.baselines.has(path) ? 1 : 0}`;
+    if (mode === "session") return session;
+    if (mode === "message") {
+      const k = upTo(this.navigators, t) - 1;
+      return k < 0 ? session : `message:${path}:${this.navigators[k]!.i}`;
+    }
+    let found: Chapter | null = null;
+    for (const c of this.chapters()) {
+      if (c.t > t) break;
+      if (c.file === path) found = c;
+    }
+    return found ? `edit:${path}:${found.index}:${found.before.length}` : `edit:${path}:none`;
   }
 
   /** Every file the agent showed. */
@@ -401,7 +440,26 @@ export class Timeline {
   }
 }
 
-function applyEditor(doc: TimelineDoc, e: EditorEvent): TimelineDoc {
+/** How long an edit's running +/− lines may lag while it is typed. */
+export const STATS_THROTTLE_MS = 500;
+
+interface ActiveChapter {
+  head: Extract<TimelineEvent, { kind: "chapter" }>;
+  index: number;
+  before: string | null;
+  doc: TimelineDoc | null;
+  stat: { added: number; removed: number } | null;
+  statAt: number;
+  dirty: boolean;
+  cached: Chapter | null;
+  cachedLength: number;
+}
+
+/**
+ * The one reducer of an editor event onto a document, shared by the live
+ * view and replay (review #8): typing or deleting clears the target highlight.
+ */
+export function applyEditor(doc: TimelineDoc, e: EditorInput): TimelineDoc {
   const c = doc.content;
   switch (e.kind) {
     case "open":
@@ -412,7 +470,7 @@ function applyEditor(doc: TimelineDoc, e: EditorEvent): TimelineDoc {
     case "insert":
       return { ...doc, content: c.slice(0, e.at) + e.text + c.slice(e.at), caret: e.at + e.text.length, highlight: null };
     case "delete":
-      return { ...doc, content: c.slice(0, e.from) + c.slice(e.to), caret: e.from };
+      return { ...doc, content: c.slice(0, e.from) + c.slice(e.to), caret: e.from, highlight: null };
     case "highlight":
       return { ...doc, highlight: { from: e.from, to: e.to } };
   }
@@ -505,5 +563,20 @@ export class Playback {
     }
     this.at = to;
     return { from, to, reachedLive: false };
+  }
+}
+
+/** The change marks' baseline, cached by the event it resolves to (review #7). */
+export class BaselineMemo {
+  private key: string | null = null;
+  private text: string | null = null;
+
+  get(timeline: Timeline, path: string, t: number, mode: ChangeBaseline): string | null {
+    const key = timeline.baselineKey(path, t, mode);
+    if (key !== this.key) {
+      this.key = key;
+      this.text = timeline.baselineFor(path, t, mode);
+    }
+    return this.text;
   }
 }

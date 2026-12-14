@@ -21,7 +21,7 @@ import {
 } from "./types";
 import { DEFAULT_SPEED } from "./pacing";
 import { chipLabel, lineCount, sliceLines, withContext, type SelectionChip, type ViewingContext } from "./context";
-import { PLAY_SPEEDS, Playback, Timeline, type Chapter, type CommandState, type EditStage, type FileVersion, type PlaySpeed, type Subtitle, type TimelineMarker } from "./timeline";
+import { PLAY_SPEEDS, Playback, Timeline, applyEditor, type Chapter, type EditorInput, type CommandState, type EditStage, type FileVersion, type PlaySpeed, type Subtitle, type TimelineMarker } from "./timeline";
 import { lastActionLabel, latestReasoningLine } from "./view";
 import { VOICE_MAX_SPEED } from "./speech";
 import { SWITCH_PROMPT_NOTE } from "../session-switch";
@@ -1186,19 +1186,9 @@ export class PairController {
   /** Every frame the tile shows goes on the timeline, so the player can replay it. Returns its time. */
   private record(msg: PairUiEvent): number | undefined {
     const tl = this.timeline;
+    const input = editorInput(msg);
+    if (input) return tl.record(input);
     switch (msg.type) {
-      case "editor_open":
-        return tl.record(msg.original === undefined ? { kind: "open", path: msg.path, content: msg.content } : { kind: "open", path: msg.path, content: msg.content, original: msg.original });
-      case "editor_saved":
-        return tl.record({ kind: "saved", path: msg.path, content: msg.content });
-      case "editor_rollback":
-        return tl.record({ kind: "rollback", path: msg.path, content: msg.content });
-      case "editor_insert":
-        return tl.record({ kind: "insert", path: msg.path, at: msg.at, text: msg.text });
-      case "editor_delete":
-        return tl.record({ kind: "delete", path: msg.path, from: msg.from, to: msg.to });
-      case "editor_highlight":
-        return tl.record({ kind: "highlight", path: msg.path, from: msg.from, to: msg.to });
       case "sentence_start":
         return tl.record({ kind: "sentence", text: msg.text });
       case "sentence_end":
@@ -1228,30 +1218,12 @@ export class PairController {
   private onUi(msg: PairUiEvent): void {
     const tau = this.record(msg) ?? this.timeline.now();
     this.deps.trace?.({ ...msg, tau });
+    // The live view and replay share one reducer (review #8).
+    const input = editorInput(msg);
+    if (input && (SNAPSHOT_INPUTS.has(input.kind) || this.liveDoc?.path === input.path)) {
+      this.liveDoc = applyEditor(this.liveDoc ?? { path: input.path, content: "", caret: null, highlight: null }, input);
+    }
     switch (msg.type) {
-      case "editor_open":
-        this.liveDoc = { path: msg.path, content: msg.content, caret: msg.content.length, highlight: null };
-        break;
-      case "editor_insert":
-        if (this.liveDoc?.path === msg.path) {
-          const c = this.liveDoc.content;
-          this.liveDoc = { ...this.liveDoc, content: c.slice(0, msg.at) + msg.text + c.slice(msg.at), caret: msg.at + msg.text.length, highlight: null };
-        }
-        break;
-      case "editor_delete":
-        if (this.liveDoc?.path === msg.path) {
-          const c = this.liveDoc.content;
-          // Typing starts: the target's outline gives way to the change marks (ADR 054).
-          this.liveDoc = { ...this.liveDoc, content: c.slice(0, msg.from) + c.slice(msg.to), caret: msg.from, highlight: null };
-        }
-        break;
-      case "editor_highlight":
-        if (this.liveDoc?.path === msg.path) this.liveDoc = { ...this.liveDoc, highlight: { from: msg.from, to: msg.to } };
-        break;
-      case "editor_rollback":
-      case "editor_saved":
-        this.liveDoc = { path: msg.path, content: msg.content, caret: null, highlight: null };
-        break;
       case "work_files":
         this.editing = msg.editing;
         this.unfinished = msg.unfinished;
@@ -1352,4 +1324,26 @@ function clampPause(ms: number): number {
 function wholeNumber(v: unknown): number {
   if (typeof v === "number") return v;
   return /^\s*[-+]?\d+\s*$/.test(String(v ?? "")) ? Number(v) : NaN;
+}
+
+const SNAPSHOT_INPUTS = new Set(["open", "saved", "rollback"]);
+
+/** A UI event's editor frame, as the timeline records it (null: not an editor frame). */
+export function editorInput(msg: PairUiEvent): EditorInput | null {
+  switch (msg.type) {
+    case "editor_open":
+      return msg.original === undefined ? { kind: "open", path: msg.path, content: msg.content } : { kind: "open", path: msg.path, content: msg.content, original: msg.original };
+    case "editor_saved":
+      return { kind: "saved", path: msg.path, content: msg.content };
+    case "editor_rollback":
+      return { kind: "rollback", path: msg.path, content: msg.content };
+    case "editor_insert":
+      return { kind: "insert", path: msg.path, at: msg.at, text: msg.text };
+    case "editor_delete":
+      return { kind: "delete", path: msg.path, from: msg.from, to: msg.to };
+    case "editor_highlight":
+      return { kind: "highlight", path: msg.path, from: msg.from, to: msg.to };
+    default:
+      return null;
+  }
 }

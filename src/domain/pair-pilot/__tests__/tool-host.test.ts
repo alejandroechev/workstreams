@@ -1292,3 +1292,79 @@ describe("ToolHost edit transitions (ADR 054)", () => {
     expect(t.io.files.get(at("a.js"))).toBe(code);
   });
 });
+
+describe("ToolHost review round 1 (ADR 054)", () => {
+  const LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+  it("#1 an interruption at any moment of an emoji edit saves whole characters", async () => {
+    const before = "say(\"😀😀😀 hi 🎉\");\n";
+    const after = "say(\"😁😂😃 yo 🎊🎊\");\n";
+    for (let ms = 0; ms <= 2400; ms += 150) {
+      const t = setup({ speed: 12, files: { "e.js": before } });
+      const p = t.host.replaceCode({ path: "e.js", find: before, replace: after, explanation: "" });
+      await settle();
+      await t.clock.advance(ms);
+      await settle();
+      t.router.onUtterance("wait");
+      const result = await t.run(p);
+      const saved = t.io.files.get(at("e.js"))!;
+      expect(saved, `at ${ms} ms: ${result.slice(0, 60)}`).not.toMatch(LONE);
+      for (const m of t.ui.of("editor_insert")) expect(m.text).not.toMatch(LONE);
+    }
+  });
+
+  it("#4 a region too big to diff is applied in one gated step: an interruption never saves it half done", async () => {
+    const body = "a\nb\n".repeat(1100);
+    const before = `Z\n${body}Z\n`;
+    const after = `Y\n${"a\nb\n".repeat(550)}c\n${"a\nb\n".repeat(550)}Y\n`;
+    const t = setup({ speed: 20, files: { "big.txt": before } });
+    const p = t.host.typeCode({ path: "big.txt", code: after, explanation: "" });
+    let checked = false;
+    for (let i = 0; i < 60 && !checked; i++) {
+      await settle();
+      await t.clock.advance(50);
+      const frames = t.ui.messages.filter((m) => m.type === "editor_insert" || m.type === "editor_delete");
+      if (frames.length > 0) {
+        t.router.onUtterance("stop there");
+        checked = true;
+      }
+    }
+    await t.run(p);
+    const saved = t.io.files.get(at("big.txt"));
+    expect([before, after]).toContain(saved);
+    // No frame erased more than the edit replaced in one go, and none was a partial erase.
+    expect(t.ui.of("editor_delete").length).toBeLessThanOrEqual(1);
+  });
+});
+
+describe("ToolHost review #3", () => {
+  it("a narration that fails ends the edit's stage", async () => {
+    const t = setup({ muted: false });
+    t.settings.narrateFirst = true;
+    t.host = new ToolHost({ workspace: ws, clock: t.clock, gate: t.gate, router: t.router, speech: { speak: () => Promise.reject(new Error("voice broke")) }, ui: t.ui, io: t.io, settings: () => t.settings });
+    expect(await t.run(t.host.typeCode({ path: "a.js", code: "x", explanation: "Say it." }))).toBe("ERROR: voice broke");
+    expect(t.ui.of("edit_phase").map((m) => m.phase)).toEqual(["card", "narrate", "end"]);
+  });
+});
+
+describe("ToolHost review addendum (b)", () => {
+  it("a 30,000-line rewrite with many hunks opens its chapter quickly (target lines in one pass)", async () => {
+    const before = Array.from({ length: 30_000 }, (_, i) => `line ${i} of the file\n`).join("");
+    const code = Array.from({ length: 30_000 }, (_, i) => (i % 7 === 0 ? `LINE ${i} changed\n` : `line ${i} of the file\n`)).join("");
+    const t = setup({ speed: 0, files: { "huge.txt": before } });
+    let openedAt = 0;
+    const broadcast = t.ui.broadcast.bind(t.ui);
+    t.ui.broadcast = (m) => {
+      if (m.type === "edit_chapter") openedAt = performance.now();
+      broadcast(m);
+    };
+    const started = performance.now();
+    const p = t.host.typeCode({ path: "huge.txt", code, explanation: "" });
+    for (let i = 0; i < 50 && t.ui.of("edit_chapter").length === 0; i++) await settle();
+    const opened = openedAt - started;
+    expect(t.ui.of("edit_chapter")[0]).toMatchObject({ startLine: 1, endLine: 29_996 });
+    expect(opened).toBeLessThan(500);
+    await t.run(p);
+    expect(t.io.files.get(at("huge.txt"))).toBe(code);
+  });
+});
