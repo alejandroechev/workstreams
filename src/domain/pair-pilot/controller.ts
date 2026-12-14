@@ -231,7 +231,7 @@ export interface PairCliStatus {
   waiting_question: string | null;
   transcript: Array<{ role: TranscriptRole; text: string }>;
   playhead: { behind_ms: number; speed: PlaySpeed; chapter: number | null };
-  settings: { pause_ms: number; narrate_first: boolean };
+  settings: { pause_ms: number; narrate_first: boolean; follow_file: boolean; follow_scroll: boolean };
   chapters: Array<{ index: number; file: string; title: string; at_ms: number; added: number; removed: number }>;
 }
 
@@ -343,6 +343,8 @@ export class PairController {
       muted: init.muted ?? false,
       pauseMs: clampPause(init.pauseMs ?? DEFAULT_PAUSE_MS),
       narrateFirst: init.narrateFirst ?? true,
+      followFile: init.followFile ?? true,
+      followScroll: init.followScroll ?? true,
     };
     if (init.playSpeed !== undefined) this.playback.setSpeed(init.playSpeed);
     deps.voice.setMuted(this.settings.muted);
@@ -683,10 +685,10 @@ export class PairController {
   }
 
   /**
-   * The start of chapter `index` (1-based). From the CLI and the edit buttons it plays; a chapter
-   * clicked on the timeline or in Changes keeps playing, or stays paused, like a seek.
+   * The start of chapter `index` (1-based). Like every seek it keeps the player's state: playing,
+   * it plays on from there; paused, it stays paused there (so nothing moves your view).
    */
-  seekChapter(index: number, play = true): Promise<boolean> {
+  seekChapter(index: number, play = !this.userPaused): Promise<boolean> {
     const ch = this.chapterList()[index - 1];
     if (!ch) return Promise.resolve(false);
     return this.navigate(() => {
@@ -714,7 +716,15 @@ export class PairController {
     const here = this.chapterAt(this.playback.position(this.timeline.now()));
     const next = this.chapterList()[here ? here.index : 0];
     if (!next) {
-      this.goLive();
+      // Past the last edit: live, keeping the player's state (paused stays paused).
+      if (!this.userPaused) this.goLive();
+      else {
+        this.cancelNav();
+        this.playback.live();
+        this.cancelReplay();
+        this.applyGate();
+        this.changed();
+      }
       return Promise.resolve(true);
     }
     return this.seekChapter(next.index);
@@ -975,6 +985,20 @@ export class PairController {
     this.persistAndChange();
   }
 
+  /** The editor shows the agent's file (off: the file you opened stays). */
+  setFollowFile(on: boolean): void {
+    if (this.settings.followFile === on) return;
+    this.settings.followFile = on;
+    this.persistAndChange();
+  }
+
+  /** The editor scrolls with the agent (off: nothing overrides your scroll position). */
+  setFollowScroll(on: boolean): void {
+    if (this.settings.followScroll === on) return;
+    this.settings.followScroll = on;
+    this.persistAndChange();
+  }
+
   cliStatus(): PairCliStatus {
     const live = this.timeline.now();
     return {
@@ -986,7 +1010,12 @@ export class PairController {
       waiting_question: this.waitingQuestion,
       transcript: this.transcript.slice(-10).map((e) => ({ role: e.role, text: e.text })),
       playhead: { behind_ms: this.playback.behindMs(live), speed: this.playback.speed, chapter: this.chapterAt(this.playback.position(live))?.index ?? null },
-      settings: { pause_ms: this.settings.pauseMs ?? DEFAULT_PAUSE_MS, narrate_first: this.settings.narrateFirst !== false },
+      settings: {
+        pause_ms: this.settings.pauseMs ?? DEFAULT_PAUSE_MS,
+        narrate_first: this.settings.narrateFirst !== false,
+        follow_file: this.settings.followFile !== false,
+        follow_scroll: this.settings.followScroll !== false,
+      },
       chapters: this.chapterList().map((c) => ({ index: c.index, file: c.file, title: c.title, at_ms: Math.round(c.t), added: c.added, removed: c.removed })),
     };
   }
@@ -1064,10 +1093,15 @@ export class PairController {
           if (!Number.isFinite(ms) || ms < 0 || ms > MAX_PAUSE_MS) throw new PairCliError("BAD_PARAMS", `pause_ms must be from 0 to ${MAX_PAUSE_MS}.`);
           this.setPauseMs(ms);
         }
-        if (p.narrate_first !== undefined) {
-          const v = String(p.narrate_first);
-          if (v !== "true" && v !== "false") throw new PairCliError("BAD_PARAMS", "narrate_first must be true or false.");
-          this.setNarrateFirst(v === "true");
+        for (const [key, set] of [
+          ["narrate_first", (on: boolean) => this.setNarrateFirst(on)],
+          ["follow_file", (on: boolean) => this.setFollowFile(on)],
+          ["follow_scroll", (on: boolean) => this.setFollowScroll(on)],
+        ] as const) {
+          if (p[key] === undefined) continue;
+          const v = String(p[key]);
+          if (v !== "true" && v !== "false") throw new PairCliError("BAD_PARAMS", `${key} must be true or false.`);
+          set(v === "true");
         }
         break;
       }
@@ -1306,6 +1340,8 @@ export class PairController {
       switchedIn: this.switchedIn,
       pauseMs: this.settings.pauseMs,
       narrateFirst: this.settings.narrateFirst,
+      followFile: this.settings.followFile,
+      followScroll: this.settings.followScroll,
       playSpeed: this.playback.speed,
     }, urgent);
     this.changed();

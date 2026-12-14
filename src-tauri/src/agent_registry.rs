@@ -907,7 +907,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pair.status",
         log_params: &[],
-        summary: "Read the Pair Pilot tile's state (running, paused, idle), active file, model, session, latest transcript lines, playhead {behind_ms, speed, chapter}, settings {pause_ms, narrate_first} and the edits as chapters [{index, file, title, at_ms, added, removed}]",
+        summary: "Read the Pair Pilot tile's state (running, paused, idle), active file, model, session, latest transcript lines, playhead {behind_ms, speed, chapter}, settings {pause_ms, narrate_first, follow_file, follow_scroll} and the edits as chapters [{index, file, title, at_ms, added, removed}]",
         requires_identity: true,
         destructive: false,
         handler: pair_status,
@@ -938,8 +938,8 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "pair.settings",
-        log_params: &["pause_ms", "narrate_first"],
-        summary: "Set how the Pair Pilot tile introduces each edit, like its Settings pane (params: pause_ms = 0–3000, the pause on each edit's chapter card; narrate_first = true|false, speak the explanation in full before typing)",
+        log_params: &["pause_ms", "narrate_first", "follow_file", "follow_scroll"],
+        summary: "Set how the Pair Pilot tile introduces each edit and follows the agent, like its Settings pane and file header (params: pause_ms = 0–3000, the pause on each edit's chapter card; narrate_first = true|false, speak the explanation in full before typing; follow_file = true|false, show the agent's file; follow_scroll = true|false, scroll with the agent)",
         requires_identity: true,
         destructive: false,
         handler: pair_settings,
@@ -3615,14 +3615,16 @@ fn pair_relay(
                 "Pass pause_ms=1200.",
             ));
         }
-        if !matches!(text("narrate_first"), None | Some("true" | "false"))
-            && !params.get("narrate_first").is_some_and(|v| v.is_boolean())
-        {
-            return Err(AgentError::new(
-                "BAD_PARAMS",
-                "pair.settings's narrate_first is true or false",
-                "Pass narrate_first=false to speak while typing.",
-            ));
+        for key in ["narrate_first", "follow_file", "follow_scroll"] {
+            if !matches!(text(key), None | Some("true" | "false"))
+                && !params.get(key).is_some_and(|v| v.is_boolean())
+            {
+                return Err(AgentError::new(
+                    "BAD_PARAMS",
+                    format!("pair.settings's {key} is true or false"),
+                    format!("Pass {key}=false or {key}=true."),
+                ));
+            }
         }
     }
     Ok(CommandOutcome::read(serde_json::json!({
@@ -8554,6 +8556,14 @@ mod tests {
         bad(
             "pair.settings",
             serde_json::json!({"narrate_first": "maybe"}),
+        );
+        ok(
+            "pair.settings",
+            serde_json::json!({"follow_file": "false", "follow_scroll": true}),
+        );
+        bad(
+            "pair.settings",
+            serde_json::json!({"follow_scroll": "sometimes"}),
         );
         ok(
             "pair.say",

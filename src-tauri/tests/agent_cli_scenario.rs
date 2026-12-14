@@ -1948,7 +1948,7 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
         let mut behind_ms = 0;
         let mut speed = serde_json::json!(1);
         let mut chapter = 3;
-        let mut settings = serde_json::json!({"pause_ms": 1200, "narrate_first": true});
+        let mut settings = serde_json::json!({"pause_ms": 1200, "narrate_first": true, "follow_file": true, "follow_scroll": true});
         while let Ok(request) = rx.recv() {
             assert_eq!(request["tileId"], "p1");
             let params = &request["params"];
@@ -2012,8 +2012,10 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
                     if let Some(ms) = params["pause_ms"].as_str() {
                         settings["pause_ms"] = serde_json::json!(ms.parse::<i64>().unwrap());
                     }
-                    if let Some(on) = params["narrate_first"].as_str() {
-                        settings["narrate_first"] = serde_json::json!(on == "true");
+                    for key in ["narrate_first", "follow_file", "follow_scroll"] {
+                        if let Some(on) = params[key].as_str() {
+                            settings[key] = serde_json::json!(on == "true");
+                        }
                     }
                 }
                 _ => {}
@@ -2112,12 +2114,17 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
     assert_eq!(speed["data"]["playhead"]["speed"], 1.5);
     let (code, set) = run(
         &mine,
-        &["pair.settings", "pause_ms=0", "narrate_first=false"],
+        &[
+            "pair.settings",
+            "pause_ms=0",
+            "narrate_first=false",
+            "follow_scroll=false",
+        ],
     );
     assert_eq!(code, Some(0), "{set}");
     assert_eq!(
         set["data"]["settings"],
-        serde_json::json!({"pause_ms": 0, "narrate_first": false})
+        serde_json::json!({"pause_ms": 0, "narrate_first": false, "follow_file": true, "follow_scroll": false})
     );
     let (code, live) = run(&mine, &["pair.live"]);
     assert_eq!(code, Some(0));

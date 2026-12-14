@@ -1276,7 +1276,7 @@ describe("PairController feedback round 1 (ADR 054)", () => {
 
   it("runs each edit as a card, a pause and a narration before typing, by default", async () => {
     const t = setupTimed();
-    expect(t.c.cliStatus().settings).toEqual({ pause_ms: 1200, narrate_first: true });
+    expect(t.c.cliStatus().settings).toMatchObject({ pause_ms: 1200, narrate_first: true });
     void edit(t, "1", "a.js", "a\n", "Make a");
     await flush();
     expect(t.c.snapshot().view.stage).toMatchObject({ phase: "card", ms: 1200, chapter: { index: 1, title: "Make a", file: "a.js" } });
@@ -1319,15 +1319,20 @@ describe("PairController feedback round 1 (ADR 054)", () => {
     await t.clock.advance(2000);
     await t.c.restartEdit();
     expect(t.c.snapshot().playback.chapter?.index).toBe(1);
-    expect(t.c.snapshot().paused).toBe(false);
+    // Paused, a move keeps the player paused (nothing moves the view).
+    expect(t.c.snapshot().paused).toBe(true);
+    t.c.playPause();
     await t.c.nextEdit();
     expect(t.c.snapshot().playback.chapter?.index).toBe(2);
     await t.c.nextEdit();
     expect(t.c.snapshot().playback.behind).toBe(false);
-    // A chapter clicked while paused stays paused there.
+    // A chapter clicked while paused stays paused there; past the last edit, live and still paused.
     t.c.pause();
     await t.c.seekChapter(1, false);
     expect([t.c.snapshot().playback.chapter?.index, t.c.snapshot().paused]).toEqual([1, true]);
+    await t.c.nextEdit();
+    await t.c.nextEdit();
+    expect([t.c.snapshot().playback.behind, t.c.snapshot().paused]).toEqual([false, true]);
   });
 
   it("replaying an edit holds the live agent: no result returns until live", async () => {
@@ -1387,7 +1392,7 @@ describe("PairController feedback round 1 (ADR 054)", () => {
     await expect(cli("pair.seek", { to: "end" })).rejects.toThrow(/edit-start/);
     await expect(cli("pair.seek", { edit: 0 })).rejects.toThrow(/edit/);
     st = await cli("pair.settings", { pause_ms: "0", narrate_first: "false" });
-    expect(st.settings).toEqual({ pause_ms: 0, narrate_first: false });
+    expect(st.settings).toMatchObject({ pause_ms: 0, narrate_first: false });
     await expect(cli("pair.settings", { pause_ms: "4000" })).rejects.toThrow(/pause_ms/);
     await expect(cli("pair.settings", { narrate_first: "maybe" })).rejects.toThrow(/narrate_first/);
   });
@@ -1395,7 +1400,7 @@ describe("PairController feedback round 1 (ADR 054)", () => {
   it("restores the pause, narration and speed from the tile config", () => {
     const port = new StubPort();
     const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: voice(), clock: new ManualClock(), initial: { pauseMs: 99_000, narrateFirst: false, playSpeed: 0.75 } });
-    expect(c.cliStatus().settings).toEqual({ pause_ms: 3000, narrate_first: false });
+    expect(c.cliStatus().settings).toMatchObject({ pause_ms: 3000, narrate_first: false });
     expect(c.snapshot().playback.speed).toBe(0.75);
   });
 });
@@ -1461,4 +1466,24 @@ describe("PairController: an edit left during its card or narration (review #3)"
       });
     }
   }
+});
+
+describe("PairController: Follow file and Follow scroll", () => {
+  it("are on by default, persisted, restored, and set from the CLI", async () => {
+    const port = new StubPort();
+    const persisted: PairTileConfig[] = [];
+    const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: voice(), clock: new ManualClock(), onPersist: (cfg) => persisted.push(cfg) });
+    c.connect();
+    expect(c.snapshot().settings).toMatchObject({ followFile: true, followScroll: true });
+    expect(c.cliStatus().settings).toMatchObject({ follow_file: true, follow_scroll: true });
+    c.setFollowScroll(false);
+    c.setFollowFile(false);
+    expect(persisted.slice(-1)[0]).toMatchObject({ followFile: false, followScroll: false });
+    const cli = (params: Record<string, unknown>) => port.cli!({ requestId: "r", cmd: "pair.settings", params }) as Promise<ReturnType<PairController["cliStatus"]>>;
+    const st = await cli({ follow_file: "true", follow_scroll: true });
+    expect(st.settings).toMatchObject({ follow_file: true, follow_scroll: true });
+    await expect(cli({ follow_scroll: "sometimes" })).rejects.toThrow(/follow_scroll/);
+    const restored = new PairController({ tileId: "t2", workspace: "/ws", port: new StubPort(), voice: voice(), clock: new ManualClock(), initial: { followFile: false, followScroll: false } });
+    expect(restored.snapshot().settings).toMatchObject({ followFile: false, followScroll: false });
+  });
 });

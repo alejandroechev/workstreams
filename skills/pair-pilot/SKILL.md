@@ -90,8 +90,9 @@ workstreams agent call pair.live                     # back to live (Option+L)
 
 Each edit is a **chapter**: a card ("Edit 3 of 7 · fizzbuzz.js · lines 4–5 ·
 title"), a pause, the explanation spoken in full, then the typing. A seek by
-edit, chapter or `to=edit-start` plays from that edit's card; a seek by beats
-pauses where it lands. Moving back is **view-only** — the files on disk always
+edit, chapter or `to=edit-start` goes to that edit's card, keeping the
+player's state (playing plays on, paused stays paused); a seek by beats pauses
+where it lands. Moving back is **view-only** — the files on disk always
 stay at "now" — and while the player is behind live **the agent holds**: its
 current step does not finish and no new one starts until playback reaches live
 again. The speed paces the live agent and replays alike; the voice follows up
@@ -105,11 +106,14 @@ retry when it has finished.
 ```sh
 workstreams agent call pair.settings pause_ms=1200 narrate_first=true
 workstreams agent call pair.settings pause_ms=0 narrate_first=false   # no card pause; speak while typing
+workstreams agent call pair.settings follow_file=true follow_scroll=false   # keep the human's scroll position
 ```
 
-Like the Settings pane: `pause_ms` (0–3000) is how long each edit's chapter
-card shows before its narration; `narrate_first` speaks the explanation in full
-before typing. Both are optional and remembered by the tile.
+Like the Settings pane and the file header: `pause_ms` (0–3000) is how long
+each edit's chapter card shows before its narration; `narrate_first` speaks the
+explanation in full before typing; `follow_file` shows the agent's file;
+`follow_scroll` scrolls the editor with the agent (off: nothing moves the
+human's scroll position). All are optional and remembered by the tile.
 
 ## Switch a session tile to Pair Pilot, and back
 

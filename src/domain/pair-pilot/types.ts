@@ -154,6 +154,9 @@ export interface PairSettings {
   pauseMs?: number;
   /** Speak an edit's explanation in full before typing it (ADR 054); unset: while typing. */
   narrateFirst?: boolean;
+  /** The editor shows the agent's file (Follow file), and scrolls with it (Follow scroll). */
+  followFile?: boolean;
+  followScroll?: boolean;
 }
 
 /** What the tile persists in its config_json under `pair`. */
@@ -174,6 +177,9 @@ export interface PairTileConfig {
   narrateFirst?: boolean;
   /** The player's speed (ADR 054). */
   playSpeed?: number;
+  /** Follow the agent's file, and its scroll position (ADR 054). */
+  followFile?: boolean;
+  followScroll?: boolean;
   /** How the agent's changes show in the editor, and since when (ADR 054). */
   marks?: "marks" | "inline" | "off";
   baseline?: "session" | "message" | "edit";
