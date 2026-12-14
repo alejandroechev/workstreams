@@ -172,22 +172,29 @@ instead of buried behind tabs.
   choose, and a phone reply answers or approves. Agents drive runs with
   `feature_run.*` ([ADR 049](docs/adrs/049-feature-runs.md)).
 - **Pair Pilot** — pair with a Copilot agent that *drives*: it types code into
-  a shared editor at human pace and explains each step aloud (the WebView's
-  voice), while you *navigate*. Add tile → Pair Pilot, or **New pairing
-  workstream** for a workstream that starts with one. Typing (or dictating)
-  into the ask box pauses it; Enter interrupts — what it typed so far is kept,
-  it answers, then finishes from where it stopped, with no button to press.
-  No Stop button. The view is the present: file tabs (typing / unfinished),
-  the agent's speech as subtitles over the code, and a DVR-style player bar —
-  pause, step back through sentences, edits and commands (Option+←/→), scrub,
-  2×/4×/8× either way, jump to a timeline marker, back to live (Option+L);
-  rewinding is view-only and the agent waits until you catch up. Select code
-  to attach it to your next message; a question asked while rewound carries
-  that moment. Chat, Tools (terminal + tool calls) and Settings (voice, rate,
-  mute, base typing speed, model) open from a right rail. The agent can only
-  change things through its paced tools, and a pairing resumes after a
-  restart. Agents drive it with `pair.*`
-  ([ADR 051](docs/adrs/051-pair-pilot.md), [ADR 052](docs/adrs/052-pair-pilot-v2.md)).
+  a shared editor at human pace and explains each step aloud (macOS's
+  Premium voices natively, else the WebView's), while you *navigate*. Add
+  tile → Pair Pilot, or **New pairing workstream** for a workstream that
+  starts with one. Typing (or dictating) into the ask box pauses it; Enter
+  interrupts — what it typed so far is kept, it answers, then finishes from
+  where it stopped, with no button to press. No Stop button. Each edit is a
+  **chapter**: a card ("Edit 3 of 7 · fizzbuzz.js · lines 4–5 · title"), the
+  target outlined, the explanation spoken in full, then typing — only the
+  parts that differ. The agent's changes stay **marked** in the editor (gutter
+  bars, deletions with their text, an inline diff) since the session, your
+  last message or this edit. A **Changes** pane lists the edits by file; the
+  player's timeline is the chapters (hover for a preview); play/pause, a −/+
+  speed stepper (0.5×–4×, the voice up to 1.5×), ↺ start of this edit (twice:
+  the previous one), next edit and back to live, with Option keys; moving back
+  is view-only and the agent waits until you catch up. A thinking card shows
+  while it thinks. Select code to attach it to your next message; a question
+  asked while rewound carries that moment. Chat, Tools (terminal + tool calls)
+  and Settings (voice and a voice lab, rate, mute, pause between edits,
+  narrate first, base typing speed, model) open from a right rail. The agent
+  can only change things through its paced tools, and a pairing resumes after
+  a restart. Agents drive it with `pair.*`
+  ([ADR 051](docs/adrs/051-pair-pilot.md), [ADR 052](docs/adrs/052-pair-pilot-v2.md),
+  [ADR 054](docs/adrs/054-pair-pilot-feedback-round-1.md)).
   A Copilot session tile's **Switch** button turns it into a Pair Pilot tile
   that continues the **same** Copilot session, and back: plan in the CLI,
   implement in Pair Pilot, keep the conversation. Refused mid-turn; one side

@@ -723,49 +723,88 @@ tile; it works in the workstream's folder or worktree.
   tools: `say`, `type_code` (create, overwrite or append), `replace_code` (an
   exact snippet, found once), `run_command` and `ask_navigator`; its built-in
   tools are read-only (view, glob, grep). Code types character by character at
-  the **base typing speed** (Settings; this is what 1× means), lines about to
-  be replaced are highlighted first, and each edit's explanation is spoken
-  while it types, shown as subtitles and kept in the transcript. A file is saved when its edit completes. Parallel
+  the **base typing speed** (Settings; this is what 1× means). A replacement,
+  or a rewrite of an existing file, types **only what differs** (ADR 054):
+  unchanged lines never move, and the caret goes straight to the first real
+  change. A file is saved when its edit completes. Parallel
   tool calls run one at a time, in order. `run_command` is only for running,
   testing and inspecting: a command that writes files (`touch`, `rm`, `>`,
   `sed -i`, …) is refused with a warning chip, and if a command changes files
   anyway (a test runner updating snapshots) a warning chip names them.
-- **The voice and subtitles.** The WebView's own voice, sentence by sentence.
+- **Each edit is a chapter (ADR 054).** A card slides in — "Edit 3 of 7 ·
+  fizzbuzz.js · lines 4–5", the edit's title and what it will do — while the
+  editor scrolls smoothly to the target lines and outlines them. After the
+  **pause between edits** (Settings, 0–3 s, default 1.2 s) the explanation is
+  spoken **in full before typing** (Settings: *Narrate before typing*, on by
+  default), with a countdown ring on the card; then it types. When the next
+  edit is in another file, a short interstitial says so ("→
+  fizzbuzz.test.js · new file"). These beats are recorded: rewinding replays
+  them, and faster speeds shrink them. The agent gives each edit a short title;
+  without one, the explanation's first sentence is used.
+- **What the agent changed.** Changed lines stay marked in the editor: green
+  bars for added lines, amber for modified ones, a faint tint, marks on the
+  scrollbar's overview ruler, and a red marker where lines were removed (hover
+  it for the removed text). **Inline diff** shows removed lines struck through
+  between the current ones; **Off** hides the marks. The header's selector
+  compares **since the session start** (default), **since your last message**
+  or **this edit**, and counts "+3 −3 ~1". **Option+↓/↑** (or the header's
+  buttons) jump to the next or previous change.
+- **The voice and subtitles.** On macOS a native voice (AVSpeechSynthesizer),
+  which offers the **Premium** and **Enhanced** voices the WebView hides;
+  elsewhere, or if it fails, the WebView's own voice. Sentence by sentence.
   What it says shows as **subtitles** centred over the bottom of the editor
   (at most two lines, also when muted); your last message shows in blue until
   the agent answers, and its question to you stays highlighted until you
   answer. Commands show as a chip under the subtitle ("node fizzbuzz.js → exit
   0"); clicking it opens Tools. The editor scrolls so the agent's caret is
-  never under the subtitles. In **Settings** pick an English voice (novelty
-  voices such as Zarvox are hidden), set the rate (0.7–1.6), or **Mute**: each
-  step then waits a reading-time delay instead.
+  never under the subtitles. In **Settings** pick an English voice (Premium
+  and Enhanced first, labelled; novelty voices such as Zarvox are hidden; kept
+  by its id), set the rate (0.7–1.6), or **Mute**: each step then waits a
+  reading-time delay instead. The **voice lab** plays the same sentence in each
+  voice (with its own rate, English only by default) to compare them. Get more
+  in System Settings → Accessibility → Spoken Content → Manage Voices.
+- **Thinking.** While the agent works out its next step, a card over the
+  slightly dimmed editor shows "Thinking… 0:07", what it did last ("after:
+  node --test → exit 0"), the latest line of its reasoning when the model
+  streams one, and after 20 s "Still working — type to steer".
 - **Interrupting.** The ask box keeps focus while the tile is focused, so a
-  dictation tool types straight into it. The first keystroke pauses typing and
+  dictation tool types straight into it. It grows from 3 to 8 lines as you
+  type (Shift+Enter for a new line), with the selection chips on their own row
+  above it and the mic and Send on its right. The first keystroke pauses typing and
   speech; clearing the box resumes. **Enter** interrupts the current step:
   what it typed so far is kept and saved, the file is marked *unfinished*, the
   agent answers your words, then finishes the file from where it stopped. When
   the agent asks you something, Enter sends your answer; when it is idle,
   Enter starts a new turn.
-- **Files mid-work.** File tabs above the editor show the files the agent
-  worked on, marking the one being typed (even before it exists on disk) and
-  files an interruption left unfinished. Click a tab to read it; the ⋯ menu
-  opens any workspace file and has **Open in Repo Explorer**. The **Follow**
-  pin makes the editor follow whatever file the agent works on.
-- **The player (ADR 052).** A bar under the editor plays the pairing like a
-  DVR on a live stream: fast rewind, step back, play/pause, step forward and
-  fast forward (no Stop), a status ("1× · Speaking", "Paused"), and a timeline
-  with the playhead, the live edge and time, and markers for edits, commands
-  and your messages (click one to jump there). A *beat* is a sentence, an edit
-  or a command. Keys while the tile is focused (they win over the ask box):
-  **Option+←/→** step a beat (hold to scrub), **Option+Shift+←/→** cycle
-  2×/4×/8× in that direction, **Option+Space** plays or pauses, **Option+L**
-  goes live (so does the "N behind — back to live" chip). While rewound the
-  editor shows the files as they were and follows the file being changed;
-  disk always stays at "now"; **the agent waits** — its current step does not
-  finish and no new one starts until playback reaches live. Speech plays only
-  at 1× forward (also when replaying); faster or reversed shows subtitles
-  only. The timeline lives for the tile's lifetime (a reload starts it empty;
-  the transcript is kept).
+- **Files (ADR 054).** One header above the editor names the shown file,
+  which edit it is in ("edit 4 of 7 · Handle 15 first"), and marks the file
+  being typed (even before it exists on disk) or left unfinished by an
+  interruption. **Open file…** (**Cmd+P**, Ctrl+P elsewhere) lists the
+  workspace's files to filter and open; the header also has **Open in Repo
+  Explorer**. The **Follow** pin makes the editor follow whatever file the
+  agent works on.
+- **Changes.** The rail's first pane, open by default, is the pairing's
+  navigation: the agent's edits grouped by file with +/− totals, each with its
+  title, time and +/−; the edit at the playhead is highlighted with a small
+  diff. Click an edit to jump to the start of that chapter; collapse a file.
+- **The player (ADR 052, ADR 054).** A bar under the editor plays the
+  pairing like a live stream: **Play/Pause**, a **−/+ speed stepper** (0.5,
+  0.75, 1, 1.25, 1.5, 2, 3, 4×), **↺ start of this edit** (press it twice
+  quickly for the previous edit), **next edit**, a status ("1× · Typing",
+  "Paused"), and a timeline split into the edits as **chapters**, YouTube-style
+  (hover one for its time, title, file, +/− and a code preview; click anywhere
+  to jump), with marks for commands and your messages; at its end **● live**,
+  or "0:12 behind · Back to live". The speed paces the live agent too; the
+  voice follows up to 1.5×, and above that only subtitles show. There is no
+  reverse playback. Keys while the tile is focused (they win over the ask
+  box): **Option+Space** play/pause, **Option+−/=** slower/faster,
+  **Option+←** start of this edit (twice: the previous one), **Option+→**
+  next edit, **Option+L** live, **Option+↓/↑** next/previous change. While
+  behind, the editor shows the files as they were and follows the file being
+  changed; disk always stays at "now"; **the agent waits** — its current step
+  does not finish and no new one starts until playback reaches live. The
+  timeline lives for the tile's lifetime (a reload starts it empty; the
+  transcript is kept).
 - **Pointing at code.** Select lines in the editor and a chip
   (`fizzbuzz.js:4–5`) joins the ask box; select more, in any file, for more
   chips; ✕ drops one. Each chip keeps the text as it was when you selected it
@@ -776,12 +815,15 @@ tile; it works in the workstream's folder or worktree.
 - **No buttons to hold or stop it.** Typing in the ask box is the only
   control: after an interrupt the agent answers and carries on by itself. To
   change course, say so.
-- **Layout.** File tabs, a read-only Monaco editor with the agent's caret and
-  the subtitles, the player bar and the ask box. A right rail opens one pane
-  at a time — **Chat** (the full transcript), **Tools** (the terminal output
-  and the list of tool calls with their results) and **Settings** (voice,
-  speech rate, mute, base typing speed, model) — narrowing the editor, or over
-  it when the tile is under about 760 px. The tile remembers the open pane.
+- **Layout.** The file header, a read-only Monaco editor with the agent's
+  caret, the subtitles and the change marks, the player bar and the ask box.
+  A right rail opens one pane at a time — **Changes** (open by default),
+  **Chat** (the full transcript), **Tools** (the terminal output and the list
+  of tool calls with their results) and **Settings** (voice and voice lab,
+  speech rate, mute, pause between edits, narrate before typing, base typing
+  speed, model) — narrowing the editor, or over it when the tile is under
+  about 760 px. The tile remembers the open pane, the marks' mode and
+  baseline, the speed and the voice.
 - **After a restart** the tile shows the transcript, and the next thing you
   send continues the same Copilot session.
 - **Switching with a Copilot session tile (ADR 053).** The **Switch** button
@@ -805,8 +847,10 @@ tile; it works in the workstream's folder or worktree.
   - Agents use `pair.switch tile=<id> to=pair|copilot`.
 - **Agents** drive it with `pair.start`, `pair.say` (with optional
   `selections`), `pair.pause`, `pair.resume`, `pair.status` (with the
-  `playhead`), and the player's `pair.seek beats=±n`, `pair.live` and
-  `pair.speed value=… direction=…`, and `pair.switch` (the `pair-pilot` skill).
+  `playhead`, the edit `settings` and the `chapters`), the player's `pair.seek
+  edit=±n | to=edit-start | chapter=n | beats=±n`, `pair.live` and `pair.speed
+  value=0.5…4`, `pair.settings pause_ms=… narrate_first=…`, and `pair.switch`
+  (the `pair-pilot` skill).
 
 The engine is the Rust Copilot SDK driving your installed Copilot CLI with
 your login; the first message takes about 10 s while it loads. macOS only, and
