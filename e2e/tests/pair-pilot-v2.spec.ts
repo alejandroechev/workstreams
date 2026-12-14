@@ -276,9 +276,8 @@ test("AT-7: the start of this edit shows the past, view-only; Option+→ and Opt
   const at = async (t: number) => (await fileAt(page, t)) ?? { path: "", content: "" };
   const editStart = Number((await events(page)).find((e) => e.type === "edit_chapter" && e.file === "fizzbuzz.js")!.tau);
 
-  // ↺ replays the edit from its card; paused there, the editor shows that moment.
+  // ↺ goes to the edit's card; paused (the ask box holds it), it stays paused there and shows that moment.
   await page.keyboard.press("Alt+ArrowLeft");
-  await page.keyboard.press("Alt+Space");
   await expect(behindChip(page)).toBeVisible();
   await expect(status(page)).toHaveText("Paused");
   const first = await playhead(page);

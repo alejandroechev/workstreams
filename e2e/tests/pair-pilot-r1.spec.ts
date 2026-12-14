@@ -229,9 +229,11 @@ test("5: Play/Pause, the −/+ stepper, ↺ twice for the previous edit, next ed
   await expect(behindChip(page)).toContainText("behind · Back to live");
   await page.keyboard.press("Alt+Space");
   await expect(status(page)).toHaveText("Paused");
-  // Option+→: the next edit's start (it plays).
+  // Option+→: the next edit's start; a move keeps the player paused, Option+Space plays.
   await page.keyboard.press("Alt+ArrowRight");
   await expect(edit).toHaveText(/edit 2 of 2/);
+  await expect(status(page)).toHaveText("Paused");
+  await page.keyboard.press("Alt+Space");
   await expect(status(page)).toHaveText(/^1× · /);
   await page.keyboard.press("Alt+Equal");
   await page.keyboard.press("Alt+Equal");
