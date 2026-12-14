@@ -51,6 +51,8 @@ export interface StartOpts {
   projects?: boolean;
   /** A second loaded workstream to switch to. */
   other?: boolean;
+  /** The native macOS voice (ADR 054), mocked through its speech_* commands; off: the WebView's voice. */
+  nativeSpeech?: boolean;
 }
 
 /** Seeds the app, unless a reload kept the previous tiles (see reloadKeepingTiles). */
@@ -59,7 +61,47 @@ export async function start(page: Page, opts: StartOpts = {}) {
     if (e.message !== "Canceled") pageErrors.push(e.message);
   });
   await page.addInitScript(
-    ({ root, tiles, files, msPerChar, thinkMs, models, projects, other }) => {
+    ({ root, tiles, files, msPerChar, thinkMs, models, projects, other, nativeSpeech }) => {
+      // The native voice's double (ADR 054): its commands, and pair-speech events after msPerChar per character.
+      const native = {
+        spoken: [] as Array<{ utterance: string; text: string; voiceId: string | null; rate: number; at: number }>,
+        stops: 0,
+        timers: new Map<string, ReturnType<typeof setTimeout>>(),
+      };
+      const emit = (payload: unknown) => (window as unknown as { __WS_EMIT__?: (e: string, p?: unknown) => void }).__WS_EMIT__?.("pair-speech", payload);
+      const nativeHandlers = nativeSpeech
+        ? {
+            speech_list_voices: () => [
+              { id: "com.apple.voice.premium.en-US.Ava", name: "Ava (Premium)", language: "en-US", quality: "premium" },
+              { id: "com.apple.voice.premium.en-GB.Jamie", name: "Jamie (Premium)", language: "en-GB", quality: "premium" },
+              { id: "com.apple.voice.enhanced.en-US.Zoe", name: "Zoe (Enhanced)", language: "en-US", quality: "enhanced" },
+              { id: "com.apple.voice.compact.en-US.Samantha", name: "Samantha", language: "en-US", quality: "default" },
+            ],
+            speech_speak: (a: { utterance: string; text: string; voiceId: string | null; rate: number }) => {
+              native.spoken.push({ ...a, at: Date.now() });
+              setTimeout(() => emit({ utterance: a.utterance, kind: "start" }), 0);
+              native.timers.set(
+                a.utterance,
+                setTimeout(() => {
+                  native.timers.delete(a.utterance);
+                  emit({ utterance: a.utterance, kind: "finish" });
+                }, 60 + a.text.length * msPerChar),
+              );
+              return null;
+            },
+            speech_stop: () => {
+              native.stops++;
+              for (const [id, t] of native.timers) {
+                clearTimeout(t);
+                emit({ utterance: id, kind: "cancel" });
+              }
+              native.timers.clear();
+              return null;
+            },
+            speech_pause: () => null,
+            speech_resume: () => null,
+          }
+        : {};
       // speechSynthesis double: utterances take msPerChar each; cancel fires `error`.
       type Utt = { text: string; rate: number; voice: { name: string } | null; onend?: () => void; onerror?: (e: { error: string }) => void };
       const speech = { spoken: [] as Array<{ text: string; rate: number; voice: string | null; at: number }>, current: null as string | null, paused: false };
@@ -119,9 +161,12 @@ export async function start(page: Page, opts: StartOpts = {}) {
       const backend = () => (window as unknown as { __WS_BACKEND__: { files: Map<string, string> } }).__WS_BACKEND__;
       Object.assign(window, {
         __speech: speech,
+        __nativeSpeech: native,
+        __WS_NATIVE_SPEECH__: nativeSpeech,
         __WS_PAIR_FAKE_THINK_MS__: thinkMs,
         __WS_PAIR_MODELS__: models,
         __WS_INVOKE_HANDLERS__: {
+          ...nativeHandlers,
           get_setting: () => null,
           set_setting: () => null,
           read_text_file: (a: { path: string }) => ({ content: backend().files.get(a.path) ?? "", line_ending: "lf", has_trailing_newline: true }),
@@ -161,15 +206,23 @@ export async function start(page: Page, opts: StartOpts = {}) {
             },
       });
     },
-    { root: ROOT, tiles: opts.tiles ?? [pairTile()], files: opts.files ?? {}, msPerChar: opts.msPerChar ?? 4, thinkMs: opts.thinkMs ?? 80, models: MODELS, projects: opts.projects ?? false, other: opts.other ?? false },
+    { root: ROOT, tiles: opts.tiles ?? [pairTile()], files: opts.files ?? {}, msPerChar: opts.msPerChar ?? 4, thinkMs: opts.thinkMs ?? 80, models: MODELS, projects: opts.projects ?? false, other: opts.other ?? false, nativeSpeech: opts.nativeSpeech ?? false },
   );
   await page.goto("/");
   await page.getByTestId("workstream-item").filter({ hasText: "Pair" }).first().click();
 }
 
+/**
+ * A Pair Pilot tile. The v1/v2 specs run without the edit transitions (ADR
+ * 054: no card pause, speech while typing) and with the rail's panes closed,
+ * unless they ask; the round-1 spec passes `transitions()`.
+ */
 export function pairTile(pair: Record<string, unknown> = {}, title = "Pair Pilot"): SeedTile {
-  return { type: "pair_pilot", title, config: { pair } };
+  return { type: "pair_pilot", title, config: { pair: { pauseMs: 0, narrateFirst: false, pane: null, ...pair } } };
 }
+
+/** The pairing as shipped (ADR 054): a 1.2 s card, narration before typing, and the Changes pane open. */
+export const transitions = (pair: Record<string, unknown> = {}) => ({ pauseMs: 1200, narrateFirst: true, pane: undefined, ...pair });
 
 /** Simulates an app restart: the tiles (with their saved config) and files survive, the page does not. */
 export async function reloadKeepingTiles(page: Page) {
@@ -206,7 +259,7 @@ export const spoken = (page: Page) => page.evaluate(() => (window as unknown as 
 export const pairLog = (page: Page) => page.evaluate(() => (window as unknown as { __WS_PAIR_LOG__?: Array<Record<string, unknown>> }).__WS_PAIR_LOG__ ?? []);
 export const events = (page: Page) => page.evaluate(() => (window as unknown as { __WS_PAIR_EVENTS__?: Array<Record<string, unknown>> }).__WS_PAIR_EVENTS__ ?? []);
 /** Opens a rail pane (Chat, Tools or Settings) unless it is open already. */
-export async function openPane(page: Page, id: "chat" | "tools" | "settings") {
+export async function openPane(page: Page, id: "changes" | "chat" | "tools" | "settings") {
   if ((await page.locator(`[data-testid="pp-pane"][data-pane="${id}"]`).count()) === 0) await page.getByTestId(`pp-rail-${id}`).click();
   await expect(page.locator(`[data-testid="pp-pane"][data-pane="${id}"]`)).toBeVisible();
 }
@@ -217,7 +270,16 @@ export const transcriptTexts = async (page: Page, role?: string) => {
 /** The agent's question, shown as a sticky subtitle (ADR 052). */
 export const question = (page: Page) => page.locator('[data-testid="pp-subtitle"][data-role="question"]');
 export const WAITING = /Waiting for you/;
-export const tab = (page: Page, path: string) => page.locator(`[data-testid="pp-tab"][data-path="${path}"]`);
+/** Opens a file with the header's "Open file…" switcher (ADR 054: the tabs are gone). */
+export async function openFile(page: Page, path: string) {
+  await page.getByTestId("pp-open-switcher").click();
+  await page.getByTestId("pp-switcher-input").fill(path);
+  await page.locator(`[data-testid="pp-switcher-item"][data-path="${path}"]`).click();
+  await expect(page.getByTestId("pp-file-path")).toHaveText(path);
+}
+/** The shown file's marker in the header: "typing", "unfinished" or "" (none). */
+export const headerMarker = async (page: Page) => ((await page.getByTestId("pp-marker").count()) > 0 ? ((await page.getByTestId("pp-marker").getAttribute("aria-label")) ?? "") : "");
+export const nativeSpoken = (page: Page) => page.evaluate(() => (window as unknown as { __nativeSpeech: { spoken: Array<{ text: string; voiceId: string | null; rate: number }> } }).__nativeSpeech.spoken);
 
 export async function startPairing(page: Page, task = "Build FizzBuzz") {
   await page.getByTestId("pp-task").fill(task);

@@ -79,7 +79,9 @@ test("AT-14: a real pairing — rewind, hold, select the past, ask, finish, node
     const firstInsert = controller.timeline.events.find((e) => e.kind === "insert" && e.path === "fizzbuzz.js")!.t;
     const live = controller.timeline.now();
     const target = Math.max(live - 30_000, firstInsert + (live - firstInsert) / 4);
-    controller.seek(target);
+    // Paused first: a seek keeps the player's state (ADR 054), so it stays there.
+    controller.pause();
+    await controller.seek(target);
     const past = snap!.view.doc!;
     evidence.push(`Rewound ${formatClock(snap!.playback.behindMs)} (${snap!.playback.behindMs} ms) to ${past.path} at ${past.content.length} chars; live had ${snap!.liveDoc?.content.length} chars.`);
     // While behind, nothing completes and nothing new starts.

@@ -7,7 +7,8 @@
  * Updated for v2's focus layout (ADR 052): the transcript is in the Chat
  * pane, the terminal in Tools, the voice and speed in Settings, files in
  * tabs, and the agent's question in the subtitles. v2's own ATs are in
- * pair-pilot-v2.spec.ts.
+ * pair-pilot-v2.spec.ts. Round 1 (ADR 054) replaced the tabs with a file
+ * header and an "Open file…" switcher; its ATs are in pair-pilot-r1.spec.ts.
  */
 import { test, expect, type Page } from "@playwright/test";
 import {
@@ -30,7 +31,8 @@ import {
   spoken,
   start,
   startPairing,
-  tab,
+  headerMarker,
+  openFile,
   tile,
   trackPageErrors,
   transcriptTexts,
@@ -208,12 +210,12 @@ test("AT-9: Enter interrupts — the partial edit is saved, the agent answers, t
   expect(partial.length).toBeGreaterThan(0);
   expect(FIZZBUZZ.startsWith(partial)).toBe(true);
   expect(partial.length).toBeLessThan(FIZZBUZZ.length);
-  await expect(tab(page, "fizzbuzz.js")).toHaveAttribute("data-marker", "unfinished");
+  await expect.poll(() => headerMarker(page)).toBe("unfinished");
   const lengths = await sample(page, () => editorLength(page), 1500, 100);
   await expect(question(page)).toBeVisible({ timeout: 30_000 });
   expect(lengths.every((n) => n > 0)).toBe(true);
   expect(await disk(page, "fizzbuzz.js")).toBe(FIZZBUZZ);
-  await expect(tab(page, "fizzbuzz.js")).toHaveAttribute("data-marker", "");
+  await expect.poll(() => headerMarker(page)).toBe("");
   const ev = await events(page);
   const interrupt = ev.findIndex((e) => e.type === "transcript" && e.role === "interrupt");
   const answer = ev.findIndex((e, i) => i > interrupt && e.type === "transcript" && e.role === "agent" && String(e.text).includes("why check fifteen first?"));
@@ -238,28 +240,23 @@ test("AT-10: answering the agent's question, then talking to it when idle", asyn
   await expect.poll(() => transcriptTexts(page, "agent"), { timeout: 15_000 }).toContainEqual(expect.stringContaining("You said: what did we build?"));
 });
 
-async function openFromMenu(page: Page, path: string) {
-  await page.getByTestId("pp-tabs-menu").click();
-  await page.locator(`[data-testid="pp-open-file"][data-path="${path}"]`).click();
-}
-
 test("AT-11: files mid-work — typing before it exists, other files read-only, back to the live file, follow", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 15 })], files: { "notes.md": "# Notes\n" } });
   await startPairing(page);
-  const item = tab(page, "fizzbuzz.js");
-  await expect(item).toHaveAttribute("data-marker", "typing", { timeout: 20_000 });
+  await expect.poll(() => headerMarker(page), { timeout: 20_000 }).toBe("typing");
+  await expect(page.getByTestId("pp-file-path")).toHaveText("fizzbuzz.js");
   expect(await disk(page, "fizzbuzz.js")).toBeNull();
-  await openFromMenu(page, "notes.md");
+  await openFile(page, "notes.md");
   await expect.poll(() => editorText(page)).toBe("# Notes\n");
   expect(await editorPath(page)).toBe("notes.md");
-  await item.click();
+  await openFile(page, "fizzbuzz.js");
   await expect.poll(() => editorPath(page)).toBe("fizzbuzz.js");
   const first = await editorText(page);
   expect(FIZZBUZZ.startsWith(first)).toBe(true);
   await expect.poll(() => editorLength(page), { timeout: 10_000 }).toBeGreaterThan(first.length);
   expect(FIZZBUZZ.startsWith(await editorText(page))).toBe(true);
   // Follow agent: from another file, the editor goes back to the agent's.
-  await tab(page, "notes.md").click();
+  await openFile(page, "notes.md");
   await expect(page.getByTestId("pp-follow")).toHaveAttribute("aria-pressed", "false");
   await page.getByTestId("pp-follow").click();
   await expect.poll(() => editorPath(page)).toBe("fizzbuzz.js");
@@ -300,7 +297,6 @@ test("AT-13: terminal in Tools, the transcript over a narrow tile, and Open in R
   await expect(page.getByTestId("pp-pane")).toHaveAttribute("data-overlay", "true");
   await expect(page.getByTestId("pp-pane").getByTestId("pp-entry").first()).toBeVisible();
   await page.getByTestId("pp-rail-chat").click();
-  await page.getByTestId("pp-tabs-menu").click();
   await page.getByTestId("pp-open-explorer").click();
   const overlay = page.getByTestId("pp-explorer-overlay");
   await expect(overlay).toBeVisible();

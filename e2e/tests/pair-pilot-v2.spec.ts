@@ -22,7 +22,8 @@ import {
   spoken,
   start,
   startPairing,
-  tab,
+  headerMarker,
+  openFile,
   tile,
   trackPageErrors,
   transcriptTexts,
@@ -35,6 +36,8 @@ const status = (page: Page) => page.getByTestId("pp-status");
 const behindChip = (page: Page) => page.getByTestId("pp-behind");
 const subtitle = (page: Page) => page.getByTestId("pp-subtitle");
 const playhead = async (page: Page) => Number(await page.getByTestId("pp-player").getAttribute("data-playhead"));
+/** The playhead is at the live edge, both read from one render. */
+const atLiveEdge = (page: Page) => page.getByTestId("pp-player").evaluate((e) => e.getAttribute("data-playhead") === e.getAttribute("data-live"));
 const liveEdge = async (page: Page) => Number(await page.getByTestId("pp-player").getAttribute("data-live"));
 const editorWidth = async (page: Page) => (await page.getByTestId("pp-editor-area").boundingBox())!.width;
 const openPanes = (page: Page) => page.getByTestId("pp-pane").evaluateAll((els) => els.map((e) => e.getAttribute("data-pane")));
@@ -101,10 +104,13 @@ test("AT-1: the default view shows only the present", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 20 })] });
   await startPairing(page);
   await waitTyping(page);
-  for (const id of ["pp-tabs", "pp-editor", "pp-player", "pp-ask", "pp-rail-chat", "pp-rail-tools", "pp-rail-settings"]) await expect(page.getByTestId(id)).toBeVisible();
+  for (const id of ["pp-file-header", "pp-editor", "pp-player", "pp-ask", "pp-rail-changes", "pp-rail-chat", "pp-rail-tools", "pp-rail-settings"]) await expect(page.getByTestId(id)).toBeVisible();
   // The subtitle area is over the editor, empty between sentences.
   await expect(page.getByTestId("pp-subtitles")).toBeAttached();
-  await expect(page.locator('[data-testid="pp-tab"][data-active="true"]')).toHaveAttribute("data-marker", "typing");
+  // ADR 054: one prominent file header instead of tabs.
+  await expect(page.getByTestId("pp-file-path")).toHaveText("fizzbuzz.js");
+  expect(await headerMarker(page)).toBe("typing");
+  await expect(page.getByTestId("pp-tab")).toHaveCount(0);
   for (const id of ["pp-top-bar", "pp-file-list", "pp-transcript", "pp-terminal", "pp-pane"]) await expect(page.getByTestId(id)).toHaveCount(0);
 });
 
@@ -148,7 +154,8 @@ test("AT-3: Settings hold voice, rate, mute, base speed and model; base speed de
   await openPane(page, "settings");
   const pane = page.getByTestId("pp-pane");
   for (const id of ["pp-voice", "pp-rate", "pp-mute", "pp-base-speed", "pp-settings-model"]) await expect(pane.getByTestId(id)).toBeVisible();
-  await expect(page.getByTestId("pp-speed")).toHaveCount(0);
+  // v1's speed slider is gone from Settings (the player's −/+ stepper is ADR 054's).
+  await expect(pane.getByTestId("pp-speed")).toHaveCount(0);
   await expect(page.getByTestId("pp-instant")).toHaveCount(0);
   await expect(tile(page).getByText("Instant", { exact: true })).toHaveCount(0);
   const growth = async () => {
@@ -230,12 +237,12 @@ test("AT-5: subtitles — the agent's sentence, my message, the agent's question
   await expect(question(page)).toHaveCount(0);
 });
 
-test("AT-6: the player bar — five icon buttons, no Stop; pause and play; typing still pauses", async ({ page }) => {
+test("AT-6: the player bar — icon buttons (play, −/+, start of edit, next edit), no Stop; pause and play; typing still pauses", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 15 })] });
   await startPairing(page);
   await waitTyping(page);
   const buttons = page.getByTestId("pp-player-buttons").locator("button");
-  await expect(buttons).toHaveCount(5);
+  expect(await buttons.evaluateAll((els) => els.map((e) => e.getAttribute("data-testid")))).toEqual(["pp-play", "pp-slower", "pp-faster", "pp-restart", "pp-next-edit"]);
   for (const b of await buttons.all()) {
     await expect(b.locator("svg")).toHaveCount(1);
     expect(await b.textContent()).not.toMatch(/\p{Extended_Pictographic}/u);
@@ -255,36 +262,39 @@ test("AT-6: the player bar — five icon buttons, no Stop; pause and play; typin
   await expect(status(page)).toHaveText("Paused");
 });
 
-test("AT-7: stepping back shows the past, view-only; Option+L returns to live", async ({ page }) => {
+test("AT-7: the start of this edit shows the past, view-only; Option+→ and Option+L return to live (ADR 054)", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 15 })] });
   await startPairing(page);
   await waitTyping(page, "fizzbuzz.js", 60);
   const ask = page.getByTestId("pp-ask");
   await ask.pressSequentially("hmm");
   await expect(status(page)).toHaveText("Paused");
-  await ask.evaluate((el: HTMLInputElement) => el.setSelectionRange(1, 1));
+  await ask.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(1, 1));
   const diskBefore = await disk(page, "fizzbuzz.js");
-  const caret = () => ask.evaluate((el: HTMLInputElement) => [el.selectionStart, el.selectionEnd, el.value]);
+  const caret = () => ask.evaluate((el: HTMLTextAreaElement) => [el.selectionStart, el.selectionEnd, el.value]);
   const shown = async () => ({ path: await editorPath(page), content: await editorText(page) });
   const at = async (t: number) => (await fileAt(page, t)) ?? { path: "", content: "" };
+  const editStart = Number((await events(page)).find((e) => e.type === "edit_chapter" && e.file === "fizzbuzz.js")!.tau);
 
+  // ↺ replays the edit from its card; paused there, the editor shows that moment.
   await page.keyboard.press("Alt+ArrowLeft");
+  await page.keyboard.press("Alt+Space");
   await expect(behindChip(page)).toBeVisible();
+  await expect(status(page)).toHaveText("Paused");
   const first = await playhead(page);
+  expect(first).toBeGreaterThanOrEqual(editStart);
+  expect(first).toBeLessThan(editStart + 1500);
   expect(await shown()).toEqual(await at(first));
-  await page.keyboard.press("Alt+ArrowLeft");
-  const second = await playhead(page);
-  expect(second).toBeLessThan(first);
-  expect(await shown()).toEqual(await at(second));
   expect(await caret()).toEqual([1, 1, "hmm"]);
-  await page.keyboard.press("Alt+ArrowRight");
-  expect(await playhead(page)).toBe(first);
-  expect(await shown()).toEqual(await at(first));
-  await expect(behindChip(page)).toBeVisible();
   expect(await disk(page, "fizzbuzz.js")).toBe(diskBefore);
+  // Past the last edit, the next edit is live.
+  await page.keyboard.press("Alt+ArrowRight");
+  await expect(behindChip(page)).toHaveCount(0);
+  await page.getByTestId("pp-restart").click();
+  await expect(behindChip(page)).toBeVisible();
   await page.keyboard.press("Alt+KeyL");
   await expect(behindChip(page)).toHaveCount(0);
-  expect(await playhead(page)).toBe(await liveEdge(page));
+  expect(await atLiveEdge(page)).toBe(true);
   expect(await caret()).toEqual([1, 1, "hmm"]);
   expect(await disk(page, "fizzbuzz.js")).toBe(diskBefore);
 });
@@ -293,8 +303,11 @@ test("AT-8: the agent waits while I'm rewound", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 12 })] });
   await startPairing(page);
   await waitTyping(page, "fizzbuzz.js", 30);
+  // Back to the start of this edit (ADR 054), paused there.
   await page.keyboard.press("Alt+ArrowLeft");
+  await page.keyboard.press("Alt+Space");
   await expect(behindChip(page)).toBeVisible();
+  await expect(status(page)).toHaveText("Paused");
   const logBefore = (await pairLog(page)).length;
   const diskBefore = await disk(page, "fizzbuzz.js");
   await page.waitForTimeout(5000);
@@ -306,19 +319,27 @@ test("AT-8: the agent waits while I'm rewound", async ({ page }) => {
   expect(await disk(page, "fizzbuzz.js")).toBe(FIZZBUZZ);
 });
 
-test("AT-9: fast speeds, the live edge, and speech only at 1x forward", async ({ page }) => {
+test("AT-9: speeds, the live edge, and speech only up to 1.5× (ADR 054: no reverse)", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 20 })], msPerChar: 15 });
   await startPairing(page);
   await expect(question(page)).toBeVisible({ timeout: 60_000 });
+  // A click on the timeline keeps the player's state: paused first, it stays paused there.
+  await page.getByTestId("pp-play").click();
+  await expect(status(page)).toHaveText("Paused");
   await markers(page).first().click();
+  await expect(behindChip(page)).toBeVisible();
   await expect(status(page)).toHaveText("Paused");
   const labels: string[] = [];
-  for (let i = 0; i < 3; i++) {
-    await page.keyboard.press("Alt+Shift+ArrowRight");
-    labels.push((await status(page).textContent()) ?? "");
+  for (let i = 0; i < 5; i++) {
+    await page.getByTestId("pp-faster").click();
+    labels.push((await page.getByTestId("pp-speed-value").textContent()) ?? "");
   }
-  expect(labels).toEqual(["2× · Replaying", "4× · Replaying", "8× · Replaying"]);
+  expect(labels).toEqual(["1.25×", "1.5×", "2×", "3×", "4×"]);
+  await expect(page.getByTestId("pp-faster")).toBeDisabled();
+  for (const gone of ["pp-rewind", "pp-forward", "pp-step-back", "pp-step-forward"]) await expect(page.getByTestId(gone)).toHaveCount(0);
   const spokenBefore = (await spoken(page)).length;
+  await page.getByTestId("pp-play").click();
+  await expect(status(page)).toHaveText("4× · Replaying");
   const subs = new Set<string>();
   const end = Date.now() + 15_000;
   while (Date.now() < end && (await behindChip(page).count()) > 0) {
@@ -327,27 +348,19 @@ test("AT-9: fast speeds, the live edge, and speech only at 1x forward", async ({
     await page.waitForTimeout(50);
   }
   await expect(behindChip(page)).toHaveCount(0);
-  await expect(status(page)).toHaveText(/^1× · /);
-  expect(await playhead(page)).toBe(await liveEdge(page));
+  // Live keeps the chosen speed.
+  await expect(status(page)).toHaveText(/^4× · /);
+  expect(await atLiveEdge(page)).toBe(true);
   expect(subs.size).toBeGreaterThanOrEqual(2);
+  // Above 1.5× nothing was spoken.
   expect((await spoken(page)).length).toBe(spokenBefore);
-  // Rewound and played at 1x, past sentences are spoken again.
+  // At 1.5× past sentences are spoken again, the voice's rate following.
+  for (let i = 0; i < 3; i++) await page.getByTestId("pp-slower").click();
+  await expect(page.getByTestId("pp-speed-value")).toHaveText("1.5×");
   await markers(page).first().click();
-  await page.getByTestId("pp-play").click();
-  await expect(status(page)).toHaveText("1× · Replaying");
+  await expect(status(page)).toHaveText("1.5× · Replaying");
   await expect.poll(async () => (await spoken(page)).slice(spokenBefore).map((u) => u.text), { timeout: 15_000 }).toContainEqual(expect.stringMatching(/^Hi! I'll drive\./));
-  await expect.poll(async () => (await spoken(page)).length, { timeout: 15_000 }).toBeGreaterThan(spokenBefore + 1);
-  // Reverse: silent, subtitles still change.
-  await page.keyboard.press("Alt+Shift+ArrowLeft");
-  await expect(status(page)).toHaveText("2× reverse · Replaying");
-  const silentFrom = (await spoken(page)).length;
-  const reverseSubs = new Set<string>();
-  for (let i = 0; i < 30 && (await status(page).textContent()) !== "Paused"; i++) {
-    reverseSubs.add((await subtitle(page).textContent({ timeout: 100 }).catch(() => null)) ?? "");
-    await page.waitForTimeout(50);
-  }
-  expect(reverseSubs.size).toBeGreaterThanOrEqual(2);
-  expect((await spoken(page)).length).toBe(silentFrom);
+  expect((await spoken(page)).slice(spokenBefore)[0]!.rate).toBe(1.5);
 });
 
 test("AT-10: timeline markers jump to a moment; the timeline resets on reload", async ({ page }) => {
@@ -358,9 +371,11 @@ test("AT-10: timeline markers jump to a moment; the timeline resets on reload", 
   await page.getByTestId("pp-ask").press("Enter");
   await expect(status(page)).toHaveText("1× · Idle", { timeout: 30_000 });
   const kinds = await markers(page).evaluateAll((els) => els.map((e) => [e.getAttribute("data-kind"), (e as HTMLElement).style.background]));
-  for (const kind of ["edit", "command", "question"]) expect(kinds.some(([k]) => k === kind)).toBe(true);
+  // ADR 054: edits are chapter segments; commands and messages stay as marks.
+  for (const kind of ["command", "question"]) expect(kinds.some(([k]) => k === kind)).toBe(true);
   const colours = new Map(kinds.map(([k, c]) => [k, c]));
-  expect(new Set(colours.values()).size).toBe(3);
+  expect(new Set(colours.values()).size).toBe(2);
+  expect(await page.getByTestId("pp-chapter-seg").evaluateAll((els) => els.map((e) => e.getAttribute("data-chapters")).filter(Boolean))).toEqual(["1", "2"]);
   await page.locator('[data-testid="pp-tl-marker"][data-kind="command"]').first().click();
   await expect(behindChip(page)).toBeVisible();
   const at = await playhead(page);
@@ -383,15 +398,17 @@ test("AT-11: a question asked while rewound carries that moment, then jumps to l
   await page.getByTestId("pp-ask").fill("yes");
   await page.getByTestId("pp-ask").press("Enter");
   await expect(status(page)).toHaveText("1× · Idle", { timeout: 30_000 });
-  // The second edit starts from the earlier fizzbuzz.js.
-  await page.locator('[data-testid="pp-tl-marker"][data-kind="edit"]').nth(1).click();
+  // The second edit (its chapter in Changes) starts from the earlier fizzbuzz.js; paused, the player stays there.
+  await page.getByTestId("pp-play").click();
+  await openPane(page, "changes");
+  await page.locator('[data-testid="pp-change"][data-index="2"]').click();
   await expect(behindChip(page)).toBeVisible();
   expect(await editorText(page)).toBe(FIZZBUZZ);
   const sendsBefore = (await pairLog(page)).filter((l) => l.kind === "send").length;
   await page.getByTestId("pp-ask").fill("why this order?");
   await page.getByTestId("pp-ask").press("Enter");
   await expect(behindChip(page)).toHaveCount(0);
-  expect(await playhead(page)).toBe(await liveEdge(page));
+  expect(await atLiveEdge(page)).toBe(true);
   await expect.poll(async () => (await pairLog(page)).filter((l) => l.kind === "send").length, { timeout: 10_000 }).toBe(sendsBefore + 1);
   const prompt = String((await pairLog(page)).filter((l) => l.kind === "send").slice(-1)[0]!.prompt);
   expect(prompt).toContain("why this order?");
@@ -418,8 +435,7 @@ test("AT-12: selected code goes with my message, as chips", async ({ page }) => 
   expect(await chipLabels(page)).toEqual(["fizzbuzz.js:4–5"]);
   statuses.push(await status(page).textContent());
   // Line 6 of fizzbuzz.test.js, opened beside it.
-  await page.getByTestId("pp-tabs-menu").click();
-  await page.locator('[data-testid="pp-open-file"][data-path="fizzbuzz.test.js"]').click();
+  await openFile(page, "fizzbuzz.test.js");
   await expect.poll(() => editorText(page)).toBe(TEST_FILE);
   await rendered(page, "assert.deepEqual(fizzbuzz(3),");
   await selectLines(page, 6, 7, "fizzbuzz.test.js:6");
@@ -436,7 +452,7 @@ test("AT-12: selected code goes with my message, as chips", async ({ page }) => 
   const received = String((await pairLog(page)).find((l) => l.kind === "tool_result" && String(l.result).includes("are these two consistent?"))!.result);
   expect(received).toContain(`<<<SELECTION fizzbuzz.test.js:6\n${TEST_FILE.split("\n")[5]}\nSELECTION>>>`);
   // ✕ drops exactly one chip.
-  await tab(page, "fizzbuzz.test.js").click();
+  await openFile(page, "fizzbuzz.test.js");
   await expect.poll(() => editorText(page)).toBe(TEST_FILE);
   await rendered(page, "assert.deepEqual(fizzbuzz(3),");
   await selectLines(page, 1, 2, "fizzbuzz.test.js:1");
