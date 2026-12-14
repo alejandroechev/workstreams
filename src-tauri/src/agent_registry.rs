@@ -907,15 +907,15 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pair.status",
         log_params: &[],
-        summary: "Read the Pair Pilot tile's state (running, paused, idle), active file, model, session, latest transcript lines and playhead {behind_ms, speed, direction}",
+        summary: "Read the Pair Pilot tile's state (running, paused, idle), active file, model, session, latest transcript lines, playhead {behind_ms, speed, chapter}, settings {pause_ms, narrate_first} and the edits as chapters [{index, file, title, at_ms, added, removed}]",
         requires_identity: true,
         destructive: false,
         handler: pair_status,
     },
     Command {
         id: "pair.seek",
-        log_params: &["beats"],
-        summary: "Step the Pair Pilot player by beats (a sentence, an edit or a command), like Option+←/→: negative steps back in time (view-only; the agent holds while rewound), positive steps forward; the player pauses there (params: beats = non-zero whole number)",
+        log_params: &["beats", "edit", "chapter", "to"],
+        summary: "Move the Pair Pilot player (view-only; the agent holds while behind live). One of: edit = ±n edits from the current one, playing from that edit's card (past the last is live), like Option+→; to = edit-start, the start of the current edit, like ↺ / Option+←; chapter = n, the start of edit n (1-based), like a chapter on the timeline; beats = ±n beats (a sentence, an edit or a command), pausing there",
         requires_identity: true,
         destructive: false,
         handler: pair_seek,
@@ -931,10 +931,18 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pair.speed",
         log_params: &["value", "direction"],
-        summary: "Play the Pair Pilot player at a speed, like fast forward / rewind: forward stops at live and drops to 1x; speech only at 1x forward (params: value = 1|2|4|8, direction = forward|reverse, default forward)",
+        summary: "Set the Pair Pilot player's speed, like its −/+ stepper: it paces the live agent and replays alike; the voice follows up to 1.5×, above that only subtitles (params: value = 0.5|0.75|1|1.25|1.5|2|3|4). Reverse playback was removed",
         requires_identity: true,
         destructive: false,
         handler: pair_speed,
+    },
+    Command {
+        id: "pair.settings",
+        log_params: &["pause_ms", "narrate_first"],
+        summary: "Set how the Pair Pilot tile introduces each edit, like its Settings pane (params: pause_ms = 0–3000, the pause on each edit's chapter card; narrate_first = true|false, speak the explanation in full before typing)",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_settings,
     },
     Command {
         id: "pair.switch",
@@ -3573,36 +3581,103 @@ fn pair_relay(
             validate_pair_selections(selections)?;
         }
     }
-    // The tile works in JavaScript numbers: beats must be a safe integer.
-    const MAX_SAFE: i64 = (1 << 53) - 1;
-    if cmd == "pair.seek"
-        && !matches!(whole_number(params.get("beats")), Some(n) if n != 0 && (-MAX_SAFE..=MAX_SAFE).contains(&n))
-    {
-        return Err(AgentError::new(
-            "BAD_PARAMS",
-            "pair.seek needs a non-zero whole number of beats",
-            "Pass beats=-1 to step back one beat, beats=1 to step forward.",
-        ));
+    if cmd == "pair.seek" {
+        validate_pair_seek(params)?;
     }
     if cmd == "pair.speed" {
-        if !matches!(whole_number(params.get("value")), Some(1 | 2 | 4 | 8)) {
+        let value = params.get("value").and_then(|v| match v {
+            serde_json::Value::Number(n) => n.as_f64(),
+            serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
+            _ => None,
+        });
+        if !value.is_some_and(|v| PAIR_SPEEDS.contains(&v)) {
             return Err(AgentError::new(
                 "BAD_PARAMS",
-                "pair.speed needs value = 1, 2, 4 or 8",
-                "Pass value=2 (and direction=reverse to rewind).",
+                "pair.speed needs value = 0.5, 0.75, 1, 1.25, 1.5, 2, 3 or 4",
+                "Pass value=1.5 (the −/+ stepper's speeds).",
             ));
         }
-        if !matches!(text("direction"), None | Some("forward" | "reverse")) {
+        if !matches!(text("direction"), None | Some("forward")) {
             return Err(AgentError::new(
                 "BAD_PARAMS",
-                "pair.speed's direction is forward or reverse",
-                "Pass direction=forward or direction=reverse.",
+                "Reverse playback was removed (ADR 054)",
+                "Use pair.seek edit=-1 or to=edit-start to go back.",
+            ));
+        }
+    }
+    if cmd == "pair.settings" {
+        if params.get("pause_ms").is_some()
+            && !matches!(whole_number(params.get("pause_ms")), Some(n) if (0..=3000).contains(&n))
+        {
+            return Err(AgentError::new(
+                "BAD_PARAMS",
+                "pair.settings's pause_ms is a whole number from 0 to 3000",
+                "Pass pause_ms=1200.",
+            ));
+        }
+        if !matches!(text("narrate_first"), None | Some("true" | "false"))
+            && !params.get("narrate_first").is_some_and(|v| v.is_boolean())
+        {
+            return Err(AgentError::new(
+                "BAD_PARAMS",
+                "pair.settings's narrate_first is true or false",
+                "Pass narrate_first=false to speak while typing.",
             ));
         }
     }
     Ok(CommandOutcome::read(serde_json::json!({
         "relay": {"tile_id": tile_id, "cmd": cmd, "params": params}
     })))
+}
+
+/// The player's speeds (ADR 054): the −/+ stepper's.
+const PAIR_SPEEDS: [f64; 8] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+
+/// `pair.seek` takes exactly one of beats, edit, chapter or to (ADR 054).
+fn validate_pair_seek(params: &serde_json::Value) -> Result<(), AgentError> {
+    // The tile works in JavaScript numbers: counts must be safe integers.
+    const MAX_SAFE: i64 = (1 << 53) - 1;
+    let given: Vec<&str> = ["beats", "edit", "chapter", "to"]
+        .into_iter()
+        .filter(|k| {
+            params
+                .get(*k)
+                .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+        })
+        .collect();
+    let bad = |message: &str, hint: &str| Err(AgentError::new("BAD_PARAMS", message, hint));
+    match given.as_slice() {
+        ["to"] => {
+            if params.get("to").and_then(|v| v.as_str()).map(str::trim) != Some("edit-start") {
+                return bad("pair.seek's to is edit-start", "Pass to=edit-start.");
+            }
+        }
+        ["chapter"] => {
+            if !matches!(whole_number(params.get("chapter")), Some(n) if (1..=MAX_SAFE).contains(&n))
+            {
+                return bad(
+                    "pair.seek's chapter is a whole number from 1",
+                    "Pass chapter=1 for the first edit.",
+                );
+            }
+        }
+        [key @ ("beats" | "edit")] => {
+            if !matches!(whole_number(params.get(*key)), Some(n) if n != 0 && (-MAX_SAFE..=MAX_SAFE).contains(&n))
+            {
+                return bad(
+                    &format!("pair.seek needs a non-zero whole number of {key}"),
+                    &format!("Pass {key}=-1 to go back one, {key}=1 to go forward."),
+                );
+            }
+        }
+        _ => {
+            return bad(
+                "pair.seek takes one of: edit, to, chapter or beats",
+                "Pass edit=-1 (previous edit), to=edit-start, chapter=3 or beats=-1.",
+            )
+        }
+    }
+    Ok(())
 }
 
 fn pair_start(
@@ -3659,6 +3734,13 @@ fn pair_speed(
     params: &serde_json::Value,
 ) -> Result<CommandOutcome, AgentError> {
     pair_relay(context, "pair.speed", params)
+}
+
+fn pair_settings(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.settings", params)
 }
 
 /// `pair.switch` (ADR 053): resolves which tile of the caller's workstream
@@ -8419,6 +8501,15 @@ mod tests {
         ok("pair.seek", serde_json::json!({"beats": "-2"}));
         ok("pair.seek", serde_json::json!({"beats": 3}));
         bad("pair.seek", serde_json::json!({}));
+        // ADR 054: by edit, to the edit's start, or to a chapter; exactly one.
+        ok("pair.seek", serde_json::json!({"edit": "-1"}));
+        ok("pair.seek", serde_json::json!({"edit": 2}));
+        ok("pair.seek", serde_json::json!({"to": "edit-start"}));
+        ok("pair.seek", serde_json::json!({"chapter": "3"}));
+        bad("pair.seek", serde_json::json!({"edit": "0"}));
+        bad("pair.seek", serde_json::json!({"to": "end"}));
+        bad("pair.seek", serde_json::json!({"chapter": "0"}));
+        bad("pair.seek", serde_json::json!({"edit": 1, "beats": 1}));
         bad("pair.seek", serde_json::json!({"beats": "0"}));
         bad("pair.seek", serde_json::json!({"beats": "back"}));
         // Review #8: beats must be a safe integer for the tile (|n| < 2^53).
@@ -8441,16 +8532,28 @@ mod tests {
             serde_json::json!({"beats": i64::MIN.to_string()}),
         );
         bad("pair.seek", serde_json::json!({"beats": i64::MIN}));
+        // ADR 054: the stepper's speeds; reverse playback is gone.
+        ok("pair.speed", serde_json::json!({"value": "1.25"}));
+        ok("pair.speed", serde_json::json!({"value": 3}));
         ok(
             "pair.speed",
-            serde_json::json!({"value": "4", "direction": "reverse"}),
+            serde_json::json!({"value": "0.5", "direction": "forward"}),
         );
-        ok("pair.speed", serde_json::json!({"value": 2}));
-        bad("pair.speed", serde_json::json!({"value": "3"}));
+        bad("pair.speed", serde_json::json!({"value": "8"}));
         bad("pair.speed", serde_json::json!({}));
         bad(
             "pair.speed",
-            serde_json::json!({"value": "2", "direction": "up"}),
+            serde_json::json!({"value": "2", "direction": "reverse"}),
+        );
+        ok(
+            "pair.settings",
+            serde_json::json!({"pause_ms": "1200", "narrate_first": "false"}),
+        );
+        ok("pair.settings", serde_json::json!({"narrate_first": true}));
+        bad("pair.settings", serde_json::json!({"pause_ms": "3001"}));
+        bad(
+            "pair.settings",
+            serde_json::json!({"narrate_first": "maybe"}),
         );
         ok(
             "pair.say",

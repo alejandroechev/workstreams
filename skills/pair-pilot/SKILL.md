@@ -1,6 +1,6 @@
 ---
 name: pair-pilot
-description: 'Drive the Pair Pilot tile of the Workstreams workstream you are running in: start a pairing, send it words (and code selections) exactly like its ask box, pause, resume, step and scrub its player back and forth in time, and read its status, or switch a Copilot session tile to Pair Pilot and back. Uses the `workstreams agent` CLI over a local socket; no MCP, no secrets. Only works inside a Workstreams session tile, gated on $WORKSTREAMS_SOCKET. Trigger phrases - "/pair-pilot", "start a pairing", "ask the pair pilot", "pause the pair pilot", "rewind the pair pilot", "what is the pair pilot doing", "switch to pair pilot".'
+description: 'Drive the Pair Pilot tile of the Workstreams workstream you are running in: start a pairing, send it words (and code selections) exactly like its ask box, pause, resume, replay its edits (chapters), set its speed and how it introduces each edit, and read its status, or switch a Copilot session tile to Pair Pilot and back. Uses the `workstreams agent` CLI over a local socket; no MCP, no secrets. Only works inside a Workstreams session tile, gated on $WORKSTREAMS_SOCKET. Trigger phrases - "/pair-pilot", "start a pairing", "ask the pair pilot", "pause the pair pilot", "rewind the pair pilot", "what is the pair pilot doing", "switch to pair pilot".'
 ---
 
 # Pair Pilot (agent side)
@@ -8,7 +8,8 @@ description: 'Drive the Pair Pilot tile of the Workstreams workstream you are ru
 A **Pair Pilot tile** is a pairing: a Copilot agent drives — it types code into
 a shared editor at human pace and explains each step aloud — and the human
 navigates from the tile's ask box (ADR 051), following the present through
-subtitles and a DVR-style player (ADR 052). These commands do from a terminal
+subtitles and a player whose timeline is the agent's edits as chapters (ADR
+052, ADR 054). These commands do from a terminal
 exactly what the tile's controls do. They act on the Pair Pilot tile of the
 workstream you run in; if it has several, the oldest.
 
@@ -75,26 +76,40 @@ continues from the same place, like clearing it. `pair.say` also resumes on its
 own: after an interrupt the agent answers and carries on. There is no stop —
 to change course, say so with `pair.say`.
 
-## The player: step, scrub, speed, live
+## The player: edits, speed, live
 
 ```sh
-workstreams agent call pair.seek beats=-2            # two beats back (Option+← twice)
-workstreams agent call pair.seek beats=1             # one beat forward (Option+→)
-workstreams agent call pair.speed value=4 direction=reverse   # rewind at 4×
-workstreams agent call pair.speed value=1            # play at 1× (like ⏯)
+workstreams agent call pair.seek edit=-1             # the previous edit, from its card (twice ↺ / Option+←)
+workstreams agent call pair.seek to=edit-start       # the start of the current edit (↺ / Option+←)
+workstreams agent call pair.seek edit=1              # the next edit (Option+→); past the last one is live
+workstreams agent call pair.seek chapter=3           # edit 3, like its chapter on the timeline or in Changes
+workstreams agent call pair.seek beats=-2            # two beats back (a sentence, an edit or a command); pauses there
+workstreams agent call pair.speed value=1.5          # the −/+ stepper: 0.5, 0.75, 1, 1.25, 1.5, 2, 3 or 4
 workstreams agent call pair.live                     # back to live (Option+L)
 ```
 
-A beat is one spoken sentence, one edit or one command with its output.
-Rewinding is **view-only** — the files on disk always stay at "now" — and while
-the player is behind live **the agent holds**: its current step does not
-finish and no new one starts until playback reaches live again. Forward
-playback stops at live and drops to 1×. Speech plays only at 1× forward;
-faster or reversed playback shows subtitles only. `pair.seek` pauses the player
-where it lands, like a frame step. A rewind waits for a running command or
-save to finish first; if that takes more than 10 s, `pair.seek` /
-`pair.speed` fail with `PAIR_BUSY` (nothing happens later) — retry when it
-has finished.
+Each edit is a **chapter**: a card ("Edit 3 of 7 · fizzbuzz.js · lines 4–5 ·
+title"), a pause, the explanation spoken in full, then the typing. A seek by
+edit, chapter or `to=edit-start` plays from that edit's card; a seek by beats
+pauses where it lands. Moving back is **view-only** — the files on disk always
+stay at "now" — and while the player is behind live **the agent holds**: its
+current step does not finish and no new one starts until playback reaches live
+again. The speed paces the live agent and replays alike; the voice follows up
+to 1.5×, and above that only subtitles show. There is no reverse playback. A
+move back waits for a running command or save to finish first; if that takes
+more than 10 s, `pair.seek` fails with `PAIR_BUSY` (nothing happens later) —
+retry when it has finished.
+
+## How each edit is introduced
+
+```sh
+workstreams agent call pair.settings pause_ms=1200 narrate_first=true
+workstreams agent call pair.settings pause_ms=0 narrate_first=false   # no card pause; speak while typing
+```
+
+Like the Settings pane: `pause_ms` (0–3000) is how long each edit's chapter
+card shows before its narration; `narrate_first` speaks the explanation in full
+before typing. Both are optional and remembered by the tile.
 
 ## Switch a session tile to Pair Pilot, and back
 
@@ -140,14 +155,20 @@ Every pair command returns the same status:
   "session_id": "…",
   "waiting_question": null,
   "transcript": [{ "role": "navigator", "text": "Build FizzBuzz" }],
-  "playhead": { "behind_ms": 0, "speed": 1, "direction": "forward" }
+  "playhead": { "behind_ms": 0, "speed": 1, "chapter": 2 },
+  "settings": { "pause_ms": 1200, "narrate_first": true },
+  "chapters": [
+    { "index": 1, "file": "fizzbuzz.js", "title": "Create the fizzbuzz function", "at_ms": 4200, "added": 12, "removed": 0 },
+    { "index": 2, "file": "fizzbuzz.js", "title": "Print the first fifteen", "at_ms": 31800, "added": 5, "removed": 1 }
+  ]
 }
 ```
 
 `state` is `running`, `paused` or `idle`; `transcript` holds the latest ten
 lines (`agent`, `navigator`, `tool`, `system`, `interrupt`, `note`, `warning`);
-`playhead` says how far behind live the player is, and at what speed and
-direction it plays.
+`playhead` says how far behind live the player is, at what speed it plays and
+which edit (chapter) it is in; `chapters` lists every edit with its file,
+title, time and lines added and removed.
 
 ## Errors
 
@@ -155,8 +176,10 @@ direction it plays.
   one (Add tile → Pair Pilot).
 - `BAD_PARAMS`: `pair.start` needs `task`, `pair.say` needs `text` (and
   `selections` must be a JSON list of `{path, start_line, end_line}`),
-  `pair.seek` needs a non-zero whole `beats`, `pair.speed` needs `value` 1, 2,
-  4 or 8 and `direction` forward or reverse.
+  `pair.seek` needs exactly one of `edit` (non-zero), `to=edit-start`,
+  `chapter` (from 1) or `beats` (non-zero), `pair.speed` needs a `value` from
+  0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4 (reverse playback was removed), and
+  `pair.settings` takes `pause_ms` 0–3000 and `narrate_first` true or false.
 - `SWITCH_BUSY` / `NO_SESSION` / `SESSION_IN_USE` / `NOT_LOADED`
   (`pair.switch`): the session is mid-turn, the session tile has no linked
   Copilot session yet, another process still holds it, or the tile's

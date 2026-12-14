@@ -1944,10 +1944,11 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
     std::thread::spawn(move || {
         let mut state = "idle";
         let mut transcript: Vec<serde_json::Value> = Vec::new();
-        // The player (ADR 052): how far behind live, and at what speed.
+        // The player (ADR 052, ADR 054): how far behind live, at what speed, in which edit.
         let mut behind_ms = 0;
         let mut speed = serde_json::json!(1);
-        let mut direction = "forward".to_string();
+        let mut chapter = 3;
+        let mut settings = serde_json::json!({"pause_ms": 1200, "narrate_first": true});
         while let Ok(request) = rx.recv() {
             assert_eq!(request["tileId"], "p1");
             let params = &request["params"];
@@ -1980,34 +1981,47 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
                     );
                     continue;
                 }
-                "pair.seek" => {
+                "pair.seek" if params["beats"].is_string() => {
                     let beats: i64 = params["beats"].as_str().unwrap().parse().unwrap();
                     behind_ms = (behind_ms - beats * 1000).max(0);
                     state = "paused";
                 }
+                "pair.seek" => {
+                    // By edit: it plays from that edit's card.
+                    if let Some(edit) = params["edit"].as_str() {
+                        chapter = (chapter + edit.parse::<i64>().unwrap()).max(1);
+                    } else if let Some(n) = params["chapter"].as_str() {
+                        chapter = n.parse().unwrap();
+                    }
+                    behind_ms = (4 - chapter) * 1000;
+                    state = "running";
+                }
                 "pair.live" => {
                     behind_ms = 0;
-                    speed = serde_json::json!(1);
-                    direction = "forward".to_string();
+                    chapter = 3;
                     state = "running";
                 }
                 "pair.speed" => {
                     speed = serde_json::json!(params["value"]
                         .as_str()
                         .unwrap()
-                        .parse::<i64>()
+                        .parse::<f64>()
                         .unwrap());
-                    direction = params["direction"]
-                        .as_str()
-                        .unwrap_or("forward")
-                        .to_string();
-                    state = "running";
+                }
+                "pair.settings" => {
+                    if let Some(ms) = params["pause_ms"].as_str() {
+                        settings["pause_ms"] = serde_json::json!(ms.parse::<i64>().unwrap());
+                    }
+                    if let Some(on) = params["narrate_first"].as_str() {
+                        settings["narrate_first"] = serde_json::json!(on == "true");
+                    }
                 }
                 _ => {}
             }
             let status = serde_json::json!({
                 "state": state, "active_file": "fizzbuzz.js", "transcript": transcript,
-                "playhead": {"behind_ms": behind_ms, "speed": speed, "direction": direction}
+                "playhead": {"behind_ms": behind_ms, "speed": speed, "chapter": chapter},
+                "settings": settings
             });
             tile_relay.reply(request["requestId"].as_str().unwrap(), Ok(status));
         }
@@ -2082,20 +2096,34 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
     let (code, _) = run(&mine, &["pair.stop"]);
     assert_ne!(code, Some(0));
 
-    // The player (ADR 052): step back two beats, rewind at 4x, go live.
+    // The player (ADR 052): step back two beats.
     let (code, seek) = run(&mine, &["pair.seek", "beats=-2"]);
     assert_eq!(code, Some(0), "{seek}");
     assert_eq!(seek["data"]["state"], "paused");
     assert_eq!(seek["data"]["playhead"]["behind_ms"], 2000);
-    let (code, speed) = run(&mine, &["pair.speed", "value=4", "direction=reverse"]);
+    // ADR 054: back an edit, to a chapter, the stepper's speeds, the edit settings, and live.
+    let (code, back) = run(&mine, &["pair.seek", "edit=-1"]);
+    assert_eq!(code, Some(0), "{back}");
+    assert_eq!(back["data"]["playhead"]["chapter"], 2);
+    let (_, first) = run(&mine, &["pair.seek", "chapter=1"]);
+    assert_eq!(first["data"]["playhead"]["chapter"], 1);
+    let (code, speed) = run(&mine, &["pair.speed", "value=1.5"]);
     assert_eq!(code, Some(0), "{speed}");
-    assert_eq!(speed["data"]["playhead"]["speed"], 4);
-    assert_eq!(speed["data"]["playhead"]["direction"], "reverse");
+    assert_eq!(speed["data"]["playhead"]["speed"], 1.5);
+    let (code, set) = run(
+        &mine,
+        &["pair.settings", "pause_ms=0", "narrate_first=false"],
+    );
+    assert_eq!(code, Some(0), "{set}");
+    assert_eq!(
+        set["data"]["settings"],
+        serde_json::json!({"pause_ms": 0, "narrate_first": false})
+    );
     let (code, live) = run(&mine, &["pair.live"]);
     assert_eq!(code, Some(0));
     assert_eq!(
         live["data"]["playhead"],
-        serde_json::json!({"behind_ms": 0, "speed": 1, "direction": "forward"})
+        serde_json::json!({"behind_ms": 0, "speed": 1.5, "chapter": 3})
     );
     // A question asked while rewound, with a selection, lands at live.
     run(&mine, &["pair.seek", "beats=-1"]);
@@ -2117,7 +2145,12 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
     let (code, bad) = run(&mine, &["pair.seek", "beats=0"]);
     assert_ne!(code, Some(0));
     assert_eq!(bad["code"], "BAD_PARAMS");
-    let (_, bad) = run(&mine, &["pair.speed", "value=3"]);
+    let (_, bad) = run(&mine, &["pair.speed", "value=8"]);
+    assert_eq!(bad["code"], "BAD_PARAMS");
+    // Reverse playback was removed (ADR 054).
+    let (_, bad) = run(&mine, &["pair.speed", "value=2", "direction=reverse"]);
+    assert_eq!(bad["code"], "BAD_PARAMS");
+    let (_, bad) = run(&mine, &["pair.seek", "edit=1", "beats=1"]);
     assert_eq!(bad["code"], "BAD_PARAMS");
     let (_, bad) = run(&mine, &["pair.say", "text=x", "selections=fizzbuzz.js:4"]);
     assert_eq!(bad["code"], "BAD_PARAMS");
@@ -2274,6 +2307,7 @@ fn the_pair_pilot_skill_documents_its_commands() {
         "pair.seek",
         "pair.live",
         "pair.speed",
+        "pair.settings",
         "pair.switch",
     ] {
         assert!(

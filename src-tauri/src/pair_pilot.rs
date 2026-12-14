@@ -38,7 +38,8 @@ pub const SYSTEM_PROMPT: &str = r#"You are Pair Pilot, the DRIVER in a live pair
 How to work:
 - Call ONE tool at a time and wait for its result before calling the next. Never issue parallel tool calls: the navigator hears one voice and watches one caret.
 - Work in small, visible steps. Prefer edits of about 5–40 lines; never dump a large file at once — build files up across several type_code (mode "append") or replace_code calls.
-- Before each edit, explain WHAT you're about to do and WHY in one or two short, spoken-style sentences. Put that in the tool's "explanation" argument — it is spoken aloud while you type. Do not call say separately for the same explanation.
+- Before each edit, explain WHAT you're about to do and WHY in one or two short, spoken-style sentences. Put that in the tool's "explanation" argument — it is spoken aloud before you type. Do not call say separately for the same explanation.
+- Give every type_code and replace_code call a "title": a 2–5 word chapter title for the edit, like "Handle 15 first" or "Add the test runner". The navigator sees each edit as a chapter with that title.
 - Write code ONLY with type_code / replace_code. Run commands ONLY with run_command. You may read files with view, glob and grep. You have no other way to change the workspace.
 - Never create, edit, move or delete files with run_command (no touch, rm, mv, cp, mkdir, sed -i, redirections like > or >>, tee, heredocs into files, git checkout/restore/apply, or scripts that write files) — not even if the navigator asks. Every file change must be typed with type_code or replace_code so the navigator watches it; an empty file is type_code with empty code. run_command is only for running, testing and inspecting; such commands are refused. If a file must be moved or deleted, ask the navigator to do it.
 - Use say for anything else you want to tell the navigator (greetings, summaries, answers). Keep spoken text short and conversational: plain sentences, no markdown, no code, no bullet lists, no file contents. Say "fizzbuzz dot js", not code.
@@ -64,22 +65,24 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "type_code",
-            description: "Type code into a workspace file at human pace while speaking `explanation` aloud, then save it. mode 'overwrite' (default) replaces the whole file with `code`; mode 'append' adds `code` to the end. Keep each call to roughly 5–40 lines. Returns 'typed N chars into <path>' or an INTERRUPTED message (the part typed so far is usually saved; the message says how to finish).",
+            description: "Type code into a workspace file at human pace after speaking `explanation` aloud, then save it. mode 'overwrite' (default) replaces the whole file with `code` (only the lines that differ are retyped); mode 'append' adds `code` to the end. Keep each call to roughly 5–40 lines. Returns 'typed N chars into <path>' or an INTERRUPTED message (the part typed so far is usually saved; the message says how to finish).",
             parameters: json!({"type":"object","properties":{
                 "path":{"type":"string","description":"File path relative to the workspace root."},
                 "code":{"type":"string","description":"The exact code to type."},
                 "explanation":{"type":"string","description":"One or two spoken sentences: what you're typing and why."},
+                "title":{"type":"string","description":"A 2–5 word chapter title for this edit, e.g. \"Create the fizzbuzz function\"."},
                 "mode":{"type":"string","enum":["overwrite","append"],"description":"Default 'overwrite'."}},
                 "required":["path","code","explanation"]}),
         },
         ToolSpec {
             name: "replace_code",
-            description: "Replace an exact snippet in an existing workspace file: highlights `find`, speaks `explanation`, deletes the snippet visibly and types `replace` at human pace, then saves. `find` must occur exactly once (copy it exactly, including indentation). Returns an error if not found exactly once, or an INTERRUPTED message (the part done so far is usually saved; the message says how to finish).",
+            description: "Replace an exact snippet in an existing workspace file: highlights `find`, speaks `explanation`, then visibly retypes only the parts of `replace` that differ, then saves. `find` must occur exactly once (copy it exactly, including indentation). Returns an error if not found exactly once, or an INTERRUPTED message (the part done so far is usually saved; the message says how to finish).",
             parameters: json!({"type":"object","properties":{
                 "path":{"type":"string","description":"File path relative to the workspace root."},
                 "find":{"type":"string","description":"Exact existing text to replace (must match exactly once)."},
                 "replace":{"type":"string","description":"Replacement text."},
-                "explanation":{"type":"string","description":"One or two spoken sentences: what you're changing and why."}},
+                "explanation":{"type":"string","description":"One or two spoken sentences: what you're changing and why."},
+                "title":{"type":"string","description":"A 2–5 word chapter title for this edit, e.g. \"Handle 15 first\"."}},
                 "required":["path","find","replace","explanation"]}),
         },
         ToolSpec {
@@ -959,6 +962,31 @@ pub fn agent_event(event_type: &str, data: &Value, from_subagent: bool) -> Optio
             Some(
                 json!({"kind": "tool_note", "text": format!("{tool} {target}").trim().to_string()}),
             )
+        }
+        // The model's reasoning summary, when it streams one (ADR 054): the thinking card's latest line.
+        "assistant.reasoning_delta" => {
+            let text = data
+                .get("deltaContent")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let id = data
+                .get("reasoningId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (!text.is_empty())
+                .then(|| json!({"kind": "reasoning", "id": id, "text": text, "delta": true}))
+        }
+        "assistant.reasoning" => {
+            let text = data
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let id = data
+                .get("reasoningId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (!text.is_empty()).then(|| json!({"kind": "reasoning", "id": id, "text": text}))
         }
         "session.idle" => Some(json!({
             "kind": "idle",
@@ -4021,6 +4049,52 @@ mod tests {
         within(2, move || o.cancel("other"));
         drop(guard);
         assert!(*ops.op("other").lock().unwrap());
+    }
+
+    #[test]
+    fn edits_take_a_short_chapter_title_and_the_prompt_asks_for_one() {
+        for name in ["type_code", "replace_code"] {
+            let spec = tool_specs().into_iter().find(|t| t.name == name).unwrap();
+            let title = &spec.parameters["properties"]["title"];
+            assert_eq!(title["type"], "string", "{name}");
+            assert!(title["description"].as_str().unwrap().contains("2–5 word"));
+            // Optional: an edit without one falls back to its explanation.
+            let required = spec.parameters["required"].as_array().unwrap();
+            assert!(!required.iter().any(|r| r == "title"), "{name}");
+        }
+        assert!(SYSTEM_PROMPT.contains("\"title\": a 2–5 word chapter title"));
+    }
+
+    #[test]
+    fn maps_the_reasoning_summary_for_the_thinking_card() {
+        assert_eq!(
+            agent_event(
+                "assistant.reasoning_delta",
+                &json!({"reasoningId": "r1", "deltaContent": "Deciding"}),
+                false
+            ),
+            Some(json!({"kind": "reasoning", "id": "r1", "text": "Deciding", "delta": true}))
+        );
+        assert_eq!(
+            agent_event(
+                "assistant.reasoning",
+                &json!({"reasoningId": "r1", "content": " Deciding how. "}),
+                false
+            ),
+            Some(json!({"kind": "reasoning", "id": "r1", "text": "Deciding how."}))
+        );
+        assert_eq!(
+            agent_event(
+                "assistant.reasoning_delta",
+                &json!({"deltaContent": ""}),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            agent_event("assistant.reasoning", &json!({"content": "x"}), true),
+            None
+        );
     }
 
     #[test]
