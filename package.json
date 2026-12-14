@@ -28,6 +28,7 @@
     "discipline-audit": "node scripts/discipline-audit.mjs",
     "code-review:smoke": "node scripts/code-review-smoke.mjs",
     "smoke:pair": "vitest run --config vitest.smoke.config.ts",
+    "check:native-speech": "cargo run -q --manifest-path src-tauri/Cargo.toml -p workstreams --example native_speech_check",
     "file-comments:smoke": "npx vite-node scripts/file-comments-smoke.mjs",
     "harness": "node scripts/harness.mjs",
     "db-model": "node scripts/gen-db-model.mjs",

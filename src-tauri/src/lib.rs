@@ -34,6 +34,7 @@ mod loop_cli;
 mod loop_definition;
 mod loop_verifier;
 mod loops;
+pub mod native_speech;
 mod orphan_prs;
 pub mod pair_pilot;
 pub mod periodic_runner;
@@ -7857,6 +7858,11 @@ pub fn run() {
             pair_pilot::pair_run_command,
             pair_pilot::pair_kill_command,
             pair_pilot::pair_cli_reply,
+            native_speech::speech_list_voices,
+            native_speech::speech_speak,
+            native_speech::speech_stop,
+            native_speech::speech_pause,
+            native_speech::speech_resume,
             get_pr_inbox,
             configure_pr_inbox,
             add_pipeline_watch,
