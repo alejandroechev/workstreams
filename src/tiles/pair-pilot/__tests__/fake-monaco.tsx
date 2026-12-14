@@ -21,6 +21,14 @@ export class FakeModel {
   getValue() {
     return this.value;
   }
+  getLineCount() {
+    return this.value.split("\n").length;
+  }
+  /** Decoration id → its current range (set by the fake editor). */
+  ranges = new Map<string, Range>();
+  getDecorationRange(id: string) {
+    return this.ranges.get(id) ?? null;
+  }
   setValue(v: string) {
     this.value = v;
   }
@@ -69,8 +77,38 @@ export function createFakeEditor() {
     visible: null as null | { top: number; height: number },
     options: {} as Record<string, unknown>,
     getModel: () => model,
-    decorations: [] as Array<{ range: Range }>,
-    deltaDecorations: (_old: string[], next: Array<{ range: Range }>) => ((editor.decorations = next), next.map((_, i) => `d${i}`)),
+    decorations: [] as Array<{ range: Range; options?: Record<string, unknown> }>,
+    /** Every decoration collection by its ids' prefix, as the editor holds them now. */
+    collections: new Map<string, Array<{ range: Range; options?: Record<string, unknown> }>>(),
+    seq: 0,
+    deltaDecorations: (old: string[], next: Array<{ range: Range; options?: Record<string, unknown> }>) => {
+      for (const id of old) model.ranges.delete(id);
+      const prefix = old[0]?.split("-")[0] ?? `c${++editor.seq}`;
+      editor.collections.set(prefix, next);
+      editor.decorations = next;
+      return next.map((d, i) => {
+        const id = `${prefix}-${i}`;
+        model.ranges.set(id, d.range);
+        return id;
+      });
+    },
+    zoneMap: new Map<string, { afterLineNumber: number; heightInLines: number; domNode: HTMLElement }>(),
+    get zones() {
+      return [...editor.zoneMap.values()];
+    },
+    changeViewZones: (fn: (acc: { addZone(z: { afterLineNumber: number; heightInLines: number; domNode: HTMLElement }): string; removeZone(id: string): void }) => void) => {
+      fn({
+        addZone: (z) => {
+          const id = `z${++editor.seq}`;
+          editor.zoneMap.set(id, z);
+          return id;
+        },
+        removeZone: (id) => void editor.zoneMap.delete(id),
+      });
+    },
+    revealed: [] as Array<{ start: number; end: number }>,
+    revealLinesInCenter: (start: number, end: number) => editor.revealed.push({ start, end }),
+    revealLineInCenter: (line: number) => editor.revealed.push({ start: line, end: line }),
     revealPositionInCenterIfOutsideViewport: () => {},
     getScrolledVisiblePosition: () => editor.visible,
     getVisibleRanges: () => [{ startLineNumber: 2, endLineNumber: 9 }],

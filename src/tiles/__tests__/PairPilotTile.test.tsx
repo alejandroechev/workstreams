@@ -60,6 +60,13 @@ function installSpeech() {
   return synth;
 }
 
+/** Opens a file with the header's "Open file…" switcher (ADR 054). */
+async function openWithSwitcher(name: string) {
+  fireEvent.click(await screen.findByTestId("pp-open-switcher"));
+  fireEvent.change(screen.getByTestId("pp-switcher-input"), { target: { value: name } });
+  fireEvent.click(await screen.findByText(name, { selector: '[data-testid="pp-switcher-item"]' }));
+}
+
 beforeEach(() => {
   (window as unknown as Record<string, unknown>).__WS_PAIR_FAKE_THINK_MS__ = 0;
   installSpeech();
@@ -128,17 +135,16 @@ describe("PairPilotTile", () => {
 
   it("lists files, opens another read-only, and returns to the live file", async () => {
     const { backend } = setup(JSON.stringify({ pair: { speed: 0, muted: true, transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }), W, { "notes.md": "# Notes" });
-    fireEvent.click(await screen.findByTestId("pp-tabs-menu"));
-    fireEvent.click(await screen.findByText("notes.md"));
+    await openWithSwitcher("notes.md");
     await waitFor(() => expect(screen.getByTestId("pp-editor-text").textContent).toBe("# Notes"));
     expect(screen.getByTestId("pp-follow").getAttribute("aria-pressed")).toBe("false");
-    expect(screen.getAllByTestId("pp-tab").map((t) => t.getAttribute("data-path"))).toEqual(["notes.md"]);
-    // Clicking the shown tab again leaves it as it is (no reload, no flash).
+    expect(screen.getByTestId("pp-file-path").textContent).toBe("notes.md");
+    expect(screen.queryByTestId("pp-tab")).toBeNull();
+    // Opening the shown file again leaves it as it is (no reload, no flash).
     const reads = vi.spyOn(backend.pairPilot(), "readFile");
-    fireEvent.click(screen.getAllByTestId("pp-tab")[0]!);
+    await openWithSwitcher("notes.md");
     expect(reads).not.toHaveBeenCalled();
     expect(screen.getByTestId("pp-editor-text").textContent).toBe("# Notes");
-    fireEvent.click(screen.getByTestId("pp-tabs-menu"));
     fireEvent.click(screen.getByTestId("pp-open-explorer"));
     expect(screen.getByTestId("explorer").textContent).toContain(`${W}/notes.md`);
     fireEvent.click(screen.getByTestId("pp-explorer-close"));
@@ -197,6 +203,7 @@ describe("PairPilotTile panes (ADR 052)", () => {
     const transcript = [{ id: 1, role: "agent", text: "hi", ts: 1 }];
     const { changes } = setup(JSON.stringify({ pair: { transcript, pane: "chat" } }));
     expect((await screen.findByTestId("pp-pane")).getAttribute("data-pane")).toBe("chat");
+    expect(screen.queryByTestId("pp-changes")).toBeNull();
     fireEvent.click(screen.getByTestId("pp-rail-tools"));
     expect(screen.getAllByTestId("pp-pane").map((p) => p.getAttribute("data-pane"))).toEqual(["tools"]);
     fireEvent.click(screen.getByTestId("pp-rail-tools"));
@@ -205,38 +212,113 @@ describe("PairPilotTile panes (ADR 052)", () => {
   });
 });
 
-describe("PairPilotTile player (ADR 052)", () => {
-  it("steps back with Option+←, shows the behind chip, and goes live with Option+L; Option+Space and ⏯ pause and play", async () => {
-    setup(JSON.stringify({ pair: { speed: 8, muted: true } }));
+describe("PairPilotTile player (ADR 054)", () => {
+  it("Option+Space and ⏯ play and pause; Option+−/= and −/+ step the speed; Option+← and ↺ replay the edit; Option+L and the chip go live", async () => {
+    setup(JSON.stringify({ pair: { speed: 8, muted: true, pauseMs: 0, narrateFirst: false } }));
     fireEvent.change(await screen.findByTestId("pp-task"), { target: { value: "Build FizzBuzz" } });
     fireEvent.click(screen.getByTestId("pp-start"));
     await waitFor(() => expect(Number(screen.getByTestId("pp-editor").getAttribute("data-length"))).toBeGreaterThan(3), { timeout: 5000 });
-    const ask = screen.getByTestId("pp-ask") as HTMLInputElement;
+    const ask = screen.getByTestId("pp-ask") as HTMLTextAreaElement;
+    const status = () => screen.getByTestId("pp-status").textContent;
+    // The start of this edit: it replays from its card (behind live, playing).
     fireEvent.keyDown(ask, { code: "ArrowLeft", key: "ArrowLeft", altKey: true });
-    expect(screen.getByTestId("pp-behind").textContent).toMatch(/behind — back to live$/);
-    expect(screen.getByTestId("pp-status").textContent).toBe("Paused");
-    expect(screen.getAllByTestId("pp-tl-marker").map((m) => m.getAttribute("data-kind"))).toContain("edit");
+    expect(screen.getByTestId("pp-behind").textContent).toMatch(/behind · Back to live$/);
+    expect(status()).toBe("1× · Replaying");
     fireEvent.keyDown(ask, { code: "KeyL", key: "¬", altKey: true });
     expect(screen.queryByTestId("pp-behind")).toBeNull();
-    expect(screen.getByTestId("pp-status").textContent).toBe("1× · Typing");
+    expect(status()).toMatch(/^1× · /);
     fireEvent.keyDown(ask, { code: "Space", key: " ", altKey: true });
-    expect(screen.getByTestId("pp-status").textContent).toBe("Paused");
+    expect(status()).toBe("Paused");
     fireEvent.click(screen.getByTestId("pp-play"));
-    expect(screen.getByTestId("pp-status").textContent).not.toBe("Paused");
-    fireEvent.keyDown(ask, { code: "ArrowRight", key: "ArrowRight", altKey: true, shiftKey: true });
-    expect(screen.getByTestId("pp-status").textContent).toBe("1× · Typing");
-    fireEvent.click(screen.getByTestId("pp-rewind"));
-    expect(screen.getByTestId("pp-status").textContent).toBe("2× reverse · Replaying");
-    fireEvent.click(screen.getByTestId("pp-forward"));
-    expect(screen.getByTestId("pp-status").textContent).toBe("2× · Replaying");
-    fireEvent.click(screen.getByTestId("pp-step-back"));
-    fireEvent.click(screen.getByTestId("pp-step-forward"));
-    fireEvent.click(screen.getAllByTestId("pp-tl-marker")[0]!);
+    expect(status()).not.toBe("Paused");
+    fireEvent.keyDown(ask, { code: "Equal", key: "≠", altKey: true });
+    expect(screen.getByTestId("pp-speed-value").textContent).toBe("1.25×");
+    fireEvent.click(screen.getByTestId("pp-slower"));
+    fireEvent.keyDown(ask, { code: "Minus", key: "–", altKey: true });
+    expect(screen.getByTestId("pp-speed-value").textContent).toBe("0.75×");
+    fireEvent.click(screen.getByTestId("pp-faster"));
+    expect(screen.getByTestId("pp-speed-value").textContent).toBe("1×");
+    fireEvent.click(screen.getByTestId("pp-restart"));
     expect(screen.getByTestId("pp-behind")).toBeTruthy();
+    // Past the last edit, the next edit is live.
+    fireEvent.keyDown(ask, { code: "ArrowRight", key: "ArrowRight", altKey: true });
+    expect(screen.queryByTestId("pp-behind")).toBeNull();
+    fireEvent.click(screen.getByTestId("pp-restart"));
     fireEvent.click(screen.getByTestId("pp-behind"));
     expect(screen.queryByTestId("pp-behind")).toBeNull();
-    // Other Option keys are not the player's.
+    // Reverse speeds are gone, and other Option keys are not the player's.
+    fireEvent.keyDown(ask, { code: "ArrowLeft", key: "ArrowLeft", altKey: true, shiftKey: true });
+    expect(screen.queryByTestId("pp-behind")).toBeNull();
     fireEvent.keyDown(ask, { code: "KeyK", key: "˚", altKey: true });
+  });
+
+  it("shows each edit's chapter card, and its edits in the Changes pane, open by default", async () => {
+    setup(JSON.stringify({ pair: { speed: 0, pauseMs: 400 } }));
+    fireEvent.change(await screen.findByTestId("pp-task"), { target: { value: "Build FizzBuzz" } });
+    fireEvent.click(screen.getByTestId("pp-start"));
+    expect((await screen.findByTestId("pp-pane")).getAttribute("data-pane")).toBe("changes");
+    await waitFor(() => expect(screen.getByTestId("pp-edit-card-head").textContent).toMatch(/^Edit 1 of 1 · fizzbuzz\.js · lines 1–12$/), { timeout: 5000 });
+    await waitFor(() => expect(screen.getAllByTestId("pp-change").map((c) => c.textContent)).toEqual([expect.stringContaining("1. Create the fizzbuzz function")]), { timeout: 5000 });
+    expect(screen.getByTestId("pp-changes-file").getAttribute("data-file")).toBe("fizzbuzz.js");
+    await waitFor(() => expect(screen.getByTestId("pp-subtitle").getAttribute("data-role")).toBe("question"), { timeout: 5000 });
+    expect(screen.queryByTestId("pp-edit-card")).toBeNull();
+    // The marks: every line is new since the session started.
+    expect(screen.getByTestId("pp-file-stat").textContent).toMatch(/^· \+12 −0 ~0 since session start$/);
+    fireEvent.click(screen.getAllByTestId("pp-change")[0]!);
+    expect(screen.getByTestId("pp-behind")).toBeTruthy();
+  });
+
+  it("Cmd+P (Ctrl+P off macOS) opens the file switcher; Escape closes it", async () => {
+    setup(JSON.stringify({ pair: { speed: 0, transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }), W, { "notes.md": "# Notes" });
+    const ask = await screen.findByTestId("pp-ask");
+    fireEvent.keyDown(ask, { code: "KeyP", key: "p", metaKey: true, ctrlKey: false });
+    fireEvent.keyDown(ask, { code: "KeyP", key: "p", ctrlKey: true, metaKey: false });
+    const input = await screen.findByTestId("pp-switcher-input");
+    expect(screen.getAllByTestId("pp-switcher-item").map((i) => i.getAttribute("data-path"))).toContain("notes.md");
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByTestId("pp-switcher")).toBeNull();
+  });
+
+  it("speaks with the native voice when the backend has one (ADR 054), Premium voices first, keeping the chosen id", async () => {
+    const backend = new MemoryBackend();
+    const spoken: string[] = [];
+    const listeners: Array<(e: { utterance: string; kind: "start" | "finish" | "cancel" }) => void> = [];
+    backend.nativeSpeech = () => ({
+      listVoices: async () => [
+        { id: "ava", name: "Ava (Premium)", language: "en-US", quality: "premium" as const },
+        { id: "sam", name: "Samantha", language: "en-US", quality: "default" as const },
+      ],
+      speak: async (req) => {
+        spoken.push(`${req.voiceId}:${req.text}`);
+        setTimeout(() => listeners.forEach((l) => l({ utterance: req.utterance, kind: "finish" })), 1);
+      },
+      stop: async () => {},
+      pause: async () => {},
+      resume: async () => {},
+      onEvent: (cb) => {
+        listeners.push(cb);
+        return () => {};
+      },
+    });
+    const changes: string[] = [];
+    render(
+      <BackendProvider backend={backend}>
+        <PairPilotTile tileId="t1" workstreamDir={W} isFocused configJson={JSON.stringify({ pair: { speed: 0, voice: "Samantha", transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } })} onConfigChange={(c) => changes.push(c)} />
+      </BackendProvider>,
+    );
+    fireEvent.click(await screen.findByTestId("pp-rail-settings"));
+    await waitFor(() => expect([...screen.getByTestId("pp-voice").querySelectorAll("option")].map((o) => o.textContent)).toEqual(["Ava (Premium)", "Samantha"]));
+    // v1 stored a name: it maps to that voice's id.
+    expect((screen.getByTestId("pp-voice") as HTMLSelectElement).value).toBe("sam");
+    expect(screen.getByTestId("pp-voice-engine").textContent).toBe("(macOS voices)");
+    fireEvent.change(screen.getByTestId("pp-voice"), { target: { value: "ava" } });
+    await waitFor(() => expect(readPairConfig(changes.slice(-1)[0]).voice).toBe("ava"));
+    fireEvent.click(screen.getAllByTestId("pp-lab-play")[0]!);
+    await waitFor(() => expect(spoken[0]).toMatch(/^ava:I'm adding a check/));
+    fireEvent.click(screen.getByTestId("pp-lab-stop"));
+    fireEvent.change(screen.getByTestId("pp-pause"), { target: { value: "2000" } });
+    fireEvent.click(screen.getByTestId("pp-narrate-first"));
+    await waitFor(() => expect(readPairConfig(changes.slice(-1)[0])).toMatchObject({ pauseMs: 2000, narrateFirst: false }));
   });
 });
 
@@ -289,10 +371,10 @@ describe("PairPilotTile review round 1", () => {
   it("#4 rewound, a file is never shown as today's version in disguise", async () => {
     setup(JSON.stringify({ pair: { speed: 0 } }), W, { "notes.md": "# Notes" });
     await untilQuestion();
-    fireEvent.click(screen.getByTestId("pp-tabs-menu"));
-    fireEvent.click(await screen.findByText("notes.md"));
+    await openWithSwitcher("notes.md");
     await waitFor(() => expect(screen.getByTestId("pp-editor-text").textContent).toBe("# Notes"));
     fireEvent.click(screen.getAllByTestId("pp-tl-marker")[0]!);
+    fireEvent.keyDown(screen.getByTestId("pp-ask"), { code: "Space", key: " ", altKey: true });
     expect(screen.getByTestId("pp-behind")).toBeTruthy();
     // No history for notes.md: today's version, said so, and a chip says "now".
     expect(screen.getByTestId("pp-history-note").textContent).toMatch(/No earlier version of notes\.md is known/);
@@ -300,7 +382,7 @@ describe("PairPilotTile review round 1", () => {
     act(() => fakeMonaco.editor!.select(1, 1, 1, 4));
     await waitFor(() => expect(screen.getAllByTestId("pp-chip").map((c) => c.getAttribute("data-label"))).toEqual(["notes.md:1 (now)"]), { timeout: 2000 });
     // fizzbuzz.js did not exist yet at the start.
-    fireEvent.click(screen.getAllByTestId("pp-tab").find((t) => t.getAttribute("data-path") === "fizzbuzz.js")!);
+    await openWithSwitcher("fizzbuzz.js");
     expect(screen.getByTestId("pp-history-note").textContent).toMatch(/fizzbuzz\.js did not exist at this moment/);
     expect(screen.getByTestId("pp-editor-text").textContent).toBe("");
   });
@@ -313,10 +395,8 @@ describe("PairPilotTile review round 2", () => {
     const read = port.readFile.bind(port);
     const gates: Record<string, () => void> = {};
     vi.spyOn(port, "readFile").mockImplementation((root, path) => new Promise((r) => (gates[path.split("/").pop()!] = () => r(read(root, path)))));
-    fireEvent.click(await screen.findByTestId("pp-tabs-menu"));
-    fireEvent.click(await screen.findByText("a.md"));
-    fireEvent.click(screen.getByTestId("pp-tabs-menu"));
-    fireEvent.click(await screen.findByText("b.md"));
+    await openWithSwitcher("a.md");
+    await openWithSwitcher("b.md");
     await act(async () => gates["b.md"]!());
     await act(async () => gates["a.md"]!());
     expect(screen.getByTestId("pp-editor").getAttribute("data-path")).toBe("b.md");
@@ -328,8 +408,7 @@ describe("PairPilotTile review round 3", () => {
   it("#5 a pinned tab shows the file as the agent left it, not a stale earlier read", async () => {
     const { backend } = setup(JSON.stringify({ pair: { speed: 0, transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }), W, { "notes.md": "# Notes" });
     const handlers = (backend.pairPilot() as unknown as { handlers: Map<string, { onToolCall(c: unknown): Promise<string> }> }).handlers;
-    fireEvent.click(await screen.findByTestId("pp-tabs-menu"));
-    fireEvent.click(await screen.findByText("notes.md"));
+    await openWithSwitcher("notes.md");
     await waitFor(() => expect(screen.getByTestId("pp-editor-text").textContent).toBe("# Notes"));
     // The agent rewrites notes.md, then moves on to another file.
     await act(async () => {

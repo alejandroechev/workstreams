@@ -1,13 +1,14 @@
 /**
- * Pair Pilot v2's view of the present (ADR 052): subtitles over the editor,
- * the "behind live" chip and the DVR-style player bar. Presentational only;
+ * Pair Pilot's view of the present (ADR 052, ADR 054): subtitles over the
+ * editor and the player bar with its chapter timeline. Presentational only;
  * the tile passes the playhead's view in.
  */
-import { forwardRef } from "react";
+import { forwardRef, useState } from "react";
 import { PlayIcon } from "@heroicons/react/24/solid";
-import { BackwardIcon, ChevronLeftIcon, ChevronRightIcon, ForwardIcon, PauseIcon, PlayIcon as PlayOutlineIcon, ArrowUturnRightIcon } from "@heroicons/react/24/outline";
+import { ArrowUturnLeftIcon, ArrowUturnRightIcon, ForwardIcon, MinusIcon, PauseIcon, PlayIcon as PlayOutlineIcon, PlusIcon } from "@heroicons/react/24/outline";
 import type { PairPlayback } from "../../domain/pair-pilot/controller";
-import { formatClock, type CommandState, type MarkerKind, type Subtitle } from "../../domain/pair-pilot/timeline";
+import { PLAY_SPEEDS, formatClock, type Chapter, type CommandState, type MarkerKind, type Subtitle } from "../../domain/pair-pilot/timeline";
+import { chapterPreview, chapterSegments, speedLabel } from "../../domain/pair-pilot/view";
 
 const SUBTITLE_COLORS: Record<Subtitle["role"], string> = { agent: "#f5f5f5", navigator: "#89b4fa", question: "#f9e2af" };
 
@@ -78,21 +79,6 @@ export const Subtitles = forwardRef<HTMLDivElement, { subtitle: Subtitle | null;
   );
 });
 
-/** "N behind — back to live", on the editor while rewound. */
-export function BehindChip({ behindMs, onLive }: { behindMs: number; onLive(): void }) {
-  return (
-    <button
-      data-testid="pp-behind"
-      onClick={onLive}
-      title="Back to live (Option+L)"
-      style={{ position: "absolute", top: 6, right: 10, zIndex: 4, display: "inline-flex", alignItems: "center", gap: 4, background: "#f9e2af", color: "#11111b", border: "none", borderRadius: 9, padding: "2px 8px", font: "11px -apple-system, system-ui, sans-serif", cursor: "pointer" }}
-    >
-      <ArrowUturnRightIcon style={{ width: 11, height: 11 }} />
-      {formatClock(behindMs)} behind — back to live
-    </button>
-  );
-}
-
 export const MARKER_COLORS: Record<MarkerKind, string> = { edit: "#cba6f7", command: "#a6e3a1", question: "#f9e2af" };
 
 export interface PlayerBarProps {
@@ -101,73 +87,139 @@ export interface PlayerBarProps {
   label: string;
   /** The agent's status, for `data-status`. */
   status: string;
-  onRewind(): void;
-  onStepBack(): void;
   onPlayPause(): void;
-  onStepForward(): void;
-  onForward(): void;
+  onSlower(): void;
+  onFaster(): void;
+  /** ↺: the start of this edit (twice quickly: the previous one). */
+  onRestart(): void;
+  onNextEdit(): void;
+  onLive(): void;
+  /** A click anywhere on the timeline (a chapter segment too) seeks there, like YouTube's. */
   onSeek(t: number): void;
 }
 
-const playerBtn: React.CSSProperties = { width: 24, height: 20, border: "1px solid #45475a", borderRadius: 3, background: "#2a2b3d", color: "#cdd6f4", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", padding: 0 };
+const playerBtn: React.CSSProperties = { height: 22, minWidth: 24, border: "1px solid #45475a", borderRadius: 4, background: "#2a2b3d", color: "#cdd6f4", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", padding: "0 4px" };
 const playerIcon = { width: 13, height: 13 };
 
-/** The player bar under the editor: buttons, status, the timeline with its markers, and the live time. */
-export function PlayerBar(p: PlayerBarProps) {
-  const { live, position, behind, markers } = p.playback;
-  const pct = (t: number) => (live > 0 ? `${Math.round((Math.min(t, live) / live) * 10_000) / 100}%` : "100%");
+/** A chapter's hover card on the timeline: time, edit number, title, file, +/− and a code preview (ADR 054). */
+function ChapterHover({ chapter, left }: { chapter: Chapter; left: string }) {
+  const preview = chapterPreview(chapter.before, chapter.after, 3);
   return (
-    <div data-testid="pp-player" data-playhead={position} data-live={live} style={{ display: "flex", alignItems: "center", gap: 5, padding: "5px 8px", borderTop: "1px solid #313244", background: "#181825", flexShrink: 0 }}>
-      <div data-testid="pp-player-buttons" style={{ display: "inline-flex", gap: 4 }}>
-        <button data-testid="pp-rewind" aria-label="Fast rewind" title="Fast rewind (Option+Shift+←)" onClick={p.onRewind} style={playerBtn}>
-          <BackwardIcon style={playerIcon} />
-        </button>
-        <button data-testid="pp-step-back" aria-label="Step back" title="Step back (Option+←)" onClick={p.onStepBack} style={playerBtn}>
-          <ChevronLeftIcon style={playerIcon} />
-        </button>
+    <div
+      data-testid="pp-chapter-hover"
+      data-index={chapter.index}
+      style={{ position: "absolute", bottom: 16, left, transform: "translateX(-50%)", zIndex: 9, width: 230, background: "#1e1e2e", border: "1px solid #45475a", borderRadius: 6, padding: "6px 8px", boxShadow: "0 6px 18px #000a", pointerEvents: "none" }}
+    >
+      <div style={{ color: "#7f849c", fontSize: 10 }}>
+        {formatClock(chapter.t)} · edit {chapter.index}
+      </div>
+      <div style={{ color: "#cdd6f4", fontSize: 12, fontWeight: 600 }}>{chapter.title}</div>
+      <div style={{ fontSize: 11, color: "#a6adc8", fontFamily: "ui-monospace, monospace" }}>
+        {chapter.file} <span style={{ color: "#a6e3a1" }}>+{chapter.added}</span> <span style={{ color: "#f38ba8" }}>−{chapter.removed}</span>
+      </div>
+      {preview.length > 0 && (
+        <pre style={{ margin: "4px 0 0", background: "#181825", borderRadius: 4, padding: "3px 6px", fontSize: 10, color: "#bac2de", overflow: "hidden", whiteSpace: "pre", textOverflow: "ellipsis" }}>{preview.join("\n")}</pre>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The player bar (ADR 054): play/pause, the −/+ speed stepper, start of this
+ * edit, next edit, the status, the chapter timeline (one segment per edit,
+ * YouTube-style, with hover cards; commands and messages as ticks) and the
+ * live chip, or "N behind · Back to live".
+ */
+export function PlayerBar(p: PlayerBarProps) {
+  const { live, position, behind, markers, chapters, chapter, speed } = p.playback;
+  const [hover, setHover] = useState<number | null>(null);
+  const pct = (t: number) => (live > 0 ? `${Math.round((Math.min(t, live) / live) * 10_000) / 100}%` : "100%");
+  const segments = chapterSegments(chapters, live);
+  const hovered = hover === null ? null : chapters[hover - 1] ?? null;
+  return (
+    <div data-testid="pp-player" data-playhead={position} data-live={live} data-speed={speed} style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 8px", borderTop: "1px solid #313244", background: "#181825", flexShrink: 0 }}>
+      <div data-testid="pp-player-buttons" style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
         <button data-testid="pp-play" aria-label={p.paused ? "Play" : "Pause"} title="Play / pause (Option+Space)" onClick={p.onPlayPause} style={{ ...playerBtn, background: "#89b4fa", color: "#11111b", border: "none" }}>
           {p.paused ? <PlayOutlineIcon style={playerIcon} /> : <PauseIcon style={playerIcon} />}
         </button>
-        <button data-testid="pp-step-forward" aria-label="Step forward" title="Step forward (Option+→)" onClick={p.onStepForward} style={playerBtn}>
-          <ChevronRightIcon style={playerIcon} />
+        <span data-testid="pp-speed" style={{ display: "inline-flex", alignItems: "center", border: "1px solid #45475a", borderRadius: 4, overflow: "hidden" }}>
+          <button data-testid="pp-slower" aria-label="Slower" title="Slower (Option+−)" disabled={speed <= PLAY_SPEEDS[0]} onClick={p.onSlower} style={{ ...playerBtn, border: "none", borderRadius: 0 }}>
+            <MinusIcon style={playerIcon} />
+          </button>
+          <span data-testid="pp-speed-value" style={{ minWidth: 36, textAlign: "center", color: "#cdd6f4", fontSize: 11 }}>
+            {speedLabel(speed)}
+          </span>
+          <button data-testid="pp-faster" aria-label="Faster" title="Faster (Option+=)" disabled={speed >= PLAY_SPEEDS[PLAY_SPEEDS.length - 1]!} onClick={p.onFaster} style={{ ...playerBtn, border: "none", borderRadius: 0 }}>
+            <PlusIcon style={playerIcon} />
+          </button>
+        </span>
+        <button data-testid="pp-restart" aria-label="Start of this edit" title="Start of this edit; twice: the previous edit (Option+←)" disabled={chapters.length === 0} onClick={p.onRestart} style={playerBtn}>
+          <ArrowUturnLeftIcon style={playerIcon} />
         </button>
-        <button data-testid="pp-forward" aria-label="Fast forward" title="Fast forward (Option+Shift+→)" onClick={p.onForward} style={playerBtn}>
+        <button data-testid="pp-next-edit" aria-label="Next edit" title="Next edit (Option+→)" disabled={!behind} onClick={p.onNextEdit} style={playerBtn}>
           <ForwardIcon style={playerIcon} />
         </button>
       </div>
-      <span data-testid="pp-status" data-status={p.status} style={{ color: p.paused ? "#f9e2af" : "#a6adc8", fontSize: 11, whiteSpace: "nowrap", minWidth: 96 }}>
+      <span data-testid="pp-status" data-status={p.status} style={{ color: p.paused ? "#f9e2af" : "#a6adc8", fontSize: 11, whiteSpace: "nowrap", minWidth: 90 }}>
         {p.label}
       </span>
       <div
         data-testid="pp-timeline"
+        onMouseLeave={() => setHover(null)}
         onClick={(e) => {
           const r = e.currentTarget.getBoundingClientRect();
           if (r.width > 0) p.onSeek(Math.round(((e.clientX - r.left) / r.width) * live));
         }}
-        style={{ flex: 1, height: 6, background: "#313244", borderRadius: 3, position: "relative", margin: "0 8px", cursor: "pointer", minWidth: 40 }}
+        style={{ flex: 1, height: 10, position: "relative", margin: "0 6px", cursor: "pointer", minWidth: 40 }}
       >
-        <div style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: pct(position), background: "#89b4fa", borderRadius: 3 }} />
-        {markers.map((m, i) => (
-          <i
-            key={`${m.t}-${i}`}
-            data-testid="pp-tl-marker"
-            data-kind={m.kind}
-            data-t={m.t}
-            title={`${m.kind}: ${m.label} (${formatClock(m.t)})`}
-            onClick={(e) => {
-              e.stopPropagation();
-              p.onSeek(m.t);
-            }}
-            style={{ position: "absolute", left: pct(m.t), top: -3, width: 6, height: 12, marginLeft: -3, borderRadius: 2, background: MARKER_COLORS[m.kind], cursor: "pointer" }}
-          />
-        ))}
-        <div data-testid="pp-live-edge" style={{ position: "absolute", right: -1, top: -3, width: 2, height: 12, background: "#f38ba8" }} />
-        <div data-testid="pp-playhead" style={{ position: "absolute", left: pct(position), top: -4, width: 3, height: 14, marginLeft: -1, background: "#fff", pointerEvents: "none" }} />
+        {segments.map((seg, i) => {
+          const first = seg.chapters[0];
+          const current = chapter !== null && seg.chapters.includes(chapter.index);
+          const played = live > 0 ? Math.max(0, Math.min(1, (position - seg.from) / Math.max(1, seg.to - seg.from))) : 1;
+          return (
+            <div
+              key={`${seg.from}-${i}`}
+              data-testid="pp-chapter-seg"
+              data-chapters={seg.chapters.join(",")}
+              data-current={current ? "true" : "false"}
+              title={first ? undefined : "Before the first edit"}
+              onMouseEnter={() => setHover(first ?? null)}
+              style={{ position: "absolute", left: pct(seg.from), width: `calc(${pct(seg.to - seg.from)} - 2px)`, top: current ? 1 : 2, height: current ? 8 : 6, background: "#45475a", borderRadius: 2, overflow: "hidden" }}
+            >
+              <div style={{ width: `${played * 100}%`, height: "100%", background: "#89b4fa" }} />
+            </div>
+          );
+        })}
+        {markers
+          .filter((m) => m.kind !== "edit")
+          .map((m, i) => (
+            <i
+              key={`${m.t}-${i}`}
+              data-testid="pp-tl-marker"
+              data-kind={m.kind}
+              data-t={m.t}
+              title={`${m.kind}: ${m.label} (${formatClock(m.t)})`}
+              onClick={(e) => {
+                e.stopPropagation();
+                p.onSeek(m.t);
+              }}
+              style={{ position: "absolute", left: pct(m.t), top: -4, width: 5, height: 5, marginLeft: -2, borderRadius: 3, background: MARKER_COLORS[m.kind], cursor: "pointer" }}
+            />
+          ))}
+        <div data-testid="pp-playhead" style={{ position: "absolute", left: pct(position), top: -2, width: 3, height: 14, marginLeft: -1, background: "#fff", borderRadius: 1, pointerEvents: "none" }} />
+        {hovered && <ChapterHover chapter={hovered} left={pct(hovered.t)} />}
       </div>
-      <span data-testid="pp-live-time" style={{ color: "#7f849c", fontSize: 11, whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", gap: 4 }}>
-        <span style={{ width: 6, height: 6, borderRadius: 3, background: behind ? "#6c7086" : "#f38ba8", display: "inline-block" }} />
-        {behind ? `${formatClock(position)} / ` : ""}live {formatClock(live)}
-      </span>
+      {behind ? (
+        <button data-testid="pp-behind" onClick={p.onLive} title="Back to live (Option+L)" style={{ display: "inline-flex", alignItems: "center", gap: 4, background: "#f9e2af", color: "#11111b", border: "none", borderRadius: 9, padding: "2px 8px", fontSize: 11, cursor: "pointer", whiteSpace: "nowrap" }}>
+          <ArrowUturnRightIcon style={{ width: 11, height: 11 }} />
+          {formatClock(p.playback.behindMs)} behind · Back to live
+        </button>
+      ) : (
+        <span data-testid="pp-live-time" style={{ color: "#f38ba8", fontSize: 11, whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", gap: 4 }}>
+          <span style={{ width: 6, height: 6, borderRadius: 3, background: "#f38ba8", display: "inline-block" }} />
+          live {formatClock(live)}
+        </span>
+      )}
     </div>
   );
 }

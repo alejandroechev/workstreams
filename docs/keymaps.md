@@ -70,6 +70,13 @@ tile's own handler, or the OS — so they never reach `parseKeyAction`.
 | `Ctrl+F` | — | Find and highlight text inside the file currently open in the editor | Monaco editor |
 | `Ctrl+Shift+F` | — | Search the whole repository for a string, with optional case-sensitive or regular expression matching | Repo Explorer |
 | `Ctrl+Shift+V` | — | Flip a markdown file between the rendered preview and the raw editor, matching VS Code | File editor |
+| `Alt+Space` | `Option+Space` | Play or pause the Pair Pilot player (the live agent holds while paused) | Pair Pilot |
+| `Alt+- / Alt+=` | `Option+- / Option+=` | Make the Pair Pilot player slower or faster, from 0.5× to 4×; the voice follows up to 1.5× | Pair Pilot |
+| `Alt+ArrowLeft (Pair Pilot)` | `Option+←` | Replay the agent's current edit from its chapter card; press it twice quickly for the edit before. In the tile it wins over tile navigation | Pair Pilot |
+| `Alt+ArrowRight (Pair Pilot)` | `Option+→` | Jump to the start of the agent's next edit, or back to live after the last one | Pair Pilot |
+| `Alt+L (Pair Pilot)` | `Option+L` | Go back to live and play, unless the ask box holds the pause | Pair Pilot |
+| `Alt+ArrowDown / Alt+ArrowUp (Pair Pilot)` | `Option+↓ / Option+↑` | Move to the next or previous line the agent changed in the shown file | Pair Pilot |
+| `Ctrl+P (Pair Pilot)` | `Cmd+P` | Open any workspace file in the Pair Pilot editor by typing part of its name | Pair Pilot |
 | `Escape` | — | Leave fullscreen, close the open modal, dismiss a context menu or search overlay, or release focus from a terminal | Tile shell |
 
 <!-- END GENERATED KEYMAPS -->

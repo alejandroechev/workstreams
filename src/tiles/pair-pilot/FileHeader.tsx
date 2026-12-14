@@ -1,0 +1,213 @@
+/**
+ * Pair Pilot's file header and file switcher (ADR 054), replacing the tabs:
+ * one prominent current file ("path · edit 4 of 7 · title"), its change
+ * marks' controls (mode, baseline, next/previous change), the Follow pin and
+ * "Open file…" (Cmd+P on macOS, Ctrl+P elsewhere), a filterable list of the
+ * workspace's files. Presentational only.
+ */
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowTopRightOnSquareIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
+  DocumentIcon,
+  ExclamationTriangleIcon,
+  MagnifyingGlassIcon,
+  MapPinIcon,
+  PencilIcon,
+} from "@heroicons/react/24/outline";
+import type { ChangeBaseline, Chapter } from "../../domain/pair-pilot/timeline";
+import type { FileMarker } from "../../domain/pair-pilot/view";
+
+/** How the agent's changes show in the editor (ADR 054). */
+export type MarkMode = "marks" | "inline" | "off";
+
+export const MARK_MODES: Array<{ id: MarkMode; label: string }> = [
+  { id: "marks", label: "Marks" },
+  { id: "inline", label: "Inline diff" },
+  { id: "off", label: "Off" },
+];
+
+export const BASELINES: Array<{ id: ChangeBaseline; label: string }> = [
+  { id: "session", label: "Since session start" },
+  { id: "message", label: "Since your last message" },
+  { id: "edit", label: "This edit" },
+];
+
+export function readMarkMode(v: unknown): MarkMode {
+  return v === "inline" || v === "off" ? v : "marks";
+}
+
+export function readBaseline(v: unknown): ChangeBaseline {
+  return v === "message" || v === "edit" ? v : "session";
+}
+
+const icon = { width: 13, height: 13 };
+const headBtn: React.CSSProperties = { display: "inline-flex", alignItems: "center", gap: 4, padding: "2px 7px", border: "1px solid #45475a", borderRadius: 4, background: "#2a2b3d", color: "#a6adc8", cursor: "pointer", fontSize: 11, whiteSpace: "nowrap" };
+
+export interface FileHeaderProps {
+  path: string | null;
+  /** The edit at the playhead when it is in this file, and how many edits there are. */
+  chapter: Chapter | null;
+  total: number;
+  marker: FileMarker;
+  /** The marks' line counts against the baseline; null when there is nothing to compare with. */
+  stat: { added: number; removed: number; modified: number } | null;
+  marks: MarkMode;
+  baseline: ChangeBaseline;
+  follow: boolean;
+  canOpenExplorer: boolean;
+  /** "⌘P" on macOS, "Ctrl+P" elsewhere. */
+  shortcut: string;
+  onMarks(mode: MarkMode): void;
+  onBaseline(baseline: ChangeBaseline): void;
+  onChange(dir: 1 | -1): void;
+  onFollow(follow: boolean): void;
+  onOpenSwitcher(): void;
+  onOpenExplorer(): void;
+}
+
+/** The current file, its edit and its marks' controls, above the editor. */
+export function FileHeader(p: FileHeaderProps) {
+  const baselineLabel = BASELINES.find((b) => b.id === p.baseline)?.label.toLowerCase() ?? "";
+  return (
+    <div data-testid="pp-file-header" data-path={p.path ?? ""} style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, padding: "4px 8px", background: "#181825", borderBottom: "1px solid #313244", fontSize: 11, flexShrink: 0, minHeight: 28 }}>
+      <div style={{ display: "flex", alignItems: "baseline", gap: 6, minWidth: 0, flex: "1 1 220px", overflow: "hidden" }}>
+        <span data-testid="pp-file-path" title={p.path ?? undefined} style={{ color: "#cdd6f4", fontFamily: "ui-monospace, monospace", fontSize: 12, fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+          {p.path ?? "No file yet"}
+        </span>
+        {p.marker === "typing" && <PencilIcon data-testid="pp-marker" aria-label="typing" style={{ width: 11, height: 11, color: "#89b4fa", flexShrink: 0 }} />}
+        {p.marker === "unfinished" && <ExclamationTriangleIcon data-testid="pp-marker" aria-label="unfinished" style={{ width: 11, height: 11, color: "#f9e2af", flexShrink: 0 }} />}
+        {p.chapter && (
+          <span data-testid="pp-file-edit" style={{ color: "#7f849c", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+            · edit {p.chapter.index} of {p.total} · <span style={{ color: "#bac2de" }}>{p.chapter.title}</span>
+          </span>
+        )}
+        {p.stat && p.marks !== "off" && (
+          <span data-testid="pp-file-stat" style={{ color: "#7f849c", whiteSpace: "nowrap" }}>
+            · <span style={{ color: "#a6e3a1" }}>+{p.stat.added - p.stat.modified}</span> <span style={{ color: "#f38ba8" }}>−{p.stat.removed - p.stat.modified}</span> <span style={{ color: "#f9e2af" }}>~{p.stat.modified}</span> {baselineLabel}
+          </span>
+        )}
+      </div>
+      <div style={{ display: "inline-flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
+        <span role="group" aria-label="Change marks" style={{ display: "inline-flex", border: "1px solid #45475a", borderRadius: 4, overflow: "hidden" }}>
+          {MARK_MODES.map((m) => (
+            <button
+              key={m.id}
+              data-testid={`pp-marks-${m.id}`}
+              aria-pressed={p.marks === m.id}
+              onClick={() => p.onMarks(m.id)}
+              style={{ ...headBtn, border: "none", borderRadius: 0, background: p.marks === m.id ? "#45475a" : "#2a2b3d", color: p.marks === m.id ? "#cdd6f4" : "#7f849c" }}
+            >
+              {m.label}
+            </button>
+          ))}
+        </span>
+        <select data-testid="pp-baseline" aria-label="Changes since" value={p.baseline} onChange={(e) => p.onBaseline(readBaseline(e.target.value))} style={{ background: "#2a2b3d", color: "#cdd6f4", border: "1px solid #45475a", borderRadius: 4, fontSize: 11 }}>
+          {BASELINES.map((b) => (
+            <option key={b.id} value={b.id}>
+              {b.label}
+            </option>
+          ))}
+        </select>
+        <button data-testid="pp-prev-change" aria-label="Previous change" title="Previous change (Option+↑)" onClick={() => p.onChange(-1)} style={headBtn}>
+          <ChevronUpIcon style={icon} />
+        </button>
+        <button data-testid="pp-next-change" aria-label="Next change" title="Next change (Option+↓)" onClick={() => p.onChange(1)} style={headBtn}>
+          <ChevronDownIcon style={icon} /> Next change
+        </button>
+        <button data-testid="pp-follow" aria-pressed={p.follow} title={p.follow ? "Following the agent" : "Follow the agent"} onClick={() => p.onFollow(!p.follow)} style={{ ...headBtn, color: p.follow ? "#89b4fa" : "#7f849c" }}>
+          <MapPinIcon style={icon} /> Follow
+        </button>
+        <button data-testid="pp-open-switcher" title={`Open a file (${p.shortcut})`} onClick={p.onOpenSwitcher} style={headBtn}>
+          <DocumentIcon style={icon} /> Open file… <kbd style={{ color: "#7f849c", fontSize: 10 }}>{p.shortcut}</kbd>
+        </button>
+        <button data-testid="pp-open-explorer" aria-label="Open in Repo Explorer" title="Open in Repo Explorer" disabled={!p.canOpenExplorer} onClick={p.onOpenExplorer} style={headBtn}>
+          <ArrowTopRightOnSquareIcon style={icon} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Files whose path contains every typed fragment, in order; the agent's files first. */
+export function filterFiles(files: ReadonlyArray<{ path: string; marker: FileMarker }>, query: string): Array<{ path: string; marker: FileMarker }> {
+  const parts = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const match = (path: string) => {
+    let at = 0;
+    const p = path.toLowerCase();
+    for (const part of parts) {
+      const i = p.indexOf(part, at);
+      if (i === -1) return false;
+      at = i + part.length;
+    }
+    return true;
+  };
+  return files.filter((f) => match(f.path));
+}
+
+/** "Open file…": a filterable list of the workspace's files; ↑/↓ and Enter pick, Escape closes. */
+export function FileSwitcher({ files, onOpen, onClose }: { files: ReadonlyArray<{ path: string; marker: FileMarker }>; onOpen(path: string): void; onClose(): void }) {
+  const [query, setQuery] = useState("");
+  const [active, setActive] = useState(0);
+  const input = useRef<HTMLInputElement | null>(null);
+  const shown = useMemo(() => filterFiles(files, query).slice(0, 200), [files, query]);
+  useEffect(() => input.current?.focus(), []);
+  useEffect(() => setActive(0), [query]);
+  const pick = (path: string | undefined) => {
+    if (!path) return;
+    onOpen(path);
+    onClose();
+  };
+  return (
+    <div data-testid="pp-switcher" data-pp-keep-focus style={{ position: "absolute", top: 34, left: "50%", transform: "translateX(-50%)", width: "min(440px, 90%)", zIndex: 12, background: "#1e1e2e", border: "1px solid #45475a", borderRadius: 8, boxShadow: "0 10px 30px #000c", display: "flex", flexDirection: "column", maxHeight: "60%" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, padding: 6, borderBottom: "1px solid #313244" }}>
+        <MagnifyingGlassIcon style={{ width: 14, height: 14, color: "#7f849c" }} />
+        <input
+          ref={input}
+          data-testid="pp-switcher-input"
+          aria-label="Open file"
+          placeholder="Type to find a file"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              setActive((a) => Math.min(shown.length - 1, a + 1));
+            } else if (e.key === "ArrowUp") {
+              e.preventDefault();
+              setActive((a) => Math.max(0, a - 1));
+            } else if (e.key === "Enter") {
+              e.preventDefault();
+              pick(shown[active]?.path);
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
+            }
+          }}
+          style={{ flex: 1, background: "transparent", border: "none", outline: "none", color: "#cdd6f4", fontSize: 12 }}
+        />
+      </div>
+      <div style={{ overflowY: "auto", padding: 4 }}>
+        {shown.length === 0 && <div style={{ color: "#6c7086", padding: 6, fontSize: 11 }}>No file matches.</div>}
+        {shown.map((f, i) => (
+          <button
+            key={f.path}
+            data-testid="pp-switcher-item"
+            data-path={f.path}
+            data-active={i === active ? "true" : "false"}
+            onMouseEnter={() => setActive(i)}
+            onClick={() => pick(f.path)}
+            style={{ display: "flex", width: "100%", alignItems: "center", gap: 6, padding: "4px 6px", border: "none", borderRadius: 4, background: i === active ? "#313244" : "transparent", color: "#cdd6f4", cursor: "pointer", fontSize: 11, fontFamily: "ui-monospace, monospace", textAlign: "left" }}
+          >
+            <DocumentIcon style={{ width: 12, height: 12, color: "#7f849c" }} />
+            {f.path}
+            {f.marker === "typing" && <PencilIcon aria-label="typing" style={{ width: 11, height: 11, color: "#89b4fa" }} />}
+            {f.marker === "unfinished" && <ExclamationTriangleIcon aria-label="unfinished" style={{ width: 11, height: 11, color: "#f9e2af" }} />}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}

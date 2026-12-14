@@ -1,8 +1,9 @@
 /**
- * The Pair Pilot tile (ADR 051, ADR 052): a Copilot agent drives — typing
- * code at human pace and explaining it aloud — while you navigate from the
- * ask box, follow the present through subtitles and a DVR-style player, and
- * open Chat, Tools and Settings from the right rail.
+ * The Pair Pilot tile (ADR 051, ADR 052, ADR 054): a Copilot agent drives —
+ * typing code at human pace and explaining it aloud — while you navigate
+ * from the ask box, follow the present through subtitles, chapter cards and
+ * a player with a chapter timeline, see the agent's changes marked in the
+ * editor, and open Changes, Chat, Tools and Settings from the right rail.
  * The controller (domain) runs the tools here in the tile; the engine is the
  * backend's {@link PairPilotPort} (native SDK, or the fake pair agent).
  */
@@ -12,14 +13,20 @@ import { useBackend } from "../backend/context";
 import { PairController, type PairSnapshot } from "../domain/pair-pilot/controller";
 import { PauseGate, realClock } from "../domain/pair-pilot/pacing";
 import { WebSpeaker, browserSpeechDeps, clampRate, DEFAULT_RATE } from "../domain/pair-pilot/speech";
+import { nativeSpeechDeps } from "../domain/pair-pilot/native-speech";
 import { DEFAULT_PAIR_MODEL, type PairTileConfig } from "../domain/pair-pilot/types";
-import { baseSpeed, fileListEntries, isNarrow, playerKey, playerStatus, readPane, togglePane, type PaneId } from "../domain/pair-pilot/view";
+import { baseSpeed, fileListEntries, isNarrow, playerKey, playerStatus, quickOpenKey, readPane, togglePane, type PaneId } from "../domain/pair-pilot/view";
+import { lineChanges, statOf, type LineChange } from "../domain/pair-pilot/diff";
+import type { ChangeBaseline } from "../domain/pair-pilot/timeline";
 import { ConfigPersister } from "../domain/pair-pilot/persist";
 import { chipLabel, type SelectionChip } from "../domain/pair-pilot/context";
 import { getAppSettings } from "../domain/app-settings";
 import { pairActivity } from "../domain/session-switch";
-import { AskBox, type EditorSelection, FileTabs, Pane, PairEditor, Rail, SettingsPane, StartScreen, ToolsPane, Transcript } from "./pair-pilot/PairPanels";
-import { BehindChip, PlayerBar, Subtitles } from "./pair-pilot/Player";
+import { AskBox, type EditorSelection, Pane, PairEditor, Rail, SettingsPane, StartScreen, ToolsPane, Transcript, type VoiceOption } from "./pair-pilot/PairPanels";
+import { PlayerBar, Subtitles } from "./pair-pilot/Player";
+import { FileHeader, FileSwitcher, readBaseline, readMarkMode, type MarkMode } from "./pair-pilot/FileHeader";
+import { ChangesPane } from "./pair-pilot/ChangesPane";
+import { EditCard, ThinkingCard } from "./pair-pilot/Overlays";
 import RepoExplorerTile from "./RepoExplorerTile";
 
 interface Props {
@@ -52,6 +59,9 @@ export function writePairConfig(configJson: string | undefined, pair: PairTileCo
 }
 
 const PERSIST_MS = 400;
+/** How often the player redraws while a chapter card counts down. */
+const CARD_TICK_MS = 100;
+const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent || "");
 
 export default function PairPilotTile({ tileId, workstreamDir, isFocused, workstreamVisible, configJson, onConfigChange }: Props) {
   if (!workstreamDir) {
@@ -79,12 +89,14 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   onConfigChangeRef.current = onConfigChange;
   const [voice, setVoice] = useState<string | null>(initial.current.voice ?? null);
   const [rate, setRate] = useState<number>(clampRate(initial.current.rate ?? DEFAULT_RATE));
-  const extras = useRef<{ voice: string | null; rate: number; pane: PaneId | null }>({ voice, rate, pane: readPane(initial.current.pane) });
+  const [marks, setMarks] = useState<MarkMode>(readMarkMode(initial.current.marks));
+  const [baseline, setBaseline] = useState<ChangeBaseline>(readBaseline(initial.current.baseline));
+  const extras = useRef<{ voice: string | null; rate: number; pane: PaneId | null; marks: MarkMode; baseline: ChangeBaseline }>({ voice, rate, pane: readPane(initial.current.pane), marks, baseline });
 
   const persister = useMemo(
     () =>
       new ConfigPersister((cfg) => {
-        const next = writePairConfig(latestConfig.current, { ...cfg, voice: extras.current.voice, rate: extras.current.rate, pane: extras.current.pane });
+        const next = writePairConfig(latestConfig.current, { ...cfg, voice: extras.current.voice, rate: extras.current.rate, pane: extras.current.pane, marks: extras.current.marks, baseline: extras.current.baseline });
         latestConfig.current = next;
         onConfigChangeRef.current?.(next);
       }, PERSIST_MS),
@@ -92,11 +104,17 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   );
 
   const [snapshot, setSnapshot] = useState<PairSnapshot | null>(null);
-  const { controller, speaker, replaySpeaker } = useMemo(() => {
+  // The native voice on macOS (ADR 054), else the WebView's.
+  const nativePort = useMemo(() => backend.nativeSpeech?.() ?? null, [backend]);
+  const engine: "native" | "webview" = nativePort ? "native" : "webview";
+  const { controller, speaker, replaySpeaker, labSpeaker } = useMemo(() => {
+    const deps = (channel: string) => (nativePort ? nativeSpeechDeps(channel, nativePort) : browserSpeechDeps(channel));
     const gate = new PauseGate();
-    const speaker = new WebSpeaker({ ...browserSpeechDeps(tileId), clock: realClock, gate, onCaption: () => {} });
+    const speaker = new WebSpeaker({ ...deps(tileId), clock: realClock, gate, onCaption: () => {} });
     // Replayed sentences use their own channel: the live voice stays parked while rewound.
-    const replaySpeaker = new WebSpeaker({ ...browserSpeechDeps(`${tileId}#replay`), clock: realClock, gate: new PauseGate(), onCaption: () => {} });
+    const replaySpeaker = new WebSpeaker({ ...deps(`${tileId}#replay`), clock: realClock, gate: new PauseGate(), onCaption: () => {} });
+    // The voice lab's own channel: comparing voices never touches the pairing's voice.
+    const labSpeaker = new WebSpeaker({ ...deps(`${tileId}#lab`), clock: realClock, gate: new PauseGate(), onCaption: () => {} });
     for (const s of [speaker, replaySpeaker]) {
       s.setRate(rate);
       s.setVoice(voice);
@@ -114,10 +132,10 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       onPersist: (cfg, urgent) => persister.save(cfg, urgent),
       trace: tracer(tileId),
     });
-    return { controller, speaker, replaySpeaker };
+    return { controller, speaker, replaySpeaker, labSpeaker };
     // The controller lives as long as the tile; config echoes must not rebuild it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tileId, workspace, port]);
+  }, [tileId, workspace, port, nativePort]);
 
   useEffect(() => {
     controller.connect();
@@ -134,14 +152,16 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       controller.dispose();
       speaker.cancel();
       replaySpeaker.cancel();
+      labSpeaker.cancel();
     };
-  }, [controller, speaker, replaySpeaker, tileId, persister]);
+  }, [controller, speaker, replaySpeaker, labSpeaker, tileId, persister]);
 
-  // The live clock on the player keeps moving while nothing else changes.
+  // The live clock on the player keeps moving while nothing else changes; a chapter card's ring, smoothly.
+  const carding = snapshot?.view.stage != null;
   useEffect(() => {
-    const t = setInterval(() => setSnapshot(controller.snapshot()), 1000);
+    const t = setInterval(() => setSnapshot(controller.snapshot()), carding ? CARD_TICK_MS : 1000);
     return () => clearInterval(t);
-  }, [controller]);
+  }, [controller, carding]);
 
   const [models, setModels] = useState<string[]>([]);
   const [modelsError, setModelsError] = useState<string | null>(null);
@@ -156,24 +176,52 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     };
   }, [port]);
 
-  const [voices, setVoices] = useState<string[]>([]);
+  // Premium and Enhanced voices first (ADR 054); a voice is kept by its id.
+  const [voices, setVoices] = useState<VoiceOption[]>([]);
   useEffect(() => {
     let live = true;
     void speaker.loadVoices().then((v) => {
       if (!live) return;
-      const names = v.map((x) => x.name);
-      setVoices(names);
-      if (!extras.current.voice && names[0]) {
-        setVoice(names[0]);
-        speaker.setVoice(names[0]);
-        replaySpeaker.setVoice(names[0]);
-        extras.current = { ...extras.current, voice: names[0] };
+      const options = v.map((x) => ({ id: x.voiceURI || x.name, name: x.name, lang: x.lang }));
+      setVoices(options);
+      const stored = extras.current.voice;
+      // v1 stored the voice's name: it maps to that voice's id.
+      const match = options.find((o) => o.id === stored) ?? options.find((o) => o.name === stored);
+      const chosen = match?.id ?? options[0]?.id ?? null;
+      if (chosen && chosen !== stored) {
+        setVoice(chosen);
+        speaker.setVoice(chosen);
+        replaySpeaker.setVoice(chosen);
+        extras.current = { ...extras.current, voice: chosen };
       }
     });
     return () => {
       live = false;
     };
   }, [speaker, replaySpeaker]);
+  const [labPlaying, setLabPlaying] = useState<string | null>(null);
+  const labRun = useRef<AbortController | null>(null);
+  const playLab = useCallback(
+    (voiceId: string, text: string, r: number) => {
+      labRun.current?.abort();
+      labSpeaker.cancel();
+      const ac = new AbortController();
+      labRun.current = ac;
+      labSpeaker.setVoice(voiceId);
+      labSpeaker.setRate(r);
+      setLabPlaying(voiceId);
+      void labSpeaker.loadVoices().then(() => labSpeaker.speak(text, ac.signal)).finally(() => {
+        if (labRun.current === ac) setLabPlaying(null);
+      });
+    },
+    [labSpeaker],
+  );
+  const stopLab = useCallback(() => {
+    labRun.current?.abort();
+    labRun.current = null;
+    labSpeaker.cancel();
+    setLabPlaying(null);
+  }, [labSpeaker]);
 
   // ---- files and what the editor shows ----
   const [files, setFiles] = useState<string[]>([]);
@@ -188,6 +236,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const [follow, setFollow] = useState(true);
   const [opened, setOpened] = useState<string[]>([]);
   const [viewPath, setViewPath] = useState<string | null>(null);
+  const [switcher, setSwitcher] = useState(false);
   // A tab's disk read, keyed by workspace and path: a slower, superseded read never lands under another tab.
   const [disk, setDisk] = useState<Record<string, string>>({});
   const diskKey = useCallback((rel: string) => `${workspace}\u0000${rel}`, [workspace]);
@@ -266,7 +315,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   }, [snapshot?.started]);
   const narrow = isNarrow(width);
   const [pane, setPane] = useState<PaneId | null>(readPane(initial.current.pane));
-  extras.current = { voice, rate, pane };
+  extras.current = { voice, rate, pane, marks, baseline };
   const [explorerPath, setExplorerPath] = useState<string | null>(null);
   // The subtitles' height: the editor keeps the agent's caret above it.
   const subtitlesRef = useRef<HTMLDivElement | null>(null);
@@ -279,8 +328,30 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     return () => ro.disconnect();
   }, [snapshot?.started]);
 
+  // ---- the agent's change marks (ADR 054) ----
+  const timelineLength = controller.timeline.events.length;
+  const position = snapshot?.playback.position ?? 0;
+  const positionStep = Math.floor(position / 250);
+  const baseText = useMemo(
+    () => (shownPath === null ? null : controller.timeline.baselineFor(shownPath, positionStep * 250, baseline)),
+    // The baseline only moves with the timeline, the playhead, the file and the mode.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [controller, shownPath, baseline, timelineLength, positionStep],
+  );
+  // Recomputed when the file settles (saved, or not being typed); while the agent types, Monaco moves the marks.
+  const typing = viewPath === null && agentDoc?.caret != null;
+  const settled = useRef<{ path: string | null; baseline: ChangeBaseline; baseText: string | null; content: string; changes: LineChange[] | null } | null>(null);
+  const prev = settled.current;
+  const sameBase = prev !== null && prev.path === shownPath && prev.baseline === baseline && prev.baseText === baseText;
+  if (!sameBase || (!typing && prev.content !== shownContent)) {
+    settled.current = { path: shownPath, baseline, baseText, content: shownContent, changes: baseText === null ? null : lineChanges(baseText, shownContent) };
+  }
+  const changes = settled.current?.changes ?? null;
+  const stat = useMemo(() => (changes === null ? null : statOf(changes)), [changes]);
+  const changeNav = useRef<((dir: 1 | -1) => boolean) | null>(null);
+
   // ---- the ask box keeps focus while the tile is focused ----
-  const askRef = useRef<HTMLInputElement | null>(null);
+  const askRef = useRef<HTMLTextAreaElement | null>(null);
   const [ask, setAsk] = useState("");
   useEffect(() => {
     if (isFocused && workstreamVisible !== false && snapshot?.started) askRef.current?.focus();
@@ -293,14 +364,22 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
 
   // The player's keys win over the ask box's word jumps (and the app's tile navigation) while the tile is focused.
   const onPlayerKey = (e: React.KeyboardEvent) => {
+    if (quickOpenKey(e, IS_MAC)) {
+      e.preventDefault();
+      e.stopPropagation();
+      setSwitcher(true);
+      return;
+    }
     const action = playerKey(e);
     if (!action) return;
     e.preventDefault();
     e.stopPropagation();
-    if (action.kind === "step") controller.step(action.dir);
-    else if (action.kind === "speed") controller.cycleSpeed(action.dir);
-    else if (action.kind === "playPause") controller.playPause();
+    if (action.kind === "playPause") controller.playPause();
+    else if (action.kind === "speed") controller.stepPlaySpeed(action.delta);
+    else if (action.kind === "restartEdit") void controller.restartEdit();
+    else if (action.kind === "nextEdit") void controller.nextEdit();
     else if (action.kind === "live") controller.goLive();
+    else if (action.kind === "change") changeNav.current?.(action.dir);
   };
 
   // Selections that go with the next message (ADR 052).
@@ -340,9 +419,16 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     extras.current = { ...extras.current, pane: next };
     savePrefs();
   };
-  const tabs = fileListEntries([...snapshot.files, ...opened], snapshot.editing, snapshot.unfinished);
+  const switcherFiles = fileListEntries([...files, ...snapshot.files, ...opened], snapshot.editing, snapshot.unfinished);
+  const shownMarker = switcherFiles.find((f) => f.path === shownPath)?.marker ?? null;
+  const chapter = snapshot.playback.chapter;
+  const stage = snapshot.view.stage;
+  // The target's outline (and the camera) while an edit's card or narration shows, in the agent's file.
+  const outline = stage && viewPath === null && stage.chapter.file === shownPath ? { startLine: stage.chapter.startLine, endLine: stage.chapter.endLine } : null;
   const paneBody =
-    pane === "chat" ? (
+    pane === "changes" ? (
+      <ChangesPane chapters={snapshot.playback.chapters} current={chapter?.index ?? null} onChapter={(i) => void controller.seekChapter(i, !snapshot.paused)} />
+    ) : pane === "chat" ? (
       <Transcript entries={snapshot.transcript} />
     ) : pane === "tools" ? (
       <ToolsPane runs={snapshot.terminal} calls={snapshot.toolCalls} />
@@ -353,6 +439,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         voices={voices}
         voice={voice}
         rate={rate}
+        engine={engine}
         onSpeed={(sp) => controller.setSpeed(baseSpeed(sp))}
         onMute={(m) => controller.setMuted(m)}
         onVoice={(v) => {
@@ -371,20 +458,51 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
           savePrefs();
         }}
         onModel={(m) => controller.setModel(m)}
+        onPauseMs={(ms) => controller.setPauseMs(ms)}
+        onNarrateFirst={(on) => controller.setNarrateFirst(on)}
+        onLabPlay={playLab}
+        onLabStop={stopLab}
+        labPlaying={labPlaying}
       />
     ) : null;
   return (
     <div ref={rootRef} data-testid="pp-tile" data-narrow={narrow ? "true" : "false"} onMouseUp={refocus} onKeyDownCapture={onPlayerKey} style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, position: "relative" }}>
-      <FileTabs
-        tabs={tabs}
-        shown={shownPath}
+      <FileHeader
+        path={shownPath}
+        chapter={chapter && chapter.file === shownPath ? chapter : null}
+        total={snapshot.playback.chapters.length}
+        marker={shownMarker}
+        stat={stat}
+        marks={marks}
+        baseline={baseline}
         follow={follow}
-        files={files}
         canOpenExplorer={shownPath !== null}
-        onOpen={openFile}
+        shortcut={IS_MAC ? "⌘P" : "Ctrl+P"}
+        onMarks={(m) => {
+          setMarks(m);
+          extras.current = { ...extras.current, marks: m };
+          savePrefs();
+        }}
+        onBaseline={(b) => {
+          setBaseline(b);
+          extras.current = { ...extras.current, baseline: b };
+          savePrefs();
+        }}
+        onChange={(dir) => changeNav.current?.(dir)}
         onFollow={setFollow}
+        onOpenSwitcher={() => setSwitcher(true)}
         onOpenExplorer={() => shownPath && setExplorerPath(`${workspace.replace(/\/+$/, "")}/${shownPath}`)}
       />
+      {switcher && (
+        <FileSwitcher
+          files={switcherFiles}
+          onOpen={openFile}
+          onClose={() => {
+            setSwitcher(false);
+            askRef.current?.focus();
+          }}
+        />
+      )}
       <div style={{ flex: 1, display: "flex", minHeight: 0, position: "relative" }}>
         <div data-testid="pp-editor-area" style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, position: "relative" }}>
           <PairEditor
@@ -402,13 +520,18 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
             }
             flushSelectionRef={flushSelection}
             onSelect={(sel) => setChips((c) => [...c, toChip(sel)])}
+            changes={changes}
+            markMode={marks}
+            outline={outline}
+            changeNavRef={changeNav}
           />
           {historyNote && (
             <div data-testid="pp-history-note" style={{ position: "absolute", top: 6, left: 10, zIndex: 4, background: "#45302b", color: "#fab387", borderRadius: 9, padding: "2px 8px", fontSize: 11 }}>
               {historyNote}
             </div>
           )}
-          {snapshot.playback.behind && <BehindChip behindMs={snapshot.playback.behindMs} onLive={() => controller.goLive()} />}
+          {stage && <EditCard stage={stage} position={snapshot.playback.position} total={snapshot.playback.chapters.length} />}
+          {snapshot.thinking && !stage && <ThinkingCard thinking={snapshot.thinking} />}
           <Subtitles ref={subtitlesRef} subtitle={snapshot.view.subtitle} command={snapshot.view.command} onCommand={() => openPane("tools")} />
         </div>
         {pane && paneBody && (
@@ -416,22 +539,20 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
             {paneBody}
           </Pane>
         )}
-        <Rail
-          open={pane}
-          onToggle={(id) => openPane(togglePane(pane, id))}
-        />
+        <Rail open={pane} onToggle={(id) => openPane(togglePane(pane, id))} />
       </div>
       <PlayerBar
         playback={snapshot.playback}
         paused={snapshot.paused}
-        label={playerStatus({ ...snapshot, behind: snapshot.playback.behind, speed: snapshot.playback.speed, direction: snapshot.playback.direction, pending: snapshot.playback.pending })}
+        label={playerStatus({ ...snapshot, behind: snapshot.playback.behind, speed: snapshot.playback.speed, pending: snapshot.playback.pending })}
         status={snapshot.stopping ? "stopping" : snapshot.paused ? "paused" : snapshot.status}
-        onRewind={() => controller.cycleSpeed(-1)}
-        onStepBack={() => controller.step(-1)}
         onPlayPause={() => controller.playPause()}
-        onStepForward={() => controller.step(1)}
-        onForward={() => controller.cycleSpeed(1)}
-        onSeek={(t) => controller.seek(t)}
+        onSlower={() => controller.stepPlaySpeed(-1)}
+        onFaster={() => controller.stepPlaySpeed(1)}
+        onRestart={() => void controller.restartEdit()}
+        onNextEdit={() => void controller.nextEdit()}
+        onLive={() => controller.goLive()}
+        onSeek={(t) => void controller.seek(t)}
       />
       <AskBox
         ref={askRef}
@@ -478,7 +599,18 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
 }
 
 function controllerConfig(s: PairSnapshot): PairTileConfig {
-  return { model: s.model, sessionId: s.sessionId, task: s.task, transcript: s.transcript, speed: s.settings.speed, muted: s.settings.muted, switchedIn: s.switchedIn };
+  return {
+    model: s.model,
+    sessionId: s.sessionId,
+    task: s.task,
+    transcript: s.transcript,
+    speed: s.settings.speed,
+    muted: s.settings.muted,
+    switchedIn: s.switchedIn,
+    pauseMs: s.settings.pauseMs,
+    narrateFirst: s.settings.narrateFirst,
+    playSpeed: s.playback.speed,
+  };
 }
 
 /** In E2E, every UI event is recorded so specs can assert on ordering. */

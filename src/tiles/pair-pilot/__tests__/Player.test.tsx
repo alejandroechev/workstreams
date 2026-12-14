@@ -1,7 +1,8 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BehindChip, PlayerBar, Subtitles, commandChipText } from "../Player";
+import { PlayerBar, Subtitles, commandChipText } from "../Player";
 import type { PairPlayback } from "../../../domain/pair-pilot/controller";
+import type { Chapter } from "../../../domain/pair-pilot/timeline";
 
 afterEach(cleanup);
 
@@ -41,20 +42,40 @@ describe("Subtitles", () => {
   });
 });
 
-describe("PlayerBar", () => {
+const chapter = (index: number, t: number, over: Partial<Chapter> = {}): Chapter => ({
+  index,
+  t,
+  end: null,
+  file: "a.js",
+  title: `Edit ${index}`,
+  mode: "replace",
+  startLine: 1,
+  endLine: 1,
+  switched: false,
+  previous: null,
+  explanation: "",
+  before: "a\n",
+  after: "a\nb\n",
+  added: 1,
+  removed: 0,
+  ...over,
+});
+
+describe("PlayerBar (ADR 054)", () => {
   const playback = (over: Partial<PairPlayback> = {}): PairPlayback => ({
     behind: true,
     behindMs: 30_000,
     position: 90_000,
     live: 120_000,
     speed: 1,
-    direction: 1,
     markers: [
       { t: 10_000, kind: "edit", label: "a.js" },
       { t: 60_000, kind: "command", label: "node a.js → exit 0" },
       { t: 80_000, kind: "question", label: "why?" },
     ],
     pending: null,
+    chapters: [chapter(1, 10_000), chapter(2, 60_000, { title: "Handle 15 first", file: "b.js", added: 3, removed: 1, before: "x\n", after: "if (15)\nx\n" })],
+    chapter: chapter(2, 60_000),
     ...over,
   });
   function bar(over: Partial<Parameters<typeof PlayerBar>[0]> = {}) {
@@ -63,11 +84,12 @@ describe("PlayerBar", () => {
       paused: false,
       label: "1× · Replaying",
       status: "typing",
-      onRewind: vi.fn(),
-      onStepBack: vi.fn(),
       onPlayPause: vi.fn(),
-      onStepForward: vi.fn(),
-      onForward: vi.fn(),
+      onSlower: vi.fn(),
+      onFaster: vi.fn(),
+      onRestart: vi.fn(),
+      onNextEdit: vi.fn(),
+      onLive: vi.fn(),
       onSeek: vi.fn(),
       ...over,
     };
@@ -75,43 +97,68 @@ describe("PlayerBar", () => {
     return p;
   }
 
-  it("has five icon buttons and no Stop, each wired", () => {
+  it("has play/pause, the −/+ speed stepper, start of this edit and next edit, with no reverse or step buttons", () => {
     const p = bar();
-    const buttons = screen.getByTestId("pp-player-buttons").querySelectorAll("button");
-    expect([...buttons].map((b) => b.getAttribute("data-testid"))).toEqual(["pp-rewind", "pp-step-back", "pp-play", "pp-step-forward", "pp-forward"]);
-    for (const b of buttons) {
-      expect(b.querySelector("svg")).not.toBeNull();
-      expect(b.textContent).toBe("");
-    }
-    expect(screen.queryByTestId("pp-stop")).toBeNull();
     for (const [id, fn] of [
-      ["pp-rewind", p.onRewind],
-      ["pp-step-back", p.onStepBack],
       ["pp-play", p.onPlayPause],
-      ["pp-step-forward", p.onStepForward],
-      ["pp-forward", p.onForward],
+      ["pp-slower", p.onSlower],
+      ["pp-faster", p.onFaster],
+      ["pp-restart", p.onRestart],
+      ["pp-next-edit", p.onNextEdit],
     ] as const) {
+      expect(screen.getByTestId(id).querySelector("svg")).not.toBeNull();
       fireEvent.click(screen.getByTestId(id));
       expect(fn).toHaveBeenCalledTimes(1);
     }
+    expect(screen.getByTestId("pp-speed-value").textContent).toBe("1×");
+    for (const gone of ["pp-rewind", "pp-forward", "pp-step-back", "pp-step-forward", "pp-stop"]) expect(screen.queryByTestId(gone)).toBeNull();
     expect(screen.getByTestId("pp-play").getAttribute("aria-label")).toBe("Pause");
   });
 
-  it("shows the status, the live time and the playhead", () => {
-    bar({ paused: true, label: "Paused" });
-    expect(screen.getByTestId("pp-status").textContent).toBe("Paused");
-    expect(screen.getByTestId("pp-play").getAttribute("aria-label")).toBe("Play");
-    expect(screen.getByTestId("pp-live-time").textContent).toBe("1:30 / live 2:00");
-    expect(screen.getByTestId("pp-player").getAttribute("data-playhead")).toBe("90000");
-    expect(screen.getByTestId("pp-playhead").style.left).toBe("75%");
+  it("disables the stepper at its ends, next edit at live, and start of edit with no edits", () => {
+    bar({ playback: playback({ speed: 0.5, behind: false, chapters: [], chapter: null }) });
+    expect((screen.getByTestId("pp-slower") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("pp-faster") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("pp-next-edit") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("pp-restart") as HTMLButtonElement).disabled).toBe(true);
+    cleanup();
+    bar({ playback: playback({ speed: 4 }) });
+    expect((screen.getByTestId("pp-faster") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("pp-speed-value").textContent).toBe("4×");
   });
 
-  it("marks edits, commands and questions in their own colours, and jumps on click", () => {
+  it("splits the timeline into chapter segments, the current one raised; a click on one seeks where it lands", () => {
+    const p = bar();
+    const segs = screen.getAllByTestId("pp-chapter-seg");
+    expect(segs.map((s) => [s.getAttribute("data-chapters"), s.getAttribute("data-current")])).toEqual([
+      ["", "false"],
+      ["1", "false"],
+      ["2", "true"],
+    ]);
+    const track = screen.getByTestId("pp-timeline");
+    track.getBoundingClientRect = () => ({ left: 0, width: 200, top: 0, height: 6, right: 200, bottom: 6, x: 0, y: 0, toJSON: () => ({}) });
+    fireEvent.click(segs[1]!, { clientX: 100 });
+    expect(p.onSeek).toHaveBeenCalledWith(60_000);
+  });
+
+  it("shows a chapter's card on hover: time, edit number, title, file, +/− and a code preview", () => {
+    bar();
+    fireEvent.mouseEnter(screen.getAllByTestId("pp-chapter-seg")[2]!);
+    const card = screen.getByTestId("pp-chapter-hover");
+    expect(card.getAttribute("data-index")).toBe("2");
+    expect(card.textContent).toContain("1:00 · edit 2");
+    expect(card.textContent).toContain("Handle 15 first");
+    expect(card.textContent).toContain("b.js +3 −1");
+    expect(card.textContent).toContain("if (15)");
+    fireEvent.mouseLeave(screen.getByTestId("pp-timeline"));
+    expect(screen.queryByTestId("pp-chapter-hover")).toBeNull();
+  });
+
+  it("marks commands and questions (edits are segments) and jumps to one on click", () => {
     const p = bar();
     const markers = screen.getAllByTestId("pp-tl-marker");
-    expect(markers.map((m) => m.getAttribute("data-kind"))).toEqual(["edit", "command", "question"]);
-    expect(new Set(markers.map((m) => m.style.background)).size).toBe(3);
-    fireEvent.click(markers[1]!);
+    expect(markers.map((m) => m.getAttribute("data-kind"))).toEqual(["command", "question"]);
+    fireEvent.click(markers[0]!);
     expect(p.onSeek).toHaveBeenCalledWith(60_000);
   });
 
@@ -123,19 +170,17 @@ describe("PlayerBar", () => {
     expect(p.onSeek).toHaveBeenCalledWith(30_000);
   });
 
-  it("at live shows only the live time; an empty timeline has its playhead at the end", () => {
-    bar({ playback: playback({ behind: false, behindMs: 0, position: 0, live: 0, markers: [] }) });
-    expect(screen.getByTestId("pp-live-time").textContent).toBe("live 0:00");
-    expect(screen.getByTestId("pp-playhead").style.left).toBe("100%");
-  });
-});
-
-describe("BehindChip", () => {
-  it("says how far behind and goes back to live", () => {
-    const onLive = vi.fn();
-    render(<BehindChip behindMs={72_000} onLive={onLive} />);
-    expect(screen.getByTestId("pp-behind").textContent).toBe("1:12 behind — back to live");
+  it("behind live: \"N behind · Back to live\"; at live: the live chip", () => {
+    const p = bar({ paused: true, label: "Paused" });
+    expect(screen.getByTestId("pp-status").textContent).toBe("Paused");
+    expect(screen.getByTestId("pp-behind").textContent).toBe("0:30 behind · Back to live");
     fireEvent.click(screen.getByTestId("pp-behind"));
-    expect(onLive).toHaveBeenCalled();
+    expect(p.onLive).toHaveBeenCalled();
+    expect(screen.getByTestId("pp-playhead").style.left).toBe("75%");
+    cleanup();
+    bar({ playback: playback({ behind: false, behindMs: 0, position: 0, live: 0, markers: [], chapters: [], chapter: null }) });
+    expect(screen.getByTestId("pp-live-time").textContent).toBe("live 0:00");
+    expect(screen.queryByTestId("pp-behind")).toBeNull();
+    expect(screen.getByTestId("pp-playhead").style.left).toBe("100%");
   });
 });

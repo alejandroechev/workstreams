@@ -24,6 +24,7 @@ export type ExternalKeySurface =
   | "Monaco editor"
   | "Repo Explorer"
   | "File editor"
+  | "Pair Pilot"
   | "Tile shell";
 
 /** One documented shortcut that some surface other than the app handles. */
@@ -95,6 +96,55 @@ export const EXTERNAL_KEY_BINDINGS: readonly ExternalKeyBinding[] = [
     description:
       "Flip a markdown file between the rendered preview and the raw editor, matching VS Code",
     surface: "File editor",
+  },
+  {
+    id: "pair-play-pause",
+    combo: "Alt+Space",
+    macCombo: "Option+Space",
+    description: "Play or pause the Pair Pilot player (the live agent holds while paused)",
+    surface: "Pair Pilot",
+  },
+  {
+    id: "pair-speed",
+    combo: "Alt+- / Alt+=",
+    macCombo: "Option+- / Option+=",
+    description: "Make the Pair Pilot player slower or faster, from 0.5× to 4×; the voice follows up to 1.5×",
+    surface: "Pair Pilot",
+  },
+  {
+    id: "pair-restart-edit",
+    combo: "Alt+ArrowLeft (Pair Pilot)",
+    macCombo: "Option+←",
+    description: "Replay the agent's current edit from its chapter card; press it twice quickly for the edit before. In the tile it wins over tile navigation",
+    surface: "Pair Pilot",
+  },
+  {
+    id: "pair-next-edit",
+    combo: "Alt+ArrowRight (Pair Pilot)",
+    macCombo: "Option+→",
+    description: "Jump to the start of the agent's next edit, or back to live after the last one",
+    surface: "Pair Pilot",
+  },
+  {
+    id: "pair-live",
+    combo: "Alt+L (Pair Pilot)",
+    macCombo: "Option+L",
+    description: "Go back to live and play, unless the ask box holds the pause",
+    surface: "Pair Pilot",
+  },
+  {
+    id: "pair-next-change",
+    combo: "Alt+ArrowDown / Alt+ArrowUp (Pair Pilot)",
+    macCombo: "Option+↓ / Option+↑",
+    description: "Move to the next or previous line the agent changed in the shown file",
+    surface: "Pair Pilot",
+  },
+  {
+    id: "pair-open-file",
+    combo: "Ctrl+P (Pair Pilot)",
+    macCombo: "Cmd+P",
+    description: "Open any workspace file in the Pair Pilot editor by typing part of its name",
+    surface: "Pair Pilot",
   },
   {
     id: "dismiss-overlay",

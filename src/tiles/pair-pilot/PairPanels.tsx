@@ -7,24 +7,25 @@
 import { forwardRef, useEffect, useRef, useState } from "react";
 import Editor, { type OnMount } from "@monaco-editor/react";
 import {
-  ArrowTopRightOnSquareIcon,
   ChatBubbleLeftRightIcon,
   CodeBracketIcon,
   Cog6ToothIcon,
   CommandLineIcon,
-  DocumentIcon,
-  EllipsisHorizontalIcon,
-  MapPinIcon,
-  PencilIcon,
+  MicrophoneIcon,
+  PaperAirplaneIcon,
   PlayIcon,
+  QueueListIcon,
   SpeakerWaveIcon,
   SpeakerXMarkIcon,
+  StopIcon,
   ExclamationTriangleIcon,
   XMarkIcon,
 } from "@heroicons/react/24/outline";
 import type { LiveDoc, PairSnapshot, TermRun, ToolCallEntry } from "../../domain/pair-pilot/controller";
-import { baseSpeed, type FileMarker, type PaneId } from "../../domain/pair-pilot/view";
-import { MAX_RATE, MIN_RATE } from "../../domain/pair-pilot/speech";
+import { baseSpeed, type PaneId } from "../../domain/pair-pilot/view";
+import { MAX_RATE, MIN_RATE, voiceQuality } from "../../domain/pair-pilot/speech";
+import { MAX_PAUSE_MS } from "../../domain/pair-pilot/controller";
+import type { LineChange } from "../../domain/pair-pilot/diff";
 import { MAX_SPEED, MIN_SPEED } from "../../domain/pair-pilot/pacing";
 import type { TranscriptEntry } from "../../domain/pair-pilot/types";
 import { detectLanguage } from "../../domain/tile-config";
@@ -105,106 +106,14 @@ export function StartScreen(props: {
   );
 }
 
-/** Tabs above the editor: the files the agent worked on (and ones you opened), Follow and the ⋯ menu. */
-export function FileTabs(p: {
-  tabs: Array<{ path: string; marker: FileMarker }>;
-  shown: string | null;
-  follow: boolean;
-  files: string[];
-  canOpenExplorer: boolean;
-  onOpen(path: string): void;
-  onFollow(follow: boolean): void;
-  onOpenExplorer(): void;
-}) {
-  const [menu, setMenu] = useState(false);
-  return (
-    <div data-testid="pp-tabs" style={{ display: "flex", alignItems: "stretch", gap: 2, background: "#181825", borderBottom: "1px solid #313244", fontSize: 11, minHeight: 26, position: "relative", flexShrink: 0 }}>
-      <div style={{ display: "flex", gap: 2, overflowX: "auto", flex: 1, minWidth: 0 }}>
-        {p.tabs.map((t) => (
-          <button
-            key={t.path}
-            data-testid="pp-tab"
-            data-path={t.path}
-            data-marker={t.marker ?? ""}
-            data-active={t.path === p.shown ? "true" : "false"}
-            onClick={() => p.onOpen(t.path)}
-            title={t.path}
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 4,
-              padding: "4px 10px",
-              border: "none",
-              background: t.path === p.shown ? "#1e1e2e" : "transparent",
-              color: t.path === p.shown ? "#cdd6f4" : "#7f849c",
-              fontFamily: "ui-monospace, monospace",
-              fontSize: 11,
-              cursor: "pointer",
-              whiteSpace: "nowrap",
-            }}
-          >
-            {t.path}
-            {t.marker === "typing" && <PencilIcon data-testid="pp-marker" aria-label="typing" style={{ width: 11, height: 11, color: "#89b4fa" }} />}
-            {t.marker === "unfinished" && <ExclamationTriangleIcon data-testid="pp-marker" aria-label="unfinished" style={{ width: 11, height: 11, color: "#f9e2af" }} />}
-          </button>
-        ))}
-      </div>
-      <button
-        data-testid="pp-follow"
-        aria-pressed={p.follow}
-        title={p.follow ? "Following the agent" : "Follow the agent"}
-        onClick={() => p.onFollow(!p.follow)}
-        style={{ ...tabBtn, color: p.follow ? "#89b4fa" : "#7f849c" }}
-      >
-        <MapPinIcon style={icon} /> Follow
-      </button>
-      <button data-testid="pp-tabs-menu" aria-label="More" aria-expanded={menu} onClick={() => setMenu((m) => !m)} style={tabBtn}>
-        <EllipsisHorizontalIcon style={icon} />
-      </button>
-      {menu && (
-        <div data-testid="pp-menu" data-pp-keep-focus style={{ position: "absolute", right: 4, top: "100%", zIndex: 8, background: "#1e1e2e", border: "1px solid #45475a", borderRadius: 4, padding: 4, minWidth: 200, maxHeight: 300, overflowY: "auto", display: "flex", flexDirection: "column" }}>
-          <button
-            data-testid="pp-open-explorer"
-            disabled={!p.canOpenExplorer}
-            onClick={() => {
-              setMenu(false);
-              p.onOpenExplorer();
-            }}
-            style={menuItem}
-          >
-            <ArrowTopRightOnSquareIcon style={icon} /> Open in Repo Explorer
-          </button>
-          {p.files.length > 0 && <div style={{ color: "#6c7086", padding: "4px 6px 2px", fontSize: 10 }}>Open file</div>}
-          {p.files.map((f) => (
-            <button
-              key={f}
-              data-testid="pp-open-file"
-              data-path={f}
-              onClick={() => {
-                setMenu(false);
-                p.onOpen(f);
-              }}
-              style={{ ...menuItem, fontFamily: "ui-monospace, monospace" }}
-            >
-              <DocumentIcon style={icon} /> {f}
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-const tabBtn: React.CSSProperties = { display: "inline-flex", alignItems: "center", gap: 4, padding: "0 8px", border: "none", background: "transparent", color: "#7f849c", cursor: "pointer", fontSize: 11 };
-const menuItem: React.CSSProperties = { display: "flex", alignItems: "center", gap: 6, padding: "4px 6px", border: "none", background: "transparent", color: "#cdd6f4", cursor: "pointer", fontSize: 11, textAlign: "left", whiteSpace: "nowrap" };
-
 const RAIL: Array<{ id: PaneId; label: string; Icon: typeof ChatBubbleLeftRightIcon }> = [
+  { id: "changes", label: "Changes", Icon: QueueListIcon },
   { id: "chat", label: "Chat", Icon: ChatBubbleLeftRightIcon },
   { id: "tools", label: "Tools", Icon: CommandLineIcon },
   { id: "settings", label: "Settings", Icon: Cog6ToothIcon },
 ];
 
-/** The collapsed right rail: Chat, Tools and Settings. */
+/** The collapsed right rail: Changes, Chat, Tools and Settings. */
 export function Rail({ open, onToggle }: { open: PaneId | null; onToggle(pane: PaneId): void }) {
   return (
     <div data-testid="pp-rail" style={{ width: 32, flexShrink: 0, borderLeft: "1px solid #313244", background: "#181825", display: "flex", flexDirection: "column", alignItems: "center", gap: 8, paddingTop: 8 }}>
@@ -250,32 +159,100 @@ export function Pane({ id, overlay, children }: { id: PaneId; overlay: boolean; 
   );
 }
 
+/** A voice in the picker and the lab: its id, its name with its quality, and its language. */
+export interface VoiceOption {
+  id: string;
+  name: string;
+  lang: string;
+}
+
 export interface SettingsPaneProps {
   snapshot: PairSnapshot;
   models: string[];
-  voices: string[];
+  voices: VoiceOption[];
+  /** The chosen voice's id. */
   voice: string | null;
   rate: number;
+  /** The native voice is speaking (macOS); else the WebView's. */
+  engine: "native" | "webview";
   onSpeed(speed: number): void;
   onMute(muted: boolean): void;
-  onVoice(voice: string): void;
+  onVoice(voiceId: string): void;
   onRate(rate: number): void;
   onModel(model: string): void;
+  onPauseMs(ms: number): void;
+  onNarrateFirst(on: boolean): void;
+  /** The voice lab: play `text` in a voice at a rate, or stop. `labPlaying`: the voice playing now. */
+  onLabPlay(voiceId: string, text: string, rate: number): void;
+  onLabStop(): void;
+  labPlaying: string | null;
 }
 
-/** Voice, speech rate, mute, base typing speed (what 1× means) and model. */
+const QUALITY_BADGE: Record<string, { label: string; color: string } | undefined> = {
+  premium: { label: "Premium", color: "#cba6f7" },
+  enhanced: { label: "Enhanced", color: "#89b4fa" },
+};
+
+export const LAB_SAMPLE = "I'm adding a check for multiples of fifteen first, so FizzBuzz wins over Fizz and Buzz. Then we'll run the tests.";
+
+/** The voice lab (ADR 054): the same sentence in each voice, to compare them. */
+export function VoiceLab(p: { voices: VoiceOption[]; playing: string | null; onPlay(voiceId: string, text: string, rate: number): void; onStop(): void }) {
+  const [text, setText] = useState(LAB_SAMPLE);
+  const [rate, setRate] = useState(1);
+  const [english, setEnglish] = useState(true);
+  const shown = p.voices.filter((v) => !english || /^en/i.test(v.lang));
+  return (
+    <div data-testid="pp-voice-lab" style={{ display: "flex", flexDirection: "column", gap: 6, borderTop: "1px solid #313244", paddingTop: 8 }}>
+      <div style={{ color: "#a6adc8", fontSize: 11, fontWeight: 600 }}>Voice lab</div>
+      <textarea data-testid="pp-lab-text" aria-label="Sample sentence" value={text} onChange={(e) => setText(e.target.value)} rows={3} style={{ background: "#11111b", color: "#cdd6f4", border: "1px solid #45475a", borderRadius: 4, fontSize: 11, padding: 4, resize: "vertical" }} />
+      <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "#a6adc8" }}>
+        <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+          Rate <span data-testid="pp-lab-rate-value">{rate.toFixed(2)}</span>
+          <input data-testid="pp-lab-rate" aria-label="Lab rate" type="range" min={MIN_RATE} max={MAX_RATE} step={0.05} value={rate} onChange={(e) => setRate(Number(e.target.value))} />
+        </label>
+        <label style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+          <input data-testid="pp-lab-english" type="checkbox" checked={english} onChange={(e) => setEnglish(e.target.checked)} /> English only
+        </label>
+        <button data-testid="pp-lab-stop" onClick={p.onStop} disabled={p.playing === null} style={{ ...btn, marginLeft: "auto" }}>
+          <StopIcon style={icon} /> Stop
+        </button>
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 2, maxHeight: 220, overflowY: "auto" }}>
+        {shown.length === 0 && <span style={{ color: "#6c7086", fontSize: 11 }}>No voices found.</span>}
+        {shown.map((v) => {
+          const badge = QUALITY_BADGE[voiceQuality(v.name)];
+          return (
+            <div key={v.id} data-testid="pp-lab-voice" data-voice={v.id} data-quality={voiceQuality(v.name)} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "#cdd6f4", padding: "2px 0" }}>
+              <button data-testid="pp-lab-play" aria-label={`Play ${v.name}`} onClick={() => p.onPlay(v.id, text, rate)} style={{ ...btn, padding: "1px 6px", background: p.playing === v.id ? "#89b4fa" : btn.background, color: p.playing === v.id ? "#11111b" : btn.color }}>
+                <PlayIcon style={{ width: 11, height: 11 }} />
+              </button>
+              <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{v.name}</span>
+              {badge && <span style={{ color: badge.color, border: `1px solid ${badge.color}`, borderRadius: 8, padding: "0 5px", fontSize: 9 }}>{badge.label}</span>}
+              <span style={{ color: "#6c7086", fontSize: 10 }}>{v.lang}</span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/** Voice (Premium first), speech rate, mute, the edit transitions, base typing speed (what 1× means), model and the voice lab. */
 export function SettingsPane(p: SettingsPaneProps) {
   const s = p.snapshot;
   const row: React.CSSProperties = { display: "flex", flexDirection: "column", gap: 3, fontSize: 11, color: "#a6adc8" };
+  const pauseMs = s.settings.pauseMs ?? 1200;
   return (
     <div data-testid="pp-settings" style={{ display: "flex", flexDirection: "column", gap: 12, padding: 8, overflowY: "auto" }}>
       <label style={row}>
-        Voice
+        <span>
+          Voice <span data-testid="pp-voice-engine" style={{ color: "#6c7086" }}>({p.engine === "native" ? "macOS voices" : "browser voices"})</span>
+        </span>
         <select data-testid="pp-voice" aria-label="Voice" value={p.voice ?? ""} onChange={(e) => p.onVoice(e.target.value)} style={select}>
           {p.voices.length === 0 && <option value="">Default voice</option>}
           {p.voices.map((v) => (
-            <option key={v} value={v}>
-              {v}
+            <option key={v.id} value={v.id} data-quality={voiceQuality(v.name)}>
+              {v.name}
             </option>
           ))}
         </select>
@@ -291,6 +268,16 @@ export function SettingsPane(p: SettingsPaneProps) {
           {s.settings.muted ? "Muted" : "Voice on"}
         </button>
       </div>
+      <label style={row}>
+        <span>
+          Pause between edits: <span data-testid="pp-pause-value">{(pauseMs / 1000).toFixed(1)}</span> s
+        </span>
+        <input data-testid="pp-pause" aria-label="Pause between edits" type="range" min={0} max={MAX_PAUSE_MS} step={100} value={pauseMs} onChange={(e) => p.onPauseMs(Number(e.target.value))} />
+      </label>
+      <label style={{ ...row, flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <input data-testid="pp-narrate-first" type="checkbox" checked={s.settings.narrateFirst !== false} onChange={(e) => p.onNarrateFirst(e.target.checked)} />
+        Narrate before typing
+      </label>
       <label style={row}>
         <span>
           Base typing speed (1×): <span data-testid="pp-base-speed-value">{baseSpeed(s.settings.speed)}</span> chars/s
@@ -309,6 +296,7 @@ export function SettingsPane(p: SettingsPaneProps) {
         Model
         <ModelSelect testId="pp-settings-model" models={p.models} value={s.model} onChange={p.onModel} />
       </label>
+      <VoiceLab voices={p.voices} playing={p.labPlaying} onPlay={p.onLabPlay} onStop={p.onLabStop} />
     </div>
   );
 }
@@ -381,6 +369,10 @@ export function PairEditor({
   visibleLinesRef,
   selectionContext,
   flushSelectionRef,
+  changes = null,
+  markMode = "marks",
+  outline = null,
+  changeNavRef,
 }: {
   path: string | null;
   content: string;
@@ -394,9 +386,21 @@ export function PairEditor({
   selectionContext?(): SelectionContext;
   /** Set to a function returning (and dropping) the selection waiting to settle, for a send. */
   flushSelectionRef?: { current: (() => EditorSelection | null) | null };
+  /** The agent's changes against the chosen baseline (ADR 054); recomputed when the file settles. */
+  changes?: readonly LineChange[] | null;
+  /** Marks (gutter bars, tint, deletions, ruler), the inline diff on top of them, or none. */
+  markMode?: "marks" | "inline" | "off";
+  /** The lines the next edit targets, outlined, with the camera moved to them. */
+  outline?: { startLine: number; endLine: number } | null;
+  /** Set to "go to the next (1) or previous (−1) change"; false when there is none. */
+  changeNavRef?: { current: ((dir: 1 | -1) => boolean) | null };
 }) {
   const editorRef = useRef<{ editor: MonacoEditor; monaco: Monaco } | null>(null);
   const decorations = useRef<string[]>([]);
+  const markIds = useRef<string[]>([]);
+  const zoneIds = useRef<string[]>([]);
+  const navLine = useRef<number | null>(null);
+  const [mounted, setMounted] = useState(0);
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
   const obscuredRef = useRef(obscuredBottom);
@@ -435,13 +439,103 @@ export function PairEditor({
       const b = model.getPositionAt(lfOffset(content, live.highlight.to));
       next.push({ range: new m.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column), options: { className: "pp-agent-highlight" } });
     }
+    if (outline) next.push({ range: new m.monaco.Range(outline.startLine, 1, outline.endLine, 1), options: { isWholeLine: true, className: "pp-target-outline" } });
     decorations.current = m.editor.deltaDecorations(decorations.current, next);
-  }, [live, content, path]);
+  }, [live, content, path, outline]);
+  // The camera (ADR 054): a smooth scroll to an edit's target as its card shows.
+  const outlineKey = outline ? `${path}:${outline.startLine}-${outline.endLine}` : null;
+  useEffect(() => {
+    const m = editorRef.current;
+    if (!m || !outline) return;
+    m.editor.revealLinesInCenter?.(outline.startLine, outline.endLine, 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [outlineKey, mounted]);
+  // The agent's change marks (ADR 054). Applied when they are recomputed (as the file settles);
+  // in between, Monaco moves them with the text the agent types.
+  useEffect(() => {
+    const m = editorRef.current;
+    const model = m?.editor.getModel();
+    if (!m || !model) return;
+    const on = markMode !== "off" && changes !== null;
+    m.editor.updateOptions({ glyphMargin: on, lineDecorationsWidth: on ? 8 : 4 });
+    const lines = model.getLineCount?.() ?? Math.max(1, toLf(content).split("\n").length);
+    const colors = { added: "#a6e3a1", modified: "#f9e2af", deleted: "#f38ba8" };
+    const removedHover = (removed: readonly string[], label: string) => ({ value: `${label}\n\n\`\`\`\n${removed.join("\n")}\n\`\`\`` });
+    const next: Parameters<MonacoEditor["deltaDecorations"]>[1] = [];
+    for (const c of on ? changes : []) {
+      if (c.kind === "deleted") {
+        const line = Math.min(lines, Math.max(1, c.startLine));
+        next.push({
+          range: new m.monaco.Range(line, 1, line, 1),
+          options: { glyphMarginClassName: "pp-mark-deleted", glyphMarginHoverMessage: removedHover(c.removed, `Removed ${c.removed.length} line${c.removed.length === 1 ? "" : "s"}:`), overviewRuler: { color: colors.deleted, position: 1 } },
+        });
+        continue;
+      }
+      next.push({
+        range: new m.monaco.Range(c.startLine, 1, c.endLine, 1),
+        options: {
+          isWholeLine: true,
+          linesDecorationsClassName: `pp-mark pp-mark-${c.kind}`,
+          className: `pp-tint-${c.kind}`,
+          overviewRuler: { color: colors[c.kind], position: 1 },
+          ...(c.removed.length > 0 ? { glyphMarginHoverMessage: removedHover(c.removed, "Was:") } : {}),
+        },
+      });
+    }
+    markIds.current = m.editor.deltaDecorations(markIds.current, next);
+    // The inline diff: the removed lines, struck through, between the current ones.
+    const changeZones = (m.editor as unknown as { changeViewZones?: (fn: (acc: { addZone(z: unknown): string; removeZone(id: string): void }) => void) => void }).changeViewZones;
+    if (typeof changeZones === "function") {
+      changeZones.call(m.editor, (acc) => {
+        for (const id of zoneIds.current) acc.removeZone(id);
+        zoneIds.current = [];
+        if (markMode !== "inline" || !changes) return;
+        for (const c of changes) {
+          if (c.removed.length === 0) continue;
+          const dom = document.createElement("div");
+          dom.className = "pp-inline-removed";
+          dom.setAttribute("data-testid", "pp-inline-removed");
+          for (const text of c.removed) {
+            const line = document.createElement("div");
+            line.textContent = text || " ";
+            dom.appendChild(line);
+          }
+          zoneIds.current.push(acc.addZone({ afterLineNumber: Math.max(0, c.startLine - 1), heightInLines: c.removed.length, domNode: dom }));
+        }
+      });
+    }
+    navLine.current = null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [changes, markMode, mounted]);
+  // Next / previous change (Option+↓/↑ and the header's buttons), where the marks are now.
+  useEffect(() => {
+    if (!changeNavRef) return;
+    changeNavRef.current = (dir) => {
+      const m = editorRef.current;
+      const model = m?.editor.getModel() as (ReturnType<MonacoEditor["getModel"]> & { getDecorationRange?(id: string): { startLineNumber: number; endLineNumber: number } | null }) | null | undefined;
+      if (!m || !model) return false;
+      const starts = markIds.current
+        .map((id) => model.getDecorationRange?.(id)?.startLineNumber)
+        .filter((n): n is number => typeof n === "number");
+      const lines = (starts.length > 0 ? starts : (changes ?? []).map((c) => Math.max(1, c.startLine))).sort((a, b) => a - b);
+      const visible = m.editor.getVisibleRanges()[0];
+      const here = navLine.current ?? (visible ? (dir > 0 ? visible.startLineNumber - 1 : visible.endLineNumber + 1) : 0);
+      const target = dir > 0 ? lines.find((l) => l > here) : [...lines].reverse().find((l) => l < here);
+      if (target === undefined) return false;
+      navLine.current = target;
+      m.editor.revealLineInCenter?.(target, 0);
+      return true;
+    };
+    return () => {
+      changeNavRef.current = null;
+    };
+  }, [changeNavRef, changes]);
   useEffect(() => {
     editorRef.current?.editor.updateOptions({ padding: { bottom: obscuredBottom } });
   }, [obscuredBottom]);
   const onMount: OnMount = (editor, monaco) => {
     editorRef.current = { editor, monaco };
+    setMounted((n) => n + 1);
     cleanupRef.current?.();
     if (visibleLinesRef) {
       visibleLinesRef.current = () => {
@@ -519,7 +613,20 @@ export function PairEditor({
       <pre data-testid="pp-editor-text" hidden>
         {content}
       </pre>
-      <style>{".pp-agent-caret{border-left:2px solid #f5c2e7;margin-left:-1px}.pp-agent-highlight{background:rgba(249,226,175,0.25)}"}</style>
+      <style>
+        {[
+          ".pp-agent-caret{border-left:2px solid #f5c2e7;margin-left:-1px}",
+          ".pp-agent-highlight{background:rgba(249,226,175,0.18)}",
+          ".pp-target-outline{outline:1px dashed #cba6f7;outline-offset:-1px;background:rgba(203,166,247,0.08)}",
+          ".pp-mark{margin-left:3px;width:3px!important}",
+          ".pp-mark-added{background:#a6e3a1}",
+          ".pp-mark-modified{background:#f9e2af}",
+          ".pp-tint-added{background:rgba(166,227,161,0.07)}",
+          ".pp-tint-modified{background:rgba(249,226,175,0.06)}",
+          ".pp-mark-deleted{width:0!important;height:0!important;margin-top:-4px;margin-left:6px;border-left:6px solid #f38ba8;border-top:5px solid transparent;border-bottom:5px solid transparent;cursor:pointer}",
+          ".pp-inline-removed{color:#f38ba8;text-decoration:line-through;background:rgba(243,139,168,0.08);font-family:ui-monospace,monospace;font-size:12px;line-height:18px;padding-left:4px;white-space:pre}",
+        ].join("")}
+      </style>
       {path === null ? (
         <div style={{ padding: 16, color: "#6c7086", fontSize: 12 }}>The agent&apos;s file appears here as it types.</div>
       ) : (
@@ -530,7 +637,7 @@ export function PairEditor({
           defaultValue={content}
           theme="vs-dark"
           onMount={onMount}
-          options={{ readOnly: true, minimap: { enabled: false }, fontSize: 12, scrollBeyondLastLine: false, wordWrap: "on", domReadOnly: true }}
+          options={{ readOnly: true, minimap: { enabled: false }, fontSize: 12, scrollBeyondLastLine: false, wordWrap: "on", domReadOnly: true, smoothScrolling: true, overviewRulerLanes: 2 }}
         />
       )}
     </div>
@@ -607,40 +714,118 @@ export function TerminalPanel({ runs }: { runs: TermRun[] }) {
   );
 }
 
+/** The ask box grows from this many lines to this many (ADR 054). */
+export const ASK_MIN_LINES = 3;
+export const ASK_MAX_LINES = 8;
+const ASK_LINE_PX = 18;
+
+/** Browser dictation, when the WebView has it. */
+type Recognition = { start(): void; stop(): void; continuous: boolean; interimResults: boolean; onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null; onend: (() => void) | null };
+function recognition(): (new () => Recognition) | null {
+  const w = typeof window === "undefined" ? undefined : (window as unknown as { SpeechRecognition?: new () => Recognition; webkitSpeechRecognition?: new () => Recognition });
+  return w?.SpeechRecognition ?? w?.webkitSpeechRecognition ?? null;
+}
+
 /**
- * The ask box, with the selection chips that go with the next message. The
- * agent's question shows as a subtitle, so here it only changes the hint.
+ * The ask box (ADR 054): a text box that grows with what you type (3 to 8
+ * lines), the selection chips on their own wrapping row above it, and the
+ * mic and Send stacked on the right. Enter sends; Shift+Enter is a new line.
+ * The agent's question shows as a subtitle, so here it only changes the hint.
  */
 export const AskBox = forwardRef<
-  HTMLInputElement,
+  HTMLTextAreaElement,
   { value: string; waiting: boolean; chips?: Array<{ id: number; label: string }>; onRemoveChip?(id: number): void; onChange(v: string): void; onSubmit(v: string): void }
 >(function AskBox(p, ref) {
+  const inner = useRef<HTMLTextAreaElement | null>(null);
+  const [dictating, setDictating] = useState<Recognition | null>(null);
+  const [hint, setHint] = useState(false);
+  const valueRef = useRef(p.value);
+  valueRef.current = p.value;
+  const setRefs = (el: HTMLTextAreaElement | null) => {
+    inner.current = el;
+    if (typeof ref === "function") ref(el);
+    else if (ref) ref.current = el;
+  };
+  // Grows with its content: 3 to 8 lines, then it scrolls.
+  useEffect(() => {
+    const el = inner.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const min = ASK_MIN_LINES * ASK_LINE_PX + 10;
+    const max = ASK_MAX_LINES * ASK_LINE_PX + 10;
+    el.style.height = `${Math.min(max, Math.max(min, el.scrollHeight))}px`;
+  }, [p.value]);
+  const dictate = () => {
+    if (dictating) {
+      dictating.stop();
+      return;
+    }
+    const Make = recognition();
+    if (!Make) {
+      // No dictation API in this WebView: the system's dictation types into the box.
+      setHint(true);
+      inner.current?.focus();
+      return;
+    }
+    const r = new Make();
+    r.continuous = true;
+    r.interimResults = false;
+    const start = valueRef.current;
+    r.onresult = (e) => {
+      const heard = Array.from(e.results, (res) => res[0]?.transcript ?? "").join(" ");
+      p.onChange(`${start}${start && heard ? " " : ""}${heard}`);
+    };
+    r.onend = () => setDictating(null);
+    setDictating(r);
+    r.start();
+    inner.current?.focus();
+  };
   return (
-    <div style={{ display: "flex", gap: 6, padding: 6, borderTop: "1px solid #313244", alignItems: "center", flexWrap: "wrap" }}>
-      {(p.chips ?? []).map((c) => (
-        <span key={c.id} data-testid="pp-chip" data-label={c.label} style={{ display: "inline-flex", alignItems: "center", gap: 4, background: "#313244", borderRadius: 9, padding: "1px 4px 1px 8px", color: "#cdd6f4", font: "11px ui-monospace, monospace" }}>
-          <CodeBracketIcon style={{ width: 11, height: 11, color: "#89b4fa" }} />
-          {c.label}
-          <button data-testid="pp-chip-remove" aria-label={`Remove ${c.label}`} onClick={() => p.onRemoveChip?.(c.id)} style={{ background: "transparent", border: "none", color: "#a6adc8", cursor: "pointer", padding: 0, display: "inline-flex" }}>
-            <XMarkIcon style={{ width: 11, height: 11 }} />
+    <div data-testid="pp-ask-box" style={{ display: "flex", flexDirection: "column", gap: 4, padding: 6, borderTop: "1px solid #313244" }}>
+      {(p.chips ?? []).length > 0 && (
+        <div data-testid="pp-chips" style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+          {(p.chips ?? []).map((c) => (
+            <span key={c.id} data-testid="pp-chip" data-label={c.label} style={{ display: "inline-flex", alignItems: "center", gap: 4, background: "#313244", borderRadius: 9, padding: "1px 4px 1px 8px", color: "#cdd6f4", font: "11px ui-monospace, monospace" }}>
+              <CodeBracketIcon style={{ width: 11, height: 11, color: "#89b4fa" }} />
+              {c.label}
+              <button data-testid="pp-chip-remove" aria-label={`Remove ${c.label}`} onClick={() => p.onRemoveChip?.(c.id)} style={{ background: "transparent", border: "none", color: "#a6adc8", cursor: "pointer", padding: 0, display: "inline-flex" }}>
+                <XMarkIcon style={{ width: 11, height: 11 }} />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      <div style={{ display: "flex", gap: 6, alignItems: "stretch" }}>
+        <textarea
+          ref={setRefs}
+          data-testid="pp-ask"
+          aria-label="Ask the agent"
+          rows={ASK_MIN_LINES}
+          placeholder={p.waiting ? "Type your answer and press Enter" : "Type or dictate to pause · Enter sends · Shift+Enter new line"}
+          value={p.value}
+          onChange={(e) => p.onChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              p.onSubmit(p.value);
+            }
+          }}
+          style={{ flex: 1, minWidth: 160, background: "#181825", color: "#cdd6f4", border: "1px solid #45475a", borderRadius: 4, padding: "4px 8px", fontSize: 12, lineHeight: `${ASK_LINE_PX}px`, resize: "none", fontFamily: "inherit", boxSizing: "border-box" }}
+        />
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <button data-testid="pp-mic" aria-label="Dictate" aria-pressed={dictating !== null} title={hint ? "Dictation: press the Fn key twice (macOS), or use the system's dictation" : "Dictate"} onClick={dictate} style={{ ...btn, justifyContent: "center", flex: 1, background: dictating ? "#f38ba8" : btn.background }}>
+            <MicrophoneIcon style={{ width: 15, height: 15 }} />
           </button>
-        </span>
-      ))}
-      <input
-        ref={ref}
-        data-testid="pp-ask"
-        aria-label="Ask the agent"
-        placeholder={p.waiting ? "Type your answer and press Enter" : "Type or dictate to pause; Enter to interrupt or ask"}
-        value={p.value}
-        onChange={(e) => p.onChange(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" && !e.shiftKey) {
-            e.preventDefault();
-            p.onSubmit(p.value);
-          }
-        }}
-        style={{ flex: 1, minWidth: 160, background: "#181825", color: "#cdd6f4", border: "1px solid #45475a", borderRadius: 4, padding: "4px 8px", fontSize: 12 }}
-      />
+          <button data-testid="pp-send" aria-label="Send" onClick={() => p.onSubmit(p.value)} disabled={!p.value.trim()} style={{ ...btn, justifyContent: "center", flex: 1, background: "#89b4fa", color: "#11111b", border: "none" }}>
+            <PaperAirplaneIcon style={{ width: 13, height: 13 }} /> Send
+          </button>
+        </div>
+      </div>
+      {hint && (
+        <div data-testid="pp-dictation-hint" style={{ color: "#7f849c", fontSize: 10 }}>
+          Dictation: press the Fn key twice (macOS) — it types into the box.
+        </div>
+      )}
     </div>
   );
 });

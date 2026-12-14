@@ -1,8 +1,9 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { fakeMonaco, type FakeEditor } from "./fake-monaco";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AskBox, type EditorSelection, FileTabs, ModelSelect, Pane, PairEditor, Rail, SELECTION_SETTLE_MS, SettingsPane, StartScreen, TerminalPanel, ToolsPane, Transcript, minimalEdit } from "../PairPanels";
+import { ASK_MAX_LINES, ASK_MIN_LINES, AskBox, type EditorSelection, ModelSelect, Pane, PairEditor, Rail, SELECTION_SETTLE_MS, SettingsPane, StartScreen, TerminalPanel, ToolsPane, Transcript, minimalEdit } from "../PairPanels";
 import type { PairSnapshot } from "../../../domain/pair-pilot/controller";
+import type { LineChange } from "../../../domain/pair-pilot/diff";
 
 vi.mock("@monaco-editor/react", async () => ({ default: (await import("./fake-monaco")).FakeMonacoEditor }));
 
@@ -27,80 +28,18 @@ const snapshot = (over: Partial<PairSnapshot> = {}): PairSnapshot => ({
   settings: { speed: 30, muted: false },
   filesVersion: 0,
   files: [],
-  playback: { behind: false, behindMs: 0, position: 0, live: 0, speed: 1, direction: 1, markers: [], pending: null },
-  view: { doc: null, subtitle: null, command: null },
+  playback: { behind: false, behindMs: 0, position: 0, live: 0, speed: 1, markers: [], pending: null, chapters: [], chapter: null },
+  view: { doc: null, subtitle: null, command: null, stage: null },
   toolCalls: [],
+  thinking: null,
   ...over,
 });
 
-describe("FileTabs", () => {
-  function tabs(over: Partial<Parameters<typeof FileTabs>[0]> = {}) {
-    const p = {
-      tabs: [
-        { path: "a.js", marker: "unfinished" as const },
-        { path: "new.js", marker: "typing" as const },
-        { path: "b.js", marker: null },
-      ],
-      shown: "new.js",
-      follow: true,
-      files: ["a.js", "notes.md"],
-      canOpenExplorer: true,
-      onOpen: vi.fn(),
-      onFollow: vi.fn(),
-      onOpenExplorer: vi.fn(),
-      ...over,
-    };
-    render(<FileTabs {...p} />);
-    return p;
-  }
-
-  it("marks the typing and unfinished files and the shown one, and opens a tab", () => {
-    const p = tabs();
-    const items = screen.getAllByTestId("pp-tab");
-    expect(items.map((i) => [i.getAttribute("data-path"), i.getAttribute("data-marker"), i.getAttribute("data-active")])).toEqual([
-      ["a.js", "unfinished", "false"],
-      ["new.js", "typing", "true"],
-      ["b.js", "", "false"],
-    ]);
-    expect(items[1]!.querySelector("svg")).not.toBeNull();
-    fireEvent.click(items[0]!);
-    expect(p.onOpen).toHaveBeenCalledWith("a.js");
-  });
-
-  it("pins Follow agent on the bar", () => {
-    const p = tabs({ follow: false });
-    expect(screen.getByTestId("pp-follow").getAttribute("aria-pressed")).toBe("false");
-    fireEvent.click(screen.getByTestId("pp-follow"));
-    expect(p.onFollow).toHaveBeenCalledWith(true);
-  });
-
-  it("has Open in Repo Explorer and the workspace's files in its ⋯ menu", () => {
-    const p = tabs();
-    expect(screen.queryByTestId("pp-menu")).toBeNull();
-    fireEvent.click(screen.getByTestId("pp-tabs-menu"));
-    fireEvent.click(screen.getByTestId("pp-open-explorer"));
-    expect(p.onOpenExplorer).toHaveBeenCalled();
-    expect(screen.queryByTestId("pp-menu")).toBeNull();
-    fireEvent.click(screen.getByTestId("pp-tabs-menu"));
-    const files = screen.getAllByTestId("pp-open-file");
-    expect(files.map((f) => f.getAttribute("data-path"))).toEqual(["a.js", "notes.md"]);
-    fireEvent.click(files[1]!);
-    expect(p.onOpen).toHaveBeenCalledWith("notes.md");
-  });
-
-  it("disables Open in Repo Explorer with nothing shown, and lists no files when there are none", () => {
-    tabs({ canOpenExplorer: false, files: [], tabs: [] });
-    fireEvent.click(screen.getByTestId("pp-tabs-menu"));
-    expect((screen.getByTestId("pp-open-explorer") as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.queryAllByTestId("pp-open-file")).toHaveLength(0);
-  });
-});
-
 describe("Rail and panes", () => {
-  it("has Chat, Tools and Settings icons and marks the open one", () => {
+  it("has Changes, Chat, Tools and Settings icons and marks the open one", () => {
     const onToggle = vi.fn();
     render(<Rail open="tools" onToggle={onToggle} />);
-    expect(["chat", "tools", "settings"].map((id) => screen.getByTestId(`pp-rail-${id}`).getAttribute("aria-pressed"))).toEqual(["false", "true", "false"]);
+    expect(["changes", "chat", "tools", "settings"].map((id) => screen.getByTestId(`pp-rail-${id}`).getAttribute("aria-pressed"))).toEqual(["false", "false", "true", "false"]);
     expect(screen.getByTestId("pp-rail-chat").querySelector("svg")).not.toBeNull();
     fireEvent.click(screen.getByTestId("pp-rail-settings"));
     expect(onToggle).toHaveBeenCalledWith("settings");
@@ -115,22 +54,36 @@ describe("Rail and panes", () => {
     expect([pane().getAttribute("data-overlay"), pane().style.position]).toEqual(["true", "absolute"]);
   });
 
+  const settingsProps = (over: Partial<Parameters<typeof SettingsPane>[0]> = {}) => ({
+    snapshot: snapshot(),
+    models: ["claude-opus-5.5", "gpt-6.2-sol"],
+    voices: [
+      { id: "ava", name: "Ava (Premium)", lang: "en-US" },
+      { id: "zoe", name: "Zoe (Enhanced)", lang: "en-US" },
+      { id: "samantha", name: "Samantha", lang: "en-US" },
+      { id: "amelie", name: "Amélie", lang: "fr-CA" },
+    ],
+    voice: "zoe",
+    rate: 1.2,
+    engine: "native" as const,
+    onSpeed: vi.fn(),
+    onMute: vi.fn(),
+    onVoice: vi.fn(),
+    onRate: vi.fn(),
+    onModel: vi.fn(),
+    onPauseMs: vi.fn(),
+    onNarrateFirst: vi.fn(),
+    onLabPlay: vi.fn(),
+    onLabStop: vi.fn(),
+    labPlaying: null,
+    ...over,
+  });
+
   it("Settings has voice, speech rate, mute, base typing speed and model", () => {
-    const p = {
-      snapshot: snapshot(),
-      models: ["claude-opus-5.5", "gpt-6.2-sol"],
-      voices: ["Samantha", "Daniel"],
-      voice: "Daniel",
-      rate: 1.2,
-      onSpeed: vi.fn(),
-      onMute: vi.fn(),
-      onVoice: vi.fn(),
-      onRate: vi.fn(),
-      onModel: vi.fn(),
-    };
+    const p = settingsProps();
     render(<SettingsPane {...p} />);
-    fireEvent.change(screen.getByTestId("pp-voice"), { target: { value: "Samantha" } });
-    expect(p.onVoice).toHaveBeenCalledWith("Samantha");
+    fireEvent.change(screen.getByTestId("pp-voice"), { target: { value: "samantha" } });
+    expect(p.onVoice).toHaveBeenCalledWith("samantha");
     const rate = screen.getByTestId("pp-rate") as HTMLInputElement;
     expect([rate.min, rate.max]).toEqual(["0.7", "1.6"]);
     fireEvent.change(rate, { target: { value: "0.9" } });
@@ -147,11 +100,47 @@ describe("Rail and panes", () => {
   });
 
   it("Settings shows Muted and a default voice when there are none", () => {
-    render(<SettingsPane snapshot={snapshot({ settings: { speed: 0, muted: true } })} models={[]} voices={[]} voice={null} rate={1} onSpeed={vi.fn()} onMute={vi.fn()} onVoice={vi.fn()} onRate={vi.fn()} onModel={vi.fn()} />);
+    render(<SettingsPane {...settingsProps({ snapshot: snapshot({ settings: { speed: 0, muted: true } }), models: [], voices: [], voice: null, rate: 1, engine: "webview" })} />);
+    expect(screen.getByTestId("pp-voice-engine").textContent).toBe("(browser voices)");
     expect(screen.getByTestId("pp-mute").textContent).toContain("Muted");
     expect(screen.getByTestId("pp-voice").textContent).toBe("Default voice");
     // v1's Instant (0) shows as the fastest base speed.
     expect((screen.getByTestId("pp-base-speed") as HTMLInputElement).value).toBe("80");
+  });
+
+  it("Settings sets the pause between edits (0–3 s) and narrating before typing (ADR 054)", () => {
+    const p = settingsProps({ snapshot: snapshot({ settings: { speed: 30, muted: false, pauseMs: 1200, narrateFirst: true } }) });
+    render(<SettingsPane {...p} />);
+    expect(screen.getByTestId("pp-pause-value").textContent).toBe("1.2");
+    const pause = screen.getByTestId("pp-pause") as HTMLInputElement;
+    expect([pause.min, pause.max]).toEqual(["0", "3000"]);
+    fireEvent.change(pause, { target: { value: "2500" } });
+    expect(p.onPauseMs).toHaveBeenCalledWith(2500);
+    const narrate = screen.getByTestId("pp-narrate-first") as HTMLInputElement;
+    expect(narrate.checked).toBe(true);
+    fireEvent.click(narrate);
+    expect(p.onNarrateFirst).toHaveBeenCalledWith(false);
+    expect(screen.getByTestId("pp-voice-engine").textContent).toBe("(macOS voices)");
+  });
+
+  it("the voice lab plays the same sentence in each voice, labelled by quality, and stops", () => {
+    const p = settingsProps({ labPlaying: "ava" });
+    render(<SettingsPane {...p} />);
+    const rows = screen.getAllByTestId("pp-lab-voice");
+    expect(rows.map((r) => [r.getAttribute("data-voice"), r.getAttribute("data-quality")])).toEqual([
+      ["ava", "premium"],
+      ["zoe", "enhanced"],
+      ["samantha", "default"],
+    ]);
+    expect(rows[0]!.textContent).toContain("Premium");
+    fireEvent.change(screen.getByTestId("pp-lab-text"), { target: { value: "Hello there." } });
+    fireEvent.change(screen.getByTestId("pp-lab-rate"), { target: { value: "1.3" } });
+    fireEvent.click(screen.getAllByTestId("pp-lab-play")[1]!);
+    expect(p.onLabPlay).toHaveBeenCalledWith("zoe", "Hello there.", 1.3);
+    fireEvent.click(screen.getByTestId("pp-lab-stop"));
+    expect(p.onLabStop).toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("pp-lab-english"));
+    expect(screen.getAllByTestId("pp-lab-voice")).toHaveLength(4);
   });
 
   it("Tools lists the terminal and the tool calls with their results", () => {
@@ -453,5 +442,141 @@ describe("StartScreen, ModelSelect and AskBox", () => {
     expect(onSubmit).toHaveBeenCalledWith("yes");
     expect(onSubmit).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId("pp-ask").getAttribute("placeholder")).toMatch(/answer/);
+  });
+
+  it("a growing text box (ADR 054): chips on their own row above it, mic and Send on the right", () => {
+    const onSubmit = vi.fn();
+    const onChange = vi.fn();
+    render(<AskBox value="why?" waiting={false} chips={[{ id: 1, label: "a.js:4–5" }]} onChange={onChange} onSubmit={onSubmit} />);
+    const ask = screen.getByTestId("pp-ask");
+    expect(ask.tagName).toBe("TEXTAREA");
+    expect(ask.getAttribute("rows")).toBe(String(ASK_MIN_LINES));
+    // The chips' row comes before the text box, not beside it.
+    const box = screen.getByTestId("pp-ask-box");
+    expect(box.firstElementChild).toBe(screen.getByTestId("pp-chips"));
+    // Shift+Enter is a new line (the browser's own); Enter sends.
+    fireEvent.keyDown(ask, { key: "Enter", shiftKey: true });
+    expect(onSubmit).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("pp-send"));
+    expect(onSubmit).toHaveBeenCalledWith("why?");
+    expect(screen.getByTestId("pp-mic").querySelector("svg")).not.toBeNull();
+  });
+
+  it("grows from 3 to 8 lines with its content", () => {
+    const { rerender } = render(<AskBox value="" waiting={false} onChange={vi.fn()} onSubmit={vi.fn()} />);
+    const ask = screen.getByTestId("pp-ask") as HTMLTextAreaElement;
+    Object.defineProperty(ask, "scrollHeight", { configurable: true, get: () => 20 });
+    rerender(<AskBox value="a" waiting={false} onChange={vi.fn()} onSubmit={vi.fn()} />);
+    expect(ask.style.height).toBe(`${ASK_MIN_LINES * 18 + 10}px`);
+    Object.defineProperty(ask, "scrollHeight", { configurable: true, get: () => 5000 });
+    rerender(<AskBox value={"a\n".repeat(40)} waiting={false} onChange={vi.fn()} onSubmit={vi.fn()} />);
+    expect(ask.style.height).toBe(`${ASK_MAX_LINES * 18 + 10}px`);
+  });
+
+  it("the mic dictates into the box where the WebView can, and otherwise says how", () => {
+    const onChange = vi.fn();
+    const { unmount } = render(<AskBox value="" waiting={false} onChange={onChange} onSubmit={vi.fn()} />);
+    fireEvent.click(screen.getByTestId("pp-mic"));
+    expect(screen.getByTestId("pp-dictation-hint").textContent).toMatch(/Fn key twice/);
+    unmount();
+    class FakeRecognition {
+      static made: FakeRecognition[] = [];
+      continuous = false;
+      interimResults = true;
+      onresult: ((e: unknown) => void) | null = null;
+      onend: (() => void) | null = null;
+      start = vi.fn();
+      stop = vi.fn(() => this.onend?.());
+      constructor() {
+        FakeRecognition.made.push(this);
+      }
+    }
+    (window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition = FakeRecognition;
+    try {
+      render(<AskBox value="so" waiting={false} onChange={onChange} onSubmit={vi.fn()} />);
+      fireEvent.click(screen.getByTestId("pp-mic"));
+      expect(screen.getByTestId("pp-mic").getAttribute("aria-pressed")).toBe("true");
+      act(() => FakeRecognition.made[0]!.onresult!({ results: [[{ transcript: "why fifteen" }]] }));
+      expect(onChange).toHaveBeenCalledWith("so why fifteen");
+      fireEvent.click(screen.getByTestId("pp-mic"));
+      expect(screen.getByTestId("pp-mic").getAttribute("aria-pressed")).toBe("false");
+    } finally {
+      delete (window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition;
+    }
+  });
+});
+
+
+describe("PairEditor change marks (ADR 054)", () => {
+  const ed = () => fakeMonaco.editor as FakeEditor;
+  const marksOf = () => [...ed().collections.values()].find((c) => c.some((d) => String(d.options?.linesDecorationsClassName ?? d.options?.glyphMarginClassName ?? "").includes("pp-mark"))) ?? [];
+  const changes: LineChange[] = [
+    { kind: "added", startLine: 2, endLine: 3, removed: [] },
+    { kind: "modified", startLine: 5, endLine: 5, removed: ["old five"] },
+    { kind: "deleted", startLine: 7, endLine: 6, removed: ["gone a", "gone b"] },
+  ];
+  const content = "1\n2\n3\n4\n5\n6\n7\n8\n";
+
+  it("marks added and modified lines in the gutter, tints them, rules them, and marks a deletion with its text on hover", () => {
+    render(<PairEditor path="a.js" content={content} live={null} changes={changes} />);
+    const marks = marksOf();
+    expect(marks.map((d) => [d.range.startLineNumber, d.range.endLineNumber, d.options?.linesDecorationsClassName ?? d.options?.glyphMarginClassName])).toEqual([
+      [2, 3, "pp-mark pp-mark-added"],
+      [5, 5, "pp-mark pp-mark-modified"],
+      [7, 7, "pp-mark-deleted"],
+    ]);
+    expect(marks[0]!.options).toMatchObject({ className: "pp-tint-added", overviewRuler: { color: "#a6e3a1" } });
+    expect((marks[2]!.options!.glyphMarginHoverMessage as { value: string }).value).toContain("gone a\ngone b");
+    expect((marks[1]!.options!.glyphMarginHoverMessage as { value: string }).value).toContain("old five");
+    expect(ed().options.glyphMargin).toBe(true);
+    expect(ed().zones).toHaveLength(0);
+  });
+
+  it("the inline diff shows removed lines struck through, between the current ones; Off shows nothing", () => {
+    const { rerender } = render(<PairEditor path="a.js" content={content} live={null} changes={changes} markMode="inline" />);
+    expect(ed().zones.map((z) => [z.afterLineNumber, z.heightInLines, z.domNode.textContent])).toEqual([
+      [4, 1, "old five"],
+      [6, 2, "gone agone b"],
+    ]);
+    rerender(<PairEditor path="a.js" content={content} live={null} changes={changes} markMode="off" />);
+    expect(ed().zones).toHaveLength(0);
+    expect(marksOf()).toHaveLength(0);
+    expect(ed().options.glyphMargin).toBe(false);
+  });
+
+  it("keeps the marks while the agent types (Monaco moves them), and redraws them when they are recomputed", () => {
+    const { rerender } = render(<PairEditor path="a.js" content={content} live={null} changes={changes} />);
+    const before = ed().seq;
+    rerender(<PairEditor path="a.js" content={`${content}9\n`} live={null} changes={changes} />);
+    // Same changes: the marks collection was not replaced.
+    expect(marksOf()).toHaveLength(3);
+    const ids = [...ed().collections.keys()];
+    rerender(<PairEditor path="a.js" content={`${content}9\n`} live={null} changes={[changes[0]!]} />);
+    expect(marksOf()).toHaveLength(1);
+    expect([...ed().collections.keys()]).toEqual(ids);
+    expect(ed().seq).toBeGreaterThanOrEqual(before);
+  });
+
+  it("outlines an edit's target lines and moves the camera to them", () => {
+    const { rerender } = render(<PairEditor path="a.js" content={content} live={null} outline={{ startLine: 4, endLine: 5 }} />);
+    const all = () => [...ed().collections.values()].flat();
+    expect(all().some((d) => d.options?.className === "pp-target-outline" && d.range.startLineNumber === 4 && d.range.endLineNumber === 5)).toBe(true);
+    expect(ed().revealed).toContainEqual({ start: 4, end: 5 });
+    rerender(<PairEditor path="a.js" content={content} live={null} outline={null} />);
+    expect(all().some((d) => d.options?.className === "pp-target-outline")).toBe(false);
+  });
+
+  it("goes to the next and previous change", () => {
+    const nav: { current: ((dir: 1 | -1) => boolean) | null } = { current: null };
+    render(<PairEditor path="a.js" content={content} live={null} changes={changes} changeNavRef={nav} />);
+    // The visible range starts at line 2 in the fake editor.
+    expect(nav.current!(1)).toBe(true);
+    expect(ed().revealed.slice(-1)).toEqual([{ start: 2, end: 2 }]);
+    expect(nav.current!(1)).toBe(true);
+    expect(ed().revealed.slice(-1)).toEqual([{ start: 5, end: 5 }]);
+    expect(nav.current!(1)).toBe(true);
+    expect(nav.current!(1)).toBe(false);
+    expect(nav.current!(-1)).toBe(true);
+    expect(ed().revealed.slice(-1)).toEqual([{ start: 5, end: 5 }]);
   });
 });
