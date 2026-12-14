@@ -193,6 +193,32 @@ typing, that a fix types far less than a full retype, and that nothing
 completes while an edit replays; its evidence is in
 [`docs/pair-pilot/smoke-run-r1.md`](../pair-pilot/smoke-run-r1.md).
 
+### Review round 1
+
+A cross-model review tightened the design:
+
+- **Whole characters.** Diffs trim, and typing and backspacing step, on code
+  points and never between a CR and its LF, so an interruption never saves
+  half an emoji (which could not cross into Rust) or a lone CR.
+- **Big files.** A middle too big for the LCS is split at lines that occur
+  once on both sides, in order (patience-style anchors); a region still too
+  big is applied in one gated step, never erased and retyped.
+- **Stages end.** An edit left during its card or narration (Enter, Stop, an
+  error) records an `end` phase, and a rollback or save also ends the stage
+  when replayed, so no overlay stays up.
+- **Cheap frames.** The last chapter's document is kept incrementally; its
+  +/− lines are exact when it ends or its file settles and refreshed at most
+  every 500 ms while it is typed.
+- **Native commands in order.** `NativeSynth` sends speak, stop, pause and
+  resume one at a time; a cancelled sentence that was not sent never is; a
+  stop names its utterances and the engine ignores it unless one is still
+  pending, so a late stop never cuts a newer sentence.
+- **Crossing 1.5×** stops what the channel is playing, has queued or parked,
+  and keeps that sentence's time silently.
+- **Baselines** are looked up at the exact playhead and cached by the event
+  they resolve to; live and replay share one editor-event reducer (a delete
+  clears the target highlight in both).
+
 ## Consequences
 
 - Each edit takes a few seconds longer (card plus narration); the pause is

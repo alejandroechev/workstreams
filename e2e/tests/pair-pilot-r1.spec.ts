@@ -363,3 +363,21 @@ test("8: the voice follows the speed up to 1.5×; faster is subtitles only", asy
   const after = (await nativeSpoken(page)).slice(before);
   expect(after.length).toBeLessThanOrEqual(1);
 });
+
+test("review #3: Enter during a file-switch card clears the overlay; the beat still replays", async ({ page }) => {
+  await start(page, { tiles: [pairTile(transitions({ speed: 40, pauseMs: 3000 }))] });
+  await startPairing(page, "Write two files in parallel");
+  const sw = page.getByTestId("pp-file-switch");
+  await expect(sw).toBeVisible({ timeout: 30_000 });
+  await page.getByTestId("pp-ask").fill("wait");
+  await page.getByTestId("pp-ask").press("Enter");
+  await expect(sw).toHaveCount(0, { timeout: 5_000 });
+  await expect(card(page)).toHaveCount(0);
+  await expect(status(page)).toHaveText(/ · Idle$/, { timeout: 30_000 });
+  expect((await events(page)).some((e) => e.type === "edit_phase" && e.phase === "end")).toBe(true);
+  // Replayed, the interrupted card shows at its moment, then goes.
+  await openPane(page, "changes");
+  await page.locator('[data-testid="pp-change"][data-index="2"]').click();
+  await expect(sw).toBeVisible();
+  await expect(sw).toHaveCount(0, { timeout: 10_000 });
+});
