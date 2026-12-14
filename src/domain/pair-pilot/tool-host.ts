@@ -5,10 +5,12 @@
  * tile, so the native engine and the in-memory fake agent share it.
  */
 import { fileWritingReason, refusedCommand } from "./command-guard";
-import { backspaceOut, typeOut, type Clock, type EffectKind, type PauseGate, type Rng } from "./pacing";
+import { backspaceOut, gatedSleep, typeOut, type Clock, type EffectKind, type PauseGate, type Rng } from "./pacing";
 import { LiveEdit, findExactlyOnce, uniqueSpan } from "./edits";
 import { PathError, normalizeRel, resolveInWorkspace } from "./paths";
-import { splitSentences } from "./sentences";
+import { readingTimeMs, splitSentences } from "./sentences";
+import { diffStat, editSteps, splitLines, type EditStep } from "./diff";
+import type { ChapterInfo, EditPhase } from "./timeline";
 import type { InterruptRouter, Interruptible } from "./router";
 import type { CommitOutcome, PairCommandResult, PairFile, PairSettings, PairStatus, TranscriptRole } from "./types";
 
@@ -30,7 +32,11 @@ export type PairUiEvent =
   | { type: "speech_stop" }
   /** A spoken sentence starts or ends (the subtitles and the timeline's beats). */
   | { type: "sentence_start"; text: string }
-  | { type: "sentence_end" };
+  | { type: "sentence_end" }
+  /** An edit's chapter card (ADR 054). */
+  | ({ type: "edit_chapter" } & ChapterInfo)
+  /** An edit's beat: its card (the pause), its narration, then its typing. */
+  | { type: "edit_phase"; phase: EditPhase; ms?: number };
 
 export interface UiPort {
   broadcast(msg: PairUiEvent): void;
@@ -76,12 +82,50 @@ export interface TypeCodeArgs {
   code: string;
   explanation: string;
   mode?: "overwrite" | "append";
+  /** A short chapter title (ADR 054); the explanation's first sentence when absent. */
+  title?: string;
 }
 export interface ReplaceCodeArgs {
   path: string;
   find: string;
   replace: string;
   explanation: string;
+  title?: string;
+}
+
+/** The longest chapter title kept from an explanation. */
+export const TITLE_MAX = 60;
+
+/** A chapter's title: the agent's, else the explanation's first sentence, else the file. */
+export function chapterTitle(title: string | undefined, explanation: string, file: string): string {
+  const t = (title ?? "").replace(/\s+/g, " ").trim() || splitSentences(explanation)[0] || `Edit ${file}`;
+  return t.length > TITLE_MAX ? `${t.slice(0, TITLE_MAX - 1).trimEnd()}…` : t;
+}
+
+/** The 1-based line of offset `at`. */
+function lineOf(text: string, at: number): number {
+  let n = 1;
+  for (let i = 0; i < at && i < text.length; i++) if (text[i] === "\n") n++;
+  return n;
+}
+
+/** The lines (1-based) the span [from, to) covers; an empty span covers its own line. */
+function linesOf(text: string, from: number, to: number): { startLine: number; endLine: number } {
+  const startLine = lineOf(text, from);
+  const last = to > from && text[to - 1] === "\n" ? to - 1 : to;
+  return { startLine, endLine: Math.max(startLine, lineOf(text, last)) };
+}
+
+/** The old-text span [lo, hi) the steps touch. */
+function stepSpan(steps: readonly EditStep[]): { lo: number; hi: number } | null {
+  if (steps.length === 0) return null;
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const s of steps) {
+    lo = Math.min(lo, s.at);
+    hi = Math.max(hi, s.at + s.remove);
+  }
+  return { lo, hi };
 }
 export interface RunCommandArgs {
   command: string;
@@ -174,6 +218,8 @@ export class ToolHost {
   private readonly unfinished = new Set<string>();
   private termSeq = 0;
   private opSeq = 0;
+  /** The file of the last edit, so a card can say it switches files (ADR 054). */
+  private lastEditFile: string | null = null;
 
   constructor(private readonly deps: ToolHostDeps) {}
 
@@ -378,6 +424,90 @@ export class ToolHost {
     });
   }
 
+  /**
+   * An edit's opening beats (ADR 054), each at a live moment in one step with
+   * its check: the chapter card (with the editor on the target), the pause
+   * between edits, then — narrating first — the whole explanation before any
+   * typing. Resolves with the narration still to wait for (spoken while
+   * typing otherwise), or null when the edit never started.
+   */
+  private async openEdit(
+    run: ToolRun,
+    chapter: Omit<ChapterInfo, "switched" | "previous">,
+    open: () => void,
+    legacyHoldMs = 0,
+  ): Promise<{ speaking: Promise<void> } | null> {
+    const { ui } = this.deps;
+    const s = this.deps.settings();
+    const pauseMs = Math.max(0, s.pauseMs ?? legacyHoldMs);
+    const narrateFirst = s.narrateFirst === true;
+    const previous = this.lastEditFile;
+    const opened = await this.atLive("step", run.signal, () => {
+      this.lastEditFile = chapter.file;
+      ui.broadcast({ type: "edit_chapter", ...chapter, switched: previous !== null && previous !== chapter.file, previous });
+      open();
+      ui.broadcast({ type: "edit_phase", phase: "card", ms: pauseMs });
+    });
+    if (!opened) return null;
+    if (pauseMs > 0) await gatedSleep(this.deps.clock, this.deps.gate, pauseMs, run.signal);
+    const text = chapter.explanation;
+    if (narrateFirst && text.trim()) {
+      const narrating = await this.atLive("step", run.signal, () => {
+        ui.broadcast({ type: "edit_phase", phase: "narrate", ms: readingTimeMs(text) });
+        ui.setStatus("speaking");
+        return this.speak(text, run.signal);
+      });
+      if (narrating) await narrating.value;
+    }
+    const typing = await this.atLive("step", run.signal, () => {
+      ui.broadcast({ type: "edit_phase", phase: "type" });
+      ui.setStatus("typing");
+      return narrateFirst ? Promise.resolve() : this.speak(text, run.signal);
+    });
+    return { speaking: typing ? typing.value : Promise.resolve() };
+  }
+
+  /**
+   * Animates bottom-up steps (ADR 054): for each, a visible backspace of what
+   * it removes, then typing what it inserts. Stops at an interruption.
+   */
+  private async animate(run: ToolRun, rel: string, live: LiveEdit, steps: readonly EditStep[]): Promise<{ removed: number; inserted: number; complete: boolean }> {
+    const { ui } = this.deps;
+    const opts = { speed: () => this.deps.settings().speed, clock: this.deps.clock, gate: this.deps.gate, signal: run.signal };
+    let removed = 0;
+    let inserted = 0;
+    for (const step of steps) {
+      if (run.signal.aborted) return { removed, inserted, complete: false };
+      if (step.remove > 0) {
+        let end = step.at + step.remove;
+        const n = await backspaceOut(step.remove, {
+          ...opts,
+          onDelete: (k) => {
+            live.delete(end - k, end);
+            ui.broadcast({ type: "editor_delete", path: rel, from: end - k, to: end });
+            end -= k;
+          },
+        });
+        removed += n;
+        if (n < step.remove) return { removed, inserted, complete: false };
+      }
+      if (step.insert.length > 0) {
+        if (run.signal.aborted) return { removed, inserted, complete: false };
+        const n = await typeOut(step.insert, {
+          ...opts,
+          rng: this.deps.rng,
+          onChunk: (chunk, offset) => {
+            live.insert(step.at + offset, chunk);
+            ui.broadcast({ type: "editor_insert", path: rel, at: step.at + offset, text: chunk });
+          },
+        });
+        inserted += n;
+        if (n < step.insert.length) return { removed, inserted, complete: false };
+      }
+    }
+    return { removed, inserted, complete: true };
+  }
+
   private async typeCodeImpl(args: TypeCodeArgs): Promise<string> {
     let abs: string;
     try {
@@ -388,6 +518,7 @@ export class ToolHost {
     const rel = normalizeRel(args.path);
     const mode = args.mode === "append" ? "append" : "overwrite";
     const code = String(args.code ?? "");
+    const explanation = String(args.explanation ?? "");
     let progress: string | undefined;
     return this.paced(
       (u) => (progress ? interruptedPartialEdit(u, progress) : interruptedEdit(u, rel)),
@@ -395,37 +526,39 @@ export class ToolHost {
         // Unreadable or non-text files throw: an ERROR, never "missing".
         const before = await this.deps.io.readFile(abs);
         const original = before?.content ?? "";
+        // Overwriting an existing file animates only what differs (ADR 054).
+        const diffMode = mode === "overwrite" && before !== null && original.length > 0;
+        if (diffMode) return this.diffEdit(run, abs, rel, before, 0, original, code, { explanation, title: args.title, mode: "overwrite", verb: "typing" }, (p) => (progress = p), () => `typed ${code.length} chars into ${rel}`);
         const base = mode === "append" ? original : "";
         const live = new LiveEdit(rel, original);
         live.setBase(base);
         const { ui } = this.deps;
+        const lines = linesOf(base + code, base.length, base.length + code.length);
         // Nothing shows (or starts) while held: the edit begins at live, in one step with the check.
-        const opened = await this.atLive("step", run.signal, () => {
-          ui.transcript("tool", `✎ typing ${rel}${mode === "append" ? " (append)" : ""}`);
-          if (args.explanation?.trim()) ui.transcript("agent", args.explanation.trim());
-          // `original`: the file before it, or null when it did not exist (also for an append).
-          ui.broadcast({ type: "editor_open", path: rel, content: base, original: before?.content ?? null });
-          this.setWork(rel);
-          ui.setStatus("typing");
-          return this.speak(args.explanation ?? "", run.signal);
-        });
-        if (!opened) return "not started";
-        const speaking = opened.value;
-        const start = base.length;
-        const typed = await typeOut(code, {
-          speed: () => this.deps.settings().speed,
-          clock: this.deps.clock,
-          gate: this.deps.gate,
-          signal: run.signal,
-          rng: this.deps.rng,
-          onChunk: (chunk, offset) => {
-            live.insert(start + offset, chunk);
-            ui.broadcast({ type: "editor_insert", path: rel, at: start + offset, text: chunk });
+        const opened = await this.openEdit(
+          run,
+          {
+            file: rel,
+            title: chapterTitle(args.title, explanation, rel),
+            mode: mode === "append" ? "append" : before === null ? "new" : "overwrite",
+            ...lines,
+            explanation,
+            plan: { added: splitLines(code).length, removed: 0, modified: 0 },
           },
-        });
+          () => {
+            ui.transcript("tool", `✎ typing ${rel}${mode === "append" ? " (append)" : ""}`);
+            if (explanation.trim()) ui.transcript("agent", explanation.trim());
+            // `original`: the file before it, or null when it did not exist (also for an append).
+            ui.broadcast({ type: "editor_open", path: rel, content: base, original: before?.content ?? null });
+            this.setWork(rel);
+            ui.setStatus("typing");
+          },
+        );
+        if (!opened) return "not started";
+        const { inserted: typed } = await this.animate(run, rel, live, code.length > 0 ? [{ at: base.length, remove: 0, insert: code }] : []);
         if (!run.signal.aborted) {
           this.deps.ui.setStatus("speaking");
-          await speaking;
+          await opened.speaking;
         }
         const interrupted = run.signal.aborted || typed < code.length;
         // An interruption keeps what was typed so far: it is saved and the agent finishes it.
@@ -460,6 +593,7 @@ export class ToolHost {
     const rel = normalizeRel(args.path);
     const find = String(args.find ?? "");
     const replace = String(args.replace ?? "");
+    const explanation = String(args.explanation ?? "");
     let progress: string | undefined;
     // The run is registered before the first read, so a Stop or Enter during it is seen.
     return this.paced(
@@ -468,88 +602,97 @@ export class ToolHost {
         const before = await this.deps.io.readFile(abs);
         if (run.signal.aborted) return "not started";
         if (before === null) return `ERROR: ${rel} does not exist. Use type_code to create it.`;
-        const original = before.content;
-        const found = findExactlyOnce(original, find);
+        const found = findExactlyOnce(before.content, find);
         if (!found.ok) return `ERROR: ${found.error}`;
-        const { ui } = this.deps;
-        const live = new LiveEdit(rel, original);
-        const from = found.index;
-        const opened = await this.atLive("step", run.signal, () => {
-          ui.transcript("tool", `✎ editing ${rel}`);
-          if (args.explanation?.trim()) ui.transcript("agent", args.explanation.trim());
-          ui.broadcast({ type: "editor_open", path: rel, content: original });
-          ui.broadcast({ type: "editor_highlight", path: rel, from, to: from + find.length });
-          this.setWork(rel);
-          ui.setStatus("typing");
-          return this.speak(args.explanation ?? "", run.signal);
-        });
-        if (!opened) return "not started";
-        const speaking = opened.value;
-        // Let the navigator see the highlighted lines before they disappear.
-        const highlightMs = this.deps.settings().speed > 0 ? Math.min(900, 18_000 / this.deps.settings().speed) : 0;
-        await this.deps.clock.sleep(highlightMs, run.signal);
-        let end = from + find.length;
-        const opts = { speed: () => this.deps.settings().speed, clock: this.deps.clock, gate: this.deps.gate, signal: run.signal };
-        await backspaceOut(find.length, {
-          ...opts,
-          onDelete: (n) => {
-            live.delete(end - n, end);
-            ui.broadcast({ type: "editor_delete", path: rel, from: end - n, to: end });
-            end -= n;
-          },
-        });
-        let typed = 0;
-        if (!run.signal.aborted) {
-          typed = await typeOut(replace, {
-            ...opts,
-            rng: this.deps.rng,
-            onChunk: (chunk, offset) => {
-              live.insert(from + offset, chunk);
-              ui.broadcast({ type: "editor_insert", path: rel, at: from + offset, text: chunk });
-            },
-          });
-        }
-        if (!run.signal.aborted) {
-          ui.setStatus("speaking");
-          await speaking;
-        }
-        const deleted = find.length - (end - from);
-        const complete = deleted >= find.length && typed >= replace.length;
-        const interrupted = run.signal.aborted || !complete;
-        let span: { from: number; to: number } | null = null;
-        // Stop rolls back even a complete edit; Enter after it completed (during narration) keeps it.
-        if (complete && run.cancelReason) {
-          ui.broadcast({ type: "editor_rollback", path: rel, content: live.rollback() });
-          this.setWork(null);
-          return "rolled back";
-        }
-        if (!complete) {
-          const keep = run.utterance !== undefined && !run.cancelReason && (deleted > 0 || typed > 0);
-          // The edited spot holds the typed part of `replace` followed by what is left of `find`,
-          // widened until it reads uniquely, so replace_code can find it.
-          span = keep ? uniqueSpan(live.current, from, end + typed) : null;
-          if (!span) {
-            ui.broadcast({ type: "editor_rollback", path: rel, content: live.rollback() });
-            this.setWork(null);
-            return "rolled back";
-          }
-        }
-        const outcome = await this.commit(run, abs, rel, live, before, () => this.setWork(null, rel, !complete));
-        if (outcome !== "committed") {
-          if (outcome === "conflict" && interrupted) progress = `The edit was NOT saved: ${conflictOnDisk(rel)}`;
-          return outcome === "conflict" && !interrupted ? `ERROR: ${conflictOnDisk(rel)}` : "not saved";
-        }
-        if (span && !complete) {
-          const partial = live.current.slice(span.from, span.to);
-          const full = live.current.slice(span.from, from) + replace + live.current.slice(end + typed, span.to);
-          progress = `The edit to ${rel} was PARTLY applied and saved: ${deleted} of ${find.length} characters of the old snippet were removed and ${typed} of ${replace.length} characters of the new code were typed. That spot in the file now reads exactly:\n<<<PARTIAL\n${partial}\nPARTIAL>>>\nTo finish it, call replace_code on ${rel} with find set to exactly that text and replace set to:\n<<<REPLACE\n${full}\nREPLACE>>>`;
-        } else {
-          progress = `The edit to ${rel} was fully applied and saved.`;
-        }
-        run.committed = progress;
-        return complete ? `replaced ${find.length} chars with ${replace.length} chars in ${rel}` : "partly applied";
+        return this.diffEdit(run, abs, rel, before, found.index, find, replace, { explanation, title: args.title, mode: "replace", verb: "editing" }, (p) => (progress = p), () => `replaced ${find.length} chars with ${replace.length} chars in ${rel}`);
       },
     );
+  }
+
+  /**
+   * Replaces `oldText` at `from` with `newText`, animating only what differs
+   * (ADR 054), then saves. An interruption saves the part done and describes
+   * the spot (widened until unique) and how to finish it with replace_code.
+   */
+  private async diffEdit(
+    run: ToolRun,
+    abs: string,
+    rel: string,
+    before: PairFile,
+    from: number,
+    oldText: string,
+    newText: string,
+    meta: { explanation: string; title?: string; mode: "replace" | "overwrite"; verb: string },
+    setProgress: (p: string) => void,
+    done: () => string,
+  ): Promise<string> {
+    const { ui } = this.deps;
+    const original = before.content;
+    const finalText = original.slice(0, from) + newText + original.slice(from + oldText.length);
+    const steps = editSteps(oldText, newText).map((s) => ({ ...s, at: s.at + from }));
+    const span = stepSpan(steps) ?? { lo: from, hi: from + oldText.length };
+    const live = new LiveEdit(rel, original);
+    const speed = this.deps.settings().speed;
+    // v1's highlight hold, when no pause between edits is set.
+    const legacyHold = meta.mode === "replace" && speed > 0 ? Math.min(900, 18_000 / speed) : 0;
+    const opened = await this.openEdit(
+      run,
+      { file: rel, title: chapterTitle(meta.title, meta.explanation, rel), mode: meta.mode, ...linesOf(original, span.lo, span.hi), explanation: meta.explanation, plan: diffStat(oldText, newText) },
+      () => {
+        ui.transcript("tool", `✎ ${meta.verb} ${rel}`);
+        if (meta.explanation.trim()) ui.transcript("agent", meta.explanation.trim());
+        ui.broadcast({ type: "editor_open", path: rel, content: original, ...(meta.mode === "overwrite" ? { original } : {}) });
+        ui.broadcast({ type: "editor_highlight", path: rel, from: span.lo, to: span.hi });
+        this.setWork(rel);
+        ui.setStatus("typing");
+      },
+      legacyHold,
+    );
+    if (!opened) return "not started";
+    const done_ = await this.animate(run, rel, live, steps);
+    if (!run.signal.aborted) {
+      ui.setStatus("speaking");
+      await opened.speaking;
+    }
+    const { complete } = done_;
+    const totalRemove = steps.reduce((n, s) => n + s.remove, 0);
+    const totalInsert = steps.reduce((n, s) => n + s.insert.length, 0);
+    const interrupted = run.signal.aborted || !complete;
+    let region: { from: number; to: number } | null = null;
+    // Stop rolls back even a complete edit; Enter after it completed (during narration) keeps it.
+    if (complete && run.cancelReason) {
+      ui.broadcast({ type: "editor_rollback", path: rel, content: live.rollback() });
+      this.setWork(null);
+      return "rolled back";
+    }
+    const dC = live.current.length - original.length;
+    if (!complete) {
+      const keep = run.utterance !== undefined && !run.cancelReason && live.current !== original;
+      // The edited spot, widened until it reads uniquely, so replace_code can find it.
+      region = keep ? uniqueSpan(live.current, span.lo, span.hi + dC) : null;
+      if (!region) {
+        ui.broadcast({ type: "editor_rollback", path: rel, content: live.rollback() });
+        this.setWork(null);
+        return "rolled back";
+      }
+    }
+    const outcome = await this.commit(run, abs, rel, live, before, () => this.setWork(null, rel, !complete));
+    if (outcome !== "committed") {
+      if (outcome === "conflict" && interrupted) setProgress(`The edit was NOT saved: ${conflictOnDisk(rel)}`);
+      return outcome === "conflict" && !interrupted ? `ERROR: ${conflictOnDisk(rel)}` : "not saved";
+    }
+    let progress: string;
+    if (region && !complete) {
+      const dF = finalText.length - original.length;
+      const partial = live.current.slice(region.from, region.to);
+      const full = live.current.slice(region.from, span.lo) + finalText.slice(span.lo, span.hi + dF) + live.current.slice(span.hi + dC, region.to);
+      progress = `The edit to ${rel} was PARTLY applied and saved: ${done_.removed} of ${totalRemove} characters to remove were removed and ${done_.inserted} of ${totalInsert} characters of the new code were typed. That spot in the file now reads exactly:\n<<<PARTIAL\n${partial}\nPARTIAL>>>\nTo finish it, call replace_code on ${rel} with find set to exactly that text and replace set to:\n<<<REPLACE\n${full}\nREPLACE>>>`;
+    } else {
+      progress = `The edit to ${rel} was fully applied and saved.`;
+    }
+    setProgress(progress);
+    run.committed = progress;
+    return complete ? done() : "partly applied";
   }
 
   /**

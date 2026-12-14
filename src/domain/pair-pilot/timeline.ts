@@ -6,6 +6,7 @@
  * In memory for the tile's lifetime. Pure and clock-injected.
  */
 import type { Clock } from "./pacing";
+import { diffStat } from "./diff";
 
 export type TimelineInput =
   /** An edit starts: `content` is what it types over; `original` the file before it (null: it did not exist), when that differs. */
@@ -20,7 +21,54 @@ export type TimelineInput =
   | { kind: "output"; id: string; data: string }
   | { kind: "exit"; id: string; code: number | null; timedOut: boolean; killed: boolean }
   | { kind: "navigator"; text: string }
-  | { kind: "question"; text: string };
+  | { kind: "question"; text: string }
+  /** An edit begins (ADR 054): its chapter card. `previous`: the file of the edit before it. */
+  | ({ kind: "chapter" } & ChapterInfo)
+  /** The edit's beat: its card (the pause), its narration, then its typing. `ms`: the beat's expected length. */
+  | { kind: "phase"; phase: EditPhase; ms?: number };
+
+export type EditPhase = "card" | "narrate" | "type";
+/** What the change marks compare against (ADR 054). */
+export type ChangeBaseline = "session" | "message" | "edit";
+export type EditMode = "replace" | "new" | "overwrite" | "append";
+
+/** What a chapter card says about an edit. */
+export interface ChapterInfo {
+  file: string;
+  title: string;
+  mode: EditMode;
+  /** The target lines (1-based) in the file as the edit starts. */
+  startLine: number;
+  endLine: number;
+  /** The previous edit was in another file: the card is a file switch. */
+  switched: boolean;
+  previous: string | null;
+  explanation: string;
+  /** The lines it will add, remove and change in place, for the card. */
+  plan?: { added: number; removed: number; modified: number };
+}
+
+/** One edit as a chapter of the timeline: when it starts and ends, and what it changed. */
+export interface Chapter extends ChapterInfo {
+  /** 1-based. */
+  index: number;
+  t: number;
+  /** When the next chapter starts; null for the last one. */
+  end: number | null;
+  /** The file as the edit started, and as it left it (or as it is so far). */
+  before: string;
+  after: string;
+  added: number;
+  removed: number;
+}
+
+/** The card or narration of the edit at a moment, with when that beat began. */
+export interface EditStage {
+  chapter: Chapter;
+  phase: "card" | "narrate";
+  since: number;
+  ms: number;
+}
 
 export type TimelineEvent = TimelineInput & { t: number };
 
@@ -94,6 +142,10 @@ export class Timeline {
   private readonly byPath = new Map<string, EditorEvent[]>();
   /** Each file as it was before the agent first touched it (null: it did not exist). */
   private readonly baselines = new Map<string, string | null>();
+  /** Where each chapter event is in `all`. */
+  private readonly chapterAt_: number[] = [];
+  /** Built chapters, keyed by the event range they were built from. */
+  private readonly chapterCache = new Map<number, { endIndex: number; chapter: Chapter }>();
 
   constructor(private readonly clock: Clock) {
     this.origin = clock.now();
@@ -122,6 +174,7 @@ export class Timeline {
   /** Records an event at the live edge; returns its time. */
   record(input: TimelineInput): number {
     const e = { ...input, t: this.now() } as TimelineEvent;
+    if (e.kind === "chapter") this.chapterAt_.push(this.all.length);
     this.all.push(e);
     if (isEditor(e)) {
       this.editor.push(e);
@@ -155,6 +208,93 @@ export class Timeline {
       else if (e.kind === "exit") out.push({ t: e.t, kind: "command", label: `${commands.get(e.id) ?? ""} → exit ${e.code ?? "?"}` });
     }
     return out;
+  }
+
+  /** Every edit as a chapter (ADR 054), in order. */
+  chapters(): Chapter[] {
+    return this.chapterAt_.map((at, i) => {
+      const next = this.chapterAt_[i + 1];
+      const endIndex = next ?? this.all.length;
+      const cached = this.chapterCache.get(at);
+      if (cached && cached.endIndex === endIndex) return cached.chapter;
+      const chapter = this.buildChapter(i, at, endIndex, next === undefined ? null : this.all[next]!.t);
+      this.chapterCache.set(at, { endIndex, chapter });
+      return chapter;
+    });
+  }
+
+  private buildChapter(i: number, at: number, endIndex: number, end: number | null): Chapter {
+    const head = this.all[at] as Extract<TimelineEvent, { kind: "chapter" }>;
+    let doc: TimelineDoc | null = null;
+    let before = "";
+    for (let k = at + 1; k < endIndex; k++) {
+      const e = this.all[k]!;
+      if (!isEditor(e) || e.path !== head.file) continue;
+      if (!doc) {
+        if (e.kind !== "open") continue;
+        before = e.content;
+      }
+      doc = applyEditor(doc ?? { path: e.path, content: "", caret: null, highlight: null }, e);
+    }
+    const after = doc?.content ?? before;
+    const { kind: _kind, t, ...info } = head;
+    const stat = diffStat(before, after);
+    return { ...info, index: i + 1, t, end, before, after, added: stat.added, removed: stat.removed };
+  }
+
+  /** The chapter the playhead is in: the latest one starting at or before `t`. */
+  chapterAt(t: number): Chapter | null {
+    const all = this.chapters();
+    let found: Chapter | null = null;
+    for (const c of all) {
+      if (c.t > t) break;
+      found = c;
+    }
+    return found;
+  }
+
+  /** The edit's card or narration showing at `t`; null once it types (or outside any edit). */
+  editStageAt(t: number): EditStage | null {
+    const end = upTo(this.all, t);
+    for (let i = end - 1; i >= 0; i--) {
+      const e = this.all[i]!;
+      if (e.kind === "chapter") return null;
+      if (e.kind !== "phase") continue;
+      if (e.phase === "type") return null;
+      const chapter = this.chapterAt(t);
+      return chapter ? { chapter, phase: e.phase, since: e.t, ms: e.ms ?? 0 } : null;
+    }
+    return null;
+  }
+
+  /**
+   * What the change marks compare `path` against at `t` (ADR 054): the file
+   * before the agent first touched it ("session"), as it was at my last
+   * message ("message"), or as the edit at `t` — or the file's latest edit
+   * before it — started ("edit"). "" when it did not exist; null when there
+   * is no history to compare with.
+   */
+  baselineFor(path: string, t: number, mode: ChangeBaseline): string | null {
+    const session = (): string | null => {
+      if (!this.baselines.has(path)) return null;
+      return this.baselines.get(path) ?? "";
+    };
+    if (mode === "session") return session();
+    if (mode === "message") {
+      for (let i = upTo(this.all, t) - 1; i >= 0; i--) {
+        const e = this.all[i]!;
+        if (e.kind !== "navigator") continue;
+        const v = this.versionAt(path, e.t);
+        return v.state === "known" ? v.content : v.state === "absent" ? "" : null;
+      }
+      return session();
+    }
+    let found: Chapter | null = null;
+    for (const c of this.chapters()) {
+      if (c.t > t) break;
+      if (c.file === path) found = c;
+    }
+    return found ? found.before : null;
   }
 
   /** Every file the agent showed. */
@@ -269,17 +409,18 @@ function applyEditor(doc: TimelineDoc, e: EditorEvent): TimelineDoc {
   }
 }
 
-export type Direction = 1 | -1;
-export type PlaySpeed = 1 | 2 | 4 | 8;
+/** The player's speeds (ADR 054): the −/+ stepper walks this list. */
+export const PLAY_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4] as const;
+export type PlaySpeed = (typeof PLAY_SPEEDS)[number];
 
 /**
- * The playhead: live (following the edge) or at a past time, with a speed
- * and a direction. Positions are timeline times; `live` is the current edge.
+ * The playhead: live (following the edge) or at a past time, and the speed
+ * the player runs at — replaying, and live (ADR 054: the speed paces the live
+ * agent too). Forward only. Positions are timeline times; `live` is the edge.
  */
 export class Playback {
   private at: number | null = null;
   speed: PlaySpeed = 1;
-  direction: Direction = 1;
 
   get behind(): boolean {
     return this.at !== null;
@@ -325,47 +466,35 @@ export class Playback {
     }
   }
 
-  /** Fast forward / rewind: 2x, 4x, 8x in that direction, round again. */
-  cycle(dir: Direction, live: number): void {
-    if (dir > 0 && this.at === null) return this.live();
-    if (this.at === null) this.at = live;
-    this.speed = this.direction === dir && this.speed !== 1 ? (this.speed === 8 ? 2 : ((this.speed * 2) as PlaySpeed)) : 2;
-    this.direction = dir;
+  /** The next speed up (+1) or down (−1) the list, clamped at its ends; returns it. */
+  stepSpeed(delta: 1 | -1): PlaySpeed {
+    const i = PLAY_SPEEDS.indexOf(this.speed);
+    this.speed = PLAY_SPEEDS[Math.min(PLAY_SPEEDS.length - 1, Math.max(0, i + delta))]!;
+    return this.speed;
   }
 
-  /** A speed and direction directly; forward at live stays live at 1x. */
-  set(speed: PlaySpeed, dir: Direction, live: number): void {
-    if (dir > 0 && this.at === null) return this.normal();
-    if (this.at === null) this.at = live;
-    this.speed = speed;
-    this.direction = dir;
-  }
-
-  /** Play: 1x forward. */
-  normal(): void {
-    this.speed = 1;
-    this.direction = 1;
+  /** Sets one of {@link PLAY_SPEEDS}; false (unchanged) for any other value. */
+  setSpeed(speed: number): boolean {
+    const found = PLAY_SPEEDS.find((s) => s === speed);
+    if (found === undefined) return false;
+    this.speed = found;
+    return true;
   }
 
   live(): void {
     this.at = null;
-    this.normal();
   }
 
-  /** Moves by `realMs` of playing at the current speed; forward stops at live (1x), reverse at 0. */
-  tick(realMs: number, live: number): { from: number; to: number; reachedLive: boolean; reachedStart: boolean } {
-    if (this.at === null) return { from: live, to: live, reachedLive: false, reachedStart: false };
+  /** Moves by `realMs` of playing at the current speed; stops at live. */
+  tick(realMs: number, live: number): { from: number; to: number; reachedLive: boolean } {
+    if (this.at === null) return { from: live, to: live, reachedLive: false };
     const from = this.position(live);
-    const to = from + realMs * this.speed * this.direction;
+    const to = from + realMs * this.speed;
     if (to >= live) {
       this.live();
-      return { from, to: live, reachedLive: true, reachedStart: false };
-    }
-    if (to <= 0) {
-      this.at = 0;
-      return { from, to: 0, reachedLive: false, reachedStart: true };
+      return { from, to: live, reachedLive: true };
     }
     this.at = to;
-    return { from, to, reachedLive: false, reachedStart: false };
+    return { from, to, reachedLive: false };
   }
 }

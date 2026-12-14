@@ -184,3 +184,15 @@ describe("FakePairAgent: asked to write files with commands (AT-5)", () => {
     expect(t.calls[2]!.args.command).toBe(FAKE_SNAPSHOT_COMMAND);
   });
 });
+
+describe("FakePairAgent round 1 (ADR 054)", () => {
+  it("titles its edits and streams a reasoning line before each step", async () => {
+    const t = host((name) => (name === "ask_navigator" ? 'The navigator answered: "yes"' : name === "run_command" ? "exit code 0" : "ok"));
+    await agent().runTurn(taskPrompt("Build FizzBuzz"), t.h, "s1");
+    const titles = t.calls.filter((c) => c.name === "type_code" || c.name === "replace_code").map((c) => c.args.title);
+    expect(titles).toEqual(["Create the fizzbuzz function", "Print the first fifteen"]);
+    const reasoning = t.events.filter((e) => e.kind === "reasoning");
+    expect(reasoning).toHaveLength(t.calls.length);
+    expect(reasoning[1]).toEqual({ kind: "reasoning", id: "r2", text: "Deciding the next step: type code." });
+  });
+});

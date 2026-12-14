@@ -10,11 +10,29 @@ import { readingTimeMs, splitSentences } from "./sentences";
 export const MIN_RATE = 0.7;
 export const MAX_RATE = 1.6;
 export const DEFAULT_RATE = 1;
+/** The voice follows the player's speed up to this; faster is subtitles only (ADR 054). */
+export const VOICE_MAX_SPEED = 1.5;
 
 const NOVELTY = /^(Albert|Bad News|Bahh|Bells|Boing|Bubbles|Cellos|Wobble|Good News|Jester|Organ|Superstar|Trinoids|Whisper|Zarvox)$/i;
 
 export function filterEnglishVoices(voices: readonly SpeechSynthesisVoice[]): SpeechSynthesisVoice[] {
   return voices.filter((v) => /^en/i.test(v.lang) && !NOVELTY.test(v.name));
+}
+
+export type VoiceQuality = "premium" | "enhanced" | "default";
+
+/** A voice's quality from its name, as macOS labels it (ADR 054). */
+export function voiceQuality(name: string): VoiceQuality {
+  if (/\(Premium\)/i.test(name)) return "premium";
+  if (/\(Enhanced\)/i.test(name)) return "enhanced";
+  return "default";
+}
+
+const RANK: Record<VoiceQuality, number> = { premium: 0, enhanced: 1, default: 2 };
+
+/** Premium first, then Enhanced, then the rest; each group in the system's own order. */
+export function sortVoices<T extends { name: string }>(voices: readonly T[]): T[] {
+  return [...voices].sort((a, b) => RANK[voiceQuality(a.name)] - RANK[voiceQuality(b.name)]);
 }
 
 export function clampRate(rate: number): number {
@@ -188,6 +206,8 @@ export function browserSpeechDeps(tile = "default"): Pick<WebSpeakerDeps, "synth
 
 export class WebSpeaker {
   private rate = DEFAULT_RATE;
+  /** The player's speed (ADR 054): it scales the rate up to {@link VOICE_MAX_SPEED}; above, the voice is silent. */
+  private playSpeed = 1;
   private muted = false;
   private voiceName: string | null = null;
   private voices: SpeechSynthesisVoice[] = [];
@@ -208,7 +228,7 @@ export class WebSpeaker {
     return this.muted;
   }
 
-  /** English voices without the novelty ones; waits for `voiceschanged` when empty. */
+  /** English voices without the novelty ones, Premium and Enhanced first (ADR 054); waits for `voiceschanged` when empty. */
   async loadVoices(timeoutMs = 3000): Promise<SpeechSynthesisVoice[]> {
     const synth = this.synth;
     if (!synth) return [];
@@ -226,12 +246,22 @@ export class WebSpeaker {
       });
       all = synth.getVoices();
     }
-    this.voices = filterEnglishVoices(all);
+    this.voices = sortVoices(filterEnglishVoices(all));
     return this.voices;
   }
 
-  setVoice(name: string | null): void {
-    this.voiceName = name;
+  /** A voice by its id (voiceURI) or, as v1 stored it, its name. */
+  setVoice(idOrName: string | null): void {
+    this.voiceName = idOrName;
+  }
+
+  /** The player's speed (ADR 054): the rate follows it up to 1.5×; faster reads silently, scaled. */
+  setPlaybackSpeed(speed: number): void {
+    this.playSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1;
+  }
+
+  private get silentForSpeed(): boolean {
+    return this.playSpeed > VOICE_MAX_SPEED;
   }
 
   setRate(rate: number): void {
@@ -265,9 +295,9 @@ export class WebSpeaker {
         if (signal.aborted) return;
         await this.deps.gate.wait(signal);
         if (signal.aborted) return;
-        if (this.muted || !this.supported) {
+        if (this.muted || !this.supported || this.silentForSpeed) {
           this.deps.onCaption(null);
-          await gatedSleep(this.deps.clock, this.deps.gate, readingTimeMs(sentence), signal);
+          await gatedSleep(this.deps.clock, this.deps.gate, readingTimeMs(sentence) / this.playSpeed, signal);
           continue;
         }
         await this.speakSentence(sentence, signal);
@@ -280,8 +310,9 @@ export class WebSpeaker {
   private speakSentence(sentence: string, signal: AbortSignal): Promise<void> {
     const synth = this.synth!;
     const u = this.deps.makeUtterance!(sentence);
-    u.rate = this.rate;
-    const voice = this.voiceName ? this.voices.find((v) => v.name === this.voiceName) : undefined;
+    // The rate follows the player's speed, clamped to what the voice allows.
+    u.rate = clampRate(this.rate * this.playSpeed);
+    const voice = this.voiceName ? this.voices.find((v) => v.voiceURI === this.voiceName) ?? this.voices.find((v) => v.name === this.voiceName) : undefined;
     if (voice) {
       u.voice = voice;
       u.lang = voice.lang;
@@ -313,7 +344,7 @@ export class WebSpeaker {
         const mine = new AbortController();
         watchdog = mine;
         const words = sentence.split(/\s+/).length;
-        const limit = ((words / 150) * 60_000) / this.rate + 4000;
+        const limit = ((words / 150) * 60_000) / u.rate + 4000;
         void gatedSleep(this.deps.clock, this.deps.gate, limit, mine.signal).then(() => {
           if (settled || mine.signal.aborted) return;
           synth.cancel();

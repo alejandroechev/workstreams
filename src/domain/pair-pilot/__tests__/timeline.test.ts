@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Playback, Timeline, formatClock } from "../timeline";
+import { PLAY_SPEEDS, Playback, Timeline, formatClock } from "../timeline";
 import { ManualClock } from "./fake-clock";
 
 function setup() {
@@ -205,71 +205,43 @@ describe("Playback", () => {
     expect(p.behindMs(1000)).toBe(0);
   });
 
-  it("cycles 2x, 4x, 8x in a direction, and play returns to 1x forward", () => {
+  it("steps its speed through 0.5, 0.75, 1, 1.25, 1.5, 2, 3 and 4, clamped at both ends", () => {
     const p = new Playback();
-    p.seek(0, 60_000);
-    p.cycle(1, 60_000);
-    expect([p.speed, p.direction]).toEqual([2, 1]);
-    p.cycle(1, 60_000);
-    p.cycle(1, 60_000);
-    expect(p.speed).toBe(8);
-    p.cycle(1, 60_000);
-    expect(p.speed).toBe(2);
-    p.cycle(-1, 60_000);
-    expect([p.speed, p.direction]).toEqual([2, -1]);
-    p.cycle(-1, 60_000);
-    expect([p.speed, p.direction]).toEqual([4, -1]);
-    p.normal();
-    expect([p.speed, p.direction]).toEqual([1, 1]);
+    expect(p.speed).toBe(1);
+    const up: number[] = [];
+    for (let i = 0; i < 6; i++) up.push(p.stepSpeed(1));
+    expect(up).toEqual([1.25, 1.5, 2, 3, 4, 4]);
+    const down: number[] = [];
+    for (let i = 0; i < 9; i++) down.push(p.stepSpeed(-1));
+    expect(down).toEqual([3, 2, 1.5, 1.25, 1, 0.75, 0.5, 0.5, 0.5]);
+    expect(PLAY_SPEEDS).toEqual([0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4]);
   });
 
-  it("fast forward at live stays at 1x: there is nothing ahead", () => {
+  it("sets a speed from the list and refuses others", () => {
     const p = new Playback();
-    p.cycle(1, 5000);
-    expect([p.speed, p.direction, p.behind]).toEqual([1, 1, false]);
-    p.cycle(-1, 5000);
-    expect([p.speed, p.direction, p.behind]).toEqual([2, -1, true]);
-    expect(p.position(5000)).toBe(5000);
+    expect(p.setSpeed(3)).toBe(true);
+    expect(p.speed).toBe(3);
+    expect(p.setSpeed(8)).toBe(false);
+    expect(p.setSpeed(-1)).toBe(false);
+    expect(p.speed).toBe(3);
   });
 
-  it("advances at its speed, drops to 1x at the live edge, and never passes it", () => {
+  it("advances at its speed and stops at the live edge, keeping its speed", () => {
     const p = new Playback();
     p.seek(1000, 10_000);
-    p.cycle(1, 10_000);
-    p.cycle(1, 10_000);
-    expect(p.tick(500, 10_000)).toEqual({ from: 1000, to: 3000, reachedLive: false, reachedStart: false });
-    expect(p.tick(5000, 10_000)).toEqual({ from: 3000, to: 10_000, reachedLive: true, reachedStart: false });
-    expect([p.behind, p.speed, p.direction]).toEqual([false, 1, 1]);
-    expect(p.tick(100, 10_000)).toEqual({ from: 10_000, to: 10_000, reachedLive: false, reachedStart: false });
+    p.setSpeed(4);
+    expect(p.tick(500, 10_000)).toEqual({ from: 1000, to: 3000, reachedLive: false });
+    expect(p.tick(5000, 10_000)).toEqual({ from: 3000, to: 10_000, reachedLive: true });
+    expect([p.behind, p.speed]).toEqual([false, 4]);
+    expect(p.tick(100, 10_000)).toEqual({ from: 10_000, to: 10_000, reachedLive: false });
   });
 
-  it("rewinds to the start and stops there", () => {
-    const p = new Playback();
-    p.seek(1000, 10_000);
-    p.cycle(-1, 10_000);
-    expect(p.tick(300, 10_000)).toEqual({ from: 1000, to: 400, reachedLive: false, reachedStart: false });
-    expect(p.tick(300, 10_000)).toEqual({ from: 400, to: 0, reachedLive: false, reachedStart: true });
-    expect(p.position(10_000)).toBe(0);
-  });
-
-  it("sets a speed and direction directly", () => {
-    const p = new Playback();
-    p.set(4, 1, 100);
-    expect([p.speed, p.behind]).toEqual([1, false]);
-    p.set(4, -1, 100);
-    expect([p.speed, p.direction, p.position(100)]).toEqual([4, -1, 100]);
-    p.set(8, 1, 100);
-    expect([p.speed, p.direction]).toEqual([8, 1]);
-    p.set(1, -1, 100);
-    expect([p.speed, p.direction]).toEqual([1, -1]);
-  });
-
-  it("goes live at 1x", () => {
+  it("goes live keeping the chosen speed", () => {
     const p = new Playback();
     p.seek(10, 100);
-    p.cycle(-1, 100);
+    p.setSpeed(0.5);
     p.live();
-    expect([p.behind, p.speed, p.direction]).toEqual([false, 1, 1]);
+    expect([p.behind, p.speed]).toEqual([false, 0.5]);
   });
 });
 
@@ -291,17 +263,6 @@ describe("review round 1", () => {
     tl.record({ kind: "sentence_end" });
     tl.record({ kind: "navigator", text: "ok" });
     expect(tl.subtitleAt(0)).toEqual({ role: "navigator", text: "ok" });
-  });
-
-  it("#10 1x reverse is honoured; 1x forward behind live plays forward", () => {
-    const p = new Playback();
-    p.set(1, -1, 100);
-    expect([p.speed, p.direction, p.behind]).toEqual([1, -1, true]);
-    p.set(1, 1, 100);
-    expect([p.speed, p.direction, p.behind]).toEqual([1, 1, true]);
-    p.live();
-    p.set(1, 1, 100);
-    expect(p.behind).toBe(false);
   });
 
   it("#8 steps many beats in one move, clamped at the start and at live", async () => {
@@ -339,5 +300,120 @@ describe("review round 1", () => {
     // An open without a recorded original (replace_code opens the file as it is) is its own baseline.
     tl.record({ kind: "open", path: "r.js", content: "R" });
     expect(tl.versionAt("r.js", 0)).toEqual({ state: "known", content: "R" });
+  });
+});
+
+describe("Timeline chapters (ADR 054)", () => {
+  /** Two edits of a.js and one of b.js, each a card, a narration and typing. */
+  async function chaptered() {
+    const s = setup();
+    const { tl, at } = s;
+    const edit = async (t0: number, file: string, before: string | null, after: string, title: string, previous: string | null) => {
+      await at(t0);
+      tl.record({ kind: "chapter", file, title, mode: before === null ? "new" : "replace", startLine: 1, endLine: 2, switched: previous !== null && previous !== file, previous, explanation: `${title}.` });
+      tl.record({ kind: "open", path: file, content: before ?? "", ...(before === null ? { original: null } : {}) });
+      tl.record({ kind: "phase", phase: "card", ms: 1200 });
+      await at(t0 + 1200);
+      tl.record({ kind: "phase", phase: "narrate", ms: 2000 });
+      await at(t0 + 3000);
+      tl.record({ kind: "phase", phase: "type" });
+      tl.record({ kind: "delete", path: file, from: 0, to: (before ?? "").length });
+      tl.record({ kind: "insert", path: file, at: 0, text: after });
+      await at(t0 + 3500);
+      tl.record({ kind: "saved", path: file, content: after });
+    };
+    await edit(1000, "a.js", null, "a\nb\n", "Create a", null);
+    await edit(10_000, "a.js", "a\nb\n", "a\nB\nc\n", "Change b", "a.js");
+    await edit(20_000, "b.js", null, "x\n", "Add b", "a.js");
+    await at(30_000);
+    return s;
+  }
+
+  it("lists one chapter per edit, with its span and +/- lines", async () => {
+    const { tl } = await chaptered();
+    const ch = tl.chapters();
+    expect(ch.map((c) => [c.index, c.t, c.end, c.file, c.title, c.switched])).toEqual([
+      [1, 1000, 10_000, "a.js", "Create a", false],
+      [2, 10_000, 20_000, "a.js", "Change b", false],
+      [3, 20_000, null, "b.js", "Add b", true],
+    ]);
+    expect(ch.map((c) => [c.added, c.removed])).toEqual([
+      [2, 0],
+      [2, 1],
+      [1, 0],
+    ]);
+    expect(ch[1]!.before).toBe("a\nb\n");
+    expect(ch[1]!.after).toBe("a\nB\nc\n");
+  });
+
+  it("finds the chapter at a time, and none before the first", async () => {
+    const { tl } = await chaptered();
+    expect(tl.chapterAt(500)).toBeNull();
+    expect(tl.chapterAt(1000)?.index).toBe(1);
+    expect(tl.chapterAt(15_000)?.index).toBe(2);
+    expect(tl.chapterAt(29_000)?.index).toBe(3);
+  });
+
+  it("shows the edit's card, then its narration, then nothing while it types", async () => {
+    const { tl } = await chaptered();
+    expect(tl.editStageAt(10_500)).toMatchObject({ phase: "card", since: 10_000, ms: 1200, chapter: { index: 2 } });
+    expect(tl.editStageAt(12_000)).toMatchObject({ phase: "narrate", since: 11_200, ms: 2000 });
+    expect(tl.editStageAt(13_200)).toBeNull();
+    expect(tl.editStageAt(500)).toBeNull();
+  });
+
+  it("an edit still typing counts its lines so far", async () => {
+    const { tl, at } = setup();
+    await at(100);
+    tl.record({ kind: "chapter", file: "c.js", title: "C", mode: "new", startLine: 1, endLine: 1, switched: false, previous: null, explanation: "" });
+    tl.record({ kind: "open", path: "c.js", content: "", original: null });
+    tl.record({ kind: "insert", path: "c.js", at: 0, text: "1\n2\n" });
+    await at(200);
+    expect(tl.chapters()[0]).toMatchObject({ added: 2, removed: 0, end: null, after: "1\n2\n" });
+  });
+});
+
+describe("Timeline change baselines (ADR 054)", () => {
+  async function history() {
+    const s = setup();
+    const { tl, at } = s;
+    await at(100);
+    tl.record({ kind: "chapter", file: "a.js", title: "One", mode: "replace", startLine: 1, endLine: 1, switched: false, previous: null, explanation: "" });
+    tl.record({ kind: "open", path: "a.js", content: "v0\n", original: "v0\n" });
+    tl.record({ kind: "saved", path: "a.js", content: "v1\n" });
+    await at(200);
+    tl.record({ kind: "navigator", text: "ok" });
+    await at(300);
+    tl.record({ kind: "chapter", file: "a.js", title: "Two", mode: "replace", startLine: 1, endLine: 1, switched: false, previous: "a.js", explanation: "" });
+    tl.record({ kind: "open", path: "a.js", content: "v1\n" });
+    tl.record({ kind: "saved", path: "a.js", content: "v2\n" });
+    await at(400);
+    tl.record({ kind: "chapter", file: "new.js", title: "New", mode: "new", startLine: 1, endLine: 1, switched: true, previous: "a.js", explanation: "" });
+    tl.record({ kind: "open", path: "new.js", content: "", original: null });
+    tl.record({ kind: "saved", path: "new.js", content: "n\n" });
+    await at(500);
+    return s;
+  }
+
+  it("since the session start: the file before the agent first touched it", async () => {
+    const { tl } = await history();
+    expect(tl.baselineFor("a.js", 450, "session")).toBe("v0\n");
+    expect(tl.baselineFor("new.js", 450, "session")).toBe("");
+    expect(tl.baselineFor("untouched.js", 450, "session")).toBeNull();
+  });
+
+  it("since my last message: the file as it was when I sent it", async () => {
+    const { tl } = await history();
+    expect(tl.baselineFor("a.js", 450, "message")).toBe("v1\n");
+    // Before any message: the session start.
+    expect(tl.baselineFor("a.js", 150, "message")).toBe("v0\n");
+  });
+
+  it("this edit: the file as the edit at the playhead (or its latest in that file) started", async () => {
+    const { tl } = await history();
+    expect(tl.baselineFor("a.js", 350, "edit")).toBe("v1\n");
+    expect(tl.baselineFor("a.js", 450, "edit")).toBe("v1\n");
+    expect(tl.baselineFor("new.js", 450, "edit")).toBe("");
+    expect(tl.baselineFor("a.js", 50, "edit")).toBeNull();
   });
 });

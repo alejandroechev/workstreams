@@ -26,7 +26,9 @@ export type PairAgentEvent = (
   | { kind: "message"; text: string }
   | { kind: "tool_note"; text: string }
   | { kind: "idle"; aborted: boolean }
-  | { kind: "error"; message: string }) & {
+  | { kind: "error"; message: string }
+  /** The model's reasoning summary (ADR 054), when the SDK streams one: a delta extends block `id`. */
+  | { kind: "reasoning"; text: string; id?: string; delta?: boolean }) & {
   /** The turn generation it belongs to; a Stop retires older ones. */
   generation?: number;
   /** The tile mount whose session sent it; another mount's events are stale. */
@@ -145,8 +147,13 @@ export interface TranscriptEntry {
 }
 
 export interface PairSettings {
+  /** Typing speed (chars/s) the tool host types at; the controller scales it by the player's speed. */
   speed: number;
   muted: boolean;
+  /** The pause on each edit's chapter card (ADR 054); unset: none (v1's highlight hold for a replacement). */
+  pauseMs?: number;
+  /** Speak an edit's explanation in full before typing it (ADR 054); unset: while typing. */
+  narrateFirst?: boolean;
 }
 
 /** What the tile persists in its config_json under `pair`. */
@@ -159,8 +166,17 @@ export interface PairTileConfig {
   muted?: boolean;
   voice?: string | null;
   rate?: number;
-  /** The right rail's open pane (ADR 052). */
-  pane?: "chat" | "tools" | "settings" | null;
+  /** The right rail's open pane (ADR 052); unset: Changes, open by default (ADR 054). */
+  pane?: "changes" | "chat" | "tools" | "settings" | null;
+  /** The pause on each edit's chapter card, in ms (ADR 054). */
+  pauseMs?: number;
+  /** Speak each edit's explanation before typing it (ADR 054). */
+  narrateFirst?: boolean;
+  /** The player's speed (ADR 054). */
+  playSpeed?: number;
+  /** How the agent's changes show in the editor, and since when (ADR 054). */
+  marks?: "marks" | "inline" | "off";
+  baseline?: "session" | "message" | "edit";
   /**
    * Switched in from a Copilot session tile (ADR 053) and no message sent
    * since: the next one tells the agent it is now the Pair Pilot driver.

@@ -1,4 +1,5 @@
 // @test-skip: Type-only interface; behaviour covered by MemoryBackend + TauriBackend tests.
+import type { NativeSpeechPort } from "../domain/pair-pilot/native-speech";
 import type { DiffOrderView } from "../domain/diff-reading-order";
 import type { PeriodicRun, PeriodicRunKind, PeriodicSchedule, ScheduleFrequency } from "../domain/periodic-schedules";
 import type { DiagramAddition, DiagramBoard, PromptImageQuality, PromptImageShape } from "../diagram/types";
@@ -380,6 +381,8 @@ export interface Backend {
   getDiffOrder(workstreamId: string, directory: string, mode: string, baseRef?: string | null): Promise<DiffOrderView | null>;
   /** Pair Pilot's engine, files and commands (ADR 051): native, or the fake pair agent in memory. */
   pairPilot(): PairPilotPort;
+  /** Pair Pilot's native voice (ADR 054): macOS's AVSpeechSynthesizer; null where it does not exist. */
+  nativeSpeech?(): NativeSpeechPort | null;
   // Diagram tile boards (ADR 043)
   diagramListBoards(tileId: string): Promise<DiagramBoard[]>;
   diagramCreateBoard(tileId: string, name: string): Promise<DiagramBoard>;

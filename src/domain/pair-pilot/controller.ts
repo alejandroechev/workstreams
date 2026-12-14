@@ -21,7 +21,9 @@ import {
 } from "./types";
 import { DEFAULT_SPEED } from "./pacing";
 import { chipLabel, lineCount, sliceLines, withContext, type SelectionChip, type ViewingContext } from "./context";
-import { Playback, Timeline, type CommandState, type Direction, type FileVersion, type PlaySpeed, type Subtitle, type TimelineMarker } from "./timeline";
+import { PLAY_SPEEDS, Playback, Timeline, type Chapter, type CommandState, type EditStage, type FileVersion, type PlaySpeed, type Subtitle, type TimelineMarker } from "./timeline";
+import { lastActionLabel, latestReasoningLine } from "./view";
+import { VOICE_MAX_SPEED } from "./speech";
 import { SWITCH_PROMPT_NOTE } from "../session-switch";
 
 export const TRANSCRIPT_LIMIT = 200;
@@ -40,6 +42,11 @@ export const TERMINAL_CHAR_LIMIT = 200_000;
 export const PLAYBACK_TICK_MS = 50;
 /** The Tools pane keeps this many tool calls. */
 export const TOOL_CALL_LIMIT = 200;
+/** The pause on each edit's chapter card, by default (ADR 054). */
+export const DEFAULT_PAUSE_MS = 1_200;
+export const MAX_PAUSE_MS = 3_000;
+/** "Start of this edit" pressed again within this long goes to the previous edit. */
+export const RESTART_TWICE_MS = 1_500;
 
 export function navigatorPrompt(text: string): string {
   return `The navigator says: "${text}"`;
@@ -56,6 +63,8 @@ export interface PairVoice {
   resume(): void;
   cancel(): void;
   setMuted(muted: boolean): void;
+  /** The player's speed (ADR 054): the rate follows up to 1.5×; above it, subtitles only. */
+  setPlaybackSpeed?(speed: number): void;
 }
 
 /** A second voice for replayed sentences: the live one stays parked while rewound. */
@@ -63,6 +72,7 @@ export interface ReplayVoice {
   speak(text: string, signal: AbortSignal): Promise<void>;
   cancel(): void;
   setMuted(muted: boolean): void;
+  setPlaybackSpeed?(speed: number): void;
 }
 
 export interface ToolCallEntry {
@@ -80,10 +90,12 @@ export interface PairPlayback {
   position: number;
   live: number;
   speed: PlaySpeed;
-  direction: Direction;
   markers: TimelineMarker[];
   /** A rewind waits for this to finish. */
   pending: "command" | "write" | null;
+  /** Every edit as a chapter (ADR 054), and the one at the playhead. */
+  chapters: Chapter[];
+  chapter: Chapter | null;
 }
 
 /** What the playhead shows: the agent's file, the subtitle and the command chip. */
@@ -91,6 +103,15 @@ export interface PairView {
   doc: LiveDoc | null;
   subtitle: Subtitle | null;
   command: CommandState | null;
+  /** The edit's card or narration at the playhead (ADR 054). */
+  stage: EditStage | null;
+}
+
+/** The agent is generating its next step (ADR 054): how long, after what, and its latest reasoning line. */
+export interface PairThinking {
+  elapsedMs: number;
+  lastAction: string | null;
+  reasoning: string | null;
 }
 
 /** A playhead position, captured once. */
@@ -197,6 +218,8 @@ export interface PairSnapshot {
   playback: PairPlayback;
   view: PairView;
   toolCalls: ToolCallEntry[];
+  /** While the agent thinks at live; null otherwise. */
+  thinking: PairThinking | null;
 }
 
 export interface PairCliStatus {
@@ -207,7 +230,9 @@ export interface PairCliStatus {
   session_id: string | null;
   waiting_question: string | null;
   transcript: Array<{ role: TranscriptRole; text: string }>;
-  playhead: { behind_ms: number; speed: PlaySpeed; direction: "forward" | "reverse" };
+  playhead: { behind_ms: number; speed: PlaySpeed; chapter: number | null };
+  settings: { pause_ms: number; narrate_first: boolean };
+  chapters: Array<{ index: number; file: string; title: string; at_ms: number; added: number; removed: number }>;
 }
 
 export interface PairControllerDeps {
@@ -294,6 +319,13 @@ export class PairController {
   private connection = 0;
   private toolSeq = 0;
   private markersCache: { length: number; markers: TimelineMarker[] } = { length: -1, markers: [] };
+  private chaptersCache: { length: number; chapters: Chapter[] } = { length: -1, chapters: [] };
+  /** When the agent began thinking (clock ms), the step before it, and its reasoning so far. */
+  private thinkingSince: number | null = null;
+  private lastAction: string | null = null;
+  private reasoning: { id: string; text: string } | null = null;
+  /** When "start of this edit" was last pressed (clock ms). */
+  private lastRestart = -Infinity;
 
   constructor(private readonly deps: PairControllerDeps) {
     this.gate = deps.gate ?? new PauseGate();
@@ -306,9 +338,16 @@ export class PairController {
     this.sessionId = init.sessionId ?? null;
     this.switchedIn = init.switchedIn === true;
     this.task = init.task ?? "";
-    this.settings = { speed: init.speed ?? DEFAULT_SPEED, muted: init.muted ?? false };
+    this.settings = {
+      speed: init.speed ?? DEFAULT_SPEED,
+      muted: init.muted ?? false,
+      pauseMs: clampPause(init.pauseMs ?? DEFAULT_PAUSE_MS),
+      narrateFirst: init.narrateFirst ?? true,
+    };
+    if (init.playSpeed !== undefined) this.playback.setSpeed(init.playSpeed);
     deps.voice.setMuted(this.settings.muted);
     deps.replayVoice?.setMuted(this.settings.muted);
+    this.applyVoiceSpeed();
     this.router = new InterruptRouter({ sendPrompt: (text) => this.send(navigatorPrompt(text)) });
     this.tools = new ToolHost({
       workspace: deps.workspace,
@@ -319,13 +358,13 @@ export class PairController {
       io: this.io(),
       rng: deps.rng,
       commandTimeoutMs: COMMAND_TIMEOUT_MS,
-      settings: () => this.settings,
+      settings: () => this.liveSettings(),
       ui: {
         broadcast: (msg) => this.onUi(msg),
         setStatus: (s) => {
           // Status changes from a dying turn must not resurrect a stopped pairing.
           if (!this.turnActive) return;
-          this.status = s;
+          this.setStatus(s);
           this.changed();
         },
         transcript: (role, text) => this.addTranscript(role, text),
@@ -391,7 +430,37 @@ export class PairController {
       playback: this.playbackState(),
       view: this.view(),
       toolCalls: this.toolCalls,
+      thinking: this.thinking(),
     };
+  }
+
+  /** The settings the live agent runs at: the player's speed scales typing and shortens the card's pause (ADR 054). */
+  private liveSettings(): PairSettings {
+    const f = this.playback.speed;
+    return { ...this.settings, speed: this.settings.speed * f, pauseMs: Math.round((this.settings.pauseMs ?? DEFAULT_PAUSE_MS) / f) };
+  }
+
+  private setStatus(s: PairStatus): void {
+    if (s === "thinking" && this.status !== "thinking") {
+      this.thinkingSince = (this.deps.clock ?? realClock).now();
+      this.reasoning = null;
+    }
+    this.status = s;
+  }
+
+  private thinking(): PairThinking | null {
+    if (!this.turnActive || this.status !== "thinking" || this.thinkingSince === null || this.playback.behind) return null;
+    return {
+      elapsedMs: Math.max(0, (this.deps.clock ?? realClock).now() - this.thinkingSince),
+      lastAction: this.lastAction,
+      reasoning: this.reasoning ? latestReasoningLine(this.reasoning.text) : null,
+    };
+  }
+
+  private chapterList(): Chapter[] {
+    const events = this.timeline.events.length;
+    if (this.chaptersCache.length !== events) this.chaptersCache = { length: events, chapters: this.timeline.chapters() };
+    return this.chaptersCache.chapters;
   }
 
   private playbackState(): PairPlayback {
@@ -404,10 +473,20 @@ export class PairController {
       position: this.playback.position(live),
       live,
       speed: this.playback.speed,
-      direction: this.playback.direction,
       markers: this.markersCache.markers,
       pending: this.pendingNav ? (this.gate.inFlight().includes("command") ? "command" : "write") : null,
+      chapters: this.chapterList(),
+      chapter: this.chapterAt(this.playback.position(live)),
     };
+  }
+
+  private chapterAt(t: number): Chapter | null {
+    let found: Chapter | null = null;
+    for (const c of this.chapterList()) {
+      if (c.t > t) break;
+      found = c;
+    }
+    return found;
   }
 
   private view(): PairView {
@@ -417,6 +496,7 @@ export class PairController {
       doc: this.playback.behind ? this.timeline.docAt(at) : this.liveDoc,
       subtitle: this.timeline.subtitleAt(at),
       command: this.timeline.commandAt(at),
+      stage: this.timeline.editStageAt(at),
     };
   }
 
@@ -501,12 +581,11 @@ export class PairController {
     this.changed();
   }
 
-  /** Plays, at 1x forward (from the playhead, when rewound). */
+  /** Plays (from the playhead, when rewound). */
   resume(): void {
     this.askHeld = false;
-    if (!this.userPaused && this.playback.speed === 1 && this.playback.direction === 1) return;
+    if (!this.userPaused) return;
     this.userPaused = false;
-    this.playback.normal();
     this.replayInclusive = true;
     this.applyGate();
     this.changed();
@@ -585,38 +664,83 @@ export class PairController {
   }
 
   /**
-   * `n` beats back (negative) or forward, in one move; the player pauses there, like a frame step.
+   * `n` beats back (negative) or forward, in one move (pair.seek beats); the player pauses there.
    * Resolves true once done, false if it was cancelled while waiting (see {@link navigate}).
    */
   step(n: number): Promise<boolean> {
     return this.navigate(() => {
       this.playback.step(this.timeline, n, this.timeline.now());
-      this.afterSeek();
+      this.afterSeek(false);
     });
   }
 
-  /** Jumps to a timeline time (a marker); the player pauses there. */
+  /** Jumps to a timeline time (a click on the timeline), playing on if it was playing (ADR 054). */
   seek(t: number): Promise<boolean> {
     return this.navigate(() => {
       this.playback.seek(t, this.timeline.now());
-      this.afterSeek();
+      this.afterSeek(!this.userPaused);
     });
   }
 
-  /** ⏪ / ⏩ and Option+Shift+←/→: 2x, 4x, 8x in that direction. */
-  cycleSpeed(dir: Direction): Promise<boolean> {
+  /**
+   * The start of chapter `index` (1-based). From the CLI and the edit buttons it plays; a chapter
+   * clicked on the timeline or in Changes keeps playing, or stays paused, like a seek.
+   */
+  seekChapter(index: number, play = true): Promise<boolean> {
+    const ch = this.chapterList()[index - 1];
+    if (!ch) return Promise.resolve(false);
     return this.navigate(() => {
-      this.playback.cycle(dir, this.timeline.now());
-      this.play();
+      this.playback.seek(ch.t, this.timeline.now());
+      this.afterSeek(play);
     });
   }
 
-  /** Sets a speed and direction directly (the CLI). */
-  setPlaybackSpeed(speed: PlaySpeed, dir: Direction): Promise<boolean> {
-    return this.navigate(() => {
-      this.playback.set(speed, dir, this.timeline.now());
-      this.play();
-    });
+  /**
+   * "Start of this edit" (ADR 054): replays the edit at the playhead from its
+   * card; pressed again within {@link RESTART_TWICE_MS}, the edit before it.
+   */
+  restartEdit(): Promise<boolean> {
+    const now = (this.deps.clock ?? realClock).now();
+    const twice = now - this.lastRestart <= RESTART_TWICE_MS;
+    this.lastRestart = now;
+    const here = this.chapterAt(this.playback.position(this.timeline.now()));
+    if (!here) return Promise.resolve(false);
+    return this.seekChapter(twice && here.index > 1 ? here.index - 1 : here.index);
+  }
+
+  /** The next edit's start, or live after the last one. */
+  nextEdit(): Promise<boolean> {
+    if (!this.playback.behind) return Promise.resolve(false);
+    const here = this.chapterAt(this.playback.position(this.timeline.now()));
+    const next = this.chapterList()[here ? here.index : 0];
+    if (!next) {
+      this.goLive();
+      return Promise.resolve(true);
+    }
+    return this.seekChapter(next.index);
+  }
+
+  /** The −/+ stepper: one speed slower (−1) or faster (+1). */
+  stepPlaySpeed(delta: 1 | -1): void {
+    this.playback.stepSpeed(delta);
+    this.afterSpeed();
+  }
+
+  /** One of {@link PLAY_SPEEDS} (the CLI); false for any other value. */
+  setPlaySpeed(speed: number): boolean {
+    if (!this.playback.setSpeed(speed)) return false;
+    this.afterSpeed();
+    return true;
+  }
+
+  private afterSpeed(): void {
+    this.applyVoiceSpeed();
+    this.persistAndChange();
+  }
+
+  private applyVoiceSpeed(): void {
+    this.deps.voice.setPlaybackSpeed?.(this.playback.speed);
+    this.deps.replayVoice?.setPlaybackSpeed?.(this.playback.speed);
   }
 
   /**
@@ -687,19 +811,14 @@ export class PairController {
     this.changed();
   }
 
-  private play(): void {
-    this.cancelReplay();
-    this.askHeld = false;
-    this.userPaused = false;
-    this.replayInclusive = true;
-    this.applyGate();
-    this.changed();
-  }
-
-  private afterSeek(): void {
+  /** After a move: plays from there, or stays paused (only behind live; at live a move plays). */
+  private afterSeek(play: boolean): void {
     this.cancelReplay();
     this.replayInclusive = true;
-    if (this.playback.behind) this.userPaused = true;
+    if (play) {
+      this.askHeld = false;
+      this.userPaused = false;
+    } else if (this.playback.behind) this.userPaused = true;
     this.applyGate();
     this.changed();
   }
@@ -740,18 +859,15 @@ export class PairController {
       if (ac.signal.aborted) break;
       const now = clock.now();
       const live = this.timeline.now();
-      const { from, to, reachedLive, reachedStart } = this.playback.tick(now - last, live);
+      const { from, to, reachedLive } = this.playback.tick(now - last, live);
       last = now;
-      if (this.playback.speed === 1 && this.playback.direction === 1 && to > from) this.replaySentences(from, to);
+      // Voice up to 1.5× (its rate follows); faster is subtitles only (ADR 054).
+      if (this.playback.speed <= VOICE_MAX_SPEED && to > from) this.replaySentences(from, to);
       this.replayInclusive = false;
-      if (reachedStart) {
-        this.playback.normal();
-        this.userPaused = true;
-      }
-      if (reachedLive || reachedStart) {
+      if (reachedLive) {
         if (this.ticker === ac) this.ticker = null;
         ac.abort();
-        if (reachedLive) this.cancelReplay();
+        this.cancelReplay();
         this.applyGate();
       }
       this.changed();
@@ -847,6 +963,18 @@ export class PairController {
     this.persistAndChange();
   }
 
+  /** The pause on each edit's chapter card, 0–3 s (ADR 054). */
+  setPauseMs(ms: number): void {
+    this.settings.pauseMs = clampPause(ms);
+    this.persistAndChange();
+  }
+
+  /** Speak each edit's explanation in full before typing it (ADR 054). */
+  setNarrateFirst(on: boolean): void {
+    this.settings.narrateFirst = on;
+    this.persistAndChange();
+  }
+
   cliStatus(): PairCliStatus {
     const live = this.timeline.now();
     return {
@@ -857,7 +985,9 @@ export class PairController {
       session_id: this.sessionId,
       waiting_question: this.waitingQuestion,
       transcript: this.transcript.slice(-10).map((e) => ({ role: e.role, text: e.text })),
-      playhead: { behind_ms: this.playback.behindMs(live), speed: this.playback.speed, direction: this.playback.direction > 0 ? "forward" : "reverse" },
+      playhead: { behind_ms: this.playback.behindMs(live), speed: this.playback.speed, chapter: this.chapterAt(this.playback.position(live))?.index ?? null },
+      settings: { pause_ms: this.settings.pauseMs ?? DEFAULT_PAUSE_MS, narrate_first: this.settings.narrateFirst !== false },
+      chapters: this.chapterList().map((c) => ({ index: c.index, file: c.file, title: c.title, at_ms: Math.round(c.t), added: c.added, removed: c.removed })),
     };
   }
 
@@ -890,20 +1020,55 @@ export class PairController {
       case "pair.status":
         break;
       case "pair.seek": {
-        const raw = typeof p.beats === "number" ? p.beats : /^\s*-?\d+\s*$/.test(String(p.beats ?? "")) ? Number(p.beats) : NaN;
-        if (!Number.isSafeInteger(raw) || raw === 0) throw new PairCliError("BAD_PARAMS", "beats must be a non-zero whole number (negative steps back).");
-        await this.cliNavigate(this.step(raw));
+        const given = ["beats", "edit", "to", "chapter"].filter((k) => p[k] !== undefined && p[k] !== null && p[k] !== "");
+        if (given.length !== 1) throw new PairCliError("BAD_PARAMS", "pair.seek takes one of: beats=±n, edit=±n, chapter=n or to=edit-start.");
+        if (given[0] === "to") {
+          if (p.to !== "edit-start") throw new PairCliError("BAD_PARAMS", 'to must be "edit-start".');
+          const here = this.chapterAt(this.playback.position(this.timeline.now()));
+          if (!here) throw new PairCliError("BAD_PARAMS", "There is no edit yet.");
+          await this.cliNavigate(this.seekChapter(here.index));
+          break;
+        }
+        const raw = wholeNumber(p[given[0]!]);
+        if (given[0] === "beats") {
+          if (!Number.isSafeInteger(raw) || raw === 0) throw new PairCliError("BAD_PARAMS", "beats must be a non-zero whole number (negative steps back).");
+          await this.cliNavigate(this.step(raw));
+          break;
+        }
+        const chapters = this.chapterList();
+        if (chapters.length === 0) throw new PairCliError("BAD_PARAMS", "There is no edit yet.");
+        if (given[0] === "chapter") {
+          if (!Number.isSafeInteger(raw) || raw < 1 || raw > chapters.length) throw new PairCliError("BAD_PARAMS", `chapter must be a whole number from 1 to ${chapters.length}.`);
+          await this.cliNavigate(this.seekChapter(raw));
+          break;
+        }
+        if (!Number.isSafeInteger(raw) || raw === 0) throw new PairCliError("BAD_PARAMS", "edit must be a non-zero whole number (negative goes back).");
+        const here = this.chapterAt(this.playback.position(this.timeline.now()))?.index ?? 0;
+        const target = here + raw;
+        if (target > chapters.length) this.goLive();
+        else await this.cliNavigate(this.seekChapter(Math.max(1, target)));
         break;
       }
       case "pair.live":
         this.goLive();
         break;
       case "pair.speed": {
-        const value = Number(p.value ?? 1);
-        if (![1, 2, 4, 8].includes(value)) throw new PairCliError("BAD_PARAMS", "value must be 1, 2, 4 or 8.");
-        const direction = p.direction ?? "forward";
-        if (direction !== "forward" && direction !== "reverse") throw new PairCliError("BAD_PARAMS", 'direction must be "forward" or "reverse".');
-        await this.cliNavigate(this.setPlaybackSpeed(value as PlaySpeed, direction === "forward" ? 1 : -1));
+        if (p.direction !== undefined && p.direction !== "forward") throw new PairCliError("BAD_PARAMS", "Reverse playback was removed (ADR 054); the player only plays forward.");
+        const value = Number(p.value);
+        if (!this.setPlaySpeed(value)) throw new PairCliError("BAD_PARAMS", `value must be one of ${PLAY_SPEEDS.join(", ")}.`);
+        break;
+      }
+      case "pair.settings": {
+        if (p.pause_ms !== undefined) {
+          const ms = Number(p.pause_ms);
+          if (!Number.isFinite(ms) || ms < 0 || ms > MAX_PAUSE_MS) throw new PairCliError("BAD_PARAMS", `pause_ms must be from 0 to ${MAX_PAUSE_MS}.`);
+          this.setPauseMs(ms);
+        }
+        if (p.narrate_first !== undefined) {
+          const v = String(p.narrate_first);
+          if (v !== "true" && v !== "false") throw new PairCliError("BAD_PARAMS", "narrate_first must be true or false.");
+          this.setNarrateFirst(v === "true");
+        }
         break;
       }
       default:
@@ -924,7 +1089,7 @@ export class PairController {
     const seq = ++this.turnSeq;
     this.stopped = false;
     this.turnActive = true;
-    this.status = "thinking";
+    this.setStatus("thinking");
     this.applyGate();
     this.changed();
     this.deps.port
@@ -946,13 +1111,14 @@ export class PairController {
     if (this.stopped || this.stopping || this.isStale(call.generation, call.mountId)) return ABORTED_RESULT;
     const a = call.args ?? {};
     const s = (k: string) => String(a[k] ?? "");
+    const title = typeof a.title === "string" && a.title.trim() ? a.title : undefined;
     switch (call.name) {
       case "say":
         return this.tools.say({ text: s("text") });
       case "type_code":
-        return this.tools.typeCode({ path: s("path"), code: s("code"), explanation: s("explanation"), mode: a.mode === "append" ? "append" : "overwrite" });
+        return this.tools.typeCode({ path: s("path"), code: s("code"), explanation: s("explanation"), mode: a.mode === "append" ? "append" : "overwrite", title });
       case "replace_code":
-        return this.tools.replaceCode({ path: s("path"), find: s("find"), replace: s("replace"), explanation: s("explanation") });
+        return this.tools.replaceCode({ path: s("path"), find: s("find"), replace: s("replace"), explanation: s("explanation"), title });
       case "run_command":
         return this.tools.runCommand({ command: s("command"), explanation: s("explanation") });
       case "ask_navigator":
@@ -989,6 +1155,14 @@ export class PairController {
       case "error":
         this.addTranscript("system", `Agent error: ${event.message}`);
         return;
+      case "reasoning": {
+        // Deltas extend the block they belong to; a full block replaces it.
+        const id = event.id ?? "";
+        const prior = this.reasoning?.id === id ? this.reasoning.text : "";
+        this.reasoning = { id, text: event.delta ? prior + event.text : event.text };
+        if (this.status === "thinking") this.changed();
+        return;
+      }
       case "idle":
         if (this.turnActive) this.endTurn();
         return;
@@ -1039,7 +1213,14 @@ export class PairController {
         return tl.record({ kind: "question", text: msg.question });
       case "tool_result":
         this.addToolCall({ tool: msg.tool, target: msg.target, result: msg.result });
+        this.lastAction = lastActionLabel(msg.tool, msg.target, msg.result);
         return undefined;
+      case "edit_chapter": {
+        const { type: _type, ...info } = msg;
+        return tl.record({ kind: "chapter", ...info });
+      }
+      case "edit_phase":
+        return tl.record(msg.ms === undefined ? { kind: "phase", phase: msg.phase } : { kind: "phase", phase: msg.phase, ms: msg.ms });
     }
     return undefined;
   }
@@ -1060,7 +1241,8 @@ export class PairController {
       case "editor_delete":
         if (this.liveDoc?.path === msg.path) {
           const c = this.liveDoc.content;
-          this.liveDoc = { ...this.liveDoc, content: c.slice(0, msg.from) + c.slice(msg.to), caret: msg.from };
+          // Typing starts: the target's outline gives way to the change marks (ADR 054).
+          this.liveDoc = { ...this.liveDoc, content: c.slice(0, msg.from) + c.slice(msg.to), caret: msg.from, highlight: null };
         }
         break;
       case "editor_highlight":
@@ -1150,6 +1332,9 @@ export class PairController {
       speed: this.settings.speed,
       muted: this.settings.muted,
       switchedIn: this.switchedIn,
+      pauseMs: this.settings.pauseMs,
+      narrateFirst: this.settings.narrateFirst,
+      playSpeed: this.playback.speed,
     }, urgent);
     this.changed();
   }
@@ -1157,4 +1342,14 @@ export class PairController {
   private changed(): void {
     if (!this.disposed) this.deps.onChange?.(this.snapshot());
   }
+}
+
+function clampPause(ms: number): number {
+  return Number.isFinite(ms) ? Math.min(MAX_PAUSE_MS, Math.max(0, Math.round(ms))) : DEFAULT_PAUSE_MS;
+}
+
+/** A CLI value as a whole number (values arrive as text), else NaN. */
+function wholeNumber(v: unknown): number {
+  if (typeof v === "number") return v;
+  return /^\s*[-+]?\d+\s*$/.test(String(v ?? "")) ? Number(v) : NaN;
 }

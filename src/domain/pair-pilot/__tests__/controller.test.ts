@@ -717,6 +717,7 @@ describe("PairController playback (ADR 052)", () => {
       await clock.sleep(ms, signal);
     };
     const replayed: string[] = [];
+    const speeds: number[] = [];
     const replayVoice = {
       muted: false,
       cancels: 0,
@@ -729,10 +730,13 @@ describe("PairController playback (ADR 052)", () => {
       setMuted(m: boolean) {
         this.muted = m;
       },
+      setPlaybackSpeed(s: number) {
+        speeds.push(s);
+      },
     };
     const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: v, replayVoice, clock, rng: () => 0.5 });
     c.connect();
-    return { c, port, clock, v, replayed, replayVoice };
+    return { c, port, clock, v, replayed, replayVoice, speeds };
   }
 
   async function sayAndType(t: ReturnType<typeof timed>) {
@@ -749,7 +753,7 @@ describe("PairController playback (ADR 052)", () => {
   it("records what the tile showed, so stepping back shows the past, view-only", async () => {
     const t = timed();
     await sayAndType(t);
-    expect(t.c.snapshot().playback).toMatchObject({ behind: false, speed: 1, direction: 1 });
+    expect(t.c.snapshot().playback).toMatchObject({ behind: false, speed: 1 });
     expect(t.c.snapshot().view.doc).toMatchObject({ path: "a.js", content: "const a = 1;\n" });
     t.c.step(-1);
     let s = t.c.snapshot();
@@ -765,7 +769,7 @@ describe("PairController playback (ADR 052)", () => {
     t.c.goLive();
     s = t.c.snapshot();
     expect([s.playback.behind, s.paused]).toEqual([false, false]);
-    expect(t.c.cliStatus().playhead).toEqual({ behind_ms: 0, speed: 1, direction: "forward" });
+    expect(t.c.cliStatus().playhead).toEqual({ behind_ms: 0, speed: 1, chapter: 1 });
   });
 
   it("holds the live step while rewound, and lets it finish once playback reaches live", async () => {
@@ -789,35 +793,36 @@ describe("PairController playback (ADR 052)", () => {
     expect(t.c.snapshot().playback.behind).toBe(false);
   });
 
-  it("speaks replayed sentences only at 1x forward; faster or reverse is subtitles only", async () => {
+  it("speaks replayed sentences up to 1.5× (the rate follows); faster is subtitles only (ADR 054)", async () => {
     const t = timed();
     await sayAndType(t);
+    // A click on the timeline plays on from there.
     t.c.seek(0);
-    t.c.playPause();
+    expect(t.c.snapshot().paused).toBe(false);
     await runUntil(t.clock, () => t.replayed.length >= 2, 60);
     expect(t.replayed).toEqual(["Alpha one.", "Beta two."]);
+    t.c.setPlaySpeed(1.5);
     t.c.seek(0);
-    t.c.cycleSpeed(1);
-    expect(t.c.snapshot().playback).toMatchObject({ speed: 2, direction: 1 });
+    await runUntil(t.clock, () => t.replayed.length >= 4, 60);
+    expect(t.replayed.slice(2)).toEqual(["Alpha one.", "Beta two."]);
+    expect(t.speeds.slice(-1)).toEqual([1.5]);
+    t.c.setPlaySpeed(2);
+    t.c.seek(0);
     const subtitles = new Set<string>();
-    for (let i = 0; i < 30 && t.c.snapshot().playback.behind; i++) {
+    for (let i = 0; i < 400 && t.c.snapshot().playback.behind; i++) {
       await t.clock.advance(50);
       subtitles.add(t.c.snapshot().view.subtitle?.text ?? "");
     }
     expect(subtitles.has("Beta two.")).toBe(true);
-    t.c.cycleSpeed(-1);
-    expect(t.c.snapshot().playback).toMatchObject({ behind: true, speed: 2, direction: -1 });
-    await runUntil(t.clock, () => t.c.snapshot().playback.position === 0);
-    expect(t.c.snapshot().paused).toBe(true);
-    expect(t.replayed).toEqual(["Alpha one.", "Beta two."]);
-    expect(t.c.snapshot().playback.speed).toBe(1);
+    expect(t.replayed).toHaveLength(4);
+    // Live keeps the chosen speed.
+    expect(t.c.snapshot().playback).toMatchObject({ behind: false, speed: 2 });
   });
 
   it("the ask box's first keystroke pauses a replay too", async () => {
     const t = timed();
     await sayAndType(t);
     t.c.seek(0);
-    t.c.playPause();
     t.c.askInput("w");
     expect(t.c.snapshot().paused).toBe(true);
     const at = t.c.snapshot().playback.position;
@@ -848,16 +853,16 @@ describe("PairController playback (ADR 052)", () => {
     let st = await cli("pair.seek", { beats: -2 });
     expect(st.playhead.behind_ms).toBeGreaterThan(0);
     expect(st.state).toBe("paused");
-    st = await cli("pair.speed", { value: 4, direction: "reverse" });
-    expect(st.playhead).toMatchObject({ speed: 4, direction: "reverse" });
-    expect(st.state).toBe("running");
+    st = await cli("pair.speed", { value: "1.25" });
+    expect(st.playhead).toMatchObject({ speed: 1.25 });
     st = await cli("pair.live");
-    expect(st.playhead).toEqual({ behind_ms: 0, speed: 1, direction: "forward" });
+    expect(st.playhead).toEqual({ behind_ms: 0, speed: 1.25, chapter: 1 });
     st = await cli("pair.seek", { beats: 1 });
     expect(st.playhead.behind_ms).toBe(0);
     await expect(cli("pair.seek", { beats: 0 })).rejects.toThrow(/beats/);
-    await expect(cli("pair.speed", { value: 3 })).rejects.toThrow(/1, 2, 4 or 8/);
-    await expect(cli("pair.speed", { value: 2, direction: "sideways" })).rejects.toThrow(/direction/);
+    await expect(cli("pair.seek", {})).rejects.toThrow(/one of/);
+    await expect(cli("pair.speed", { value: 8 })).rejects.toThrow(/0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4/);
+    await expect(cli("pair.speed", { value: 2, direction: "reverse" })).rejects.toThrow(/Reverse playback was removed/);
   });
 
   it("lists the tool calls and their results, with the engine's notes", async () => {
@@ -964,17 +969,6 @@ describe("PairController playback (ADR 052)", () => {
     await expect(cli({ beats: "9007199254740993" })).rejects.toThrow(/beats/);
     await expect(cli({ beats: "1e400" })).rejects.toThrow(/beats/);
     await expect(cli({ beats: "1.5" })).rejects.toThrow(/beats/);
-  });
-
-  it("review #10: pair.speed 1x reverse plays backwards", async () => {
-    const t = timed();
-    await sayAndType(t);
-    const st = (await t.port.cli!({ requestId: "r", cmd: "pair.speed", params: { value: "1", direction: "reverse" } })) as ReturnType<PairController["cliStatus"]>;
-    expect(st.playhead).toMatchObject({ speed: 1, direction: "reverse" });
-    const from = t.c.snapshot().playback.position;
-    await t.clock.advance(500);
-    expect(t.c.snapshot().playback.position).toBeLessThan(from);
-    expect(t.replayed).toEqual([]);
   });
 
   it("review #4: a file's version at the playhead is never today's disk", async () => {
@@ -1200,7 +1194,6 @@ describe("PairController playback (ADR 052)", () => {
     await sayAndType(t);
     t.port.handlers!.onEvent({ kind: "idle", aborted: false });
     await t.c.seek(0);
-    t.c.playPause();
     expect(t.c.snapshot().paused).toBe(false);
     t.c.askInput("w");
     expect(t.c.snapshot().paused).toBe(true);
@@ -1257,5 +1250,152 @@ describe("PairController playback (ADR 052)", () => {
     const t = timed();
     t.c.setMuted(true);
     expect(t.replayVoice.muted).toBe(true);
+  });
+});
+
+describe("PairController feedback round 1 (ADR 054)", () => {
+  function setupTimed() {
+    const port = new StubPort();
+    const clock = new ManualClock();
+    const v = voice();
+    const speeds: number[] = [];
+    v.setPlaybackSpeed = (s) => speeds.push(s);
+    const persisted: PairTileConfig[] = [];
+    const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: v, clock, rng: () => 0.5, onPersist: (cfg) => persisted.push(cfg) });
+    c.connect();
+    c.start("x");
+    c.setSpeed(40);
+    return { c, port, clock, v, speeds, persisted };
+  }
+  type T = ReturnType<typeof setupTimed>;
+  async function edit(t: T, id: string, path: string, code: string, title?: string) {
+    const p = t.port.handlers!.onToolCall({ callId: id, name: "type_code", args: { path, code, explanation: `Writing ${path}.`, ...(title ? { title } : {}) } });
+    await runUntil(t.clock, () => t.port.files.get(`/ws/${path}`) === code);
+    return p;
+  }
+
+  it("runs each edit as a card, a pause and a narration before typing, by default", async () => {
+    const t = setupTimed();
+    expect(t.c.cliStatus().settings).toEqual({ pause_ms: 1200, narrate_first: true });
+    void edit(t, "1", "a.js", "a\n", "Make a");
+    await flush();
+    expect(t.c.snapshot().view.stage).toMatchObject({ phase: "card", ms: 1200, chapter: { index: 1, title: "Make a", file: "a.js" } });
+    expect(t.c.snapshot().liveDoc?.content).toBe("");
+    await runUntil(t.clock, () => t.port.files.has("/ws/a.js"));
+    const phases = t.c.timeline.events.flatMap((e) => (e.kind === "phase" ? [e.phase] : e.kind === "insert" ? ["insert"] : []));
+    expect(phases.filter((x, i) => x !== phases[i - 1])).toEqual(["card", "narrate", "type", "insert"]);
+    expect(t.c.snapshot().playback.chapters.map((c) => [c.index, c.file, c.title, c.added])).toEqual([[1, "a.js", "Make a", 1]]);
+  });
+
+  it("the player's speed paces the live agent: faster typing, a shorter card", async () => {
+    const t = setupTimed();
+    t.c.setPauseMs(2000);
+    t.c.stepPlaySpeed(1);
+    t.c.stepPlaySpeed(1);
+    t.c.stepPlaySpeed(1);
+    expect(t.c.snapshot().playback.speed).toBe(2);
+    expect(t.speeds.slice(-1)).toEqual([2]);
+    expect(t.persisted.slice(-1)[0]).toMatchObject({ playSpeed: 2, pauseMs: 2000, narrateFirst: true });
+    void edit(t, "1", "a.js", "a\n");
+    await flush();
+    expect(t.c.snapshot().view.stage).toMatchObject({ phase: "card", ms: 1000 });
+  });
+
+  it("start of this edit replays it from its card; twice quickly goes to the edit before", async () => {
+    const t = setupTimed();
+    await edit(t, "1", "a.js", "a\n");
+    await edit(t, "2", "b.js", "b\n");
+    t.port.handlers!.onEvent({ kind: "idle", aborted: false });
+    const [one, two] = t.c.snapshot().playback.chapters;
+    expect(await t.c.restartEdit()).toBe(true);
+    let s = t.c.snapshot();
+    expect([s.playback.behind, s.playback.position, s.paused, s.playback.chapter?.index]).toEqual([true, two!.t, false, 2]);
+    expect(s.view.stage).toMatchObject({ phase: "card", chapter: { index: 2, switched: true, previous: "a.js" } });
+    await t.clock.advance(500);
+    await t.c.restartEdit();
+    s = t.c.snapshot();
+    expect([s.playback.position, s.playback.chapter?.index]).toEqual([one!.t, 1]);
+    t.c.pause();
+    await t.clock.advance(2000);
+    await t.c.restartEdit();
+    expect(t.c.snapshot().playback.chapter?.index).toBe(1);
+    expect(t.c.snapshot().paused).toBe(false);
+    await t.c.nextEdit();
+    expect(t.c.snapshot().playback.chapter?.index).toBe(2);
+    await t.c.nextEdit();
+    expect(t.c.snapshot().playback.behind).toBe(false);
+    // A chapter clicked while paused stays paused there.
+    t.c.pause();
+    await t.c.seekChapter(1, false);
+    expect([t.c.snapshot().playback.chapter?.index, t.c.snapshot().paused]).toEqual([1, true]);
+  });
+
+  it("replaying an edit holds the live agent: no result returns until live", async () => {
+    const t = setupTimed();
+    await edit(t, "1", "a.js", "a\n");
+    let result: string | undefined;
+    void t.port.handlers!.onToolCall({ callId: "2", name: "say", args: { text: "Next I will test it." } }).then((r) => (result = r));
+    await t.c.restartEdit();
+    expect(t.c.gate.paused).toBe(true);
+    await runUntil(t.clock, () => false, 20);
+    expect(result).toBeUndefined();
+    t.c.goLive();
+    await runUntil(t.clock, () => result !== undefined);
+    expect(result).toBe("said");
+  });
+
+  it("shows the thinking card at live: elapsed time, the last action and the reasoning line", async () => {
+    const t = setupTimed();
+    await edit(t, "1", "a.js", "a\n");
+    await flush();
+    expect(t.c.snapshot().status).toBe("thinking");
+    await t.clock.advance(3000);
+    t.port.handlers!.onEvent({ kind: "reasoning", id: "r1", text: "**Plan**\nDeciding how", delta: true });
+    t.port.handlers!.onEvent({ kind: "reasoning", id: "r1", text: " to test it", delta: true });
+    const th = t.c.snapshot().thinking!;
+    expect(th.lastAction).toBe("typed a.js");
+    expect(th.reasoning).toBe("Deciding how to test it");
+    expect(th.elapsedMs).toBeGreaterThanOrEqual(3000);
+    t.port.handlers!.onEvent({ kind: "reasoning", id: "r2", text: "Final summary." });
+    expect(t.c.snapshot().thinking!.reasoning).toBe("Final summary.");
+    void t.c.restartEdit();
+    expect(t.c.snapshot().thinking).toBeNull();
+  });
+
+  it("pair.seek by edit, chapter and edit start, and pair.settings", async () => {
+    const t = setupTimed();
+    await edit(t, "1", "a.js", "a\n");
+    await edit(t, "2", "b.js", "b\n");
+    t.port.handlers!.onEvent({ kind: "idle", aborted: false });
+    const cli = (cmd: string, params: Record<string, unknown> = {}) => t.port.cli!({ requestId: "r", cmd, params }) as Promise<ReturnType<PairController["cliStatus"]>>;
+    let st = await cli("pair.seek", { edit: "-1" });
+    expect(st.playhead.chapter).toBe(1);
+    st = await cli("pair.seek", { edit: 1 });
+    expect(st.playhead.chapter).toBe(2);
+    st = await cli("pair.seek", { edit: 5 });
+    expect(st.playhead.behind_ms).toBe(0);
+    st = await cli("pair.seek", { chapter: "1" });
+    expect(st.playhead.chapter).toBe(1);
+    await t.clock.advance(400);
+    st = await cli("pair.seek", { to: "edit-start" });
+    expect(st.playhead).toMatchObject({ chapter: 1, behind_ms: t.c.snapshot().playback.live - t.c.snapshot().playback.chapters[0]!.t });
+    expect(st.chapters.map((c) => [c.index, c.file, c.added])).toEqual([
+      [1, "a.js", 1],
+      [2, "b.js", 1],
+    ]);
+    await expect(cli("pair.seek", { chapter: 3 })).rejects.toThrow(/from 1 to 2/);
+    await expect(cli("pair.seek", { to: "end" })).rejects.toThrow(/edit-start/);
+    await expect(cli("pair.seek", { edit: 0 })).rejects.toThrow(/edit/);
+    st = await cli("pair.settings", { pause_ms: "0", narrate_first: "false" });
+    expect(st.settings).toEqual({ pause_ms: 0, narrate_first: false });
+    await expect(cli("pair.settings", { pause_ms: "4000" })).rejects.toThrow(/pause_ms/);
+    await expect(cli("pair.settings", { narrate_first: "maybe" })).rejects.toThrow(/narrate_first/);
+  });
+
+  it("restores the pause, narration and speed from the tile config", () => {
+    const port = new StubPort();
+    const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: voice(), clock: new ManualClock(), initial: { pauseMs: 99_000, narrateFirst: false, playSpeed: 0.75 } });
+    expect(c.cliStatus().settings).toEqual({ pause_ms: 3000, narrate_first: false });
+    expect(c.snapshot().playback.speed).toBe(0.75);
   });
 });

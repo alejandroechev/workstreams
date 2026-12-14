@@ -279,7 +279,8 @@ describe("MemoryPairPilot relay: request order and generations (f2, f3)", () => 
     await until(() => release !== undefined);
     // The tile never answers: the Stop does not wait for it.
     expect(await port.abort("t1", "m")).toBe(1);
-    expect(events).toEqual(["session@0", "turn_start@0"]);
+    // No idle: the aborted turn's events are hidden (the fake's reasoning lines, ADR 054, came before it).
+    expect(events.filter((e) => !e.startsWith("reasoning@"))).toEqual(["session@0", "turn_start@0"]);
     expect(await port.abort("t1", "m")).toBe(2);
   });
 });

@@ -478,3 +478,45 @@ describe("SharedSpeech cancel and watchdogs (round 3 f8)", () => {
     expect(done).toBe(true);
   });
 });
+
+describe("WebSpeaker and the player's speed (ADR 054)", () => {
+  it("scales the rate up to 1.5×, clamped to the voice's range", async () => {
+    const t = setup();
+    t.speaker.setRate(1);
+    t.speaker.setPlaybackSpeed(1.25);
+    void t.speaker.speak("One.", new AbortController().signal);
+    await flush();
+    expect(t.synth.spoken[0]!.rate).toBe(1.25);
+    t.synth.finishCurrent();
+    t.speaker.setPlaybackSpeed(0.5);
+    void t.speaker.speak("Two.", new AbortController().signal);
+    await flush();
+    expect(t.synth.spoken[1]!.rate).toBe(MIN_RATE);
+  });
+
+  it("above 1.5× it is silent, reading each sentence in a scaled delay", async () => {
+    const t = setup();
+    t.speaker.setPlaybackSpeed(2);
+    let done = false;
+    // Five words: 1.5 s of reading at 1×, 0.75 s at 2×.
+    void t.speaker.speak("A short sentence to read.", new AbortController().signal).then(() => (done = true));
+    await t.clock.advance(600);
+    expect(t.synth.spoken).toEqual([]);
+    expect(done).toBe(false);
+    await t.clock.advance(300);
+    expect(done).toBe(true);
+  });
+
+  it("picks a voice by its id, Premium voices listed first", async () => {
+    const t = setup();
+    t.synth.voices = [
+      { name: "Samantha", lang: "en-US", voiceURI: "s" },
+      { name: "Ava (Premium)", lang: "en-US", voiceURI: "com.apple.voice.premium.en-US.Ava" },
+    ] as unknown as Voice[];
+    expect((await t.speaker.loadVoices()).map((v) => v.name)).toEqual(["Ava (Premium)", "Samantha"]);
+    t.speaker.setVoice("com.apple.voice.premium.en-US.Ava");
+    void t.speaker.speak("Hi.", new AbortController().signal);
+    await flush();
+    expect(t.synth.spoken[0]!.voice).toBe("Ava (Premium)");
+  });
+});

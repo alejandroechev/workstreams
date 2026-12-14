@@ -36,6 +36,14 @@ export const FIZZBUZZ_EXPLANATION =
 
 export const FAKE_RUNNER_QUESTION = "Should I add a little runner that prints the first fifteen values?";
 
+/** The fake's chapter titles (ADR 054), as the real agent is asked to give its edits. */
+export const FAKE_TITLES = { fizzbuzz: "Create the fizzbuzz function", main: "Print the first fifteen" } as const;
+
+/** What the fake "thinks" before a step: a reasoning summary line, as some models stream (ADR 054). */
+export function fakeReasoning(tool: string): string {
+  return `Deciding the next step: ${tool.replace(/_/g, " ")}.`;
+}
+
 /** How the fake reaches the tile: a tool call, or an engine event. */
 export interface FakeAgentHost {
   call(name: string, args: Record<string, unknown>): Promise<string>;
@@ -85,6 +93,8 @@ export function continuation(result: string): Call | "done" | undefined {
 const sleep = (ms: number) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
 
 export class FakePairAgent {
+  private thoughts = 0;
+
   constructor(private readonly opts: FakeAgentOptions) {}
 
   /** Runs one turn for `prompt` (a task or a navigator message). */
@@ -106,6 +116,7 @@ export class FakePairAgent {
     let call = first;
     for (let attempt = 0; attempt < 5; attempt++) {
       if (this.opts.isAborted()) return false;
+      host.event({ kind: "reasoning", id: `r${++this.thoughts}`, text: fakeReasoning(call.name) });
       await sleep(this.opts.thinkMs);
       if (this.opts.isAborted()) return false;
       const result = await host.call(call.name, call.args);
@@ -125,7 +136,7 @@ export class FakePairAgent {
   private async fizzbuzz(host: FakeAgentHost, task: string): Promise<void> {
     const steps: Call[] = [
       { name: "say", args: { text: `Hi! I'll drive. You asked: ${task.slice(0, 80)}. Let's start with a FizzBuzz function.` } },
-      { name: "type_code", args: { path: "fizzbuzz.js", code: FAKE_FIZZBUZZ, explanation: FIZZBUZZ_EXPLANATION } },
+      { name: "type_code", args: { path: "fizzbuzz.js", code: FAKE_FIZZBUZZ, explanation: FIZZBUZZ_EXPLANATION, title: FAKE_TITLES.fizzbuzz } },
       { name: "ask_navigator", args: { question: FAKE_RUNNER_QUESTION } },
       {
         name: "replace_code",
@@ -134,6 +145,7 @@ export class FakePairAgent {
           find: "module.exports = { fizzbuzz };\n",
           replace: FAKE_MAIN,
           explanation: "Okay. I'm adding a main block so running the file prints the first fifteen values.",
+          title: FAKE_TITLES.main,
         },
       },
       { name: "run_command", args: { command: "node fizzbuzz.js", explanation: "Let's run it and check the output." } },

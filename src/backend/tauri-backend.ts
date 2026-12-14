@@ -1,3 +1,5 @@
+import { TauriNativeSpeech, isMacPlatform } from "./tauri-native-speech";
+import type { NativeSpeechPort } from "../domain/pair-pilot/native-speech";
 import type { DiffOrderView } from "../domain/diff-reading-order";
 import { bumpTileGeneration } from "../domain/tile-activity";
 import type { PeriodicRun, PeriodicRunKind, PeriodicSchedule } from "../domain/periodic-schedules";
@@ -661,6 +663,13 @@ export class TauriBackend implements Backend {
 
   pairPilot(): PairPilotPort {
     return (this.pair ??= new TauriPairPilot());
+  }
+
+  private speech: TauriNativeSpeech | null = null;
+
+  nativeSpeech(): NativeSpeechPort | null {
+    if (!isMacPlatform()) return null;
+    return (this.speech ??= new TauriNativeSpeech());
   }
 
   async diagramListBoards(tileId: string): Promise<DiagramBoard[]> {

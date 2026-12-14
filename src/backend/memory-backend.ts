@@ -1,3 +1,5 @@
+import { TauriNativeSpeech } from "./tauri-native-speech";
+import type { NativeSpeechPort } from "../domain/pair-pilot/native-speech";
 import type { DiffOrderView } from "../domain/diff-reading-order";
 import { bumpTileGeneration } from "../domain/tile-activity";
 import type { DiagramAddition, DiagramBoard, PromptImagePayload, PromptImageQuality, PromptImageShape, StoredImageData } from "../diagram/types";
@@ -3058,6 +3060,17 @@ export class MemoryBackend implements Backend {
   }
 
   private pair: MemoryPairPilot | null = null;
+  private speech: TauriNativeSpeech | null = null;
+
+  /**
+   * The native voice (ADR 054), when a harness provides its speech_* commands
+   * (`window.__WS_NATIVE_SPEECH__`); otherwise none, and the WebView's voice speaks.
+   */
+  nativeSpeech(): NativeSpeechPort | null {
+    const w = typeof window === "undefined" ? undefined : (window as unknown as { __WS_NATIVE_SPEECH__?: boolean });
+    if (!w?.__WS_NATIVE_SPEECH__) return null;
+    return (this.speech ??= new TauriNativeSpeech());
+  }
 
   /** The fake pair agent over this backend's files (ADR 051). */
   pairPilot(): MemoryPairPilot {
