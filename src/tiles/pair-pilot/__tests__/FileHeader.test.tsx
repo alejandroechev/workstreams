@@ -17,12 +17,14 @@ function header(over: Partial<Parameters<typeof FileHeader>[0]> = {}) {
     marks: "marks" as const,
     baseline: "session" as const,
     follow: true,
+    followScroll: true,
     canOpenExplorer: true,
     shortcut: "⌘P",
     onMarks: vi.fn(),
     onBaseline: vi.fn(),
     onChange: vi.fn(),
     onFollow: vi.fn(),
+    onFollowScroll: vi.fn(),
     onOpenSwitcher: vi.fn(),
     onOpenExplorer: vi.fn(),
     ...over,
@@ -36,7 +38,7 @@ describe("FileHeader (ADR 054)", () => {
     header();
     expect(screen.getByTestId("pp-file-path").textContent).toBe("src/fizzbuzz.js");
     expect(screen.getByTestId("pp-file-edit").textContent).toBe("· edit 4 of 7 · Handle 15 first");
-    expect(screen.getByTestId("pp-file-stat").textContent).toBe("· +3 −3 ~1 since session start");
+    expect(screen.getByTestId("pp-file-stat").textContent).toBe("+3 −3 ~1 since session start");
     expect(screen.queryByTestId("pp-tab")).toBeNull();
   });
 
@@ -50,6 +52,25 @@ describe("FileHeader (ADR 054)", () => {
     fireEvent.click(screen.getByTestId("pp-next-change"));
     fireEvent.click(screen.getByTestId("pp-prev-change"));
     expect((p.onChange as ReturnType<typeof vi.fn>).mock.calls).toEqual([[1], [-1]]);
+  });
+
+  it("is two rows: the file, its edit and title; then the toggles and actions", () => {
+    header();
+    const title = screen.getByTestId("pp-file-header-title");
+    const actions = screen.getByTestId("pp-file-header-actions");
+    expect(title.contains(screen.getByTestId("pp-file-path"))).toBe(true);
+    expect(title.contains(screen.getByTestId("pp-file-edit"))).toBe(true);
+    for (const id of ["pp-follow", "pp-follow-scroll", "pp-marks-marks", "pp-baseline", "pp-next-change", "pp-prev-change", "pp-open-switcher"]) expect(actions.contains(screen.getByTestId(id)), id).toBe(true);
+    expect(actions.style.flexWrap).toBe("wrap");
+    expect(screen.getByTestId("pp-follow").textContent).toContain("Follow file");
+  });
+
+  it("toggles Follow scroll", () => {
+    const p = header({ followScroll: false });
+    expect(screen.getByTestId("pp-follow-scroll").getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByTestId("pp-follow-scroll").querySelector("svg")).not.toBeNull();
+    fireEvent.click(screen.getByTestId("pp-follow-scroll"));
+    expect(p.onFollowScroll).toHaveBeenCalledWith(true);
   });
 
   it("has the Follow pin, Open file… with its shortcut, and Open in Repo Explorer", () => {

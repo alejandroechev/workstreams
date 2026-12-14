@@ -119,7 +119,7 @@ test("2: the agent's changes are marked — gutter bars, a deletion marker with 
   await expect(question(page)).toBeVisible({ timeout: 60_000 });
   const editor = page.getByTestId("pp-editor");
   // Since the session started: line 4 changed in place, one line added, the TODO line removed.
-  await expect(page.getByTestId("pp-file-stat")).toHaveText("· +1 −1 ~1 since session start");
+  await expect(page.getByTestId("pp-file-stat")).toHaveText("+1 −1 ~1 since session start");
   await expect(editor.locator(".pp-mark-modified").first()).toBeVisible();
   const deleted = editor.locator(".pp-mark-deleted");
   await expect(deleted).toHaveCount(1);
@@ -143,7 +143,7 @@ test("2: the agent's changes are marked — gutter bars, a deletion marker with 
   await expect(editor.locator(".pp-mark-added").first()).toBeAttached();
   // This edit only: the main block, nothing removed.
   await page.getByTestId("pp-baseline").selectOption("edit");
-  await expect(page.getByTestId("pp-file-stat")).toHaveText("· +4 −0 ~0 this edit");
+  await expect(page.getByTestId("pp-file-stat")).toHaveText("+4 −0 ~0 this edit");
   await expect(editor.locator(".pp-mark-deleted")).toHaveCount(0);
   // Next / previous change, by button and Option+↓/↑.
   await page.getByTestId("pp-next-change").click();
@@ -398,4 +398,114 @@ test("2: change marks show while the agent is still typing, with the typed line 
   // Off: no live marks while typing either.
   await page.getByTestId("pp-marks-off").click();
   await expect(editor.locator(".pp-mark-modified, .pp-mark-added, .pp-mark-typing")).toHaveCount(0);
+});
+
+const scrollTop = async (page: Page) => Number((await page.getByTestId("pp-editor").getAttribute("data-scroll-top")) ?? "0");
+
+/** Scrolls the editor by hand (the wheel), until Monaco reports a new position. */
+async function wheelEditor(page: Page, dy: number, times = 1) {
+  const box = (await page.getByTestId("pp-editor").boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  const before = await scrollTop(page);
+  for (let i = 0; i < times; i++) {
+    await page.mouse.wheel(0, dy);
+    await page.waitForTimeout(30);
+  }
+  await expect.poll(() => scrollTop(page)).not.toBe(before);
+  // Smooth scrolling: wait until it has come to rest.
+  let last = -1;
+  await expect
+    .poll(async () => {
+      const now = await scrollTop(page);
+      const still = now === last;
+      last = now;
+      return still;
+    }, { intervals: [250] })
+    .toBe(true);
+}
+
+test("Follow scroll: paused, a scroll by hand survives ↺, ⌥←/→, timeline clicks and Changes — at live and behind", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 640 });
+  await start(page, { tiles: [pairTile({ speed: 0, pane: "changes" })] });
+  await startPairing(page, "Write a long file");
+  await expect(status(page)).toHaveText(/ · Idle$/, { timeout: 30_000 });
+  await expect(page.getByTestId("pp-file-path")).toHaveText("long.js");
+  // Paused at live: scroll to the top by hand.
+  await page.getByTestId("pp-play").click();
+  await expect(status(page)).toHaveText("Paused");
+  await wheelEditor(page, 900);
+  const mine = await scrollTop(page);
+  let step = 0;
+  const hold = async () => {
+    await page.waitForTimeout(400);
+    expect(await scrollTop(page), `after step ${++step}`).toBe(mine);
+    await expect(status(page)).toHaveText("Paused");
+  };
+  await page.keyboard.press("Alt+ArrowLeft");
+  await expect(behindChip(page)).toBeVisible();
+  await hold();
+  // ↺ again, later than the "twice" window: the same edit's start.
+  await page.waitForTimeout(1600);
+  await page.getByTestId("pp-restart").click();
+  await hold();
+  await page.keyboard.press("Alt+ArrowRight");
+  await hold();
+  // The first edit's start shows long.js empty (nothing to scroll); back in the second, my position returns.
+  await page.locator('[data-testid="pp-change"][data-index="1"]').click();
+  await page.locator('[data-testid="pp-change"][data-index="2"]').click();
+  await hold();
+  // A click on the timeline inside the second edit, while behind.
+  const seg = (await page.locator('[data-testid="pp-chapter-seg"][data-chapters="2"]').boundingBox())!;
+  await page.mouse.click(seg.x + seg.width * 0.6, seg.y + seg.height / 2);
+  await hold();
+  // Behind and paused, scrolling again keeps that position too.
+  await wheelEditor(page, -400);
+  const again = await scrollTop(page);
+  await page.getByTestId("pp-restart").click();
+  await page.waitForTimeout(400);
+  expect(await scrollTop(page)).toBe(again);
+  // Follow scroll stayed on: scrolling while paused does not turn it off.
+  await expect(page.getByTestId("pp-follow-scroll")).toHaveAttribute("aria-pressed", "true");
+});
+
+test("Follow scroll: a scroll by hand while playing turns it off; replay then never moves the view; the toggle jumps back", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 640 });
+  await start(page, { tiles: [pairTile({ speed: 0 })] });
+  await startPairing(page, "Write a long file");
+  await expect(status(page)).toHaveText(/ · Idle$/, { timeout: 30_000 });
+  await page.getByTestId("pp-restart").click();
+  await expect(status(page)).toHaveText(/Replaying/);
+  await wheelEditor(page, -600, 30);
+  await expect(page.getByTestId("pp-follow-scroll")).toHaveAttribute("aria-pressed", "false");
+  const mine = await scrollTop(page);
+  // The replayed edit (line 110) plays out; the view stays where I put it.
+  await expect(behindChip(page)).toHaveCount(0, { timeout: 15_000 });
+  expect(await scrollTop(page)).toBe(mine);
+  // The toggle turns it back on and jumps to the agent's lines.
+  await page.getByTestId("pp-follow-scroll").click();
+  await expect(page.getByTestId("pp-follow-scroll")).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(() => scrollTop(page)).toBeGreaterThan(mine + 300);
+  await expect(page.locator('[data-testid="pp-editor"] .view-lines')).toContainText("line110 = 1100");
+  // Both toggles are kept.
+  await page.getByTestId("pp-follow").click();
+  await reloadKeepingTiles(page);
+  await expect(page.getByTestId("pp-follow")).toHaveAttribute("aria-pressed", "false");
+  await expect(page.getByTestId("pp-follow-scroll")).toHaveAttribute("aria-pressed", "true");
+});
+
+test("header: two rows, wrapping in a narrow tile", async ({ page }) => {
+  await page.setViewportSize({ width: 820, height: 700 });
+  await start(page, { tiles: [pairTile({ speed: 0, pane: null })] });
+  await startPairing(page, "Write a long file");
+  await expect(page.getByTestId("pp-file-edit")).toContainText("Change line 110", { timeout: 30_000 });
+  const title = (await page.getByTestId("pp-file-header-title").boundingBox())!;
+  const actions = (await page.getByTestId("pp-file-header-actions").boundingBox())!;
+  expect(actions.y).toBeGreaterThanOrEqual(title.y + title.height - 1);
+  const header = (await page.getByTestId("pp-file-header").boundingBox())!;
+  const tileBox = (await tile(page).boundingBox())!;
+  expect(header.x + header.width).toBeLessThanOrEqual(tileBox.x + tileBox.width + 1);
+  for (const id of ["pp-follow", "pp-follow-scroll", "pp-open-switcher", "pp-next-change"]) {
+    const b = (await page.getByTestId(id).boundingBox())!;
+    expect(b.x + b.width, id).toBeLessThanOrEqual(tileBox.x + tileBox.width + 1);
+  }
 });

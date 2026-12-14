@@ -1,13 +1,14 @@
 /**
  * Pair Pilot's file header and file switcher (ADR 054), replacing the tabs:
- * one prominent current file ("path · edit 4 of 7 · title"), its change
- * marks' controls (mode, baseline, next/previous change), the Follow pin and
- * "Open file…" (Cmd+P on macOS, Ctrl+P elsewhere), a filterable list of the
- * workspace's files. Presentational only.
+ * one prominent current file ("path · edit 4 of 7 · title") over a row of
+ * toggles and actions (Follow file, Follow scroll, the change marks' mode and
+ * baseline, next/previous change, "Open file…" — Cmd+P on macOS, Ctrl+P
+ * elsewhere — a filterable list of the workspace's files). Presentational only.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowTopRightOnSquareIcon,
+  ArrowsUpDownIcon,
   ChevronDownIcon,
   ChevronUpIcon,
   DocumentIcon,
@@ -55,7 +56,10 @@ export interface FileHeaderProps {
   stat: { added: number; removed: number; modified: number } | null;
   marks: MarkMode;
   baseline: ChangeBaseline;
+  /** Follow file: the editor shows the agent's file. */
   follow: boolean;
+  /** Follow scroll: the editor scrolls with the agent. */
+  followScroll: boolean;
   canOpenExplorer: boolean;
   /** "⌘P" on macOS, "Ctrl+P" elsewhere. */
   shortcut: string;
@@ -63,33 +67,47 @@ export interface FileHeaderProps {
   onBaseline(baseline: ChangeBaseline): void;
   onChange(dir: 1 | -1): void;
   onFollow(follow: boolean): void;
+  onFollowScroll(on: boolean): void;
   onOpenSwitcher(): void;
   onOpenExplorer(): void;
 }
 
-/** The current file, its edit and its marks' controls, above the editor. */
+/**
+ * The current file in two rows: first the file, its edit ("edit 4 of 7") and
+ * the edit's title, prominent; then the toggles and actions — Follow file,
+ * Follow scroll, the marks' view and baseline, next/previous change, Open
+ * file… and Open in Repo Explorer — wrapping in a narrow tile.
+ */
 export function FileHeader(p: FileHeaderProps) {
   const baselineLabel = BASELINES.find((b) => b.id === p.baseline)?.label.toLowerCase() ?? "";
+  const toggle = (on: boolean): React.CSSProperties => ({ ...headBtn, color: on ? "#89b4fa" : "#7f849c", borderColor: on ? "#89b4fa66" : "#45475a" });
   return (
-    <div data-testid="pp-file-header" data-path={p.path ?? ""} style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, padding: "4px 8px", background: "#181825", borderBottom: "1px solid #313244", fontSize: 11, flexShrink: 0, minHeight: 28 }}>
-      <div style={{ display: "flex", alignItems: "baseline", gap: 6, minWidth: 0, flex: "1 1 220px", overflow: "hidden" }}>
-        <span data-testid="pp-file-path" title={p.path ?? undefined} style={{ color: "#cdd6f4", fontFamily: "ui-monospace, monospace", fontSize: 12, fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", flexShrink: 0, maxWidth: "60%" }}>
+    <div data-testid="pp-file-header" data-path={p.path ?? ""} style={{ display: "flex", flexDirection: "column", gap: 4, padding: "5px 8px", background: "#181825", borderBottom: "1px solid #313244", fontSize: 11, flexShrink: 0 }}>
+      <div data-testid="pp-file-header-title" style={{ display: "flex", alignItems: "baseline", gap: 6, minWidth: 0, overflow: "hidden" }}>
+        <span data-testid="pp-file-path" title={p.path ?? undefined} style={{ color: "#cdd6f4", fontFamily: "ui-monospace, monospace", fontSize: 13, fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", flexShrink: 1, minWidth: 40 }}>
           {p.path ?? "No file yet"}
         </span>
-        {p.marker === "typing" && <PencilIcon data-testid="pp-marker" aria-label="typing" style={{ width: 11, height: 11, color: "#89b4fa", flexShrink: 0 }} />}
-        {p.marker === "unfinished" && <ExclamationTriangleIcon data-testid="pp-marker" aria-label="unfinished" style={{ width: 11, height: 11, color: "#f9e2af", flexShrink: 0 }} />}
+        {p.marker === "typing" && <PencilIcon data-testid="pp-marker" aria-label="typing" style={{ width: 12, height: 12, color: "#89b4fa", flexShrink: 0 }} />}
+        {p.marker === "unfinished" && <ExclamationTriangleIcon data-testid="pp-marker" aria-label="unfinished" style={{ width: 12, height: 12, color: "#f9e2af", flexShrink: 0 }} />}
         {p.chapter && (
-          <span data-testid="pp-file-edit" title={p.chapter.title} style={{ color: "#7f849c", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", minWidth: 0 }}>
-            · edit {p.chapter.index} of {p.total} · <span style={{ color: "#bac2de" }}>{p.chapter.title}</span>
+          <span data-testid="pp-file-edit" title={p.chapter.title} style={{ color: "#a6adc8", fontSize: 12, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", minWidth: 0, flexShrink: 2 }}>
+            · edit {p.chapter.index} of {p.total} · <span style={{ color: "#f5f5f5", fontWeight: 600 }}>{p.chapter.title}</span>
           </span>
         )}
         {p.stat && p.marks !== "off" && (
-          <span data-testid="pp-file-stat" style={{ color: "#7f849c", whiteSpace: "nowrap", flexShrink: 0 }}>
-            · <span style={{ color: "#a6e3a1" }}>+{p.stat.added - p.stat.modified}</span> <span style={{ color: "#f38ba8" }}>−{p.stat.removed - p.stat.modified}</span> <span style={{ color: "#f9e2af" }}>~{p.stat.modified}</span> {baselineLabel}
+          <span data-testid="pp-file-stat" style={{ color: "#7f849c", whiteSpace: "nowrap", flexShrink: 0, marginLeft: "auto" }}>
+            <span style={{ color: "#a6e3a1" }}>+{p.stat.added - p.stat.modified}</span> <span style={{ color: "#f38ba8" }}>−{p.stat.removed - p.stat.modified}</span> <span style={{ color: "#f9e2af" }}>~{p.stat.modified}</span> {baselineLabel}
           </span>
         )}
       </div>
-      <div style={{ display: "inline-flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
+      <div data-testid="pp-file-header-actions" style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
+        <button data-testid="pp-follow" aria-pressed={p.follow} title={p.follow ? "Showing the agent's file" : "Show the agent's file"} onClick={() => p.onFollow(!p.follow)} style={toggle(p.follow)}>
+          <MapPinIcon style={icon} /> Follow file
+        </button>
+        <button data-testid="pp-follow-scroll" aria-pressed={p.followScroll} title={p.followScroll ? "Scrolling with the agent" : "Scroll with the agent (jumps to it)"} onClick={() => p.onFollowScroll(!p.followScroll)} style={toggle(p.followScroll)}>
+          <ArrowsUpDownIcon style={icon} /> Follow scroll
+        </button>
+        <span style={{ width: 1, height: 16, background: "#313244", margin: "0 2px" }} />
         <span role="group" aria-label="Change marks" style={{ display: "inline-flex", border: "1px solid #45475a", borderRadius: 4, overflow: "hidden" }}>
           {MARK_MODES.map((m) => (
             <button
@@ -115,9 +133,6 @@ export function FileHeader(p: FileHeaderProps) {
         </button>
         <button data-testid="pp-next-change" aria-label="Next change" title="Next change (Option+↓)" onClick={() => p.onChange(1)} style={headBtn}>
           <ChevronDownIcon style={icon} /> Next change
-        </button>
-        <button data-testid="pp-follow" aria-pressed={p.follow} title={p.follow ? "Following the agent" : "Follow the agent"} onClick={() => p.onFollow(!p.follow)} style={{ ...headBtn, color: p.follow ? "#89b4fa" : "#7f849c" }}>
-          <MapPinIcon style={icon} /> Follow
         </button>
         <button data-testid="pp-open-switcher" title={`Open a file (${p.shortcut})`} onClick={p.onOpenSwitcher} style={headBtn}>
           <DocumentIcon style={icon} /> Open file… <kbd style={{ color: "#7f849c", fontSize: 10 }}>{p.shortcut}</kbd>

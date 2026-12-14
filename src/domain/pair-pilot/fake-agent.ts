@@ -36,6 +36,9 @@ export const FIZZBUZZ_EXPLANATION =
 
 export const FAKE_RUNNER_QUESTION = "Should I add a little runner that prints the first fifteen values?";
 
+/** A 120-line file for scrolling specs. */
+export const FAKE_LONG = Array.from({ length: 120 }, (_, i) => `const line${i + 1} = ${i + 1};\n`).join("");
+
 /** The fake's chapter titles (ADR 054), as the real agent is asked to give its edits. */
 export const FAKE_TITLES = { fizzbuzz: "Create the fizzbuzz function", main: "Print the first fifteen" } as const;
 
@@ -103,6 +106,7 @@ export class FakePairAgent {
     if (task !== undefined) {
       if (/parallel/i.test(task)) return this.parallel(host);
       if (/shell command/i.test(task)) return this.shellWrites(host);
+      if (/long file/i.test(task)) return this.longFile(host);
       if (!this.remember(task, sessionId)) return this.fizzbuzz(host, task);
       await this.step(host, { name: "say", args: { text: "Got it, I'll remember that." } });
       return;
@@ -161,6 +165,16 @@ export class FakePairAgent {
       { name: "type_code", args: { path: "notes.txt", code: "", explanation: "That was refused, so I'm creating notes dot txt with my typing tool instead." } },
       { name: "run_command", args: { command: FAKE_SNAPSHOT_COMMAND, explanation: "Running the tests." } },
       { name: "say", args: { text: "Notes dot txt is created. The test run also updated a snapshot file." } },
+    ];
+    for (const s of steps) if ((await this.step(host, s)) === false) return;
+  }
+
+  /** A long file, then a small change near its end (scrolling specs). */
+  private async longFile(host: FakeAgentHost): Promise<void> {
+    const steps: Call[] = [
+      { name: "type_code", args: { path: "long.js", code: FAKE_LONG, explanation: "A long file.", title: "Write the long file" } },
+      { name: "replace_code", args: { path: "long.js", find: "const line110 = 110;\n", replace: "const line110 = 1100;\n", explanation: "A change near the end.", title: "Change line 110" } },
+      { name: "say", args: { text: "Done with the long file." } },
     ];
     for (const s of steps) if ((await this.step(host, s)) === false) return;
   }

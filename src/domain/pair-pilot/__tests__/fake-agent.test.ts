@@ -196,3 +196,16 @@ describe("FakePairAgent round 1 (ADR 054)", () => {
     expect(reasoning[1]).toEqual({ kind: "reasoning", id: "r2", text: "Deciding the next step: type code." });
   });
 });
+
+describe("FakePairAgent long file", () => {
+  it("types a long file, then changes a line near its end", async () => {
+    const t = host(() => "ok");
+    await agent().runTurn(taskPrompt("Write a long file"), t.h, "s1");
+    expect(t.calls.map((c) => [c.name, c.args.path ?? null])).toEqual([
+      ["type_code", "long.js"],
+      ["replace_code", "long.js"],
+      ["say", null],
+    ]);
+    expect(String(t.calls[0]!.args.code).split("\n")).toHaveLength(121);
+  });
+});

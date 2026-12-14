@@ -263,7 +263,7 @@ describe("PairPilotTile player (ADR 054)", () => {
     await waitFor(() => expect(screen.getByTestId("pp-subtitle").getAttribute("data-role")).toBe("question"), { timeout: 5000 });
     expect(screen.queryByTestId("pp-edit-card")).toBeNull();
     // The marks: every line is new since the session started.
-    expect(screen.getByTestId("pp-file-stat").textContent).toMatch(/^· \+12 −0 ~0 since session start$/);
+    expect(screen.getByTestId("pp-file-stat").textContent).toMatch(/^\+12 −0 ~0 since session start$/);
     fireEvent.click(screen.getAllByTestId("pp-change")[0]!);
     expect(screen.getByTestId("pp-behind")).toBeTruthy();
   });
@@ -502,4 +502,63 @@ describe("change marks while the agent types (live marks)", () => {
     expect(await backend.readFile(`${W}/f.js`)).not.toBe(old);
     await waitFor(() => expect(allMarks()).not.toContain("pp-mark pp-mark-typing"));
   }, 25_000);
+});
+
+describe("Follow file and Follow scroll", () => {
+  async function untilQuestionWith(config: Record<string, unknown> = {}) {
+    const utils = setup(JSON.stringify({ pair: { speed: 0, ...config } }));
+    fireEvent.change(await screen.findByTestId("pp-task"), { target: { value: "Build FizzBuzz" } });
+    fireEvent.click(screen.getByTestId("pp-start"));
+    await waitFor(() => expect(screen.getByTestId("pp-subtitle").getAttribute("data-role")).toBe("question"), { timeout: 5000 });
+    await waitFor(() => expect(fakeMonaco.editor?.model.getValue()).toBe(FAKE_FIZZBUZZ));
+    return utils;
+  }
+  const moves = () => fakeMonaco.editor!.revealed.length;
+
+  it("while paused, seeks (↺, Option+←/→, Changes) never move the editor", async () => {
+    await untilQuestionWith();
+    const ask = screen.getByTestId("pp-ask");
+    fireEvent.keyDown(ask, { code: "Space", key: " ", altKey: true });
+    expect(screen.getByTestId("pp-status").textContent).toBe("Paused");
+    fakeMonaco.editor!.scrollTop = 777;
+    const before = moves();
+    fireEvent.keyDown(ask, { code: "ArrowLeft", key: "ArrowLeft", altKey: true });
+    expect(screen.getByTestId("pp-behind")).toBeTruthy();
+    fireEvent.keyDown(ask, { code: "ArrowRight", key: "ArrowRight", altKey: true });
+    fireEvent.keyDown(ask, { code: "ArrowLeft", key: "ArrowLeft", altKey: true });
+    fireEvent.click(screen.getByTestId("pp-restart"));
+    fireEvent.click(screen.getAllByTestId("pp-change")[0]!);
+    expect(screen.getByTestId("pp-status").textContent).toBe("Paused");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(moves()).toBe(before);
+    expect(fakeMonaco.editor!.scrollTop).toBe(777);
+  });
+
+  it("scrolling by hand while playing turns Follow scroll off; the toggle turns it on and jumps to the agent; both are kept", async () => {
+    const { changes } = await untilQuestionWith();
+    expect(screen.getByTestId("pp-follow-scroll").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.wheel(screen.getByTestId("pp-editor"), { deltaY: 200 });
+    expect(screen.getByTestId("pp-follow-scroll").getAttribute("aria-pressed")).toBe("false");
+    await waitFor(() => expect(readPairConfig(changes.slice(-1)[0])).toMatchObject({ followScroll: false }));
+    const before = moves();
+    fireEvent.click(screen.getByTestId("pp-follow-scroll"));
+    expect(screen.getByTestId("pp-follow-scroll").getAttribute("aria-pressed")).toBe("true");
+    expect(moves()).toBeGreaterThan(before);
+    await waitFor(() => expect(readPairConfig(changes.slice(-1)[0])).toMatchObject({ followScroll: true, followFile: true }));
+  });
+
+  it("with Follow scroll off, the agent's typing never scrolls the editor", async () => {
+    setup(JSON.stringify({ pair: { speed: 8, followScroll: false } }));
+    fireEvent.change(await screen.findByTestId("pp-task"), { target: { value: "Build FizzBuzz" } });
+    fireEvent.click(screen.getByTestId("pp-start"));
+    await waitFor(() => expect(Number(screen.getByTestId("pp-editor").getAttribute("data-length"))).toBeGreaterThan(20), { timeout: 8000 });
+    expect(fakeMonaco.editor!.revealed).toEqual([]);
+  });
+
+  it("scrolling while paused does not turn Follow scroll off", async () => {
+    await untilQuestionWith();
+    fireEvent.keyDown(screen.getByTestId("pp-ask"), { code: "Space", key: " ", altKey: true });
+    fireEvent.wheel(screen.getByTestId("pp-editor"), { deltaY: 200 });
+    expect(screen.getByTestId("pp-follow-scroll").getAttribute("aria-pressed")).toBe("true");
+  });
 });

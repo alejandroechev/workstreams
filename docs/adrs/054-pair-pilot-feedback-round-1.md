@@ -86,7 +86,7 @@ anywhere seeks there. The **Changes** pane (the rail's first pane, open by
 default) groups the edits by file with +/− totals; the edit at the playhead is
 highlighted with a small diff; clicking an edit seeks to its chapter (playing
 on, or staying paused). The tabs are gone: one **file header** shows "path ·
-edit n of m · title", the marks' stat and controls, the **Follow** pin, Open in
+edit n of m · title", the marks' stat and controls, the **Follow file** pin, Open in
 Repo Explorer, and **Open file…** — a filterable list of the workspace's files
 opened with **Cmd+P** (Ctrl+P elsewhere), scoped to the tile (the app's global
 keymap has no Cmd+P; Repo Explorer's own Ctrl+P lives in its tile).
@@ -115,8 +115,9 @@ voice's rate follows up to 1.5× (clamped to the voice's range), and above that
 the live and replay voices are silent and only subtitles show. Keys (matched
 on `KeyboardEvent.code` in the tile's capture phase, winning over the ask box
 and tile navigation): Option+Space, Option+−/=, Option+←, Option+→, Option+L,
-Option+↓/↑. A click on the timeline (or an edit in Changes) keeps playing or
-stays paused; ↺ and next edit always play. The live gate is unchanged: while
+Option+↓/↑. Every move — a click on the timeline, an edit in Changes, ↺,
+next edit, Option+←/→ — keeps the player's state: playing, it plays on from
+there; paused, it stays paused (only Play and Live start it). The live gate is unchanged: while
 the playhead is behind, no result returns, no step starts, nothing is written.
 
 ### 6 · Thinking
@@ -195,6 +196,29 @@ smoke:pair`) checks that every edit is a card, then the narration, then
 typing, that a fix types far less than a full retype, and that nothing
 completes while an edit replays; its evidence is in
 [`docs/pair-pilot/smoke-run-r1.md`](../pair-pilot/smoke-run-r1.md).
+
+### Follow file, Follow scroll, and a header in two rows
+
+The header is two rows: the file, "edit n of m" and the edit's title,
+prominent; then the toggles and actions (Follow file, Follow scroll, the marks'
+view and baseline, next/previous change, Open file…, Open in Repo Explorer),
+wrapping in a narrow tile.
+
+- **Follow file** (the old Follow): the editor shows the agent's file; opening
+  another file turns it off.
+- **Follow scroll** (on by default): the editor scrolls with the agent — its
+  caret, an edit's target, the subtitles' clearance. Scrolling by hand (the
+  wheel or trackpad, the scrollbar, the navigation keys; never the editor's
+  own reveals) while playing turns it off; clicking it turns it on and jumps
+  to the agent (its caret, or its edit's lines).
+- **Nothing auto-scrolls while paused** (at live or behind) **or with Follow
+  scroll off**: not seeks, not replayed frames. A seek still changes the
+  text, and a shorter text clamps the view; the editor keeps your position
+  per file and puts it back once the text is long enough again (after the
+  editor's layout). Another file opens where you left it, or at the top.
+
+Both toggles are tile settings (persisted, in `pair.status`, and set with
+`pair.settings follow_file=… follow_scroll=…`).
 
 ### Review round 1
 

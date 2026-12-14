@@ -598,3 +598,61 @@ describe("PairEditor: the line being typed (live marks)", () => {
     expect(typingMarks()).toEqual([]);
   });
 });
+
+describe("PairEditor: Follow scroll", () => {
+  const ed = () => fakeMonaco.editor as FakeEditor;
+  const live = (content: string) => ({ path: "a.js", content, caret: content.length, highlight: null });
+  const text = Array.from({ length: 80 }, (_, i) => `line ${i}`).join("\n");
+
+  it("with auto-scroll off, the agent's typing, the caret clearance and the camera never move the editor", () => {
+    const { rerender } = render(<PairEditor path="a.js" content={text} live={live(text)} obscuredBottom={60} autoScroll={false} outline={{ startLine: 40, endLine: 41 }} />);
+    ed().scrollTop = 333;
+    ed().visible = { top: 290, height: 18 };
+    rerender(<PairEditor path="a.js" content={`${text}x`} live={live(`${text}x`)} obscuredBottom={60} autoScroll={false} outline={{ startLine: 50, endLine: 51 }} />);
+    expect(ed().revealed).toEqual([]);
+    expect(ed().scrollTop).toBe(333);
+  });
+
+  it("turning it back on jumps to the agent", () => {
+    const { rerender } = render(<PairEditor path="a.js" content={text} live={live(text)} autoScroll={false} />);
+    expect(ed().revealed).toEqual([]);
+    rerender(<PairEditor path="a.js" content={text} live={live(text)} autoScroll />);
+    expect(ed().revealed.slice(-1)).toEqual([{ start: 80, end: 80 }]);
+  });
+
+  it("reports scrolling by hand (wheel, scrollbar, navigation keys), never its own reveals", () => {
+    const onUserScroll = vi.fn();
+    const { rerender } = render(<PairEditor path="a.js" content={text} live={live(text)} autoScroll onUserScroll={onUserScroll} />);
+    rerender(<PairEditor path="a.js" content={`${text}y`} live={live(`${text}y`)} autoScroll onUserScroll={onUserScroll} />);
+    expect(onUserScroll).not.toHaveBeenCalled();
+    fireEvent.wheel(screen.getByTestId("pp-editor"), { deltaY: 120 });
+    expect(onUserScroll).toHaveBeenCalledTimes(1);
+    act(() => ed().handlers.keydown?.({ browserEvent: { key: "PageDown" } }));
+    expect(onUserScroll).toHaveBeenCalledTimes(2);
+    act(() => ed().handlers.keydown?.({ browserEvent: { key: "a" } }));
+    expect(onUserScroll).toHaveBeenCalledTimes(2);
+    const bar = document.createElement("div");
+    bar.className = "scrollbar vertical";
+    screen.getByTestId("pp-editor").appendChild(bar);
+    fireEvent.mouseDown(bar);
+    expect(onUserScroll).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("PairEditor: your scroll position survives a seek's text change", () => {
+  const ed = () => fakeMonaco.editor as FakeEditor;
+  it("not following, a text change keeps the held position; following, it does not hold", () => {
+    const long = Array.from({ length: 80 }, (_, i) => `l${i}`).join("\n");
+    const { rerender } = render(<PairEditor path="a.js" content={long} live={null} autoScroll={false} />);
+    ed().scrollTop = 500;
+    rerender(<PairEditor path="a.js" content="short" live={null} autoScroll={false} />);
+    // (A real editor clamps it here.)
+    ed().scrollTop = 0;
+    rerender(<PairEditor path="a.js" content={long} live={null} autoScroll={false} />);
+    expect(ed().scrollTop).toBe(500);
+    rerender(<PairEditor path="a.js" content={`${long}!`} live={null} autoScroll />);
+    ed().scrollTop = 10;
+    rerender(<PairEditor path="a.js" content={`${long}!!`} live={null} autoScroll />);
+    expect(ed().scrollTop).toBe(10);
+  });
+});

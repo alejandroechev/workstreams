@@ -783,8 +783,13 @@ tile; it works in the workstream's folder or worktree.
   being typed (even before it exists on disk) or left unfinished by an
   interruption. **Open file…** (**Cmd+P**, Ctrl+P elsewhere) lists the
   workspace's files to filter and open; the header also has **Open in Repo
-  Explorer**. The **Follow** pin makes the editor follow whatever file the
-  agent works on.
+  Explorer**. The header is two rows: the file, its edit and title first,
+  then the toggles and actions. **Follow file** makes the editor follow
+  whatever file the agent works on (opening another file turns it off).
+  **Follow scroll** (on by default) scrolls with the agent; scrolling by hand
+  while it plays turns it off, and clicking it jumps back to the agent. While
+  paused, or with Follow scroll off, nothing moves your scroll position — not
+  seeks, not replayed edits; each file keeps where you left it.
 - **Changes.** The rail's first pane, open by default, is the pairing's
   navigation: the agent's edits grouped by file with +/− totals, each with its
   title, time and +/−; the edit at the playhead is highlighted with a small

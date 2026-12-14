@@ -109,7 +109,7 @@ export function createFakeEditor() {
     revealed: [] as Array<{ start: number; end: number }>,
     revealLinesInCenter: (start: number, end: number) => editor.revealed.push({ start, end }),
     revealLineInCenter: (line: number) => editor.revealed.push({ start: line, end: line }),
-    revealPositionInCenterIfOutsideViewport: () => {},
+    revealPositionInCenterIfOutsideViewport: (p: { lineNumber: number }) => void editor.revealed.push({ start: p.lineNumber, end: p.lineNumber }),
     getScrolledVisiblePosition: () => editor.visible,
     getVisibleRanges: () => [{ startLineNumber: 2, endLineNumber: 9 }],
     getLayoutInfo: () => ({ height: 300 }),
@@ -118,6 +118,7 @@ export function createFakeEditor() {
     updateOptions: (o: Record<string, unknown>) => Object.assign(editor.options, o),
     onMouseDown: (fn: (e: unknown) => void) => ((handlers.mousedown = fn), { dispose: () => delete handlers.mousedown }),
     onDidChangeCursorSelection: (fn: (e: unknown) => void) => ((handlers.selection = fn), { dispose: () => delete handlers.selection }),
+    onKeyDown: (fn: (e: unknown) => void) => ((handlers.keydown = fn), { dispose: () => delete handlers.keydown }),
     /** Makes a selection the way the keyboard would. */
     select(startLine: number, startColumn: number, endLine: number, endColumn: number) {
       handlers.selection?.({ source: "keyboard", selection: { startLineNumber: startLine, startColumn, endLineNumber: endLine, endColumn, isEmpty: () => startLine === endLine && startColumn === endColumn } });

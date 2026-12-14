@@ -234,7 +234,10 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     };
   }, [port, workspace, snapshot?.filesVersion]);
 
-  const [follow, setFollow] = useState(true);
+  // Follow file and Follow scroll live in the controller (persisted, and set from the CLI too).
+  const follow = snapshot?.settings.followFile !== false;
+  const followScroll = snapshot?.settings.followScroll !== false;
+  const setFollow = useCallback((on: boolean) => controller.setFollowFile(on), [controller]);
   const [opened, setOpened] = useState<string[]>([]);
   const [viewPath, setViewPath] = useState<string | null>(null);
   const [switcher, setSwitcher] = useState(false);
@@ -288,7 +291,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       setViewPath(rel);
       readDisk(rel);
     },
-    [agentDoc?.path, viewPath, readDisk],
+    [agentDoc?.path, viewPath, readDisk, setFollow],
   );
   const shownPath = viewPath ?? agentDoc?.path ?? null;
   // A tab's file at the playhead: never today's version passed off as the past (review #4).
@@ -350,6 +353,18 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const typingLine = typing && marks !== "off" && agentDoc?.caret != null ? lineAt(agentDoc.content, agentDoc.caret) : null;
   const stat = useMemo(() => (changes === null ? null : statOf(changes)), [changes]);
   const changeNav = useRef<((dir: 1 | -1) => boolean) | null>(null);
+  // Follow scroll: the editor scrolls with the agent only when on and playing; paused, nothing moves it.
+  const paused = snapshot?.paused ?? false;
+  const autoScroll = followScroll && !paused;
+  const jumpToAgent = useRef<(() => void) | null>(null);
+  // Scrolling by hand while playing turns Follow scroll off, as opening a file turns Follow file off.
+  const onUserScroll = useCallback(() => {
+    if (!controller.snapshot().paused) controller.setFollowScroll(false);
+  }, [controller]);
+  const goToChange = (dir: 1 | -1) => {
+    onUserScroll();
+    changeNav.current?.(dir);
+  };
 
   // ---- the ask box keeps focus while the tile is focused ----
   const askRef = useRef<HTMLTextAreaElement | null>(null);
@@ -380,7 +395,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     else if (action.kind === "restartEdit") void controller.restartEdit();
     else if (action.kind === "nextEdit") void controller.nextEdit();
     else if (action.kind === "live") controller.goLive();
-    else if (action.kind === "change") changeNav.current?.(action.dir);
+    else if (action.kind === "change") goToChange(action.dir);
   };
 
   // Selections that go with the next message (ADR 052).
@@ -428,7 +443,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const outline = stage && viewPath === null && stage.chapter.file === shownPath ? { startLine: stage.chapter.startLine, endLine: stage.chapter.endLine } : null;
   const paneBody =
     pane === "changes" ? (
-      <ChangesPane chapters={snapshot.playback.chapters} current={chapter?.index ?? null} onChapter={(i) => void controller.seekChapter(i, !snapshot.paused)} />
+      <ChangesPane chapters={snapshot.playback.chapters} current={chapter?.index ?? null} onChapter={(i) => void controller.seekChapter(i)} />
     ) : pane === "chat" ? (
       <Transcript entries={snapshot.transcript} />
     ) : pane === "tools" ? (
@@ -477,6 +492,11 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         marks={marks}
         baseline={baseline}
         follow={follow}
+        followScroll={followScroll}
+        onFollowScroll={(on) => {
+          controller.setFollowScroll(on);
+          if (on) jumpToAgent.current?.();
+        }}
         canOpenExplorer={shownPath !== null}
         shortcut={IS_MAC ? "⌘P" : "Ctrl+P"}
         onMarks={(m) => {
@@ -489,7 +509,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
           extras.current = { ...extras.current, baseline: b };
           savePrefs();
         }}
-        onChange={(dir) => changeNav.current?.(dir)}
+        onChange={goToChange}
         onFollow={setFollow}
         onOpenSwitcher={() => setSwitcher(true)}
         onOpenExplorer={() => shownPath && setExplorerPath(`${workspace.replace(/\/+$/, "")}/${shownPath}`)}
@@ -526,6 +546,10 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
             typingLine={typingLine}
             outline={outline}
             changeNavRef={changeNav}
+            autoScroll={autoScroll}
+            onUserScroll={onUserScroll}
+            jumpRef={jumpToAgent}
+            agentLines={viewPath === null && chapter && chapter.file === shownPath ? { startLine: chapter.startLine, endLine: Math.max(chapter.startLine, chapter.endLine) } : null}
           />
           {historyNote && (
             <div data-testid="pp-history-note" style={{ position: "absolute", top: 6, left: 10, zIndex: 4, background: "#45302b", color: "#fab387", borderRadius: 9, padding: "2px 8px", fontSize: 11 }}>

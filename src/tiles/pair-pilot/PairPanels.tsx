@@ -4,7 +4,7 @@
  * ask box. Presentational only; the tile owns the controller and passes
  * snapshots and callbacks in.
  */
-import { forwardRef, useEffect, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useRef, useState } from "react";
 import Editor, { type OnMount } from "@monaco-editor/react";
 import {
   ChatBubbleLeftRightIcon,
@@ -338,6 +338,12 @@ export interface EditorSelection {
 /** Where a selection is being made: the file shown and how far behind live. Null: nothing to select from. */
 export type SelectionContext = { path: string; agoMs: number; current?: boolean } | null;
 
+/** How long a scroll counts as yours after a wheel, a key or the scrollbar (smooth scrolling included). */
+const USER_SCROLL_MS = 600;
+
+/** Keys that scroll a read-only editor. */
+const SCROLL_KEYS = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown"]);
+
 /** How long after the last selection change (a drag, a double or triple click, shift+arrows) it becomes a chip. */
 export const SELECTION_SETTLE_MS = 300;
 
@@ -374,6 +380,10 @@ export function PairEditor({
   typingLine = null,
   outline = null,
   changeNavRef,
+  autoScroll = true,
+  onUserScroll,
+  jumpRef,
+  agentLines = null,
 }: {
   path: string | null;
   content: string;
@@ -397,6 +407,14 @@ export function PairEditor({
   outline?: { startLine: number; endLine: number } | null;
   /** Set to "go to the next (1) or previous (−1) change"; false when there is none. */
   changeNavRef?: { current: ((dir: 1 | -1) => boolean) | null };
+  /** Follow scroll: the editor may scroll with the agent. Off (or paused), nothing moves it but you. */
+  autoScroll?: boolean;
+  /** You scrolled by hand (wheel, scrollbar, navigation keys); never called for the editor's own reveals. */
+  onUserScroll?(): void;
+  /** Set to "scroll to the agent now" (Follow scroll clicked on), while mounted. */
+  jumpRef?: { current: (() => void) | null };
+  /** Where the agent last worked in this file, when it is not typing (its edit's lines). */
+  agentLines?: { startLine: number; endLine: number } | null;
 }) {
   const editorRef = useRef<{ editor: MonacoEditor; monaco: Monaco } | null>(null);
   const decorations = useRef<string[]>([]);
@@ -409,6 +427,21 @@ export function PairEditor({
   onSelectRef.current = onSelect;
   const obscuredRef = useRef(obscuredBottom);
   obscuredRef.current = obscuredBottom;
+  const autoScrollRef = useRef(autoScroll);
+  autoScrollRef.current = autoScroll;
+  const pathRef = useRef(path);
+  pathRef.current = path;
+  /** Your scroll position in each file while the editor does not follow the agent (cleared while it follows). */
+  const held = useRef(new Map<string, number>());
+  const applying = useRef(false);
+  /** When you last used the wheel, a scroll key or the scrollbar. */
+  const userInputAt = useRef(-Infinity);
+  const onUserScrollRef = useRef(onUserScroll);
+  onUserScrollRef.current = onUserScroll;
+  const userScrolled = useCallback(() => {
+    userInputAt.current = Date.now();
+    onUserScrollRef.current?.();
+  }, []);
   const contextRef = useRef(selectionContext);
   contextRef.current = selectionContext;
   // The raw text (newlines as in the file); the model holds it in LF.
@@ -426,17 +459,32 @@ export function PairEditor({
     if (edit) {
       const a = model.getPositionAt(edit.start);
       const b = model.getPositionAt(edit.end);
-      model.applyEdits([{ range: new m.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column), text: edit.text, forceMoveMarkers: true }]);
+      // Not following: the text may change under you (a seek), but your scroll position is yours.
+      // A shorter text clamps it; it comes back when the text is long enough again.
+      const key = path ?? "";
+      if (!autoScrollRef.current && !held.current.has(key)) held.current.set(key, m.editor.getScrollTop());
+      const top = autoScrollRef.current ? undefined : held.current.get(key);
+      applying.current = true;
+      try {
+        model.applyEdits([{ range: new m.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column), text: edit.text, forceMoveMarkers: true }]);
+        if (top !== undefined) m.editor.setScrollTop(top);
+      } finally {
+        applying.current = false;
+      }
     }
+    if (autoScrollRef.current) held.current.clear();
     const next: Parameters<MonacoEditor["deltaDecorations"]>[1] = [];
     if (live && live.caret !== null && live.caret <= content.length) {
       const pos = model.getPositionAt(lfOffset(content, live.caret));
       next.push({ range: new m.monaco.Range(pos.lineNumber, pos.column, pos.lineNumber, pos.column), options: { beforeContentClassName: "pp-agent-caret" } });
-      m.editor.revealPositionInCenterIfOutsideViewport(pos);
-      // Keep the caret above the subtitles.
-      const seen = m.editor.getScrolledVisiblePosition(pos);
-      const clear = m.editor.getLayoutInfo().height - obscuredRef.current;
-      if (seen && seen.top + seen.height > clear) m.editor.setScrollTop(m.editor.getScrollTop() + seen.top + seen.height - clear + 4);
+      // Only with Follow scroll on and playing: nothing else may move your scroll position.
+      if (autoScrollRef.current) {
+        m.editor.revealPositionInCenterIfOutsideViewport(pos);
+        // Keep the caret above the subtitles.
+        const seen = m.editor.getScrolledVisiblePosition(pos);
+        const clear = m.editor.getLayoutInfo().height - obscuredRef.current;
+        if (seen && seen.top + seen.height > clear) m.editor.setScrollTop(m.editor.getScrollTop() + seen.top + seen.height - clear + 4);
+      }
     }
     if (live?.highlight) {
       const a = model.getPositionAt(lfOffset(content, live.highlight.from));
@@ -450,10 +498,36 @@ export function PairEditor({
   const outlineKey = outline ? `${path}:${outline.startLine}-${outline.endLine}` : null;
   useEffect(() => {
     const m = editorRef.current;
-    if (!m || !outline) return;
+    if (!m || !outline || !autoScrollRef.current) return;
     m.editor.revealLinesInCenter?.(outline.startLine, outline.endLine, 0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [outlineKey, mounted]);
+  // Back to where the agent is: Follow scroll turned on (or play resumed with it on), or asked for.
+  const jump = () => {
+    const m = editorRef.current;
+    const model = m?.editor.getModel();
+    if (!m || !model) return;
+    const at = jumpTarget.current;
+    if (at.outline) m.editor.revealLinesInCenter?.(at.outline.startLine, at.outline.endLine, 0);
+    else if (at.live && at.live.caret !== null && at.live.caret <= at.content.length) m.editor.revealPositionInCenterIfOutsideViewport(model.getPositionAt(lfOffset(at.content, at.live.caret)));
+    else if (at.agentLines) m.editor.revealLinesInCenter?.(at.agentLines.startLine, at.agentLines.endLine, 0);
+  };
+  const jumpTarget = useRef({ outline, live, content, agentLines });
+  jumpTarget.current = { outline, live, content, agentLines };
+  useEffect(() => {
+    if (!jumpRef) return;
+    jumpRef.current = jump;
+    return () => {
+      jumpRef.current = null;
+    };
+  });
+  const wasAuto = useRef(autoScroll);
+  useEffect(() => {
+    const turnedOn = autoScroll && !wasAuto.current;
+    wasAuto.current = autoScroll;
+    if (turnedOn) jump();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoScroll]);
   // The agent's change marks (ADR 054). Applied when they are recomputed (as the file settles);
   // in between, Monaco moves them with the text the agent types.
   useEffect(() => {
@@ -596,6 +670,37 @@ export function PairEditor({
         if ((e as { event?: { detail?: number } }).event?.detail === 1) commit();
         else clearTimeout(timer);
       }),
+      // The scroll position, on the editor's element (for E2E checks and debugging).
+      ...(typeof editor.onDidScrollChange === "function"
+        ? [
+            editor.onDidScrollChange((e) => {
+              editor.getContainerDomNode?.()?.closest?.("[data-testid=pp-editor]")?.setAttribute("data-scroll-top", String(Math.round(e.scrollTop)));
+              // Your own scrolling (just after a wheel, a key or the scrollbar; not a text change, nor the
+              // editor clamping later) moves the held position.
+              if (!applying.current && !autoScrollRef.current && e.scrollTopChanged && Date.now() - userInputAt.current < USER_SCROLL_MS) held.current.set(pathRef.current ?? "", e.scrollTop);
+            }),
+          ]
+        : []),
+      // Not following, once the text has grown back (after the editor's layout), your position returns.
+      ...(typeof editor.onDidContentSizeChange === "function"
+        ? [
+            editor.onDidContentSizeChange(() => {
+              const top = autoScrollRef.current ? undefined : held.current.get(pathRef.current ?? "");
+              if (top === undefined || editor.getScrollTop() === top) return;
+              applying.current = true;
+              try {
+                editor.setScrollTop(top);
+              } finally {
+                applying.current = false;
+              }
+            }),
+          ]
+        : []),
+      // Scrolling by hand with the keyboard (the editor is read-only: these only move the view).
+      editor.onKeyDown((e) => {
+        const key = (e as unknown as { browserEvent?: KeyboardEvent }).browserEvent?.key ?? "";
+        if (SCROLL_KEYS.has(key)) userScrolled();
+      }),
       editor.onDidChangeCursorSelection((e) => {
         // Only the user's own selections count: not the agent's typing moving one ("modelChange"),
         // nor Monaco restoring a tab's saved one ("restoreState"), nor code setting one ("api").
@@ -622,10 +727,27 @@ export function PairEditor({
     const model = editor.getModel();
     if (model && model.getEOL() !== "\n") model.setEOL(0);
     if (model && model.getValue() !== toLf(content)) model.setValue(toLf(content));
+    // Not following, a file shown again (the editor remounted) opens where you left it.
+    const back = autoScrollRef.current ? undefined : held.current.get(pathRef.current ?? "");
+    if (back !== undefined) editor.setScrollTop(back);
     editor.updateOptions({ padding: { bottom: obscuredRef.current } });
   };
   return (
-    <div data-testid="pp-editor" data-path={path ?? ""} data-length={content.length} style={{ flex: 1, minHeight: 0, position: "relative" }}>
+    <div
+      data-testid="pp-editor"
+      data-path={path ?? ""}
+      data-length={content.length}
+      // Scrolling by hand: the wheel or trackpad, or grabbing the scrollbar.
+      onWheelCapture={userScrolled}
+      onMouseDownCapture={(e) => {
+        if ((e.target as HTMLElement).closest?.(".scrollbar, .slider, .decorationsOverviewRuler")) userScrolled();
+      }}
+      onMouseMoveCapture={(e) => {
+        // Dragging the scrollbar keeps scrolling by hand.
+        if (e.buttons === 1 && Date.now() - userInputAt.current < USER_SCROLL_MS) userInputAt.current = Date.now();
+      }}
+      style={{ flex: 1, minHeight: 0, position: "relative" }}
+    >
       <pre data-testid="pp-editor-text" hidden>
         {content}
       </pre>
