@@ -64,10 +64,13 @@ marker whose hover shows the removed lines. **Inline diff** adds the removed
 lines as read-only view zones, struck through in red, between the current
 ones; **Off** hides everything. The baseline is **since the session start**
 (the file before the agent first touched it; the default), **since your last
-message** or **this edit** (`Timeline.baselineFor`). The marks are recomputed
-when the file settles (saved, or not being typed); while the agent types,
-Monaco moves the existing decorations with the text, so they stay on the right
-lines. Option+↓/↑ (and the header's buttons) go to the next or previous change.
+message** or **this edit** (`Timeline.baselineFor`). The marks show **while
+the agent types**: `LiveMarks` recomputes them against the live text at most
+every 200 ms (with a trailing compute, so the last state is always marked) and
+with a bounded diff, and exactly, at once, when the file settles; between
+computes Monaco moves the decorations with the text. The line under the
+agent's caret has a pulsing bar until the edit saves. With the marks Off none
+of it runs. Option+↓/↑ (and the header's buttons) go to the next or previous change.
 The mode and baseline are kept in the tile config.
 
 ### 3 · Chapters, the Changes pane, the file header

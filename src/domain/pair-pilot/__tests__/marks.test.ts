@@ -1,0 +1,107 @@
+import { describe, expect, it } from "vitest";
+import { LIVE_MARKS_THROTTLE_MS, LiveMarks, lineAt } from "../marks";
+import { lineChanges } from "../diff";
+
+const base = "one\ntwo\nthree\n";
+const input = (content: string, now: number, over: Partial<Parameters<LiveMarks["update"]>[0]> = {}) => ({
+  key: "a.js|session",
+  baseText: base,
+  content,
+  typing: true,
+  enabled: true,
+  now,
+  ...over,
+});
+
+describe("LiveMarks: change marks while the agent types (ADR 054)", () => {
+  it("shows added and modified lines mid-edit, before the file is saved", () => {
+    const m = new LiveMarks();
+    expect(m.update(input(base, 0))).toEqual([]);
+    // The agent is still typing: a line changed in place and a new one.
+    const mid = "one\nTWO\nthree\nfour\n";
+    const changes = m.update(input(mid, LIVE_MARKS_THROTTLE_MS));
+    expect(changes).toEqual([
+      { kind: "modified", startLine: 2, endLine: 2, removed: ["two"] },
+      { kind: "added", startLine: 4, endLine: 4, removed: [] },
+    ]);
+  });
+
+  it("is throttled while typing, with a trailing compute so the last state is always shown", () => {
+    const m = new LiveMarks();
+    m.update(input(base, 0));
+    m.update(input("one\ntwo\nthree\nf\n", 250));
+    // Within the throttle: the previous marks stand, and a trailing compute is due.
+    const held = m.update(input("one\ntwo\nthree\nfo\n", 300));
+    expect(held).toEqual([{ kind: "added", startLine: 4, endLine: 4, removed: [] }]);
+    expect(m.computes).toBe(2);
+    expect(m.dueIn(300)).toBe(150);
+    // The trailing edge: the same content, once the throttle has passed, is computed.
+    m.update(input("one\ntwo\nthree\nfo\n", 450));
+    expect(m.computes).toBe(3);
+    expect(m.dueIn(450)).toBeNull();
+  });
+
+  it("computes exactly at once when the file settles, and when the file or baseline changes", () => {
+    const m = new LiveMarks();
+    m.update(input(base, 0));
+    m.update(input("one\nx\n", 10));
+    const settled = m.update(input("one\nx\nthree\n", 20, { typing: false }));
+    expect(settled).toEqual(lineChanges(base, "one\nx\nthree\n"));
+    const other = m.update(input("z\n", 30, { key: "b.js|session", baseText: "y\n" }));
+    expect(other).toEqual(lineChanges("y\n", "z\n"));
+    expect(m.update(input("z\n", 40, { key: "b.js|session", baseText: null }))).toBeNull();
+  });
+
+  it("does nothing at all when the marks are Off", () => {
+    const m = new LiveMarks();
+    expect(m.update(input("one\nTWO\n", 0, { enabled: false }))).toBeNull();
+    expect(m.update(input("one\nTWO\n", 1000, { enabled: false, typing: false }))).toBeNull();
+    expect(m.computes).toBe(0);
+    expect(m.dueIn(1000)).toBeNull();
+  });
+
+  it("keeps a long edit within the frame budget with live marks on", () => {
+    const old = Array.from({ length: 1750 }, (_, i) => `  line(${i}); // ${"x".repeat(20)}\n`).join("");
+    const m = new LiveMarks();
+    m.update(input("", 0, { baseText: old }));
+    let typed = "";
+    let worst = 0;
+    const started = performance.now();
+    const frames = 600;
+    for (let i = 0; i < frames; i++) {
+      typed += `  fresh(${i}); // ${"y".repeat(20)}\n`;
+      const t0 = performance.now();
+      m.update(input(typed, i * 30, { baseText: old }));
+      worst = Math.max(worst, performance.now() - t0);
+    }
+    const perFrame = (performance.now() - started) / frames;
+    expect(perFrame).toBeLessThan(5);
+    expect(worst).toBeLessThan(30);
+    // About one compute per throttle window, not per frame.
+    expect(m.computes).toBeLessThanOrEqual(Math.ceil((frames * 30) / LIVE_MARKS_THROTTLE_MS) + 2);
+    // Settled: the exact diff.
+    expect(m.update(input(typed, frames * 30, { baseText: old, typing: false }))).toEqual(lineChanges(old, typed));
+  });
+});
+
+describe("lineAt", () => {
+  it("is the 1-based line of an offset", () => {
+    expect(lineAt("ab\ncd\n", 0)).toBe(1);
+    expect(lineAt("ab\ncd\n", 3)).toBe(2);
+    expect(lineAt("ab\ncd\n", 6)).toBe(3);
+    expect(lineAt("ab", 99)).toBe(1);
+  });
+});
+
+describe("LiveMarks clock", () => {
+  it("uses its injected clock when no time is given", () => {
+    let t = 0;
+    const m = new LiveMarks({ now: () => t });
+    m.update({ key: "k", baseText: "a\n", content: "a\n", typing: true, enabled: true });
+    t = 50;
+    m.update({ key: "k", baseText: "a\n", content: "b\n", typing: true, enabled: true });
+    expect(m.dueIn()).toBe(150);
+    t = 250;
+    expect(m.update({ key: "k", baseText: "a\n", content: "b\n", typing: true, enabled: true })).toEqual(lineChanges("a\n", "b\n"));
+  });
+});

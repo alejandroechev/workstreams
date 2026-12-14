@@ -304,7 +304,8 @@ describe("PairEditor (v2)", () => {
       expect(ed().model.getValue()).toBe("ab\ncdX\n");
       expect(ed().model.edits.slice(-1)).toEqual([{ text: "X" }]);
       // Caret after "cdX" (raw offset 7) is line 2, column 4; the highlight "ab\r" ends at line 1 column 3.
-      expect(ed().decorations.map((d) => d.range)).toEqual([
+      const caretAndHighlight = [...ed().collections.values()].find((c) => c.some((d) => d.options?.beforeContentClassName === "pp-agent-caret"))!;
+      expect(caretAndHighlight.map((d) => d.range)).toEqual([
         { startLineNumber: 2, startColumn: 4, endLineNumber: 2, endColumn: 4 },
         { startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 3 },
       ]);
@@ -578,5 +579,22 @@ describe("PairEditor change marks (ADR 054)", () => {
     expect(nav.current!(1)).toBe(false);
     expect(nav.current!(-1)).toBe(true);
     expect(ed().revealed.slice(-1)).toEqual([{ start: 5, end: 5 }]);
+  });
+});
+
+describe("PairEditor: the line being typed (live marks)", () => {
+  const ed = () => fakeMonaco.editor as FakeEditor;
+  const typingMarks = () => [...ed().collections.values()].flat().filter((d) => d.options?.linesDecorationsClassName === "pp-mark pp-mark-typing");
+
+  it("marks the agent's line with a pulsing bar, apart from the change marks, until it saves; none when Off", () => {
+    const content = "a\nb\nc\n";
+    const { rerender } = render(<PairEditor path="a.js" content={content} live={null} changes={[]} typingLine={2} />);
+    expect(typingMarks().map((d) => d.range.startLineNumber)).toEqual([2]);
+    rerender(<PairEditor path="a.js" content={content} live={null} changes={[]} typingLine={3} />);
+    expect(typingMarks().map((d) => d.range.startLineNumber)).toEqual([3]);
+    rerender(<PairEditor path="a.js" content={content} live={null} changes={[]} typingLine={null} />);
+    expect(typingMarks()).toEqual([]);
+    rerender(<PairEditor path="a.js" content={content} live={null} changes={[]} typingLine={2} markMode="off" />);
+    expect(typingMarks()).toEqual([]);
   });
 });

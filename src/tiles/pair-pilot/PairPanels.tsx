@@ -371,6 +371,7 @@ export function PairEditor({
   flushSelectionRef,
   changes = null,
   markMode = "marks",
+  typingLine = null,
   outline = null,
   changeNavRef,
 }: {
@@ -390,6 +391,8 @@ export function PairEditor({
   changes?: readonly LineChange[] | null;
   /** Marks (gutter bars, tint, deletions, ruler), the inline diff on top of them, or none. */
   markMode?: "marks" | "inline" | "off";
+  /** The line the agent is typing, marked as such until the edit saves. */
+  typingLine?: number | null;
   /** The lines the next edit targets, outlined, with the camera moved to them. */
   outline?: { startLine: number; endLine: number } | null;
   /** Set to "go to the next (1) or previous (−1) change"; false when there is none. */
@@ -398,6 +401,7 @@ export function PairEditor({
   const editorRef = useRef<{ editor: MonacoEditor; monaco: Monaco } | null>(null);
   const decorations = useRef<string[]>([]);
   const markIds = useRef<string[]>([]);
+  const typingIds = useRef<string[]>([]);
   const zoneIds = useRef<string[]>([]);
   const navLine = useRef<number | null>(null);
   const [mounted, setMounted] = useState(0);
@@ -507,6 +511,18 @@ export function PairEditor({
     navLine.current = null;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [changes, markMode, mounted]);
+  // The line being typed: a pulsing bar of its own, until the edit saves.
+  useEffect(() => {
+    const m = editorRef.current;
+    const model = m?.editor.getModel();
+    if (!m || !model) return;
+    const lines = model.getLineCount?.() ?? 1;
+    const show = markMode !== "off" && typingLine !== null && typingLine >= 1 && typingLine <= lines;
+    typingIds.current = m.editor.deltaDecorations(
+      typingIds.current,
+      show ? [{ range: new m.monaco.Range(typingLine, 1, typingLine, 1), options: { isWholeLine: true, linesDecorationsClassName: "pp-mark pp-mark-typing" } }] : [],
+    );
+  }, [typingLine, markMode, content, mounted]);
   // Next / previous change (Option+↓/↑ and the header's buttons), where the marks are now.
   useEffect(() => {
     if (!changeNavRef) return;
@@ -621,6 +637,8 @@ export function PairEditor({
           ".pp-mark{margin-left:3px;width:3px!important}",
           ".pp-mark-added{background:#a6e3a1}",
           ".pp-mark-modified{background:#f9e2af}",
+          ".pp-mark-typing{background:#89b4fa;width:4px!important;animation:pp-typing 0.9s ease-in-out infinite}",
+          "@keyframes pp-typing{0%,100%{opacity:1}50%{opacity:0.35}}",
           ".pp-tint-added{background:rgba(166,227,161,0.07)}",
           ".pp-tint-modified{background:rgba(249,226,175,0.06)}",
           ".pp-mark-deleted{width:0!important;height:0!important;margin-top:-4px;margin-left:6px;border-left:6px solid #f38ba8;border-top:5px solid transparent;border-bottom:5px solid transparent;cursor:pointer}",

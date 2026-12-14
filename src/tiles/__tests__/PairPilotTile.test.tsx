@@ -477,3 +477,29 @@ describe("the voice lab never holds the driver (review addendum a)", () => {
     expect(sent).toHaveLength(2);
   });
 });
+
+describe("change marks while the agent types (live marks)", () => {
+  it("added and modified lines are marked before the edit saves, with the typed line pulsing", async () => {
+    const old = "function f() {\n  return 1;\n}\n";
+    const { backend } = setup(JSON.stringify({ pair: { speed: 12, pauseMs: 0, narrateFirst: false, transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }), W, { "f.js": old });
+    const handlers = (backend.pairPilot() as unknown as { handlers: Map<string, { onToolCall(c: unknown): Promise<string> }> }).handlers;
+    await screen.findByTestId("pp-tile");
+    await waitFor(() => expect(handlers.get("t1")).toBeDefined());
+    fakeMonaco.editor = null;
+    const allMarks = () => [...(fakeMonaco.editor?.collections.values() ?? [])].flat().map((d) => String(d.options?.linesDecorationsClassName ?? ""));
+    // The agent edits slowly: line 2 changes in place, line 4 is new.
+    let done = false;
+    // Not inside act(): its frames must render while it types.
+    void handlers.get("t1")!.onToolCall({ callId: "1", name: "replace_code", args: { path: "f.js", find: "  return 1;\n}\n", replace: "  return 1 + 2 + 3;\n}\nexport default fff;\n", explanation: "" } }).then(() => (done = true));
+    // Bottom-up: the new line 4 is typed first, then line 2 changes; each is marked while it is typed.
+    const seenBeforeSave = new Set<string>();
+    const watch = setInterval(() => {
+      if (!done) for (const m of allMarks()) seenBeforeSave.add(m);
+    }, 20);
+    await waitFor(() => expect(done).toBe(true), { timeout: 15000 });
+    clearInterval(watch);
+    expect([...seenBeforeSave]).toEqual(expect.arrayContaining(["pp-mark pp-mark-added", "pp-mark pp-mark-modified", "pp-mark pp-mark-typing"]));
+    expect(await backend.readFile(`${W}/f.js`)).not.toBe(old);
+    await waitFor(() => expect(allMarks()).not.toContain("pp-mark pp-mark-typing"));
+  }, 25_000);
+});

@@ -50,13 +50,13 @@ export function splitLines(text: string): string[] {
 }
 
 /** Changed line runs between two texts, by longest common subsequence of lines. */
-export function lineHunks(a: string, b: string): LineHunk[] {
-  return hunksOf(splitLines(a), splitLines(b));
+export function lineHunks(a: string, b: string, budget = LCS_LIMIT): LineHunk[] {
+  return hunksOf(splitLines(a), splitLines(b), budget);
 }
 
-function hunksOf(x: string[], y: string[]): LineHunk[] {
+function hunksOf(x: string[], y: string[], budget = LCS_LIMIT): LineHunk[] {
   const out: LineHunk[] = [];
-  diffRange(x, 0, x.length, y, 0, y.length, out);
+  diffRange(x, 0, x.length, y, 0, y.length, out, budget);
   return out;
 }
 
@@ -66,7 +66,7 @@ function hunksOf(x: string[], y: string[]): LineHunk[] {
  * both sides, in order (patience-style anchors); a region still too big is one
  * atomic hunk (review #4).
  */
-function diffRange(x: string[], xs: number, xe: number, y: string[], ys: number, ye: number, out: LineHunk[]): void {
+function diffRange(x: string[], xs: number, xe: number, y: string[], ys: number, ye: number, out: LineHunk[], budget: number): void {
   while (xs < xe && ys < ye && x[xs] === y[ys]) {
     xs++;
     ys++;
@@ -82,7 +82,7 @@ function diffRange(x: string[], xs: number, xe: number, y: string[], ys: number,
     out.push({ oldStart: xs, oldCount: n, newStart: ys, newCount: m });
     return;
   }
-  if (n * m > LCS_LIMIT) {
+  if (n * m > budget) {
     const anchors = uniqueAnchors(x, xs, xe, y, ys, ye);
     if (anchors.length === 0) {
       out.push({ oldStart: xs, oldCount: n, newStart: ys, newCount: m, atomic: true });
@@ -91,11 +91,11 @@ function diffRange(x: string[], xs: number, xe: number, y: string[], ys: number,
     let px = xs;
     let py = ys;
     for (const [ax, ay] of anchors) {
-      diffRange(x, px, ax, y, py, ay, out);
+      diffRange(x, px, ax, y, py, ay, out, budget);
       px = ax + 1;
       py = ay + 1;
     }
-    diffRange(x, px, xe, y, py, ye, out);
+    diffRange(x, px, xe, y, py, ye, out, budget);
     return;
   }
   // lcs[i][j]: the LCS length of x[xs+i..xe) and y[ys+j..ye), flattened.
@@ -234,10 +234,14 @@ export function applySteps(text: string, steps: readonly EditStep[]): string {
 
 const bare = (line: string) => line.replace(/\r?\n$/, "");
 
-/** What changed from `base` to `current`, as editor marks. */
-export function lineChanges(base: string, current: string): LineChange[] {
+/**
+ * What changed from `base` to `current`, as editor marks. A smaller `budget`
+ * (LCS cells) bounds the work for marks shown while the agent types; regions
+ * over it show as one change until the file settles.
+ */
+export function lineChanges(base: string, current: string, budget = LCS_LIMIT): LineChange[] {
   const x = splitLines(base);
-  return lineHunks(base, current).map((h) => {
+  return lineHunks(base, current, budget).map((h) => {
     const removed = x.slice(h.oldStart, h.oldStart + h.oldCount).map(bare);
     if (h.newCount === 0) return { kind: "deleted", startLine: h.newStart + 1, endLine: h.newStart, removed };
     return { kind: h.oldCount === 0 ? "added" : "modified", startLine: h.newStart + 1, endLine: h.newStart + h.newCount, removed };

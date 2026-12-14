@@ -381,3 +381,21 @@ test("review #3: Enter during a file-switch card clears the overlay; the beat st
   await expect(sw).toBeVisible();
   await expect(sw).toHaveCount(0, { timeout: 10_000 });
 });
+
+test("2: change marks show while the agent is still typing, with the typed line pulsing, before it saves", async ({ page }) => {
+  await start(page, { tiles: [pairTile({ speed: 12 })], files: { "fizzbuzz.js": OLD } });
+  await startPairing(page);
+  const editor = page.getByTestId("pp-editor");
+  // Mid-edit: the file on disk is still the old one, yet the changed lines are marked.
+  await expect(editor.locator(".pp-mark-typing")).toBeAttached({ timeout: 20_000 });
+  await expect(editor.locator(".pp-mark-modified, .pp-mark-added").first()).toBeAttached({ timeout: 10_000 });
+  expect(await disk(page, "fizzbuzz.js")).toBe(OLD);
+  await expect(page.getByTestId("pp-file-stat")).toHaveText(/since session start/);
+  // Once saved, the pulsing bar goes and the exact marks stay.
+  await expect.poll(() => disk(page, "fizzbuzz.js"), { timeout: 30_000 }).toBe(FIZZBUZZ);
+  await expect(editor.locator(".pp-mark-typing")).toHaveCount(0);
+  await expect(editor.locator(".pp-mark-modified").first()).toBeAttached();
+  // Off: no live marks while typing either.
+  await page.getByTestId("pp-marks-off").click();
+  await expect(editor.locator(".pp-mark-modified, .pp-mark-added, .pp-mark-typing")).toHaveCount(0);
+});

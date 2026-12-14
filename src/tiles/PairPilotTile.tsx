@@ -16,7 +16,8 @@ import { WebSpeaker, browserSpeechDeps, clampRate, DEFAULT_RATE } from "../domai
 import { nativeSpeechDeps } from "../domain/pair-pilot/native-speech";
 import { DEFAULT_PAIR_MODEL, type PairTileConfig } from "../domain/pair-pilot/types";
 import { baseSpeed, fileListEntries, isNarrow, playerKey, playerStatus, quickOpenKey, readPane, togglePane, type PaneId } from "../domain/pair-pilot/view";
-import { lineChanges, statOf, type LineChange } from "../domain/pair-pilot/diff";
+import { statOf } from "../domain/pair-pilot/diff";
+import { LiveMarks, lineAt } from "../domain/pair-pilot/marks";
 import { BaselineMemo, type ChangeBaseline } from "../domain/pair-pilot/timeline";
 import { ConfigPersister } from "../domain/pair-pilot/persist";
 import { chipLabel, type SelectionChip } from "../domain/pair-pilot/context";
@@ -333,15 +334,20 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const baselineMemo = useMemo(() => new BaselineMemo(), []);
   const position = snapshot?.playback.position ?? 0;
   const baseText = shownPath === null ? null : baselineMemo.get(controller.timeline, shownPath, position, baseline);
-  // Recomputed when the file settles (saved, or not being typed); while the agent types, Monaco moves the marks.
+  // Shown while the agent types (throttled, against the live text) and exact once the file settles.
   const typing = viewPath === null && agentDoc?.caret != null;
-  const settled = useRef<{ path: string | null; baseline: ChangeBaseline; baseText: string | null; content: string; changes: LineChange[] | null } | null>(null);
-  const prev = settled.current;
-  const sameBase = prev !== null && prev.path === shownPath && prev.baseline === baseline && prev.baseText === baseText;
-  if (!sameBase || (!typing && prev.content !== shownContent)) {
-    settled.current = { path: shownPath, baseline, baseText, content: shownContent, changes: baseText === null ? null : lineChanges(baseText, shownContent) };
-  }
-  const changes = settled.current?.changes ?? null;
+  const liveMarks = useMemo(() => new LiveMarks(), []);
+  const [, setMarksTick] = useState(0);
+  const changes = liveMarks.update({ key: `${shownPath}\u0000${baseline}`, baseText, content: shownContent, typing, enabled: marks !== "off" });
+  // The trailing edge: the last text typed is always marked, even if no frame follows it.
+  useEffect(() => {
+    const due = liveMarks.dueIn();
+    if (due === null) return;
+    const t = setTimeout(() => setMarksTick((n) => n + 1), due + 1);
+    return () => clearTimeout(t);
+  });
+  // The line under the agent's caret, marked as being typed until the edit saves.
+  const typingLine = typing && marks !== "off" && agentDoc?.caret != null ? lineAt(agentDoc.content, agentDoc.caret) : null;
   const stat = useMemo(() => (changes === null ? null : statOf(changes)), [changes]);
   const changeNav = useRef<((dir: 1 | -1) => boolean) | null>(null);
 
@@ -517,6 +523,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
             onSelect={(sel) => setChips((c) => [...c, toChip(sel)])}
             changes={changes}
             markMode={marks}
+            typingLine={typingLine}
             outline={outline}
             changeNavRef={changeNav}
           />

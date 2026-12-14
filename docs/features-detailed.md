@@ -741,7 +741,9 @@ tile; it works in the workstream's folder or worktree.
   fizzbuzz.test.js · new file"). These beats are recorded: rewinding replays
   them, and faster speeds shrink them. The agent gives each edit a short title;
   without one, the explanation's first sentence is used.
-- **What the agent changed.** Changed lines stay marked in the editor: green
+- **What the agent changed.** Changed lines are marked in the editor as the
+  agent types them, and stay marked after: the line being typed has a
+  pulsing blue bar until the edit saves, and changed lines get green
   bars for added lines, amber for modified ones, a faint tint, marks on the
   scrollbar's overview ruler, and a red marker where lines were removed (hover
   it for the removed text). **Inline diff** shows removed lines struck through
