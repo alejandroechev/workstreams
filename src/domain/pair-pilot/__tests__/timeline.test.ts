@@ -545,3 +545,55 @@ describe("the session-start baseline is set once (review addendum c)", () => {
     expect(tl.versionAt("new.js", -1)).toEqual({ state: "absent" });
   });
 });
+
+describe("Timeline: the navigator's edits while driving (ADR 055)", () => {
+  it("one navigator chapter per file per drive, updated as it saves; another drive starts new ones", async () => {
+    const { tl, at } = setup();
+    await at(100);
+    tl.record({ kind: "chapter", file: "a.js", title: "Agent edit", mode: "new", startLine: 1, endLine: 1, switched: false, previous: null, explanation: "" });
+    tl.record({ kind: "open", path: "a.js", content: "", original: null });
+    tl.record({ kind: "saved", path: "a.js", content: "one\ntwo\n" });
+    await at(1000);
+    tl.recordNavigatorSave(1, "a.js", "one\ntwo\n", "one\nTWO\n");
+    await at(1500);
+    tl.recordNavigatorSave(1, "a.js", "one\ntwo\n", "one\nTWO\nthree\n");
+    let chapters = tl.chapters();
+    expect(chapters).toHaveLength(2);
+    expect(chapters[1]).toMatchObject({ index: 2, t: 1000, author: "navigator", file: "a.js", title: "Your edit", before: "one\ntwo\n", after: "one\nTWO\nthree\n", added: 2, removed: 1, startLine: 2, endLine: 3 });
+    // Another file, then back to the first: still one chapter each.
+    await at(2000);
+    tl.recordNavigatorSave(1, "notes.md", null, "hi\n");
+    await at(2500);
+    tl.recordNavigatorSave(1, "a.js", "one\ntwo\n", "ONE\nTWO\nthree\n");
+    chapters = tl.chapters();
+    expect(chapters.map((c) => [c.file, c.author])).toEqual([
+      ["a.js", undefined],
+      ["a.js", "navigator"],
+      ["notes.md", "navigator"],
+    ]);
+    expect(chapters[1]).toMatchObject({ after: "ONE\nTWO\nthree\n", added: 3, removed: 2 });
+    expect(chapters[2]).toMatchObject({ mode: "new", before: "", after: "hi\n", added: 1, removed: 0 });
+    // What the files were at each moment.
+    expect(tl.versionAt("a.js", 1200)).toEqual({ state: "known", content: "one\nTWO\n" });
+    expect(tl.versionAt("a.js", 2600)).toEqual({ state: "known", content: "ONE\nTWO\nthree\n" });
+    expect(tl.versionAt("notes.md", 1900)).toEqual({ state: "absent" });
+    expect(tl.baselineFor("notes.md", 3000, "session")).toBe("");
+    expect(tl.editStageAt(2600)).toBeNull();
+    // A new drive: a new chapter for the same file.
+    await at(4000);
+    tl.recordNavigatorSave(2, "a.js", "ONE\nTWO\nthree\n", "ONE\n");
+    expect(tl.chapters()).toHaveLength(4);
+    expect(tl.chapters()[3]).toMatchObject({ author: "navigator", removed: 2 });
+  });
+
+  it("the navigator's edits of a file up to a moment, for the change marks' author", async () => {
+    const { tl, at } = setup();
+    await at(100);
+    tl.recordNavigatorSave(1, "a.js", "one\n", "uno\n");
+    await at(200);
+    tl.recordNavigatorSave(1, "b.js", "x\n", "y\n");
+    expect(tl.navigatorEdits("a.js", 150)).toEqual([{ before: "one\n", after: "uno\n" }]);
+    expect(tl.navigatorEdits("a.js", 50)).toEqual([]);
+    expect(tl.navigatorEdits("c.js", 300)).toEqual([]);
+  });
+});

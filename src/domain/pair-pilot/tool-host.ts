@@ -11,6 +11,7 @@ import { PathError, normalizeRel, resolveInWorkspace } from "./paths";
 import { readingTimeMs, splitSentences } from "./sentences";
 import { diffStat, editSteps, splitLines, type EditStep } from "./diff";
 import type { ChapterInfo, EditPhase } from "./timeline";
+import { NOT_RUN_AGAIN } from "./wheel";
 import type { InterruptRouter, Interruptible } from "./router";
 import type { CommitOutcome, PairCommandResult, PairFile, PairSettings, PairStatus, TranscriptRole } from "./types";
 
@@ -177,6 +178,9 @@ class ToolRun implements Interruptible {
 /** How long a Stop lets a write already under way report its outcome before retiring the turn. */
 export const STOP_SETTLE_MS = 2_000;
 
+/** A call that must wait for the navigator to hand back the wheel. */
+const HELD = Symbol("held");
+
 export const ABORTED_RESULT = "ABORTED: the navigator pressed Stop. Do not continue; wait for further instructions.";
 
 export function interruptedEdit(utterance: string, file: string): string {
@@ -220,6 +224,17 @@ export class ToolHost {
   private opSeq = 0;
   /** The file of the last edit, so a card can say it switches files (ADR 054). */
   private lastEditFile: string | null = null;
+  /** The navigator has (or is taking) the wheel: no step starts (ADR 055). */
+  private wheel = false;
+  private releaseWheelWaiters: () => void = () => {};
+  private wheelReleased: Promise<void> = new Promise((r) => (this.releaseWheelWaiters = r));
+  /** Bumped by a hand back with a report: calls asked for before it are not run. */
+  private driveSeq = 0;
+  /** The report for the next call to start, which is not run. */
+  private wheelAnswer: string | null = null;
+  /** Steps started and not yet returned. */
+  private running = 0;
+  private settleWaiters: Array<() => void> = [];
 
   constructor(private readonly deps: ToolHostDeps) {}
 
@@ -235,6 +250,51 @@ export class ToolHost {
 
   get workspace(): string {
     return this.deps.workspace;
+  }
+
+  /**
+   * The navigator takes the wheel (ADR 055): the step in progress goes on to
+   * its end, but no further step starts — it waits, unrun and unanswered,
+   * until {@link releaseWheel}.
+   */
+  holdWheel(): void {
+    this.wheel = true;
+  }
+
+  get wheelHeld(): boolean {
+    return this.wheel;
+  }
+
+  /** Steps started whose result has not gone back yet. */
+  get stepsRunning(): number {
+    return this.running;
+  }
+
+  /** Resolves once no step is running (its result returned). */
+  whenStepsSettled(): Promise<void> {
+    return this.running === 0 ? Promise.resolve() : new Promise((r) => this.settleWaiters.push(r));
+  }
+
+  /**
+   * The navigator hands back. With a report, the next call to start is not
+   * run and gets it as its result, and calls asked for before now are not
+   * run either; without one (nothing changed, no note) held calls run.
+   */
+  releaseWheel(answer: string | null): void {
+    if (answer !== null) {
+      this.driveSeq++;
+      this.wheelAnswer = answer;
+    }
+    this.wheel = false;
+    this.releaseWheelWaiters();
+    this.wheelReleased = new Promise((r) => (this.releaseWheelWaiters = r));
+  }
+
+  /** Drops a report no call took (the turn ended first): true if there was one. */
+  dropWheelAnswer(): boolean {
+    const had = this.wheelAnswer !== null;
+    this.wheelAnswer = null;
+    return had;
   }
 
   /**
@@ -302,12 +362,14 @@ export class ToolHost {
   private serialized(tool: string, run: () => Promise<string>, target?: string): Promise<string> {
     const epoch = this.epoch;
     const turn = this.turn;
+    const drive = this.driveSeq;
     const turnEnded = this.turnEnded;
     const prev = this.chain;
     let releaseChain!: () => void;
     this.chain = new Promise<void>((r) => (releaseChain = r));
     /** Interrupted or stopped since it was requested: it must not start. */
     const stale = () => (this.turn !== turn ? ABORTED_RESULT : this.epoch !== epoch && this.lastBreak ? (this.lastBreak.kind === "abort" ? ABORTED_RESULT : skippedAfterInterruption(this.lastBreak.words)) : null);
+    let counted = false;
     return new Promise<string>((resolve) => {
       void (async () => {
         try {
@@ -315,18 +377,37 @@ export class ToolHost {
           await Promise.race([prev, turnEnded]);
           let result: string;
           // A step starts at live: its synchronous start runs with the token taken, and checks —
-          // in that same step — that no interruption or Stop came while it waited (review round 3 #1).
-          const started = await this.atLive("step", undefined, () => {
-            const skip = stale();
-            if (skip !== null) return Promise.resolve(skip);
-            try {
-              return run();
-            } catch (e) {
-              return Promise.reject(e);
+          // in that same step — that no interruption or Stop came while it waited (review round 3 #1),
+          // and that the navigator has not taken the wheel (ADR 055).
+          let started: Promise<string>;
+          for (;;) {
+            const begun = await this.atLive("step", undefined, (): Promise<string> | typeof HELD => {
+              if (this.turn !== turn) return Promise.resolve(ABORTED_RESULT);
+              if (this.wheel) return HELD;
+              const wheel = this.wheelAnswer ?? (drive !== this.driveSeq ? NOT_RUN_AGAIN : null);
+              if (wheel !== null) {
+                this.wheelAnswer = null;
+                return Promise.resolve(wheel);
+              }
+              const skip = stale();
+              if (skip !== null) return Promise.resolve(skip);
+              this.running++;
+              counted = true;
+              try {
+                return run();
+              } catch (e) {
+                return Promise.reject(e);
+              }
+            });
+            if (begun!.value !== HELD) {
+              started = begun!.value;
+              break;
             }
-          });
+            // Held: it waits for the hand back (or a Stop), never answering meanwhile.
+            await Promise.race([this.wheelReleased, turnEnded]);
+          }
           try {
-            result = await started!.value;
+            result = await started;
           } catch (e) {
             // A failure goes back like any result: as an ERROR (review round 1 #3).
             result = `ERROR: ${e instanceof Error ? e.message : String(e)}`;
@@ -339,6 +420,7 @@ export class ToolHost {
             resolve(result);
           });
         } finally {
+          if (counted && --this.running === 0) for (const w of this.settleWaiters.splice(0)) w();
           releaseChain();
         }
       })();

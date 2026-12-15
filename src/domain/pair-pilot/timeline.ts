@@ -6,7 +6,7 @@
  * In memory for the tile's lifetime. Pure and clock-injected.
  */
 import type { Clock } from "./pacing";
-import { diffStat } from "./diff";
+import { diffStat, lineChanges } from "./diff";
 
 export type TimelineInput =
   /** An edit starts: `content` is what it types over; `original` the file before it (null: it did not exist), when that differs. */
@@ -47,6 +47,8 @@ export interface ChapterInfo {
   explanation: string;
   /** The lines it will add, remove and change in place, for the card. */
   plan?: { added: number; removed: number; modified: number };
+  /** The navigator's edit while driving (ADR 055); unset: the agent's. */
+  author?: "navigator";
 }
 
 /** One edit as a chapter of the timeline: when it starts and ends, and what it changed. */
@@ -153,6 +155,8 @@ export class Timeline {
   private readonly finished: Chapter[] = [];
   /** The last chapter, kept up to date frame by frame (review #5). */
   private active: ActiveChapter | null = null;
+  /** The navigator's chapter of each file in each drive (ADR 055): drive and path → chapter index. */
+  private readonly navChapters = new Map<string, number>();
 
   constructor(private readonly clock: Clock) {
     this.origin = clock.now();
@@ -207,6 +211,43 @@ export class Timeline {
     return e.t;
   }
 
+  /**
+   * The navigator saved a file while driving (ADR 055): the first save of a
+   * file in a drive starts its navigator chapter (`before` is the file as
+   * the drive found it, null: created); later saves update that chapter.
+   */
+  recordNavigatorSave(drive: number, path: string, before: string | null, content: string): void {
+    const key = `${drive}\u0000${path}`;
+    const lines = changedLines(before ?? "", content);
+    const index = this.navChapters.get(key);
+    if (index === undefined) {
+      this.record({ kind: "chapter", author: "navigator", file: path, title: "Your edit", mode: before === null ? "new" : "overwrite", ...lines, switched: false, previous: null, explanation: "" });
+      this.navChapters.set(key, this.chapterAt_.length);
+      this.record(before === null ? { kind: "open", path, content: "", original: null } : { kind: "open", path, content: before });
+      this.record({ kind: "saved", path, content });
+      return;
+    }
+    this.record({ kind: "saved", path, content });
+    if (this.active?.index === index) {
+      this.active.lines = lines;
+      return;
+    }
+    const ch = this.finished[index - 1];
+    if (!ch) return;
+    const stat = diffStat(ch.before, content);
+    this.finished[index - 1] = { ...ch, ...lines, after: content, added: stat.added, removed: stat.removed };
+  }
+
+  /** The navigator's edits of `path` (its chapters) up to `t`, for the change marks' author. */
+  navigatorEdits(path: string, t: number): Array<{ before: string; after: string }> {
+    const out: Array<{ before: string; after: string }> = [];
+    for (const c of this.chapters()) {
+      if (c.t > t) break;
+      if (c.author === "navigator" && c.file === path) out.push({ before: c.before, after: c.after });
+    }
+    return out;
+  }
+
   /** Beat times: a sentence starts, an edit starts, a command ends. */
   beats(): number[] {
     const out: number[] = [];
@@ -256,7 +297,7 @@ export class Timeline {
       a.dirty = false;
     }
     const { kind: _kind, t, ...info } = a.head;
-    return { ...info, index: a.index, t, end, before, after, added: a.stat.added, removed: a.stat.removed };
+    return { ...info, ...(a.lines ?? {}), index: a.index, t, end, before, after, added: a.stat.added, removed: a.stat.removed };
   }
 
   /** The chapter the playhead is in: the latest one starting at or before `t`. */
@@ -453,6 +494,17 @@ interface ActiveChapter {
   dirty: boolean;
   cached: Chapter | null;
   cachedLength: number;
+  /** A navigator chapter's target lines, as its latest save left them (ADR 055). */
+  lines?: { startLine: number; endLine: number };
+}
+
+/** The first to last line a change touches in `after` (1-based); line 1 when nothing changed. */
+function changedLines(before: string, after: string): { startLine: number; endLine: number } {
+  const changes = lineChanges(before, after);
+  if (changes.length === 0) return { startLine: 1, endLine: 1 };
+  const startLine = Math.max(1, changes[0]!.startLine);
+  const last = changes[changes.length - 1]!;
+  return { startLine, endLine: Math.max(startLine, last.endLine) };
 }
 
 /**

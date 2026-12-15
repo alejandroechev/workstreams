@@ -30,6 +30,8 @@ export interface LineChange {
   endLine: number;
   /** The removed lines, without their line breaks. */
   removed: string[];
+  /** Made by the navigator while driving (ADR 055); unset: the agent. */
+  author?: "navigator";
 }
 
 /** Above this many cells the LCS is skipped and the differing middle is one hunk. */

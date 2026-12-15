@@ -4,7 +4,7 @@
  * compute so the last state is always shown, and a bounded diff; exact, at
  * once, when the file settles or the file or baseline changes. Off: nothing.
  */
-import { lineChanges, type LineChange } from "./diff";
+import { lineChanges, lineHunks, splitLines, type LineChange } from "./diff";
 import { realClock, type Clock } from "./pacing";
 
 export const LIVE_MARKS_THROTTLE_MS = 200;
@@ -74,4 +74,59 @@ export function lineAt(text: string, at: number): number {
   const end = Math.min(at, text.length);
   for (let i = text.indexOf("\n"); i !== -1 && i < end; i = text.indexOf("\n", i + 1)) n++;
   return n;
+}
+
+/** Where each line of `a` (0-based) is in `b`, or null when it changed. */
+function lineMap(a: string, b: string): Array<number | null> {
+  const count = splitLines(a).length;
+  const map: Array<number | null> = new Array(count).fill(null);
+  let oi = 0;
+  let ni = 0;
+  for (const h of lineHunks(a, b)) {
+    while (oi < h.oldStart) map[oi++] = ni++;
+    oi += h.oldCount;
+    ni += h.newCount;
+  }
+  while (oi < count) map[oi++] = ni++;
+  return map;
+}
+
+/**
+ * The lines of `current` (1-based) the navigator changed while driving
+ * (ADR 055), carried through any later edits; a deletion they made before
+ * line L is stored as −L. A line changed again since is no longer theirs.
+ */
+export function navigatorLines(edits: ReadonlyArray<{ before: string; after: string }>, current: string): Set<number> {
+  const out = new Set<number>();
+  for (const e of edits) {
+    const map = e.after === current ? null : lineMap(e.after, current);
+    const carry = (line: number): number | null => (map ? (map[line - 1] ?? null) === null ? null : map[line - 1]! + 1 : line);
+    for (const c of lineChanges(e.before, e.after)) {
+      if (c.kind === "deleted") {
+        const total = splitLines(e.after).length;
+        // Anchored to the line after the deletion (or, at the end, the one before it).
+        const after = c.startLine <= total ? carry(c.startLine) : null;
+        const before = after === null && c.startLine > 1 ? carry(c.startLine - 1) : null;
+        const at = after ?? (before === null ? null : before + 1);
+        if (at !== null) out.add(-at);
+        continue;
+      }
+      for (let l = c.startLine; l <= c.endLine; l++) {
+        const to = carry(l);
+        if (to !== null) out.add(to);
+      }
+    }
+  }
+  return out;
+}
+
+/** The changes, those the navigator made marked as theirs. */
+export function attributeChanges(changes: LineChange[], lines: ReadonlySet<number>): LineChange[] {
+  if (lines.size === 0) return changes;
+  return changes.map((c) => {
+    let theirs = false;
+    if (c.kind === "deleted") theirs = lines.has(-c.startLine);
+    else for (let l = c.startLine; l <= c.endLine && !theirs; l++) theirs = lines.has(l);
+    return theirs ? { ...c, author: "navigator" as const } : c;
+  });
 }

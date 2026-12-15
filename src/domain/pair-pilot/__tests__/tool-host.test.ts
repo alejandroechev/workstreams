@@ -1368,3 +1368,96 @@ describe("ToolHost review addendum (b)", () => {
     expect(t.io.files.get(at("huge.txt"))).toBe(code);
   });
 });
+
+describe("ToolHost: the navigator takes the wheel (ADR 055)", () => {
+  it("a call that would start while the wheel is held never runs, and nothing returns, until hand back: then it is NOT RUN with the report", async () => {
+    const t = setup({ files: { "a.js": "one\n" } });
+    t.host.holdWheel();
+    // Driving: the controller also holds the gate.
+    t.gate.pause();
+    let result: string | undefined;
+    void t.host.typeCode({ path: "a.js", code: "two\n", explanation: "Changing it." }).then((r) => (result = r));
+    for (let i = 0; i < 40; i++) {
+      await settle();
+      await t.clock.advance(100);
+    }
+    expect(result).toBeUndefined();
+    expect(t.ui.of("editor_open")).toHaveLength(0);
+    expect(t.ui.of("tool_result")).toHaveLength(0);
+    t.host.releaseWheel("NOT RUN: the report");
+    t.gate.resume();
+    await t.run(Promise.resolve());
+    await settle();
+    expect(result).toBe("NOT RUN: the report");
+    expect(t.io.files.get(at("a.js"))).toBe("one\n");
+    expect(t.ui.of("editor_open")).toHaveLength(0);
+  });
+
+  it("while handing over (the gate still open) the step in progress finishes and returns; the next one is held", async () => {
+    const t = setup({ files: { "a.js": "one\n" } });
+    const first = t.host.say({ text: "Hello there." });
+    await settle();
+    expect(t.host.stepsRunning).toBe(1);
+    t.host.holdWheel();
+    let settled = false;
+    void t.host.whenStepsSettled().then(() => (settled = true));
+    let second: string | undefined;
+    void t.host.typeCode({ path: "a.js", code: "two\n", explanation: "Changing it." }).then((r) => (second = r));
+    expect(await t.run(first)).toBe("said");
+    expect(settled).toBe(true);
+    expect(t.host.stepsRunning).toBe(0);
+    for (let i = 0; i < 20; i++) {
+      await settle();
+      await t.clock.advance(100);
+    }
+    expect(second).toBeUndefined();
+    expect(t.ui.of("editor_open")).toHaveLength(0);
+    // Nothing to report (no change, no note): the held call runs as asked.
+    t.host.releaseWheel(null);
+    expect(await t.run(new Promise<string>((r) => setTimeout(() => r(""), 0)).then(async () => {
+      for (let i = 0; i < 400 && second === undefined; i++) {
+        await settle();
+        await t.clock.advance(50);
+      }
+      return second;
+    }))).toBe("typed 4 chars into a.js");
+  });
+
+  it("with no step running, whenStepsSettled resolves at once", async () => {
+    const t = setup();
+    let settled = false;
+    await t.host.whenStepsSettled().then(() => (settled = true));
+    expect(settled).toBe(true);
+  });
+
+  it("parallel calls held in one drive: the first gets the report, the others are NOT RUN too", async () => {
+    const t = setup();
+    t.host.holdWheel();
+    const results: string[] = [];
+    const calls = [
+      t.host.typeCode({ path: "a.js", code: "a\n", explanation: "A." }),
+      t.host.typeCode({ path: "b.js", code: "b\n", explanation: "B." }),
+      t.host.say({ text: "Both written." }),
+    ].map((p) => p.then((r) => results.push(r)));
+    await settle();
+    t.host.releaseWheel("NOT RUN: the report");
+    await t.run(Promise.all(calls));
+    expect(results[0]).toBe("NOT RUN: the report");
+    expect(results.slice(1).every((r) => r.startsWith("NOT RUN: the navigator took the wheel while this call waited"))).toBe(true);
+    expect(t.io.files.size).toBe(0);
+  });
+
+  it("a report handed back while the agent thinks goes to its next call; one never taken can be dropped (the turn ended)", async () => {
+    const t = setup({ files: { "a.js": "one\n" } });
+    t.host.holdWheel();
+    t.host.releaseWheel("NOT RUN: the report");
+    expect(await t.run(t.host.typeCode({ path: "a.js", code: "two\n", explanation: "Changing it." }))).toBe("NOT RUN: the report");
+    // A call asked for after the hand back runs.
+    expect(await t.run(t.host.typeCode({ path: "a.js", code: "two\n", explanation: "Changing it." }))).toBe("typed 4 chars into a.js");
+    t.host.holdWheel();
+    t.host.releaseWheel("NOT RUN: again");
+    expect(t.host.dropWheelAnswer()).toBe(true);
+    expect(t.host.dropWheelAnswer()).toBe(false);
+    expect(await t.run(t.host.say({ text: "Hi." }))).toBe("said");
+  });
+});

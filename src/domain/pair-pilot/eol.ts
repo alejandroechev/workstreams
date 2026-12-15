@@ -27,3 +27,13 @@ export function rawOffset(raw: string, lf: number): number {
 export function rawSlice(raw: string, from: number, to: number): string {
   return raw.slice(rawOffset(raw, from), rawOffset(raw, to));
 }
+
+/** The file's newline: CRLF when it has any, else LF (ADR 055). */
+export function eolOf(text: string): "\n" | "\r\n" {
+  return text.includes("\r\n") ? "\r\n" : "\n";
+}
+
+/** The editor's LF text in a file's newline form. */
+export function fromLf(text: string, eol: "\n" | "\r\n"): string {
+  return eol === "\n" ? text : text.replace(/\n/g, eol);
+}

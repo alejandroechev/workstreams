@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LIVE_MARKS_THROTTLE_MS, LiveMarks, lineAt } from "../marks";
+import { LIVE_MARKS_THROTTLE_MS, LiveMarks, attributeChanges, lineAt, navigatorLines } from "../marks";
 import { lineChanges } from "../diff";
 
 const base = "one\ntwo\nthree\n";
@@ -125,5 +125,36 @@ describe("LiveMarks at 16×", () => {
     expect((performance.now() - started) / frames).toBeLessThan(5);
     expect(worst).toBeLessThan(30);
     expect(m.computes).toBeLessThanOrEqual(Math.ceil((frames * 30) / LIVE_MARKS_THROTTLE_MS) + 2);
+  });
+});
+
+describe("who made a change (ADR 055)", () => {
+  it("marks the lines the navigator changed as theirs, carried through later edits", () => {
+    const before = "a\nb\nc\nd\n";
+    const navAfter = "a\nB\nc\nd\n";
+    // The agent then added a line at the top.
+    const current = "top\na\nB\nc\nd\nend\n";
+    const lines = navigatorLines([{ before, after: navAfter }], current);
+    expect([...lines].sort()).toEqual([3]);
+    const changes = attributeChanges(lineChanges(before, current), lines);
+    expect(changes).toEqual([
+      { kind: "added", startLine: 1, endLine: 1, removed: [] },
+      { kind: "modified", startLine: 3, endLine: 3, removed: ["b"], author: "navigator" },
+      { kind: "added", startLine: 6, endLine: 6, removed: [] },
+    ]);
+  });
+
+  it("a line the agent changed again after the navigator is the agent's; nothing driven, nothing attributed", () => {
+    const lines = navigatorLines([{ before: "a\nb\n", after: "a\nB\n" }], "a\nBB\n");
+    expect(lines.size).toBe(0);
+    expect(navigatorLines([], "x\n").size).toBe(0);
+    const changes = lineChanges("a\n", "b\n");
+    expect(attributeChanges(changes, new Set())).toBe(changes);
+  });
+
+  it("a deletion the navigator made is theirs", () => {
+    const lines = navigatorLines([{ before: "a\nb\nc\n", after: "a\nc\n" }], "a\nc\n");
+    const changes = attributeChanges(lineChanges("a\nb\nc\n", "a\nc\n"), lines);
+    expect(changes).toEqual([{ kind: "deleted", startLine: 2, endLine: 1, removed: ["b"], author: "navigator" }]);
   });
 });
