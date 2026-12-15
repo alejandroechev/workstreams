@@ -806,12 +806,30 @@ tile; it works in the workstream's folder or worktree.
   reverse playback. Keys while the tile is focused (they win over the ask
   box): **Option+Space** play/pause, **Option+−/=** slower/faster,
   **Option+←** start of this edit (twice: the previous one), **Option+→**
-  next edit, **Option+L** live, **Option+↓/↑** next/previous change. While
+  next edit, **Option+L** live, **Option+↓/↑** next/previous change, **Option+H** take the
+  wheel. While
   behind, the editor shows the files as they were and follows the file being
   changed; disk always stays at "now"; **the agent waits** — its current step
   does not finish and no new one starts until playback reaches live. The
   timeline lives for the tile's lifetime (a reload starts it empty; the
   transcript is kept).
+- **Take the wheel (ADR 055).** **Take the wheel** in the file header (or
+  **Option+H**) to edit the code yourself. The agent's step in progress
+  finishes first ("Handing over after this step…"); **Take it now** cuts it
+  short like an interruption. Rewound, it goes live first. Then the agent
+  waits — its next call doesn't run — and the editor is yours: a teal border
+  and the banner "You're driving — the agent is waiting. Hand back when
+  done." Edit the shown file or any file from **Open file…**, which can also
+  **Create** one (inside the workspace). Your edits save 500 ms after you stop
+  typing (and on a file switch); the header says Saving… / Saved. They show as
+  your chapters in teal on the timeline and in Changes ("You"), and your
+  changed lines are marked in teal ("You" on hover). The player is off and the
+  agent stays silent. The ask box becomes your **note**: Enter is a new line,
+  **⌘/Ctrl+Enter** (or **Hand back**) gives the wheel back. The agent's held
+  call isn't run; it gets your changes as diffs plus the note, acknowledges
+  them, re-reads the files and carries on (idle, it gets them as a new
+  message). Stop or closing the tile ends the drive; the agent hears of your
+  edits with your next message.
 - **Pointing at code.** Select lines in the editor and a chip
   (`fizzbuzz.js:4–5`) joins the ask box; select more, in any file, for more
   chips; ✕ drops one. Each chip keeps the text as it was when you selected it
@@ -856,7 +874,8 @@ tile; it works in the workstream's folder or worktree.
   `selections`), `pair.pause`, `pair.resume`, `pair.status` (with the
   `playhead`, the edit `settings` and the `chapters`), the player's `pair.seek
   edit=±n | to=edit-start | chapter=n | beats=±n`, `pair.live` and `pair.speed
-  value=0.5…16`, `pair.settings pause_ms=… narrate_first=…`, and `pair.switch`
+  value=0.5…16`, `pair.settings pause_ms=… narrate_first=…`, `pair.wheel
+  action=take|now|handback note=…`, and `pair.switch`
   (the `pair-pilot` skill).
 
 The engine is the Rust Copilot SDK driving your installed Copilot CLI with

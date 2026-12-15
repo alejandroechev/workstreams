@@ -195,6 +195,11 @@ instead of buried behind tabs.
   a restart. Agents drive it with `pair.*`
   ([ADR 051](docs/adrs/051-pair-pilot.md), [ADR 052](docs/adrs/052-pair-pilot-v2.md),
   [ADR 054](docs/adrs/054-pair-pilot-feedback-round-1.md)).
+  **Take the wheel** (Option+H) to edit the code yourself: the agent
+  finishes its step (or Take it now), then waits while you edit any file or
+  create one — autosaved, shown as your chapters and marks in teal. Hand back
+  with a note and the agent gets your diffs, re-reads the files and carries
+  on (`pair.wheel`, [ADR 055](docs/adrs/055-pair-pilot-take-the-wheel.md)).
   A Copilot session tile's **Switch** button turns it into a Pair Pilot tile
   that continues the **same** Copilot session, and back: plan in the CLI,
   implement in Pair Pilot, keep the conversation. Refused mid-turn; one side

@@ -115,6 +115,24 @@ explanation in full before typing; `follow_file` shows the agent's file;
 `follow_scroll` scrolls the editor with the agent (off: nothing moves the
 human's scroll position). All are optional and remembered by the tile.
 
+## Take the wheel (the human edits, then hands back)
+
+```sh
+workstreams agent call pair.wheel action=take        # the agent finishes its step, then waits; the human edits in the tile
+workstreams agent call pair.wheel action=now         # while handing over: end the agent's step now (an interruption)
+workstreams agent call pair.wheel action=handback note="I renamed the loop variable"
+```
+
+Like the tile's **Take the wheel** button (Option+H). `wheel` in the status is
+`agent`, `handing` (the agent is finishing its step) or `driving`. While
+driving, the human edits files in the tile (saved automatically) and the
+agent's next call is held — not run, not answered; `pair.say`, `pair.pause`,
+`pair.resume`, `pair.seek`, `pair.live` and `pair.speed` fail with
+`PAIR_DRIVING`. `handback` saves, then the agent's held call is NOT RUN and
+gets the human's changes as diffs plus the note (an idle agent gets them as a
+new message); it re-reads the changed files and carries on. `NOT_DRIVING`:
+nothing to hand back, or nothing being handed over for `now`.
+
 ## Switch a session tile to Pair Pilot, and back
 
 ```sh
@@ -172,7 +190,9 @@ Every pair command returns the same status:
 lines (`agent`, `navigator`, `tool`, `system`, `interrupt`, `note`, `warning`);
 `playhead` says how far behind live the player is, at what speed it plays and
 which edit (chapter) it is in; `chapters` lists every edit with its file,
-title, time and lines added and removed.
+title, time, lines added and removed and `author` (`agent`, or `navigator`
+for the human's edits while driving); `wheel` says who drives (`agent`,
+`handing` or `driving`).
 
 ## Errors
 
@@ -183,7 +203,11 @@ title, time and lines added and removed.
   `pair.seek` needs exactly one of `edit` (non-zero), `to=edit-start`,
   `chapter` (from 1) or `beats` (non-zero), `pair.speed` needs a `value` from
   0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16 (reverse playback was removed), and
-  `pair.settings` takes `pause_ms` 0–3000 and `narrate_first` true or false.
+  `pair.settings` takes `pause_ms` 0–3000 and `narrate_first` true or false,
+  and `pair.wheel` needs `action` take, now or handback (`note` only with
+  handback).
+- `PAIR_DRIVING` / `NOT_DRIVING` (`pair.wheel`, ADR 055): the human has the
+  wheel (hand back first), or there is nothing to hand back.
 - `SWITCH_BUSY` / `NO_SESSION` / `SESSION_IN_USE` / `NOT_LOADED`
   (`pair.switch`): the session is mid-turn, the session tile has no linked
   Copilot session yet, another process still holds it, or the tile's
