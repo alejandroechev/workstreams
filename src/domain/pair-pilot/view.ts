@@ -82,6 +82,8 @@ export type PlayerKeyAction =
   | { kind: "nextEdit" }
   | { kind: "live" }
   | { kind: "change"; dir: 1 | -1 }
+  /** Take the wheel, take it now, or hand back (ADR 055). */
+  | { kind: "wheel" }
   | { kind: "none" };
 
 type KeyLike = { code: string; altKey: boolean; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean };
@@ -91,7 +93,8 @@ type KeyLike = { code: string; altKey: boolean; shiftKey: boolean; metaKey: bool
  * box's word jumps and the app's Alt+arrow tile navigation): Option+Space
  * plays or pauses, Option+−/= slower/faster, Option+← the start of this edit
  * (twice: the previous one), Option+→ the next edit, Option+L live,
- * Option+↓/↑ the next or previous change mark. Matched on the physical key,
+ * Option+↓/↑ the next or previous change mark, Option+H take the wheel
+ * (ADR 055). Matched on the physical key,
  * since Option changes `key` on macOS. A held key is swallowed ("none"),
  * except the change jumps. Null: not a player key.
  */
@@ -116,6 +119,9 @@ export function playerKey(e: KeyLike & { repeat: boolean }): PlayerKeyAction | n
       break;
     case "KeyL":
       action = { kind: "live" };
+      break;
+    case "KeyH":
+      action = { kind: "wheel" };
       break;
     case "ArrowDown":
       return { kind: "change", dir: 1 };

@@ -8,7 +8,7 @@
  * backend's {@link PairPilotPort} (native SDK, or the fake pair agent).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { XMarkIcon } from "@heroicons/react/24/outline";
+import { HandRaisedIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import { useBackend } from "../backend/context";
 import { PairController, type PairSnapshot } from "../domain/pair-pilot/controller";
 import { PauseGate, realClock } from "../domain/pair-pilot/pacing";
@@ -17,7 +17,8 @@ import { nativeSpeechDeps } from "../domain/pair-pilot/native-speech";
 import { DEFAULT_PAIR_MODEL, type PairTileConfig } from "../domain/pair-pilot/types";
 import { baseSpeed, fileListEntries, isNarrow, playerKey, playerStatus, quickOpenKey, readPane, togglePane, type PaneId } from "../domain/pair-pilot/view";
 import { statOf } from "../domain/pair-pilot/diff";
-import { LiveMarks, lineAt } from "../domain/pair-pilot/marks";
+import { AuthorMemo, LiveMarks, lineAt } from "../domain/pair-pilot/marks";
+import { normalizeRel } from "../domain/pair-pilot/paths";
 import { BaselineMemo, type ChangeBaseline } from "../domain/pair-pilot/timeline";
 import { ConfigPersister } from "../domain/pair-pilot/persist";
 import { chipLabel, type SelectionChip } from "../domain/pair-pilot/context";
@@ -25,7 +26,7 @@ import { getAppSettings } from "../domain/app-settings";
 import { pairActivity } from "../domain/session-switch";
 import { AskBox, type EditorSelection, Pane, PairEditor, Rail, SettingsPane, StartScreen, ToolsPane, Transcript, type VoiceOption } from "./pair-pilot/PairPanels";
 import { PlayerBar, Subtitles } from "./pair-pilot/Player";
-import { FileHeader, FileSwitcher, readBaseline, readMarkMode, type MarkMode } from "./pair-pilot/FileHeader";
+import { FileHeader, FileSwitcher, NAVIGATOR_COLOR, readBaseline, readMarkMode, type MarkMode } from "./pair-pilot/FileHeader";
 import { ChangesPane } from "./pair-pilot/ChangesPane";
 import { EditCard, ThinkingCard } from "./pair-pilot/Overlays";
 import RepoExplorerTile from "./RepoExplorerTile";
@@ -278,6 +279,17 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   useEffect(() => {
     if (follow) setViewPath(null);
   }, [follow, agentDoc?.path]);
+  // Take the wheel (ADR 055): while you drive the editor is yours.
+  const wheelState = snapshot?.wheel.state ?? "agent";
+  const driving = wheelState === "driving";
+  const [driveError, setDriveError] = useState<string | null>(null);
+  // Handed back: with Follow file on, the editor shows the agent's file again.
+  const wasDriving = useRef(driving);
+  useEffect(() => {
+    if (wasDriving.current && !driving && follow) setViewPath(null);
+    if (!driving) setDriveError(null);
+    wasDriving.current = driving;
+  }, [driving, follow]);
   const openFile = useCallback(
     (rel: string) => {
       setOpened((o) => (o.includes(rel) ? o : [...o, rel]));
@@ -285,13 +297,15 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         setViewPath(null);
         return;
       }
-      setFollow(false);
+      // Driving, another file is opened for you to edit (yours is saved first); Follow file stays as it is.
+      if (driving) void controller.driveFlush();
+      else setFollow(false);
       // Already shown: keep it (and any selection in it) as it is.
       if (rel === viewPath) return;
       setViewPath(rel);
       readDisk(rel);
     },
-    [agentDoc?.path, viewPath, readDisk, setFollow],
+    [agentDoc?.path, viewPath, readDisk, setFollow, driving, controller],
   );
   const shownPath = viewPath ?? agentDoc?.path ?? null;
   // A tab's file at the playhead: never today's version passed off as the past (review #4).
@@ -300,6 +314,19 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const diskContent = viewPath !== null ? disk[diskKey(viewPath)] ?? "" : "";
   const shownContent = viewPath === null ? agentDoc?.content ?? "" : version?.state === "known" ? version.content : version?.state === "absent" ? "" : diskContent;
   const historical = viewPath === null || version?.state === "known";
+  // Driving, the shown file is opened for you (once per drive) and shows your text.
+  const requested = useRef(new Set<string>());
+  useEffect(() => {
+    if (!driving) {
+      requested.current.clear();
+      return;
+    }
+    if (shownPath === null || requested.current.has(shownPath)) return;
+    requested.current.add(shownPath);
+    controller.driveOpen(shownPath).catch((e: unknown) => setDriveError(e instanceof Error ? e.message : String(e)));
+  }, [driving, shownPath, controller]);
+  const driveFile = driving && shownPath !== null ? snapshot?.wheel.files[shownPath] ?? null : null;
+  const editorContent = driveFile ? driveFile.content : shownContent;
   const historyNote =
     behind && viewPath !== null && version?.state === "absent"
       ? `${viewPath} did not exist at this moment.`
@@ -337,11 +364,15 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const baselineMemo = useMemo(() => new BaselineMemo(), []);
   const position = snapshot?.playback.position ?? 0;
   const baseText = shownPath === null ? null : baselineMemo.get(controller.timeline, shownPath, position, baseline);
-  // Shown while the agent types (throttled, against the live text) and exact once the file settles.
-  const typing = viewPath === null && agentDoc?.caret != null;
+  // Shown while the agent types (throttled, against the live text) and exact once the file settles;
+  // while you drive, as you type (ADR 055).
+  const typing = (viewPath === null && agentDoc?.caret != null) || driveFile !== null;
   const liveMarks = useMemo(() => new LiveMarks(), []);
+  const authorMemo = useMemo(() => new AuthorMemo(), []);
   const [, setMarksTick] = useState(0);
-  const changes = liveMarks.update({ key: `${shownPath}\u0000${baseline}`, baseText, content: shownContent, typing, enabled: marks !== "off" });
+  const navEdits = shownPath === null ? [] : controller.timeline.navigatorEdits(shownPath, position);
+  if (driveFile) navEdits.push({ before: driveFile.before ?? "", after: driveFile.content });
+  const changes = authorMemo.get(liveMarks.update({ key: `${shownPath}\u0000${baseline}`, baseText, content: editorContent, typing, enabled: marks !== "off" }), navEdits, editorContent);
   // The trailing edge: the last text typed is always marked, even if no frame follows it.
   useEffect(() => {
     const due = liveMarks.dueIn();
@@ -373,6 +404,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     if (isFocused && workstreamVisible !== false && snapshot?.started) askRef.current?.focus();
   }, [isFocused, workstreamVisible, snapshot?.started]);
   const refocus = (e: React.SyntheticEvent) => {
+    // Driving, a click in the editor is for typing there.
+    if (driving) return;
     const t = e.target as HTMLElement;
     if (t.closest("input, select, textarea, [data-pp-keep-focus]")) return;
     askRef.current?.focus();
@@ -388,14 +421,29 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     }
     const action = playerKey(e);
     if (!action) return;
+    // Not the agent's turn at the wheel: only the wheel's key; the rest stay the editor's (word jumps).
+    if (wheelState !== "agent" && action.kind !== "wheel") return;
     e.preventDefault();
     e.stopPropagation();
-    if (action.kind === "playPause") controller.playPause();
+    if (action.kind === "wheel") toggleWheel();
+    else if (action.kind === "playPause") controller.playPause();
     else if (action.kind === "speed") controller.stepPlaySpeed(action.delta);
     else if (action.kind === "restartEdit") void controller.restartEdit();
     else if (action.kind === "nextEdit") void controller.nextEdit();
     else if (action.kind === "live") controller.goLive();
     else if (action.kind === "change") goToChange(action.dir);
+  };
+
+  // Take the wheel, take it now, or hand back with the note in the ask box (ADR 055).
+  const handBack = () => {
+    const note = ask;
+    setAsk("");
+    void controller.handBack(note);
+  };
+  const toggleWheel = () => {
+    if (wheelState === "agent") controller.takeWheel();
+    else if (wheelState === "handing") controller.takeWheelNow();
+    else handBack();
   };
 
   // Selections that go with the next message (ADR 052).
@@ -513,11 +561,29 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         onFollow={setFollow}
         onOpenSwitcher={() => setSwitcher(true)}
         onOpenExplorer={() => shownPath && setExplorerPath(`${workspace.replace(/\/+$/, "")}/${shownPath}`)}
+        wheel={wheelState}
+        wheelKey={IS_MAC ? "⌥H" : "Alt+H"}
+        saveState={driving ? (snapshot.wheel.error ? "error" : snapshot.wheel.saving ? "saving" : snapshot.wheel.savedAt !== null ? "saved" : null) : null}
+        onTakeWheel={() => controller.takeWheel()}
+        onTakeNow={() => controller.takeWheelNow()}
+        onHandBack={handBack}
       />
       {switcher && (
         <FileSwitcher
           files={switcherFiles}
           onOpen={openFile}
+          onCreate={
+            driving
+              ? (path) => {
+                  const rel = normalizeRel(path);
+                  requested.current.add(rel);
+                  controller
+                    .driveOpen(rel, { create: true })
+                    .then(() => openFile(rel))
+                    .catch((e: unknown) => setDriveError(e instanceof Error ? e.message : String(e)));
+                }
+              : undefined
+          }
           onClose={() => {
             setSwitcher(false);
             askRef.current?.focus();
@@ -525,10 +591,27 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         />
       )}
       <div style={{ flex: 1, display: "flex", minHeight: 0, position: "relative" }}>
-        <div data-testid="pp-editor-area" style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, position: "relative" }}>
+        <div
+          data-testid="pp-editor-area"
+          data-driving={driving ? "true" : "false"}
+          style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, position: "relative", boxShadow: driving ? `inset 0 0 0 2px ${NAVIGATOR_COLOR}` : undefined }}
+        >
+          {driving && (
+            <div data-testid="pp-driving-banner" style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 10px", background: "#1f3532", color: NAVIGATOR_COLOR, fontSize: 12, flexShrink: 0 }}>
+              <HandRaisedIcon style={{ width: 14, height: 14, flexShrink: 0 }} />
+              <span>You&apos;re driving — the agent is waiting. Hand back when done.</span>
+              {(driveError ?? snapshot.wheel.error) && (
+                <span data-testid="pp-drive-error" style={{ color: "#f38ba8", marginLeft: "auto" }}>
+                  {driveError ?? snapshot.wheel.error}
+                </span>
+              )}
+            </div>
+          )}
           <PairEditor
             path={shownPath}
-            content={shownContent}
+            content={editorContent}
+            editable={driveFile !== null}
+            onEdit={(text) => shownPath && controller.driveEdit(shownPath, text)}
             live={viewPath === null ? agentDoc : null}
             scope={`pair-pilot/${tileId}`}
             obscuredBottom={subtitleHeight}
@@ -551,14 +634,14 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
             jumpRef={jumpToAgent}
             agentLines={viewPath === null && chapter && chapter.file === shownPath ? { startLine: chapter.startLine, endLine: Math.max(chapter.startLine, chapter.endLine) } : null}
           />
-          {historyNote && (
+          {historyNote && !driving && (
             <div data-testid="pp-history-note" style={{ position: "absolute", top: 6, left: 10, zIndex: 4, background: "#45302b", color: "#fab387", borderRadius: 9, padding: "2px 8px", fontSize: 11 }}>
               {historyNote}
             </div>
           )}
-          {stage && <EditCard stage={stage} position={snapshot.playback.position} total={snapshot.playback.chapters.length} />}
+          {stage && !driving && <EditCard stage={stage} position={snapshot.playback.position} total={snapshot.playback.chapters.length} />}
           {snapshot.thinking && !stage && <ThinkingCard thinking={snapshot.thinking} />}
-          <Subtitles ref={subtitlesRef} subtitle={snapshot.view.subtitle} command={snapshot.view.command} onCommand={() => openPane("tools")} />
+          {!driving && <Subtitles ref={subtitlesRef} subtitle={snapshot.view.subtitle} command={snapshot.view.command} onCommand={() => openPane("tools")} />}
         </div>
         {pane && paneBody && (
           <Pane id={pane} overlay={narrow}>
@@ -570,7 +653,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       <PlayerBar
         playback={snapshot.playback}
         paused={snapshot.paused}
-        label={playerStatus({ ...snapshot, behind: snapshot.playback.behind, speed: snapshot.playback.speed, pending: snapshot.playback.pending })}
+        label={driving ? "You're driving" : wheelState === "handing" ? "Handing over after this step…" : playerStatus({ ...snapshot, behind: snapshot.playback.behind, speed: snapshot.playback.speed, pending: snapshot.playback.pending })}
+        disabled={wheelState !== "agent"}
         status={snapshot.stopping ? "stopping" : snapshot.paused ? "paused" : snapshot.status}
         onPlayPause={() => controller.playPause()}
         onSlower={() => controller.stepPlaySpeed(-1)}
@@ -584,13 +668,18 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         ref={askRef}
         value={ask}
         waiting={snapshot.waitingQuestion !== null}
+        mode={driving ? "note" : "ask"}
         chips={chips.map((c) => ({ id: c.id, label: chipLabel(c) }))}
         onRemoveChip={(id) => setChips((c) => c.filter((x) => x.id !== id))}
         onChange={(v) => {
           setAsk(v);
-          controller.askInput(v);
+          if (!driving) controller.askInput(v);
         }}
         onSubmit={(v) => {
+          if (driving) {
+            handBack();
+            return;
+          }
           if (!v.trim()) return;
           const lines = visibleLines.current?.();
           const viewing = shownPath && lines && version?.state !== "absent" ? { path: shownPath, content: shownContent, startLine: lines.start, endLine: lines.end, current: !historical } : undefined;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LIVE_MARKS_THROTTLE_MS, LiveMarks, attributeChanges, lineAt, navigatorLines } from "../marks";
+import { AuthorMemo, LIVE_MARKS_THROTTLE_MS, LiveMarks, attributeChanges, lineAt, navigatorLines } from "../marks";
 import { lineChanges } from "../diff";
 
 const base = "one\ntwo\nthree\n";
@@ -156,5 +156,23 @@ describe("who made a change (ADR 055)", () => {
     const lines = navigatorLines([{ before: "a\nb\nc\n", after: "a\nc\n" }], "a\nc\n");
     const changes = attributeChanges(lineChanges("a\nb\nc\n", "a\nc\n"), lines);
     expect(changes).toEqual([{ kind: "deleted", startLine: 2, endLine: 1, removed: ["b"], author: "navigator" }]);
+  });
+});
+
+describe("AuthorMemo (ADR 055)", () => {
+  it("attributes only when the marks or the navigator's edits change, not on every frame", () => {
+    const memo = new AuthorMemo();
+    const edits = [{ before: "a\nb\n", after: "a\nB\n" }];
+    const changes = lineChanges("a\nb\n", "a\nB\n");
+    const first = memo.get(changes, edits, "a\nB\n");
+    expect(first).toEqual([{ kind: "modified", startLine: 2, endLine: 2, removed: ["b"], author: "navigator" }]);
+    expect(memo.get(changes, [...edits], "a\nB\nmore typed\n")).toBe(first);
+    expect(memo.computes).toBe(1);
+    const next = lineChanges("a\nb\n", "a\nB\nc\n");
+    expect(memo.get(next, edits, "a\nB\nc\n")).not.toBe(first);
+    expect(memo.computes).toBe(2);
+    // Nothing driven, or no marks: as they are.
+    expect(memo.get(changes, [], "x")).toBe(changes);
+    expect(memo.get(null, edits, "x")).toBeNull();
   });
 });

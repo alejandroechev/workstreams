@@ -55,3 +55,14 @@ describe("ChangesPane (ADR 054)", () => {
     expect(screen.getByTestId("pp-changes-summary").textContent).toBe("0 edits · 0 files");
   });
 });
+
+describe("ChangesPane: the navigator's edits (ADR 055)", () => {
+  it("marks them as yours", () => {
+    render(<ChangesPane chapters={[ch(1, "a.js", 1, 0), ch(2, "a.js", 1, 1, { author: "navigator", title: "Your edit" })]} current={null} onChapter={vi.fn()} />);
+    const rows = screen.getAllByTestId("pp-change");
+    expect(rows[0]!.getAttribute("data-author")).toBe("agent");
+    expect(rows[1]!.getAttribute("data-author")).toBe("navigator");
+    expect(rows[1]!.textContent).toContain("You");
+    expect(rows[0]!.textContent).not.toContain("You");
+  });
+});

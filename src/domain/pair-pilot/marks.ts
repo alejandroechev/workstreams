@@ -130,3 +130,24 @@ export function attributeChanges(changes: LineChange[], lines: ReadonlySet<numbe
     return theirs ? { ...c, author: "navigator" as const } : c;
   });
 }
+
+/** {@link attributeChanges}, recomputed only when the marks or the navigator's edits change (not per typed frame). */
+export class AuthorMemo {
+  private changes: LineChange[] | null = null;
+  private edits: ReadonlyArray<{ before: string; after: string }> = [];
+  private out: LineChange[] | null = null;
+  /** How many attributions were computed (for tests). */
+  computes = 0;
+
+  get(changes: LineChange[] | null, edits: ReadonlyArray<{ before: string; after: string }>, content: string): LineChange[] | null {
+    if (changes === null || edits.length === 0) return changes;
+    const same = changes === this.changes && edits.length === this.edits.length && edits.every((e, i) => e.before === this.edits[i]!.before && e.after === this.edits[i]!.after);
+    if (!same) {
+      this.changes = changes;
+      this.edits = edits;
+      this.computes++;
+      this.out = attributeChanges(changes, navigatorLines(edits, content));
+    }
+    return this.out;
+  }
+}

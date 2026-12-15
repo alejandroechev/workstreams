@@ -8,15 +8,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowTopRightOnSquareIcon,
+  ArrowUturnRightIcon,
   ArrowsUpDownIcon,
+  BoltIcon,
+  CheckCircleIcon,
   ChevronDownIcon,
   ChevronUpIcon,
   DocumentIcon,
   ExclamationTriangleIcon,
+  HandRaisedIcon,
   MagnifyingGlassIcon,
   MapPinIcon,
   PencilIcon,
+  PlusIcon,
 } from "@heroicons/react/24/outline";
+import type { WheelState } from "../../domain/pair-pilot/wheel";
 import type { ChangeBaseline, Chapter } from "../../domain/pair-pilot/timeline";
 import type { FileMarker } from "../../domain/pair-pilot/view";
 
@@ -70,6 +76,57 @@ export interface FileHeaderProps {
   onFollowScroll(on: boolean): void;
   onOpenSwitcher(): void;
   onOpenExplorer(): void;
+  /** Take the wheel (ADR 055): who drives, the key, and the navigator's save state while driving. */
+  wheel?: WheelState;
+  wheelKey?: string;
+  saveState?: "saving" | "saved" | "error" | null;
+  onTakeWheel?(): void;
+  onTakeNow?(): void;
+  onHandBack?(): void;
+}
+
+/** The navigator's colour while driving (ADR 055). */
+export const NAVIGATOR_COLOR = "#94e2d5";
+
+const SAVE_LABELS = { saving: "Saving…", saved: "Saved", error: "Not saved" } as const;
+
+/** Take the wheel, Take it now while the agent finishes its step, or Hand back while driving. */
+function WheelControls(p: FileHeaderProps) {
+  const wheel = p.wheel ?? "agent";
+  const accent: React.CSSProperties = { ...headBtn, color: "#11111b", background: NAVIGATOR_COLOR, border: "none", fontWeight: 600 };
+  if (wheel === "agent") {
+    return (
+      <button data-testid="pp-take-wheel" title={`Take the wheel: edit the code yourself; the agent waits until you hand back (${p.wheelKey ?? "Option+H"})`} onClick={p.onTakeWheel} style={{ ...headBtn, color: NAVIGATOR_COLOR, borderColor: `${NAVIGATOR_COLOR}88` }}>
+        <HandRaisedIcon style={icon} /> Take the wheel
+      </button>
+    );
+  }
+  if (wheel === "handing") {
+    return (
+      <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+        <span data-testid="pp-wheel-status" style={{ color: NAVIGATOR_COLOR, whiteSpace: "nowrap" }}>
+          Handing over after this step…
+        </span>
+        <button data-testid="pp-take-now" title="End the agent's step now (it is interrupted)" onClick={p.onTakeNow} style={{ ...headBtn, color: NAVIGATOR_COLOR }}>
+          <BoltIcon style={icon} /> Take it now
+        </button>
+      </span>
+    );
+  }
+  return (
+    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+      <button data-testid="pp-hand-back" title="Save and hand the wheel back to the agent, with the note in the box (⌘/Ctrl+Enter)" onClick={p.onHandBack} style={accent}>
+        <ArrowUturnRightIcon style={icon} /> Hand back
+      </button>
+      {p.saveState && (
+        <span data-testid="pp-save-state" data-state={p.saveState} style={{ display: "inline-flex", alignItems: "center", gap: 3, color: p.saveState === "error" ? "#f38ba8" : "#7f849c", whiteSpace: "nowrap" }}>
+          {p.saveState === "saved" && <CheckCircleIcon style={{ width: 12, height: 12, color: NAVIGATOR_COLOR }} />}
+          {p.saveState === "error" && <ExclamationTriangleIcon style={{ width: 12, height: 12 }} />}
+          {SAVE_LABELS[p.saveState]}
+        </span>
+      )}
+    </span>
+  );
 }
 
 /**
@@ -101,6 +158,8 @@ export function FileHeader(p: FileHeaderProps) {
         )}
       </div>
       <div data-testid="pp-file-header-actions" style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
+        <WheelControls {...p} />
+        <span style={{ width: 1, height: 16, background: "#313244", margin: "0 2px" }} />
         <button data-testid="pp-follow" aria-pressed={p.follow} title={p.follow ? "Showing the agent's file" : "Show the agent's file"} onClick={() => p.onFollow(!p.follow)} style={toggle(p.follow)}>
           <MapPinIcon style={icon} /> Follow file
         </button>
@@ -162,16 +221,23 @@ export function filterFiles(files: ReadonlyArray<{ path: string; marker: FileMar
 }
 
 /** "Open file…": a filterable list of the workspace's files; ↑/↓ and Enter pick, Escape closes. */
-export function FileSwitcher({ files, onOpen, onClose }: { files: ReadonlyArray<{ path: string; marker: FileMarker }>; onOpen(path: string): void; onClose(): void }) {
+export function FileSwitcher({ files, onOpen, onClose, onCreate }: { files: ReadonlyArray<{ path: string; marker: FileMarker }>; onOpen(path: string): void; onClose(): void; /** While driving (ADR 055): offer to create a file no path matches exactly. */ onCreate?(path: string): void }) {
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const input = useRef<HTMLInputElement | null>(null);
   const shown = useMemo(() => filterFiles(files, query).slice(0, 200), [files, query]);
   useEffect(() => input.current?.focus(), []);
   useEffect(() => setActive(0), [query]);
+  const typed = query.trim();
+  const creatable = onCreate && typed && !files.some((f) => f.path === typed) ? typed : null;
   const pick = (path: string | undefined) => {
     if (!path) return;
     onOpen(path);
+    onClose();
+  };
+  const create = () => {
+    if (!creatable) return;
+    onCreate?.(creatable);
     onClose();
   };
   return (
@@ -194,7 +260,8 @@ export function FileSwitcher({ files, onOpen, onClose }: { files: ReadonlyArray<
               setActive((a) => Math.max(0, a - 1));
             } else if (e.key === "Enter") {
               e.preventDefault();
-              pick(shown[active]?.path);
+              if (shown[active]) pick(shown[active].path);
+              else create();
             } else if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();
@@ -205,7 +272,17 @@ export function FileSwitcher({ files, onOpen, onClose }: { files: ReadonlyArray<
         />
       </div>
       <div style={{ overflowY: "auto", padding: 4 }}>
-        {shown.length === 0 && <div style={{ color: "#6c7086", padding: 6, fontSize: 11 }}>No file matches.</div>}
+        {shown.length === 0 && !creatable && <div style={{ color: "#6c7086", padding: 6, fontSize: 11 }}>No file matches.</div>}
+        {creatable && (
+          <button
+            data-testid="pp-switcher-create"
+            onClick={create}
+            style={{ display: "flex", width: "100%", alignItems: "center", gap: 6, padding: "4px 6px", border: "none", borderRadius: 4, background: shown.length === 0 ? "#313244" : "transparent", color: NAVIGATOR_COLOR, cursor: "pointer", fontSize: 11, fontFamily: "ui-monospace, monospace", textAlign: "left" }}
+          >
+            <PlusIcon style={{ width: 12, height: 12 }} />
+            Create {creatable}
+          </button>
+        )}
         {shown.map((f, i) => (
           <button
             key={f.path}

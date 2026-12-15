@@ -76,6 +76,7 @@ tile's own handler, or the OS — so they never reach `parseKeyAction`.
 | `Alt+ArrowRight (Pair Pilot)` | `Option+→` | Jump to the start of the agent's next edit, or back to live after the last one | Pair Pilot |
 | `Alt+L (Pair Pilot)` | `Option+L` | Go back to live and play, unless the ask box holds the pause | Pair Pilot |
 | `Alt+ArrowDown / Alt+ArrowUp (Pair Pilot)` | `Option+↓ / Option+↑` | Move to the next or previous line the agent changed in the shown file | Pair Pilot |
+| `Alt+H (Pair Pilot)` | `Option+H` | Take the wheel from the Pair Pilot agent (it finishes its step, then waits while you edit); while handing over, take it now; while you drive, hand back with the note in the box (also Cmd/Ctrl+Enter there) | Pair Pilot |
 | `Ctrl+P (Pair Pilot)` | `Cmd+P` | Open any workspace file in the Pair Pilot editor by typing part of its name | Pair Pilot |
 | `Escape` | — | Leave fullscreen, close the open modal, dismiss a context menu or search overlay, or release focus from a terminal | Tile shell |
 

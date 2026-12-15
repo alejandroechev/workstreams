@@ -657,3 +657,64 @@ describe("PairEditor: your scroll position survives a seek's text change", () =>
     expect(ed().scrollTop).toBe(10);
   });
 });
+
+describe("PairEditor while the navigator drives (ADR 055)", () => {
+  const ed = () => fakeMonaco.editor as FakeEditor;
+
+  it("is editable, and reports your edits (as LF text), never the text it applies itself", () => {
+    const onEdit = vi.fn();
+    const { rerender } = render(<PairEditor path="a.js" content={"a\n"} live={null} editable onEdit={onEdit} />);
+    expect(ed().options.readOnly).toBe(false);
+    expect(screen.getByTestId("pp-editor").getAttribute("data-editable")).toBe("true");
+    ed().type("a\nb\n");
+    expect(onEdit).toHaveBeenCalledWith("a\nb\n");
+    onEdit.mockClear();
+    // A text the tile hands it (the save echo, another file) is not an edit of yours.
+    rerender(<PairEditor path="a.js" content={"a\nb\nc\n"} live={null} editable onEdit={onEdit} />);
+    expect(onEdit).not.toHaveBeenCalled();
+    rerender(<PairEditor path="a.js" content={"a\nb\nc\n"} live={null} onEdit={onEdit} />);
+    expect(ed().options.readOnly).toBe(true);
+    ed().type("x");
+    expect(onEdit).not.toHaveBeenCalled();
+  });
+
+  it("marks your changes in your colour, their hover saying You", () => {
+    render(
+      <PairEditor
+        path="a.js"
+        content={"1\n2\n3\n"}
+        live={null}
+        changes={[
+          { kind: "modified", startLine: 2, endLine: 2, removed: ["two"], author: "navigator" },
+          { kind: "deleted", startLine: 3, endLine: 2, removed: ["gone"], author: "navigator" },
+          { kind: "added", startLine: 1, endLine: 1, removed: [] },
+        ]}
+      />,
+    );
+    const marks = [...ed().collections.values()].find((c) => c.some((d) => String(d.options?.linesDecorationsClassName ?? d.options?.glyphMarginClassName ?? "").includes("pp-mark"))) ?? [];
+    expect(marks.map((d) => d.options?.linesDecorationsClassName ?? d.options?.glyphMarginClassName)).toEqual(["pp-mark pp-mark-nav", "pp-mark-deleted pp-mark-deleted-nav", "pp-mark pp-mark-added"]);
+    expect(marks[0]!.options).toMatchObject({ className: "pp-tint-nav", overviewRuler: { color: "#94e2d5" } });
+    expect((marks[0]!.options!.hoverMessage as { value: string }).value).toContain("You");
+    expect((marks[1]!.options!.glyphMarginHoverMessage as { value: string }).value).toMatch(/^You removed 1 line/);
+    expect(marks[2]!.options!.hoverMessage).toBeUndefined();
+  });
+});
+
+describe("AskBox as the hand-back note (ADR 055)", () => {
+  it("Enter is a new line; ⌘/Ctrl+Enter hands back with the note; the button says Hand back", () => {
+    const onSubmit = vi.fn();
+    render(<AskBox value="" waiting={false} mode="note" onChange={vi.fn()} onSubmit={onSubmit} />);
+    const ask = screen.getByTestId("pp-ask") as HTMLTextAreaElement;
+    expect(ask.placeholder).toBe("Note for the agent (sent when you hand back)…");
+    fireEvent.keyDown(ask, { key: "Enter" });
+    expect(onSubmit).not.toHaveBeenCalled();
+    fireEvent.keyDown(ask, { key: "Enter", metaKey: true });
+    fireEvent.keyDown(ask, { key: "Enter", ctrlKey: true });
+    expect(onSubmit).toHaveBeenCalledTimes(2);
+    const send = screen.getByTestId("pp-send") as HTMLButtonElement;
+    expect(send.textContent).toBe("Hand back");
+    expect(send.disabled).toBe(false);
+    fireEvent.click(send);
+    expect(onSubmit).toHaveBeenCalledTimes(3);
+  });
+});

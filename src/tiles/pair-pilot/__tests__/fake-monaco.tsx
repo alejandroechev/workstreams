@@ -119,6 +119,13 @@ export function createFakeEditor() {
     onMouseDown: (fn: (e: unknown) => void) => ((handlers.mousedown = fn), { dispose: () => delete handlers.mousedown }),
     onDidChangeCursorSelection: (fn: (e: unknown) => void) => ((handlers.selection = fn), { dispose: () => delete handlers.selection }),
     onKeyDown: (fn: (e: unknown) => void) => ((handlers.keydown = fn), { dispose: () => delete handlers.keydown }),
+    onDidChangeModelContent: (fn: (e: unknown) => void) => ((handlers.content = fn), { dispose: () => delete handlers.content }),
+    /** Types into the editor the way you would: the model changes, then the content event fires (read-only: nothing happens). */
+    type(value: string) {
+      if (editor.options.readOnly === true) return;
+      model.value = value;
+      handlers.content?.({});
+    },
     /** Makes a selection the way the keyboard would. */
     select(startLine: number, startColumn: number, endLine: number, endColumn: number) {
       handlers.selection?.({ source: "keyboard", selection: { startLineNumber: startLine, startColumn, endLineNumber: endLine, endColumn, isEmpty: () => startLine === endLine && startColumn === endColumn } });

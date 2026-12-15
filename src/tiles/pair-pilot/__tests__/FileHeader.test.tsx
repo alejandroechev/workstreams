@@ -141,3 +141,66 @@ describe("FileSwitcher", () => {
     expect(onOpen).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("FileHeader: take the wheel (ADR 055)", () => {
+  it("offers Take the wheel with its key while the agent drives", () => {
+    const onTakeWheel = vi.fn();
+    header({ wheel: "agent", onTakeWheel, wheelKey: "⌥H" });
+    const take = screen.getByTestId("pp-take-wheel");
+    expect(take.textContent).toContain("Take the wheel");
+    expect(take.getAttribute("title")).toContain("⌥H");
+    expect(take.querySelector("svg")).not.toBeNull();
+    expect(take.closest("[data-testid=pp-file-header-actions]")).not.toBeNull();
+    fireEvent.click(take);
+    expect(onTakeWheel).toHaveBeenCalled();
+    expect(screen.queryByTestId("pp-hand-back")).toBeNull();
+  });
+
+  it("while handing over: the status and Take it now (and a way to cancel)", () => {
+    const onTakeNow = vi.fn();
+    const onHandBack = vi.fn();
+    header({ wheel: "handing", onTakeNow, onHandBack });
+    expect(screen.getByTestId("pp-wheel-status").textContent).toBe("Handing over after this step…");
+    fireEvent.click(screen.getByTestId("pp-take-now"));
+    expect(onTakeNow).toHaveBeenCalled();
+    expect(screen.queryByTestId("pp-take-wheel")).toBeNull();
+  });
+
+  it("while driving: Hand back and the save state", () => {
+    const onHandBack = vi.fn();
+    const { rerender } = render(<div />);
+    rerender(<div />);
+    header({ wheel: "driving", onHandBack, saveState: "saving" });
+    expect(screen.getByTestId("pp-save-state").textContent).toBe("Saving…");
+    fireEvent.click(screen.getByTestId("pp-hand-back"));
+    expect(onHandBack).toHaveBeenCalled();
+    cleanup();
+    header({ wheel: "driving", onHandBack, saveState: "saved" });
+    expect(screen.getByTestId("pp-save-state").textContent).toBe("Saved");
+    cleanup();
+    header({ wheel: "driving", onHandBack, saveState: "error" });
+    expect(screen.getByTestId("pp-save-state").textContent).toBe("Not saved");
+  });
+});
+
+describe("FileSwitcher: creating a file while driving (ADR 055)", () => {
+  it("offers Create <path> for a path no file has, and creates it with Enter or a click", () => {
+    const onCreate = vi.fn();
+    const onClose = vi.fn();
+    render(<FileSwitcher files={[{ path: "src/a.js", marker: null }]} onOpen={vi.fn()} onClose={onClose} onCreate={onCreate} />);
+    expect(screen.queryByTestId("pp-switcher-create")).toBeNull();
+    fireEvent.change(screen.getByTestId("pp-switcher-input"), { target: { value: "src/a.js" } });
+    expect(screen.queryByTestId("pp-switcher-create")).toBeNull();
+    fireEvent.change(screen.getByTestId("pp-switcher-input"), { target: { value: "notes/todo.md" } });
+    expect(screen.getByTestId("pp-switcher-create").textContent).toBe("Create notes/todo.md");
+    fireEvent.keyDown(screen.getByTestId("pp-switcher-input"), { key: "Enter" });
+    expect(onCreate).toHaveBeenCalledWith("notes/todo.md");
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("without onCreate (the agent drives) there is no Create", () => {
+    render(<FileSwitcher files={[]} onOpen={vi.fn()} onClose={vi.fn()} />);
+    fireEvent.change(screen.getByTestId("pp-switcher-input"), { target: { value: "x.js" } });
+    expect(screen.queryByTestId("pp-switcher-create")).toBeNull();
+  });
+});

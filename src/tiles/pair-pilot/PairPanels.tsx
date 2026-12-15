@@ -7,6 +7,7 @@
 import { forwardRef, useCallback, useEffect, useRef, useState } from "react";
 import Editor, { type OnMount } from "@monaco-editor/react";
 import {
+  ArrowUturnRightIcon,
   ChatBubbleLeftRightIcon,
   CodeBracketIcon,
   Cog6ToothIcon,
@@ -384,6 +385,8 @@ export function PairEditor({
   onUserScroll,
   jumpRef,
   agentLines = null,
+  editable = false,
+  onEdit,
 }: {
   path: string | null;
   content: string;
@@ -415,6 +418,10 @@ export function PairEditor({
   jumpRef?: { current: (() => void) | null };
   /** Where the agent last worked in this file, when it is not typing (its edit's lines). */
   agentLines?: { startLine: number; endLine: number } | null;
+  /** The navigator drives (ADR 055): the editor is theirs to edit. */
+  editable?: boolean;
+  /** Their edit: the whole text, in LF (never a text the editor was handed). */
+  onEdit?(text: string): void;
 }) {
   const editorRef = useRef<{ editor: MonacoEditor; monaco: Monaco } | null>(null);
   const decorations = useRef<string[]>([]);
@@ -444,6 +451,13 @@ export function PairEditor({
   }, []);
   const contextRef = useRef(selectionContext);
   contextRef.current = selectionContext;
+  const editableRef = useRef(editable);
+  editableRef.current = editable;
+  const onEditRef = useRef(onEdit);
+  onEditRef.current = onEdit;
+  useEffect(() => {
+    editorRef.current?.editor.updateOptions({ readOnly: !editable, domReadOnly: !editable });
+  }, [editable, mounted]);
   // The raw text (newlines as in the file); the model holds it in LF.
   const rawRef = useRef(content);
   rawRef.current = content;
@@ -537,15 +551,18 @@ export function PairEditor({
     const on = markMode !== "off" && changes !== null;
     m.editor.updateOptions({ glyphMargin: on, lineDecorationsWidth: on ? 8 : 4 });
     const lines = model.getLineCount?.() ?? Math.max(1, toLf(content).split("\n").length);
-    const colors = { added: "#a6e3a1", modified: "#f9e2af", deleted: "#f38ba8" };
+    const colors = { added: "#a6e3a1", modified: "#f9e2af", deleted: "#f38ba8", nav: "#94e2d5" };
     const removedHover = (removed: readonly string[], label: string) => ({ value: `${label}\n\n\`\`\`\n${removed.join("\n")}\n\`\`\`` });
     const next: Parameters<MonacoEditor["deltaDecorations"]>[1] = [];
     for (const c of on ? changes : []) {
+      // The navigator's own changes while driving show in their colour, "You" on hover (ADR 055).
+      const nav = c.author === "navigator";
       if (c.kind === "deleted") {
         const line = Math.min(lines, Math.max(1, c.startLine));
+        const label = `${nav ? "You removed" : "Removed"} ${c.removed.length} line${c.removed.length === 1 ? "" : "s"}:`;
         next.push({
           range: new m.monaco.Range(line, 1, line, 1),
-          options: { glyphMarginClassName: "pp-mark-deleted", glyphMarginHoverMessage: removedHover(c.removed, `Removed ${c.removed.length} line${c.removed.length === 1 ? "" : "s"}:`), overviewRuler: { color: colors.deleted, position: 1 } },
+          options: { glyphMarginClassName: nav ? "pp-mark-deleted pp-mark-deleted-nav" : "pp-mark-deleted", glyphMarginHoverMessage: removedHover(c.removed, label), overviewRuler: { color: nav ? colors.nav : colors.deleted, position: 1 } },
         });
         continue;
       }
@@ -553,10 +570,11 @@ export function PairEditor({
         range: new m.monaco.Range(c.startLine, 1, c.endLine, 1),
         options: {
           isWholeLine: true,
-          linesDecorationsClassName: `pp-mark pp-mark-${c.kind}`,
-          className: `pp-tint-${c.kind}`,
-          overviewRuler: { color: colors[c.kind], position: 1 },
+          linesDecorationsClassName: nav ? "pp-mark pp-mark-nav" : `pp-mark pp-mark-${c.kind}`,
+          className: nav ? "pp-tint-nav" : `pp-tint-${c.kind}`,
+          overviewRuler: { color: nav ? colors.nav : colors[c.kind], position: 1 },
           ...(c.removed.length > 0 ? { glyphMarginHoverMessage: removedHover(c.removed, "Was:") } : {}),
+          ...(nav ? { hoverMessage: { value: `**You** changed ${c.kind === "added" ? "added" : "this"} while driving` } } : {}),
         },
       });
     }
@@ -696,11 +714,21 @@ export function PairEditor({
             }),
           ]
         : []),
-      // Scrolling by hand with the keyboard (the editor is read-only: these only move the view).
+      // Scrolling by hand with the keyboard (read-only, these only move the view; editing, they move the caret).
       editor.onKeyDown((e) => {
         const key = (e as unknown as { browserEvent?: KeyboardEvent }).browserEvent?.key ?? "";
-        if (SCROLL_KEYS.has(key)) userScrolled();
+        if (SCROLL_KEYS.has(key) && !editableRef.current) userScrolled();
       }),
+      // The navigator's own edits while driving (ADR 055); the texts applied above are not theirs.
+      ...(typeof editor.onDidChangeModelContent === "function"
+        ? [
+            editor.onDidChangeModelContent(() => {
+              if (applying.current || !editableRef.current) return;
+              const value = editor.getModel()?.getValue();
+              if (value !== undefined) onEditRef.current?.(value);
+            }),
+          ]
+        : []),
       editor.onDidChangeCursorSelection((e) => {
         // Only the user's own selections count: not the agent's typing moving one ("modelChange"),
         // nor Monaco restoring a tab's saved one ("restoreState"), nor code setting one ("api").
@@ -726,7 +754,14 @@ export function PairEditor({
     };
     const model = editor.getModel();
     if (model && model.getEOL() !== "\n") model.setEOL(0);
-    if (model && model.getValue() !== toLf(content)) model.setValue(toLf(content));
+    if (model && model.getValue() !== toLf(content)) {
+      applying.current = true;
+      try {
+        model.setValue(toLf(content));
+      } finally {
+        applying.current = false;
+      }
+    }
     // Not following, a file shown again (the editor remounted) opens where you left it.
     const back = autoScrollRef.current ? undefined : held.current.get(pathRef.current ?? "");
     if (back !== undefined) editor.setScrollTop(back);
@@ -736,6 +771,7 @@ export function PairEditor({
     <div
       data-testid="pp-editor"
       data-path={path ?? ""}
+      data-editable={editable ? "true" : "false"}
       data-length={content.length}
       // Scrolling by hand: the wheel or trackpad, or grabbing the scrollbar.
       onWheelCapture={userScrolled}
@@ -759,6 +795,9 @@ export function PairEditor({
           ".pp-mark{margin-left:3px;width:3px!important}",
           ".pp-mark-added{background:#a6e3a1}",
           ".pp-mark-modified{background:#f9e2af}",
+          ".pp-mark-nav{background:#94e2d5}",
+          ".pp-tint-nav{background:rgba(148,226,213,0.08)}",
+          ".pp-mark-deleted.pp-mark-deleted-nav{border-left-color:#94e2d5}",
           ".pp-mark-typing{background:#89b4fa;width:4px!important;animation:pp-typing 0.9s ease-in-out infinite}",
           "@keyframes pp-typing{0%,100%{opacity:1}50%{opacity:0.35}}",
           ".pp-tint-added{background:rgba(166,227,161,0.07)}",
@@ -777,7 +816,7 @@ export function PairEditor({
           defaultValue={content}
           theme="vs-dark"
           onMount={onMount}
-          options={{ readOnly: true, minimap: { enabled: false }, fontSize: 12, scrollBeyondLastLine: false, wordWrap: "on", domReadOnly: true, smoothScrolling: true, overviewRulerLanes: 2 }}
+          options={{ readOnly: !editable, minimap: { enabled: false }, fontSize: 12, scrollBeyondLastLine: false, wordWrap: "on", domReadOnly: !editable, smoothScrolling: true, overviewRulerLanes: 2 }}
         />
       )}
     </div>
@@ -874,8 +913,18 @@ function recognition(): (new () => Recognition) | null {
  */
 export const AskBox = forwardRef<
   HTMLTextAreaElement,
-  { value: string; waiting: boolean; chips?: Array<{ id: number; label: string }>; onRemoveChip?(id: number): void; onChange(v: string): void; onSubmit(v: string): void }
+  {
+    value: string;
+    waiting: boolean;
+    chips?: Array<{ id: number; label: string }>;
+    onRemoveChip?(id: number): void;
+    onChange(v: string): void;
+    onSubmit(v: string): void;
+    /** "note": while you drive it is the hand-back note (ADR 055): Enter is a new line, ⌘/Ctrl+Enter hands back. */
+    mode?: "ask" | "note";
+  }
 >(function AskBox(p, ref) {
+  const note = p.mode === "note";
   const inner = useRef<HTMLTextAreaElement | null>(null);
   const [dictating, setDictating] = useState<Recognition | null>(null);
   const [hint, setHint] = useState(false);
@@ -941,11 +990,12 @@ export const AskBox = forwardRef<
           data-testid="pp-ask"
           aria-label="Ask the agent"
           rows={ASK_MIN_LINES}
-          placeholder={p.waiting ? "Type your answer and press Enter" : "Type or dictate to pause · Enter sends · Shift+Enter new line"}
+          placeholder={note ? "Note for the agent (sent when you hand back)…" : p.waiting ? "Type your answer and press Enter" : "Type or dictate to pause · Enter sends · Shift+Enter new line"}
           value={p.value}
           onChange={(e) => p.onChange(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+            if (note ? e.metaKey || e.ctrlKey : !e.shiftKey) {
               e.preventDefault();
               p.onSubmit(p.value);
             }
@@ -956,9 +1006,16 @@ export const AskBox = forwardRef<
           <button data-testid="pp-mic" aria-label="Dictate" aria-pressed={dictating !== null} title={hint ? "Dictation: press the Fn key twice (macOS), or use the system's dictation" : "Dictate"} onClick={dictate} style={{ ...btn, justifyContent: "center", flex: 1, background: dictating ? "#f38ba8" : btn.background }}>
             <MicrophoneIcon style={{ width: 15, height: 15 }} />
           </button>
-          <button data-testid="pp-send" aria-label="Send" onClick={() => p.onSubmit(p.value)} disabled={!p.value.trim()} style={{ ...btn, justifyContent: "center", flex: 1, background: "#89b4fa", color: "#11111b", border: "none" }}>
-            <PaperAirplaneIcon style={{ width: 13, height: 13 }} /> Send
-          </button>
+          {note ? (
+            <button data-testid="pp-send" aria-label="Hand back" title="Hand back with this note (⌘/Ctrl+Enter)" onClick={() => p.onSubmit(p.value)} style={{ ...btn, justifyContent: "center", flex: 1, background: "#94e2d5", color: "#11111b", border: "none", whiteSpace: "nowrap" }}>
+              <ArrowUturnRightIcon style={{ width: 13, height: 13 }} />
+              Hand back
+            </button>
+          ) : (
+            <button data-testid="pp-send" aria-label="Send" onClick={() => p.onSubmit(p.value)} disabled={!p.value.trim()} style={{ ...btn, justifyContent: "center", flex: 1, background: "#89b4fa", color: "#11111b", border: "none" }}>
+              <PaperAirplaneIcon style={{ width: 13, height: 13 }} /> Send
+            </button>
+          )}
         </div>
       </div>
       {hint && (

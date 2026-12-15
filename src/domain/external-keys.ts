@@ -140,6 +140,13 @@ export const EXTERNAL_KEY_BINDINGS: readonly ExternalKeyBinding[] = [
     surface: "Pair Pilot",
   },
   {
+    id: "pair-take-wheel",
+    combo: "Alt+H (Pair Pilot)",
+    macCombo: "Option+H",
+    description: "Take the wheel from the Pair Pilot agent (it finishes its step, then waits while you edit); while handing over, take it now; while you drive, hand back with the note in the box (also Cmd/Ctrl+Enter there)",
+    surface: "Pair Pilot",
+  },
+  {
     id: "pair-open-file",
     combo: "Ctrl+P (Pair Pilot)",
     macCombo: "Cmd+P",

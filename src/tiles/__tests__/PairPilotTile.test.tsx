@@ -562,3 +562,48 @@ describe("Follow file and Follow scroll", () => {
     expect(screen.getByTestId("pp-follow-scroll").getAttribute("aria-pressed")).toBe("true");
   });
 });
+
+describe("take the wheel (ADR 055)", () => {
+  it("Option+H takes it; you edit a file (saved), the player is off; ⌘+Enter hands back with the note and the agent acknowledges", async () => {
+    const { backend } = setup(JSON.stringify({ pair: { transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }), W, { "f.js": "one\ntwo\n" });
+    const tile = await screen.findByTestId("pp-tile");
+    expect(screen.getByTestId("pp-take-wheel")).toBeTruthy();
+    fireEvent.keyDown(tile, { code: "KeyH", altKey: true });
+    await waitFor(() => expect(screen.getByTestId("pp-driving-banner").textContent).toContain("You're driving — the agent is waiting. Hand back when done."));
+    expect(screen.getByTestId("pp-editor-area").getAttribute("data-driving")).toBe("true");
+    expect(screen.getByTestId("pp-player").getAttribute("data-disabled")).toBe("true");
+    expect(screen.getByTestId("pp-status").textContent).toBe("You're driving");
+    expect(screen.queryByTestId("pp-subtitles")).toBeNull();
+    // Player keys are the editor's now (word jumps), not the player's.
+    const live = fireEvent.keyDown(tile, { code: "Space", altKey: true });
+    expect(live).toBe(true);
+    await openWithSwitcher("f.js");
+    await waitFor(() => expect(screen.getByTestId("pp-editor").getAttribute("data-editable")).toBe("true"));
+    fakeMonaco.editor!.type("one\nTWO\n");
+    await waitFor(async () => expect(await backend.readFile(`${W}/f.js`)).toBe("one\nTWO\n"), { timeout: 3000 });
+    await waitFor(() => expect(screen.getByTestId("pp-save-state").textContent).toBe("Saved"));
+    const ask = screen.getByTestId("pp-ask") as HTMLTextAreaElement;
+    expect(ask.placeholder).toBe("Note for the agent (sent when you hand back)…");
+    fireEvent.change(ask, { target: { value: "made two loud" } });
+    fireEvent.keyDown(ask, { key: "Enter", metaKey: true });
+    await waitFor(() => expect(screen.queryByTestId("pp-driving-banner")).toBeNull());
+    expect(ask.value).toBe("");
+    fireEvent.click(screen.getByTestId("pp-rail-chat"));
+    await waitFor(() => expect(screen.getAllByTestId("pp-entry").some((e) => e.textContent?.includes("Thanks for driving. I see you changed f.js. You said: made two loud."))).toBe(true), { timeout: 5000 });
+    expect(screen.getByTestId("pp-take-wheel")).toBeTruthy();
+  }, 20_000);
+
+  it("creates a file from the switcher while driving", async () => {
+    const { backend } = setup(JSON.stringify({ pair: { transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }));
+    fireEvent.click(await screen.findByTestId("pp-take-wheel"));
+    await screen.findByTestId("pp-driving-banner");
+    fireEvent.click(screen.getByTestId("pp-open-switcher"));
+    fireEvent.change(screen.getByTestId("pp-switcher-input"), { target: { value: "notes/todo.md" } });
+    fireEvent.click(screen.getByTestId("pp-switcher-create"));
+    await waitFor(() => expect(screen.getByTestId("pp-editor").getAttribute("data-path")).toBe("notes/todo.md"));
+    expect(await backend.readFile(`${W}/notes/todo.md`)).toBe("");
+    await waitFor(() => expect(screen.getByTestId("pp-editor").getAttribute("data-editable")).toBe("true"));
+    fireEvent.click(screen.getByTestId("pp-hand-back"));
+    await waitFor(() => expect(screen.queryByTestId("pp-driving-banner")).toBeNull());
+  });
+});

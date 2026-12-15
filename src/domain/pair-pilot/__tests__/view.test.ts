@@ -207,3 +207,11 @@ describe("miniDiff", () => {
     ]);
   });
 });
+
+describe("playerKey: take the wheel (ADR 055)", () => {
+  it("Option+H takes the wheel (or hands back), on the physical key", () => {
+    expect(playerKey({ code: "KeyH", altKey: true, shiftKey: false, metaKey: false, ctrlKey: false, repeat: false })).toEqual({ kind: "wheel" });
+    expect(playerKey({ code: "KeyH", altKey: true, shiftKey: false, metaKey: false, ctrlKey: false, repeat: true })).toEqual({ kind: "none" });
+    expect(playerKey({ code: "KeyH", altKey: false, shiftKey: false, metaKey: false, ctrlKey: false, repeat: false })).toBeNull();
+  });
+});

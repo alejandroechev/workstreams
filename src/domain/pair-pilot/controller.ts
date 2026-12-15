@@ -121,7 +121,8 @@ export interface PairThinking {
 /** Who has the wheel (ADR 055), and the files the navigator has open while driving (their text as on disk, newlines included). */
 export interface PairWheel {
   state: WheelState;
-  files: Record<string, { content: string; created: boolean }>;
+  /** `before`: the file as the drive found it (null: created). */
+  files: Record<string, { content: string; created: boolean; before: string | null }>;
   saving: boolean;
   /** When the last save landed (clock ms), and the last save problem. */
   savedAt: number | null;
@@ -492,7 +493,7 @@ export class PairController {
   private wheelState(): PairWheel {
     const d = this.drive;
     const files: PairWheel["files"] = {};
-    for (const f of d?.files.values() ?? []) files[f.path] = { content: f.content, created: f.before === null };
+    for (const f of d?.files.values() ?? []) files[f.path] = { content: f.content, created: f.before === null, before: f.before };
     return { state: this.wheel, files, saving: (d?.pending ?? 0) > 0, savedAt: d?.savedAt ?? null, error: d?.error ?? null };
   }
 

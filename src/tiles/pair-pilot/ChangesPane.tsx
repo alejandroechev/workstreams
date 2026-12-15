@@ -55,6 +55,7 @@ export function ChangesPane({ chapters, current, onChapter }: { chapters: readon
               {!closed &&
                 g.chapters.map((c) => {
                   const here = c.index === current;
+                  const yours = c.author === "navigator";
                   const diff = here ? miniDiff(c.before, c.after, 4) : [];
                   return (
                     <button
@@ -62,13 +63,14 @@ export function ChangesPane({ chapters, current, onChapter }: { chapters: readon
                       data-testid="pp-change"
                       data-index={c.index}
                       data-current={here ? "true" : "false"}
+                      data-author={yours ? "navigator" : "agent"}
                       onClick={() => onChapter(c.index)}
                       style={{
                         display: "block",
                         width: "100%",
                         textAlign: "left",
                         border: "none",
-                        borderLeft: here ? "3px solid #cba6f7" : "3px solid transparent",
+                        borderLeft: here ? `3px solid ${yours ? "#94e2d5" : "#cba6f7"}` : yours ? "3px solid #94e2d555" : "3px solid transparent",
                         background: here ? "#2a2540" : "transparent",
                         color: "#cdd6f4",
                         cursor: "pointer",
@@ -78,6 +80,7 @@ export function ChangesPane({ chapters, current, onChapter }: { chapters: readon
                     >
                       <div style={{ fontWeight: here ? 600 : 400 }}>
                         {c.index}. {c.title}
+                        {yours && <span style={{ color: "#94e2d5", fontWeight: 600 }}> · You</span>}
                       </div>
                       <div style={{ color: "#7f849c", fontSize: 10 }}>
                         {formatClock(c.t)} · <span style={{ color: "#a6e3a1" }}>+{c.added}</span> <span style={{ color: "#f38ba8" }}>−{c.removed}</span>

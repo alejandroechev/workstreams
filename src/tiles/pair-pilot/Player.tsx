@@ -96,7 +96,11 @@ export interface PlayerBarProps {
   onLive(): void;
   /** A click anywhere on the timeline (a chapter segment too) seeks there, like YouTube's. */
   onSeek(t: number): void;
+  /** The navigator drives (ADR 055): every control is off. */
+  disabled?: boolean;
 }
+
+const NAVIGATOR_COLOR = "#94e2d5";
 
 const playerBtn: React.CSSProperties = { height: 22, minWidth: 24, border: "1px solid #45475a", borderRadius: 4, background: "#2a2b3d", color: "#cdd6f4", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", padding: "0 4px" };
 const playerIcon = { width: 13, height: 13 };
@@ -112,6 +116,7 @@ function ChapterHover({ chapter, left }: { chapter: Chapter; left: string }) {
     >
       <div style={{ color: "#7f849c", fontSize: 10 }}>
         {formatClock(chapter.t)} · edit {chapter.index}
+        {chapter.author === "navigator" && <span style={{ color: NAVIGATOR_COLOR, fontWeight: 600 }}> · You</span>}
       </div>
       <div style={{ color: "#cdd6f4", fontSize: 12, fontWeight: 600 }}>{chapter.title}</div>
       <div style={{ fontSize: 11, color: "#a6adc8", fontFamily: "ui-monospace, monospace" }}>
@@ -137,26 +142,26 @@ export function PlayerBar(p: PlayerBarProps) {
   const segments = chapterSegments(chapters, live);
   const hovered = hover === null ? null : chapters[hover - 1] ?? null;
   return (
-    <div data-testid="pp-player" data-playhead={position} data-live={live} data-speed={speed} style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 8px", borderTop: "1px solid #313244", background: "#181825", flexShrink: 0 }}>
+    <div data-testid="pp-player" data-playhead={position} data-live={live} data-speed={speed} data-disabled={p.disabled ? "true" : "false"} style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 8px", borderTop: "1px solid #313244", background: "#181825", flexShrink: 0 }}>
       <div data-testid="pp-player-buttons" style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
-        <button data-testid="pp-play" aria-label={p.paused ? "Play" : "Pause"} title="Play / pause (Option+Space)" onClick={p.onPlayPause} style={{ ...playerBtn, background: "#89b4fa", color: "#11111b", border: "none" }}>
+        <button data-testid="pp-play" aria-label={p.paused ? "Play" : "Pause"} title="Play / pause (Option+Space)" disabled={p.disabled} onClick={p.onPlayPause} style={{ ...playerBtn, background: "#89b4fa", color: "#11111b", border: "none" }}>
           {p.paused ? <PlayOutlineIcon style={playerIcon} /> : <PauseIcon style={playerIcon} />}
         </button>
         <span data-testid="pp-speed" style={{ display: "inline-flex", alignItems: "center", border: "1px solid #45475a", borderRadius: 4, overflow: "hidden" }}>
-          <button data-testid="pp-slower" aria-label="Slower" title="Slower (Option+−)" disabled={speed <= PLAY_SPEEDS[0]} onClick={p.onSlower} style={{ ...playerBtn, border: "none", borderRadius: 0 }}>
+          <button data-testid="pp-slower" aria-label="Slower" title="Slower (Option+−)" disabled={p.disabled || speed <= PLAY_SPEEDS[0]} onClick={p.onSlower} style={{ ...playerBtn, border: "none", borderRadius: 0 }}>
             <MinusIcon style={playerIcon} />
           </button>
           <span data-testid="pp-speed-value" style={{ minWidth: 36, textAlign: "center", color: "#cdd6f4", fontSize: 11 }}>
             {speedLabel(speed)}
           </span>
-          <button data-testid="pp-faster" aria-label="Faster" title="Faster (Option+=)" disabled={speed >= PLAY_SPEEDS[PLAY_SPEEDS.length - 1]!} onClick={p.onFaster} style={{ ...playerBtn, border: "none", borderRadius: 0 }}>
+          <button data-testid="pp-faster" aria-label="Faster" title="Faster (Option+=)" disabled={p.disabled || speed >= PLAY_SPEEDS[PLAY_SPEEDS.length - 1]!} onClick={p.onFaster} style={{ ...playerBtn, border: "none", borderRadius: 0 }}>
             <PlusIcon style={playerIcon} />
           </button>
         </span>
-        <button data-testid="pp-restart" aria-label="Start of this edit" title="Start of this edit; twice: the previous edit (Option+←)" disabled={chapters.length === 0} onClick={p.onRestart} style={playerBtn}>
+        <button data-testid="pp-restart" aria-label="Start of this edit" title="Start of this edit; twice: the previous edit (Option+←)" disabled={p.disabled || chapters.length === 0} onClick={p.onRestart} style={playerBtn}>
           <ArrowUturnLeftIcon style={playerIcon} />
         </button>
-        <button data-testid="pp-next-edit" aria-label="Next edit" title="Next edit (Option+→)" disabled={!behind} onClick={p.onNextEdit} style={playerBtn}>
+        <button data-testid="pp-next-edit" aria-label="Next edit" title="Next edit (Option+→)" disabled={p.disabled || !behind} onClick={p.onNextEdit} style={playerBtn}>
           <ForwardIcon style={playerIcon} />
         </button>
       </div>
@@ -167,6 +172,7 @@ export function PlayerBar(p: PlayerBarProps) {
         data-testid="pp-timeline"
         onMouseLeave={() => setHover(null)}
         onClick={(e) => {
+          if (p.disabled) return;
           const r = e.currentTarget.getBoundingClientRect();
           if (r.width > 0) p.onSeek(Math.round(((e.clientX - r.left) / r.width) * live));
         }}
@@ -174,6 +180,7 @@ export function PlayerBar(p: PlayerBarProps) {
       >
         {segments.map((seg, i) => {
           const first = seg.chapters[0];
+          const navigator = first !== undefined && chapters[first - 1]?.author === "navigator";
           const current = chapter !== null && seg.chapters.includes(chapter.index);
           const played = live > 0 ? Math.max(0, Math.min(1, (position - seg.from) / Math.max(1, seg.to - seg.from))) : 1;
           return (
@@ -182,11 +189,12 @@ export function PlayerBar(p: PlayerBarProps) {
               data-testid="pp-chapter-seg"
               data-chapters={seg.chapters.join(",")}
               data-current={current ? "true" : "false"}
+              data-author={navigator ? "navigator" : "agent"}
               title={first ? undefined : "Before the first edit"}
               onMouseEnter={() => setHover(first ?? null)}
               style={{ position: "absolute", left: pct(seg.from), width: `calc(${pct(seg.to - seg.from)} - 2px)`, top: current ? 1 : 2, height: current ? 8 : 6, background: "#45475a", borderRadius: 2, overflow: "hidden" }}
             >
-              <div style={{ width: `${played * 100}%`, height: "100%", background: "#89b4fa" }} />
+              <div style={{ width: `${played * 100}%`, height: "100%", background: navigator ? NAVIGATOR_COLOR : "#89b4fa" }} />
             </div>
           );
         })}
@@ -201,7 +209,7 @@ export function PlayerBar(p: PlayerBarProps) {
               title={`${m.kind}: ${m.label} (${formatClock(m.t)})`}
               onClick={(e) => {
                 e.stopPropagation();
-                p.onSeek(m.t);
+                if (!p.disabled) p.onSeek(m.t);
               }}
               style={{ position: "absolute", left: pct(m.t), top: -4, width: 5, height: 5, marginLeft: -2, borderRadius: 3, background: MARKER_COLORS[m.kind], cursor: "pointer" }}
             />
@@ -210,7 +218,7 @@ export function PlayerBar(p: PlayerBarProps) {
         {hovered && <ChapterHover chapter={hovered} left={pct(hovered.t)} />}
       </div>
       {behind ? (
-        <button data-testid="pp-behind" onClick={p.onLive} title="Back to live (Option+L)" style={{ display: "inline-flex", alignItems: "center", gap: 4, background: "#f9e2af", color: "#11111b", border: "none", borderRadius: 9, padding: "2px 8px", fontSize: 11, cursor: "pointer", whiteSpace: "nowrap" }}>
+        <button data-testid="pp-behind" disabled={p.disabled} onClick={p.onLive} title="Back to live (Option+L)" style={{ display: "inline-flex", alignItems: "center", gap: 4, background: "#f9e2af", color: "#11111b", border: "none", borderRadius: 9, padding: "2px 8px", fontSize: 11, cursor: "pointer", whiteSpace: "nowrap" }}>
           <ArrowUturnRightIcon style={{ width: 11, height: 11 }} />
           {formatClock(p.playback.behindMs)} behind · Back to live
         </button>

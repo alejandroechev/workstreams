@@ -187,3 +187,52 @@ describe("PlayerBar (ADR 054)", () => {
     expect(screen.getByTestId("pp-playhead").style.left).toBe("100%");
   });
 });
+
+describe("PlayerBar while the navigator drives (ADR 055)", () => {
+  const live = (over: Partial<PairPlayback> = {}): PairPlayback => ({
+    behind: false,
+    behindMs: 0,
+    position: 120_000,
+    live: 120_000,
+    speed: 1,
+    markers: [],
+    pending: null,
+    chapters: [chapter(1, 10_000), chapter(2, 60_000, { author: "navigator", title: "Your edit", file: "b.js" })],
+    chapter: chapter(2, 60_000, { author: "navigator" }),
+    ...over,
+  });
+  const props = (over: Partial<Parameters<typeof PlayerBar>[0]> = {}) => ({
+    playback: live(),
+    paused: true,
+    label: "You're driving",
+    status: "paused",
+    onPlayPause: vi.fn(),
+    onSlower: vi.fn(),
+    onFaster: vi.fn(),
+    onRestart: vi.fn(),
+    onNextEdit: vi.fn(),
+    onLive: vi.fn(),
+    onSeek: vi.fn(),
+    ...over,
+  });
+
+  it("disables every control and the timeline", () => {
+    const p = props({ disabled: true });
+    render(<PlayerBar {...p} />);
+    for (const id of ["pp-play", "pp-slower", "pp-faster", "pp-restart", "pp-next-edit"]) expect((screen.getByTestId(id) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("pp-player").getAttribute("data-disabled")).toBe("true");
+    fireEvent.click(screen.getByTestId("pp-timeline"), { clientX: 10 });
+    expect(p.onSeek).not.toHaveBeenCalled();
+    expect(screen.getByTestId("pp-status").textContent).toBe("You're driving");
+  });
+
+  it("colours the navigator's chapters, and their hover card says You", () => {
+    render(<PlayerBar {...props()} />);
+    const segs = screen.getAllByTestId("pp-chapter-seg");
+    const nav = segs.find((s) => s.getAttribute("data-chapters") === "2")!;
+    expect(nav.getAttribute("data-author")).toBe("navigator");
+    expect(segs.find((s) => s.getAttribute("data-chapters") === "1")!.getAttribute("data-author")).toBe("agent");
+    fireEvent.mouseEnter(nav);
+    expect(screen.getByTestId("pp-chapter-hover").textContent).toContain("You");
+  });
+});
