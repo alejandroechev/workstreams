@@ -1576,6 +1576,19 @@ describe("PairController: take the wheel (ADR 055)", () => {
     await runUntil(clock, () => c.snapshot().wheel.state === "driving");
   });
 
+  it("a message sent while handing over is not lost: it interrupts the step, then you drive", async () => {
+    const { c, port, clock } = setup();
+    c.start("build it");
+    let first: string | undefined;
+    void call(port, "1", "type_code", { path: "a.js", code: "x".repeat(400), explanation: "Typing." }).then((r) => (first = r));
+    await runUntil(clock, () => (c.snapshot().liveDoc?.content.length ?? 0) > 10);
+    c.takeWheel();
+    await port.cli!({ requestId: "r", cmd: "pair.say", params: { text: "wait, use y" } });
+    await runUntil(clock, () => first !== undefined);
+    expect(first).toMatch(/^INTERRUPTED by the navigator\. Their words: "wait, use y"/);
+    await runUntil(clock, () => c.snapshot().wheel.state === "driving");
+  });
+
   it("taking the wheel while rewound jumps to live first; the player is refused while driving", async () => {
     const { c, port, clock } = setup();
     c.start("build it");

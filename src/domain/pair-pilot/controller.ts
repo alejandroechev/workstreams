@@ -602,7 +602,8 @@ export class PairController {
    */
   submit(text: string, ctx: SubmitContext = {}): void {
     const t = text.trim();
-    if (!t || this.wheel !== "agent") return;
+    // Driving, the ask box is the hand-back note; handing over, a message interrupts the step like any other.
+    if (!t || this.wheel === "driving") return;
     const moment = ctx.moment ?? this.moment();
     const viewing = ctx.resolvedViewing ?? (moment.behind ? this.viewingContext(ctx.viewing, moment) : undefined);
     // Enter goes live: a move still waiting to start is dropped.
@@ -1093,7 +1094,7 @@ export class PairController {
   /** A pair.* command from the agent CLI, handled exactly like the UI action. */
   async handleCli(req: PairCliRequest): Promise<PairCliStatus> {
     const p = req.params ?? {};
-    if (this.wheel !== "agent" && PLAYER_CMDS.has(req.cmd)) {
+    if (this.wheel !== "agent" && PLAYER_CMDS.has(req.cmd) && (this.wheel === "driving" || req.cmd !== "pair.say")) {
       throw new PairCliError("PAIR_DRIVING", "The navigator has the wheel: hand back first (pair.wheel action=handback note=…).");
     }
     switch (req.cmd) {
