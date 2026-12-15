@@ -885,7 +885,9 @@ pairings headless: an interruption ([transcript](pair-pilot/smoke-run.md)) and
 the player — rewind, hold, select the past, ask
 ([transcript](pair-pilot/smoke-run-v2.md)) — and a session switched from the
 Copilot CLI to Pair Pilot and back, recalling across both switches
-([transcript](pair-pilot/smoke-switch.md)).
+([transcript](pair-pilot/smoke-switch.md)), and taking the wheel mid-edit,
+changing the agent's line and handing back with a note
+([transcript](pair-pilot/smoke-run-wheel.md)).
 
 ## Diagram tile
 

@@ -33,7 +33,7 @@ fresh file contents.
   like the other player keys), and `pair.wheel action=take`.
 - It is an agreement: the agent's step in progress finishes normally
   (`wheel: "handing"`; the header and the player say "Handing over after this
-  step…"). **Take it now** (`action=now`, or Option+H again) ends the step
+  step…"). A message sent meanwhile interrupts the step like any other. **Take it now** (`action=now`, or Option+H again) ends the step
   early through the existing interrupt path with the words "I'm taking the
   wheel now. Wait until I hand it back." (the usual INTERRUPTED result: a
   partly typed edit is saved and described).
@@ -110,4 +110,8 @@ next message, so the agent still hears of them after a reload.
   result timeout (as for `ask_navigator`), so this is safe.
 - Replaying a drive shows the file at each save, not keystroke by keystroke.
 - The fake pair agent acknowledges a hand back and redoes its held call, so
-  E2E and dev exercise the whole loop offline.
+  E2E and dev exercise the whole loop offline. `npm run smoke:pair` includes a
+  real run (`scripts/pair-pilot-wheel.smoke.ts`): the wheel taken while the
+  agent types, the step finishing, the held call NOT RUN, the agent re-reading
+  and acknowledging the navigator's change, keeping it, and `node --test`
+  passing ([transcript](../pair-pilot/smoke-run-wheel.md)).
