@@ -131,7 +131,10 @@ agent's next call is held — not run, not answered; `pair.say`, `pair.pause`,
 `PAIR_DRIVING`. `handback` saves, then the agent's held call is NOT RUN and
 gets the human's changes as diffs plus the note (an idle agent gets them as a
 new message); it re-reads the changed files and carries on. `NOT_DRIVING`:
-nothing to hand back, or nothing being handed over for `now`.
+nothing to hand back, or nothing being handed over for `now`. `SAVE_FAILED`:
+an edit could not be saved, or a file changed on disk while the human drove
+(they choose Keep mine or Use disk's in the tile); the human keeps the wheel —
+retry later.
 
 ## Switch a session tile to Pair Pilot, and back
 
