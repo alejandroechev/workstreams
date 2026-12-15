@@ -73,6 +73,13 @@ export function interruptionWords(result: string): string | undefined {
 
 type Call = { name: string; args: Record<string, unknown> };
 
+/** How the fake acknowledges the navigator's drive (ADR 055): the files they changed and their note. */
+export function wheelAck(text: string): string {
+  const files = [...text.matchAll(/^- (\S+) \((?:created|modified),/gm)].map((m) => m[1]);
+  const note = /Their note: "([\s\S]*?)"(?:\n|$)/.exec(text)?.[1];
+  return `Thanks for driving.${files.length > 0 ? ` I see you changed ${files.join(", ")}.` : ""}${note ? ` You said: ${note}.` : ""} I'll carry on from there.`;
+}
+
 /**
  * How to finish an edit an interruption left partly applied: "done" when it
  * was fully applied, undefined when it should simply be redone.
@@ -111,6 +118,12 @@ export class FakePairAgent {
       await this.step(host, { name: "say", args: { text: "Got it, I'll remember that." } });
       return;
     }
+    if (prompt.startsWith("The navigator drove and changed:")) {
+      if ((await this.step(host, { name: "say", args: { text: wheelAck(prompt) } })) === false) return;
+      const after = /The navigator says: "([\s\S]*)"$/.exec(prompt)?.[1];
+      if (after !== undefined) await this.reply(host, stripContext(after), sessionId);
+      return;
+    }
     const words = /^The navigator says: "([\s\S]*)"$/.exec(prompt)?.[1] ?? prompt;
     await this.reply(host, stripContext(words), sessionId);
   }
@@ -125,6 +138,12 @@ export class FakePairAgent {
       if (this.opts.isAborted()) return false;
       const result = await host.call(call.name, call.args);
       if (result.startsWith("ABORTED")) return false;
+      if (result.startsWith("NOT RUN: the navigator took the wheel")) {
+        // As the real agent is told: acknowledge their changes, then (having re-read) redo the step.
+        const ack = await host.call("say", { text: wheelAck(result) });
+        if (ack.startsWith("ABORTED")) return false;
+        continue;
+      }
       const words = interruptionWords(result);
       if (words === undefined) return result;
       await sleep(this.opts.thinkMs);

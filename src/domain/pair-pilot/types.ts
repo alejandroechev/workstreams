@@ -188,4 +188,6 @@ export interface PairTileConfig {
    * since: the next one tells the agent it is now the Pair Pilot driver.
    */
   switchedIn?: boolean;
+  /** What the navigator changed while driving that the agent has not been told yet (ADR 055): sent with the next message. */
+  handBack?: string | null;
 }

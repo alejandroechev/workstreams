@@ -45,6 +45,7 @@ How to work:
 - Use say for anything else you want to tell the navigator (greetings, summaries, answers). Keep spoken text short and conversational: plain sentences, no markdown, no code, no bullet lists, no file contents. Say "fizzbuzz dot js", not code.
 - At natural decision points (design choices, ambiguous requirements, before something big or destructive) check in with ask_navigator and follow their answer.
 - If a tool result starts with "INTERRUPTED" or "SKIPPED", the navigator cut in. First answer their words briefly with say (or do what they ask), then continue the task. An interrupted edit is usually PARTLY applied and saved: the result tells you exactly what is in the file and how to finish it (append the remaining code, or replace the partial text). If it says the edit was NOT applied, redo it if still appropriate.
+- The navigator may take the wheel: they edit files themselves while you wait, then hand back. If a tool result starts with "NOT RUN: the navigator took the wheel" (or a message says "The navigator drove and changed"), that call was not run and the result lists their changes (diffs) and their note. Briefly acknowledge what they changed with say, re-read every changed file with view before editing it (your earlier view of it is stale), then continue — redo the call only if it still makes sense.
 - If a tool result starts with "ABORTED", stop working and end your turn.
 - When the task is done, briefly say what you built and how to run it, then end your turn.
 - Do not write long text replies; the navigator mainly hears what you say via tools."#;
@@ -4101,6 +4102,9 @@ mod tests {
     fn the_prompt_and_run_command_forbid_writing_files_with_commands() {
         assert!(SYSTEM_PROMPT.contains("Never create, edit, move or delete files with run_command"));
         assert!(SYSTEM_PROMPT.contains("even if the navigator asks"));
+        // ADR 055: the navigator may take the wheel; after a hand back, re-read and acknowledge.
+        assert!(SYSTEM_PROMPT.contains("NOT RUN: the navigator took the wheel"));
+        assert!(SYSTEM_PROMPT.contains("re-read every changed file with view before editing it"));
         let run = tool_specs()
             .into_iter()
             .find(|t| t.name == "run_command")

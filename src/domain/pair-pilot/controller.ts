@@ -6,7 +6,9 @@
 import { PauseGate, realClock, type Clock, type Rng } from "./pacing";
 import { InterruptRouter } from "./router";
 import { ABORTED_RESULT, ToolHost, type PairUiEvent, type WorkspaceIo } from "./tool-host";
-import { relativeTo } from "./paths";
+import { PathError, normalizeRel, relativeTo, resolveInWorkspace } from "./paths";
+import { TAKE_WHEEL_WORDS, driveReport, handBackPrompt, notRunResult, type WheelState } from "./wheel";
+import { eolOf, fromLf } from "./eol";
 import {
   DEFAULT_PAIR_MODEL,
   type PairAgentEvent,
@@ -47,6 +49,8 @@ export const DEFAULT_PAUSE_MS = 1_200;
 export const MAX_PAUSE_MS = 3_000;
 /** "Start of this edit" pressed again within this long goes to the previous edit. */
 export const RESTART_TWICE_MS = 1_500;
+/** The navigator's edits are saved this long after they stop typing (ADR 055). */
+export const DRIVE_AUTOSAVE_MS = 500;
 
 export function navigatorPrompt(text: string): string {
   return `The navigator says: "${text}"`;
@@ -112,6 +116,38 @@ export interface PairThinking {
   elapsedMs: number;
   lastAction: string | null;
   reasoning: string | null;
+}
+
+/** Who has the wheel (ADR 055), and the files the navigator has open while driving (their text as on disk, newlines included). */
+export interface PairWheel {
+  state: WheelState;
+  files: Record<string, { content: string; created: boolean }>;
+  saving: boolean;
+  /** When the last save landed (clock ms), and the last save problem. */
+  savedAt: number | null;
+  error: string | null;
+}
+
+interface DriveFile {
+  path: string;
+  abs: string;
+  eol: "\n" | "\r\n";
+  /** The file as the drive found it; null: the navigator created it. */
+  before: string | null;
+  content: string;
+  saved: string | null;
+  hash: string | null;
+}
+
+interface Drive {
+  seq: number;
+  files: Map<string, DriveFile>;
+  timer: AbortController | null;
+  saving: Promise<void>;
+  pending: number;
+  savedAt: number | null;
+  error: string | null;
+  ops: number;
 }
 
 /** A playhead position, captured once. */
@@ -220,6 +256,8 @@ export interface PairSnapshot {
   toolCalls: ToolCallEntry[];
   /** While the agent thinks at live; null otherwise. */
   thinking: PairThinking | null;
+  /** Take the wheel (ADR 055). */
+  wheel: PairWheel;
 }
 
 export interface PairCliStatus {
@@ -232,7 +270,8 @@ export interface PairCliStatus {
   transcript: Array<{ role: TranscriptRole; text: string }>;
   playhead: { behind_ms: number; speed: PlaySpeed; chapter: number | null };
   settings: { pause_ms: number; narrate_first: boolean; follow_file: boolean; follow_scroll: boolean };
-  chapters: Array<{ index: number; file: string; title: string; at_ms: number; added: number; removed: number }>;
+  chapters: Array<{ index: number; file: string; title: string; at_ms: number; added: number; removed: number; author: "agent" | "navigator" }>;
+  wheel: WheelState;
 }
 
 export interface PairControllerDeps {
@@ -326,6 +365,16 @@ export class PairController {
   private reasoning: { id: string; text: string } | null = null;
   /** When "start of this edit" was last pressed (clock ms). */
   private lastRestart = -Infinity;
+  /** Take the wheel (ADR 055): who drives, and the navigator's drive. */
+  private wheel: WheelState = "agent";
+  private wheelSeq = 0;
+  private drive: Drive | null = null;
+  private driveSeq = 0;
+  private handingBack = false;
+  /** The report a held call will be answered with, until one takes it. */
+  private pendingReport: string | null = null;
+  /** A report the agent has not been told yet: it goes with the next message (persisted). */
+  private undelivered: string | null;
 
   constructor(private readonly deps: PairControllerDeps) {
     this.gate = deps.gate ?? new PauseGate();
@@ -337,6 +386,7 @@ export class PairController {
     this.model = init.model || DEFAULT_PAIR_MODEL;
     this.sessionId = init.sessionId ?? null;
     this.switchedIn = init.switchedIn === true;
+    this.undelivered = init.handBack ?? null;
     this.task = init.task ?? "";
     this.settings = {
       speed: init.speed ?? DEFAULT_SPEED,
@@ -398,6 +448,8 @@ export class PairController {
    */
   dispose(): void {
     if (this.disposed) return;
+    // Closing while driving ends the drive: the edits are saved, and the agent hears of them with the next message.
+    if (this.wheel !== "agent") this.endDriveUntold();
     this.cancelNav();
     if (this.turnActive) void this.stop();
     this.disposed = true;
@@ -412,7 +464,7 @@ export class PairController {
   snapshot(): PairSnapshot {
     return {
       status: this.status,
-      paused: this.userPaused,
+      paused: this.userPaused || this.wheel === "driving",
       turnActive: this.turnActive,
       stopping: this.stopping !== null,
       started: this.transcript.length > 0 || this.sessionId !== null,
@@ -433,7 +485,15 @@ export class PairController {
       view: this.view(),
       toolCalls: this.toolCalls,
       thinking: this.thinking(),
+      wheel: this.wheelState(),
     };
+  }
+
+  private wheelState(): PairWheel {
+    const d = this.drive;
+    const files: PairWheel["files"] = {};
+    for (const f of d?.files.values() ?? []) files[f.path] = { content: f.content, created: f.before === null };
+    return { state: this.wheel, files, saving: (d?.pending ?? 0) > 0, savedAt: d?.savedAt ?? null, error: d?.error ?? null };
   }
 
   /** The settings the live agent runs at: the player's speed scales typing and shortens the card's pause (ADR 054). */
@@ -451,7 +511,7 @@ export class PairController {
   }
 
   private thinking(): PairThinking | null {
-    if (!this.turnActive || this.status !== "thinking" || this.thinkingSince === null || this.playback.behind) return null;
+    if (this.wheel !== "agent" || !this.turnActive || this.status !== "thinking" || this.thinkingSince === null || this.playback.behind) return null;
     return {
       elapsedMs: Math.max(0, (this.deps.clock ?? realClock).now() - this.thinkingSince),
       lastAction: this.lastAction,
@@ -541,7 +601,7 @@ export class PairController {
    */
   submit(text: string, ctx: SubmitContext = {}): void {
     const t = text.trim();
-    if (!t) return;
+    if (!t || this.wheel !== "agent") return;
     const moment = ctx.moment ?? this.moment();
     const viewing = ctx.resolvedViewing ?? (moment.behind ? this.viewingContext(ctx.viewing, moment) : undefined);
     // Enter goes live: a move still waiting to start is dropped.
@@ -564,6 +624,7 @@ export class PairController {
 
   /** The ask box's value changed: the first keystroke pauses, clearing it resumes. */
   askInput(value: string): void {
+    if (this.wheel !== "agent") return;
     // It pauses the agent's turn, or a replay playing while the agent is idle.
     const running = (this.turnActive && this.router.state !== "asking") || this.playback.behind;
     if (value.length > 0 && !this.askHeld && running && !this.userPaused) {
@@ -576,7 +637,7 @@ export class PairController {
   }
 
   pause(): void {
-    if (this.userPaused) return;
+    if (this.userPaused || this.wheel !== "agent") return;
     this.userPaused = true;
     this.cancelReplay();
     this.applyGate();
@@ -585,6 +646,7 @@ export class PairController {
 
   /** Plays (from the playhead, when rewound). */
   resume(): void {
+    if (this.wheel !== "agent") return;
     this.askHeld = false;
     if (!this.userPaused) return;
     this.userPaused = false;
@@ -712,7 +774,7 @@ export class PairController {
 
   /** The next edit's start, or live after the last one. */
   nextEdit(): Promise<boolean> {
-    if (!this.playback.behind) return Promise.resolve(false);
+    if (!this.playback.behind || this.wheel !== "agent") return Promise.resolve(false);
     const here = this.chapterAt(this.playback.position(this.timeline.now()));
     const next = this.chapterList()[here ? here.index : 0];
     if (!next) {
@@ -732,13 +794,14 @@ export class PairController {
 
   /** The −/+ stepper: one speed slower (−1) or faster (+1). */
   stepPlaySpeed(delta: 1 | -1): void {
+    if (this.wheel !== "agent") return;
     this.playback.stepSpeed(delta);
     this.afterSpeed();
   }
 
   /** One of {@link PLAY_SPEEDS} (the CLI); false for any other value. */
   setPlaySpeed(speed: number): boolean {
-    if (!this.playback.setSpeed(speed)) return false;
+    if (this.wheel !== "agent" || !this.playback.setSpeed(speed)) return false;
     this.afterSpeed();
     return true;
   }
@@ -761,7 +824,7 @@ export class PairController {
    * never runs later (review round 2 #2, #3).
    */
   private navigate(action: () => void): Promise<boolean> {
-    if (this.disposed) return Promise.resolve(false);
+    if (this.disposed || this.wheel !== "agent") return Promise.resolve(false);
     if (!this.pendingNav && !this.gate.busy) {
       action();
       return Promise.resolve(true);
@@ -813,6 +876,7 @@ export class PairController {
 
   /** Back to live: the chip and Option+L. Plays, unless the ask box holds the pause. */
   goLive(): void {
+    if (this.wheel !== "agent") return;
     this.cancelNav();
     this.playback.live();
     this.cancelReplay();
@@ -840,8 +904,10 @@ export class PairController {
    */
   private applyGate(): void {
     const behind = this.userPaused || this.playback.behind;
+    // The navigator driving holds the agent too (ADR 055); its clock runs, for the navigator's chapters.
+    const driving = this.wheel === "driving";
     // A pending move also holds the gate, so nothing new starts before it.
-    const hold = behind || this.pendingNav !== null;
+    const hold = behind || this.pendingNav !== null || driving;
     if (hold && !this.gate.paused) {
       this.gate.pause();
       this.deps.voice.pause();
@@ -849,7 +915,7 @@ export class PairController {
       this.gate.resume();
       this.deps.voice.resume();
     }
-    if (behind || !this.turnActive) this.timeline.freeze();
+    if ((behind || !this.turnActive) && !driving) this.timeline.freeze();
     else this.timeline.unfreeze();
     const ticking = this.playback.behind && !this.userPaused && !this.disposed;
     if (ticking && !this.ticker) void this.runTicker();
@@ -910,6 +976,8 @@ export class PairController {
     this.stopped = true;
     // The in-flight edit's commit is cancelled natively before the engine is told.
     const cancelled = this.tools.cancelActive("stop");
+    // Stopped while driving: the drive ends, and the agent hears of it with the next message (ADR 055).
+    if (this.wheel !== "agent") this.endDriveUntold();
     this.router.reset();
     this.deps.voice.cancel();
     this.askHeld = false;
@@ -1016,13 +1084,17 @@ export class PairController {
         follow_file: this.settings.followFile !== false,
         follow_scroll: this.settings.followScroll !== false,
       },
-      chapters: this.chapterList().map((c) => ({ index: c.index, file: c.file, title: c.title, at_ms: Math.round(c.t), added: c.added, removed: c.removed })),
+      chapters: this.chapterList().map((c) => ({ index: c.index, file: c.file, title: c.title, at_ms: Math.round(c.t), added: c.added, removed: c.removed, author: c.author ?? "agent" })),
+      wheel: this.wheel,
     };
   }
 
   /** A pair.* command from the agent CLI, handled exactly like the UI action. */
   async handleCli(req: PairCliRequest): Promise<PairCliStatus> {
     const p = req.params ?? {};
+    if (this.wheel !== "agent" && PLAYER_CMDS.has(req.cmd)) {
+      throw new PairCliError("PAIR_DRIVING", "The navigator has the wheel: hand back first (pair.wheel action=handback note=…).");
+    }
     switch (req.cmd) {
       case "pair.start":
         this.start(String(p.task ?? ""), typeof p.model === "string" && p.model ? p.model : undefined);
@@ -1105,16 +1177,252 @@ export class PairController {
         }
         break;
       }
+      case "pair.wheel": {
+        const action = String(p.action ?? "");
+        if (action === "take") this.takeWheel();
+        else if (action === "now") {
+          if (this.wheel !== "handing") throw new PairCliError("NOT_DRIVING", "Nothing is being handed over: take the wheel first (action=take).");
+          this.takeWheelNow();
+        } else if (action === "handback") {
+          if (this.wheel === "agent") throw new PairCliError("NOT_DRIVING", "The agent has the wheel: there is nothing to hand back.");
+          await this.handBack(String(p.note ?? ""));
+        } else throw new PairCliError("BAD_PARAMS", "action must be take, now or handback.");
+        break;
+      }
       default:
         throw new PairCliError("UNKNOWN_COMMAND", `No such command: ${req.cmd}`);
     }
     return this.cliStatus();
   }
 
+  // ---- take the wheel (ADR 055) ----
+
+  /**
+   * The navigator asks for the wheel. Rewound, the player goes live first.
+   * The agent's step in progress finishes (playing); then the agent is held
+   * — its next call neither runs nor returns — and the navigator drives.
+   * An idle or thinking agent hands over at once.
+   */
+  takeWheel(): void {
+    if (this.wheel !== "agent" || this.disposed) return;
+    if (this.stopping) throw new PairCliError("PAIR_BUSY", "The agent is still stopping; try again in a moment.");
+    this.cancelNav();
+    if (this.playback.behind) {
+      this.playback.live();
+      this.cancelReplay();
+    }
+    this.askHeld = false;
+    this.userPaused = false;
+    this.tools.holdWheel();
+    this.wheel = "handing";
+    const seq = ++this.wheelSeq;
+    if (!this.turnActive || this.router.state === "asking" || this.tools.stepsRunning === 0) this.startDriving();
+    else {
+      this.addTranscript("system", "Handing over after this step…");
+      void this.tools.whenStepsSettled().then(() => {
+        if (this.wheel === "handing" && this.wheelSeq === seq) this.startDriving();
+      });
+    }
+    this.applyGate();
+    this.changed();
+  }
+
+  /** "Take it now": the step in progress ends early, interrupted as by a message. */
+  takeWheelNow(): void {
+    if (this.wheel !== "handing") return;
+    if (this.router.state === "tool") this.router.onUtterance(TAKE_WHEEL_WORDS);
+    else this.startDriving();
+  }
+
+  private startDriving(): void {
+    this.wheel = "driving";
+    this.drive = { seq: ++this.driveSeq, files: new Map(), timer: null, saving: Promise.resolve(), pending: 0, savedAt: null, error: null, ops: 0 };
+    this.deps.voice.cancel();
+    this.addTranscript("system", "You have the wheel. The agent waits until you hand it back.");
+    this.applyGate();
+    this.changed();
+  }
+
+  /**
+   * Opens a workspace file for the navigator to edit (its text as on disk);
+   * `create`: a missing one is created empty. Confined to the workspace like
+   * the agent's tools.
+   */
+  async driveOpen(path: string, opts: { create?: boolean } = {}): Promise<void> {
+    const d = this.drive;
+    if (!d) throw new PairCliError("NOT_DRIVING", "Take the wheel first.");
+    let abs: string;
+    try {
+      abs = resolveInWorkspace(this.deps.workspace, path);
+    } catch (e) {
+      throw new PairCliError("BAD_PARAMS", e instanceof PathError ? e.message : String(e));
+    }
+    const rel = normalizeRel(path);
+    if (d.files.has(rel)) return;
+    const { port, workspace } = this.deps;
+    let file = await port.readFile(workspace, abs);
+    let before: string | null = file?.content ?? null;
+    if (file === null) {
+      if (!opts.create) throw new PairCliError("BAD_PARAMS", `${rel} does not exist.`);
+      const outcome = await port.commitFile(workspace, abs, "", null, this.driveOp(d));
+      if (outcome !== "committed") throw new PairCliError("BAD_PARAMS", `Could not create ${rel}: it ${outcome === "conflict" ? "appeared meanwhile" : "was cancelled"}.`);
+      file = await port.readFile(workspace, abs);
+      before = null;
+      this.timeline.recordNavigatorSave(d.seq, rel, null, "");
+      this.filesVersion++;
+    }
+    if (this.drive !== d || d.files.has(rel)) return;
+    const content = file?.content ?? "";
+    d.files.set(rel, { path: rel, abs, eol: eolOf(content), before, content, saved: content, hash: file?.hash ?? null });
+    this.changed();
+  }
+
+  /** The navigator's text for an open file (the editor's, in LF): saved {@link DRIVE_AUTOSAVE_MS} after the typing stops. */
+  driveEdit(path: string, text: string): void {
+    const d = this.drive;
+    const f = d?.files.get(normalizeRel(path));
+    if (!d || !f) return;
+    const content = fromLf(text, f.eol);
+    if (content === f.content) return;
+    f.content = content;
+    d.timer?.abort();
+    const ac = new AbortController();
+    d.timer = ac;
+    void (this.deps.clock ?? realClock).sleep(DRIVE_AUTOSAVE_MS, ac.signal).then(() => {
+      if (!ac.signal.aborted && this.drive === d) void this.driveFlush();
+    });
+    this.changed();
+  }
+
+  /** Saves what the navigator typed now (on a file switch, before a hand back). */
+  driveFlush(): Promise<void> {
+    const d = this.drive;
+    if (!d) return Promise.resolve();
+    d.timer?.abort();
+    d.timer = null;
+    d.saving = d.saving.then(() => this.saveDrive(d));
+    return d.saving;
+  }
+
+  private driveOp(d: Drive): string {
+    return `${this.deps.tileId}:${this.mountId}:drive${d.seq}-${++d.ops}`;
+  }
+
+  /** Each changed file through the same conditional write as the agent's edits. */
+  private async saveDrive(d: Drive): Promise<void> {
+    const { port, workspace } = this.deps;
+    for (const f of d.files.values()) {
+      const content = f.content;
+      if (content === f.saved) continue;
+      d.pending++;
+      this.changed();
+      try {
+        const outcome = await port.commitFile(workspace, f.abs, content, f.hash, this.driveOp(d));
+        const now = await port.readFile(workspace, f.abs).catch(() => null);
+        if (outcome === "committed") {
+          f.saved = content;
+          f.hash = now?.hash ?? f.hash;
+          d.savedAt = (this.deps.clock ?? realClock).now();
+          d.error = null;
+          this.timeline.recordNavigatorSave(d.seq, f.path, f.before, content);
+          if (this.liveDoc?.path === f.path) this.liveDoc = { ...this.liveDoc, content, caret: null, highlight: null };
+          this.filesVersion++;
+        } else {
+          d.error = `${f.path} changed on disk, so your edit there was not saved; it shows the file as it is now.`;
+          if (now) {
+            f.content = now.content;
+            f.saved = now.content;
+            f.hash = now.hash;
+          }
+        }
+      } catch (e) {
+        d.error = `Could not save ${f.path}: ${e instanceof Error ? e.message : String(e)}`;
+      } finally {
+        d.pending--;
+        this.changed();
+      }
+    }
+  }
+
+  /** What the agent is told about a drive: the files as saved, and the note. */
+  private reportOf(d: Drive, note: string, unsaved = false): string {
+    const changes = [...d.files.values()].map((f) => ({ path: f.path, before: f.before, after: unsaved ? f.content : f.saved ?? f.content }));
+    return driveReport(changes, note);
+  }
+
+  /**
+   * Hands the wheel back (ADR 055): saves, then the agent's held call is not
+   * run and gets the report (or, idle, the agent gets it as a new prompt);
+   * playback resumes, live. While still handing over, it just cancels.
+   */
+  async handBack(note = ""): Promise<void> {
+    if (this.wheel === "handing") {
+      this.wheel = "agent";
+      this.tools.releaseWheel(null);
+      this.addTranscript("system", "The agent keeps the wheel.");
+      this.applyGate();
+      this.changed();
+      return;
+    }
+    const d = this.drive;
+    if (this.wheel !== "driving" || !d || this.handingBack) return;
+    this.handingBack = true;
+    try {
+      await this.driveFlush();
+    } finally {
+      this.handingBack = false;
+    }
+    if (this.drive !== d) return;
+    const report = this.reportOf(d, note);
+    this.drive = null;
+    this.wheel = "agent";
+    const n = note.trim();
+    this.addTranscript("navigator", n ? `Handed back: ${n}` : "Handed back the wheel.");
+    if (n) this.timeline.record({ kind: "navigator", text: n });
+    this.userPaused = false;
+    if (!report) this.tools.releaseWheel(null);
+    else if (this.turnActive && this.router.state === "asking") {
+      this.tools.releaseWheel(null);
+      this.router.onUtterance(`I took the wheel instead of answering. ${report}`);
+    } else if (this.turnActive) {
+      this.pendingReport = report;
+      this.tools.releaseWheel(notRunResult(report));
+    } else {
+      this.tools.releaseWheel(null);
+      this.router.turnStarted();
+      this.undelivered = report;
+      this.send("");
+    }
+    this.applyGate();
+    this.changed();
+  }
+
+  /** The drive ends without a hand back (Stop, the tile closing): saved, and told with the next message. */
+  private endDriveUntold(): void {
+    const d = this.drive;
+    this.wheel = "agent";
+    this.drive = null;
+    this.tools.releaseWheel(null);
+    if (!d) return;
+    const report = this.reportOf(d, "", true);
+    void d.saving.then(() => this.saveDrive(d));
+    if (report) {
+      this.undelivered = report;
+      this.persistAndChange(true);
+    }
+  }
+
   // ---- engine side ----
 
   private send(message: string): void {
     if (this.disposed) return;
+    // The navigator's drive the agent has not heard of goes first (ADR 055).
+    const report = this.undelivered;
+    if (report !== null) {
+      this.undelivered = null;
+      message = message ? `${handBackPrompt(report)}\n\n${message}` : handBackPrompt(report);
+      this.persistAndChange(true);
+    }
     const prompt = this.switchedIn ? `${SWITCH_PROMPT_NOTE}\n\n${message}` : message;
     if (this.switchedIn) {
       this.switchedIn = false;
@@ -1207,9 +1515,16 @@ export class PairController {
     this.turnActive = false;
     this.applyGate();
     this.waitingQuestion = null;
+    // A hand back no call took: the agent hears of it with the next prompt, sent now if no message is queued.
+    if (this.tools.dropWheelAnswer() && this.pendingReport !== null) this.undelivered = this.pendingReport;
+    this.pendingReport = null;
     this.router.turnEnded();
     // A message queued while the turn wound down starts the next one.
     if (this.router.state === "idle") this.status = "idle";
+    if (this.undelivered !== null && this.router.state === "idle" && !this.disposed) {
+      this.router.turnStarted();
+      this.send("");
+    }
     this.changed();
   }
 
@@ -1343,6 +1658,7 @@ export class PairController {
       followFile: this.settings.followFile,
       followScroll: this.settings.followScroll,
       playSpeed: this.playback.speed,
+      handBack: this.undelivered,
     }, urgent);
     this.changed();
   }
@@ -1351,6 +1667,9 @@ export class PairController {
     if (!this.disposed) this.deps.onChange?.(this.snapshot());
   }
 }
+
+/** The player's and the ask box's commands, refused while the navigator has the wheel (ADR 055). */
+const PLAYER_CMDS = new Set(["pair.say", "pair.pause", "pair.resume", "pair.seek", "pair.live", "pair.speed"]);
 
 function clampPause(ms: number): number {
   return Number.isFinite(ms) ? Math.min(MAX_PAUSE_MS, Math.max(0, Math.round(ms))) : DEFAULT_PAUSE_MS;

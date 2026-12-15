@@ -1948,6 +1948,7 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
         let mut behind_ms = 0;
         let mut speed = serde_json::json!(1);
         let mut chapter = 3;
+        let mut wheel = "agent";
         let mut settings = serde_json::json!({"pause_ms": 1200, "narrate_first": true, "follow_file": true, "follow_scroll": true});
         while let Ok(request) = rx.recv() {
             assert_eq!(request["tileId"], "p1");
@@ -2008,6 +2009,13 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
                         .parse::<f64>()
                         .unwrap());
                 }
+                "pair.wheel" if params["action"] == "take" => wheel = "driving",
+                "pair.wheel" => {
+                    wheel = "agent";
+                    if let Some(note) = params["note"].as_str() {
+                        transcript.push(serde_json::json!({"role": "navigator", "text": format!("Handed back: {note}")}));
+                    }
+                }
                 "pair.settings" => {
                     if let Some(ms) = params["pause_ms"].as_str() {
                         settings["pause_ms"] = serde_json::json!(ms.parse::<i64>().unwrap());
@@ -2023,7 +2031,7 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
             let status = serde_json::json!({
                 "state": state, "active_file": "fizzbuzz.js", "transcript": transcript,
                 "playhead": {"behind_ms": behind_ms, "speed": speed, "chapter": chapter},
-                "settings": settings
+                "settings": settings, "wheel": wheel
             });
             tile_relay.reply(request["requestId"].as_str().unwrap(), Ok(status));
         }
@@ -2126,6 +2134,27 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
         set["data"]["settings"],
         serde_json::json!({"pause_ms": 0, "narrate_first": false, "follow_file": true, "follow_scroll": false})
     );
+    // ADR 055: the navigator takes the wheel, then hands it back with a note.
+    let (code, took) = run(&mine, &["pair.wheel", "action=take"]);
+    assert_eq!(code, Some(0), "{took}");
+    assert_eq!(took["data"]["wheel"], "driving");
+    let (code, back) = run(
+        &mine,
+        &[
+            "pair.wheel",
+            "action=handback",
+            "note=I renamed the loop variable",
+        ],
+    );
+    assert_eq!(code, Some(0), "{back}");
+    assert_eq!(back["data"]["wheel"], "agent");
+    assert!(back["data"]["transcript"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l["text"] == "Handed back: I renamed the loop variable"));
+    let (_, bad) = run(&mine, &["pair.wheel", "action=steer"]);
+    assert_eq!(bad["code"], "BAD_PARAMS");
     let (code, live) = run(&mine, &["pair.live"]);
     assert_eq!(code, Some(0));
     assert_eq!(

@@ -907,7 +907,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pair.status",
         log_params: &[],
-        summary: "Read the Pair Pilot tile's state (running, paused, idle), active file, model, session, latest transcript lines, playhead {behind_ms, speed, chapter}, settings {pause_ms, narrate_first, follow_file, follow_scroll} and the edits as chapters [{index, file, title, at_ms, added, removed}]",
+        summary: "Read the Pair Pilot tile's state (running, paused, idle), active file, model, session, latest transcript lines, playhead {behind_ms, speed, chapter}, settings {pause_ms, narrate_first, follow_file, follow_scroll}, the edits as chapters [{index, file, title, at_ms, added, removed, author}] and who drives (wheel: agent, handing or driving)",
         requires_identity: true,
         destructive: false,
         handler: pair_status,
@@ -943,6 +943,14 @@ pub const COMMANDS: &[Command] = &[
         requires_identity: true,
         destructive: false,
         handler: pair_settings,
+    },
+    Command {
+        id: "pair.wheel",
+        log_params: &["action"],
+        summary: "Take the wheel in the Pair Pilot tile, like its Take the wheel button (ADR 055): action = take (the agent finishes its current step, then waits, held, while you edit files in the tile; taking it rewound goes live first), now (while handing over: end the agent's step at once, as an interruption) or handback (save your edits and give the wheel back: the agent's held call is NOT RUN and gets your changes as diffs plus note = your note; an idle agent gets them as a new prompt). The status's wheel says who drives: agent, handing or driving",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_wheel,
     },
     Command {
         id: "pair.switch",
@@ -3605,6 +3613,23 @@ fn pair_relay(
             ));
         }
     }
+    if cmd == "pair.wheel" {
+        let action = text("action");
+        if !matches!(action, Some("take" | "now" | "handback")) {
+            return Err(AgentError::new(
+                "BAD_PARAMS",
+                "pair.wheel needs action = take, now or handback",
+                "Pass action=take, then action=handback note=\"what you changed\".",
+            ));
+        }
+        if params.get("note").is_some() && action != Some("handback") {
+            return Err(AgentError::new(
+                "BAD_PARAMS",
+                "pair.wheel's note goes with action=handback",
+                "Pass action=handback note=\"…\".",
+            ));
+        }
+    }
     if cmd == "pair.settings" {
         if params.get("pause_ms").is_some()
             && !matches!(whole_number(params.get("pause_ms")), Some(n) if (0..=3000).contains(&n))
@@ -3745,6 +3770,13 @@ fn pair_settings(
     params: &serde_json::Value,
 ) -> Result<CommandOutcome, AgentError> {
     pair_relay(context, "pair.settings", params)
+}
+
+fn pair_wheel(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.wheel", params)
 }
 
 /// `pair.switch` (ADR 053): resolves which tile of the caller's workstream
@@ -8585,6 +8617,20 @@ mod tests {
         bad(
             "pair.say",
             serde_json::json!({"text": "why?", "selections": r#"[{"path":"a.js","start_line":0}]"#}),
+        );
+        // ADR 055: take the wheel, take it now, hand back with a note.
+        ok("pair.wheel", serde_json::json!({"action": "take"}));
+        ok("pair.wheel", serde_json::json!({"action": "now"}));
+        ok("pair.wheel", serde_json::json!({"action": "handback"}));
+        ok(
+            "pair.wheel",
+            serde_json::json!({"action": "handback", "note": "renamed it"}),
+        );
+        bad("pair.wheel", serde_json::json!({}));
+        bad("pair.wheel", serde_json::json!({"action": "steer"}));
+        bad(
+            "pair.wheel",
+            serde_json::json!({"action": "take", "note": "only on handback"}),
         );
     }
 

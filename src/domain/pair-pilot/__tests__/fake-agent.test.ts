@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { FAKE_FIZZBUZZ, FAKE_MAIN, FAKE_SNAPSHOT_COMMAND, FakePairAgent, continuation, interruptionWords, type FakeAgentHost } from "../fake-agent";
+import { FAKE_FIZZBUZZ, FAKE_MAIN, FAKE_SNAPSHOT_COMMAND, FakePairAgent, continuation, interruptionWords, wheelAck, type FakeAgentHost } from "../fake-agent";
+import { driveReport, handBackPrompt, notRunResult } from "../wheel";
 import { navigatorPrompt, taskPrompt } from "../controller";
 import { withContext } from "../context";
 import type { PairAgentEvent } from "../types";
@@ -207,5 +208,30 @@ describe("FakePairAgent long file", () => {
       ["say", null],
     ]);
     expect(String(t.calls[0]!.args.code).split("\n")).toHaveLength(121);
+  });
+});
+
+describe("FakePairAgent after the navigator drove (ADR 055)", () => {
+  const report = driveReport([{ path: "fizzbuzz.js", before: "a\n", after: "b\n" }], "use b");
+
+  it("a held call NOT RUN: it acknowledges the change and the note with say, then redoes the call", async () => {
+    let held = true;
+    const t = host((name) => {
+      if (name === "say" && held) {
+        held = false;
+        return notRunResult(report);
+      }
+      return name === "say" ? "said" : "typed";
+    });
+    await agent().runTurn(navigatorPrompt("say hi"), t.h, "s1");
+    expect(t.calls.map((c) => c.name)).toEqual(["say", "say", "say"]);
+    expect(t.calls[1]!.args.text).toBe("Thanks for driving. I see you changed fizzbuzz.js. You said: use b. I'll carry on from there.");
+    expect(wheelAck(notRunResult(driveReport([], "go")))).toBe("Thanks for driving. You said: go. I'll carry on from there.");
+  });
+
+  it("idle, the hand-back prompt is acknowledged, and a message after it answered", async () => {
+    const t = host(() => "said");
+    await agent().runTurn(`${handBackPrompt(report)}\n\n${navigatorPrompt("and now?")}`, t.h, "s1");
+    expect(t.calls.map((c) => c.args.text)).toEqual(["Thanks for driving. I see you changed fizzbuzz.js. You said: use b. I'll carry on from there.", "You said: and now?. Got it, thanks."]);
   });
 });

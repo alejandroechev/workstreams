@@ -1511,3 +1511,217 @@ describe("PairController at 16×", () => {
     expect(clock.now() - started).toBeLessThan(4_000);
   });
 });
+
+describe("PairController: take the wheel (ADR 055)", () => {
+  const call = (port: StubPort, id: string, name: string, args: Record<string, unknown>) => port.handlers!.onToolCall({ callId: id, name, args });
+
+  it("takes after the current step: it finishes and returns; the next call is held; hand back answers it NOT RUN with the report", async () => {
+    const { c, port, clock } = setup();
+    c.start("build it");
+    let first: string | undefined;
+    void call(port, "1", "type_code", { path: "a.js", code: "one\ntwo\n", explanation: "Typing." }).then((r) => (first = r));
+    await runUntil(clock, () => c.snapshot().status === "typing");
+    c.takeWheel();
+    expect(c.snapshot().wheel.state).toBe("handing");
+    expect(c.cliStatus().wheel).toBe("handing");
+    await runUntil(clock, () => first !== undefined);
+    expect(first).toBe("typed 8 chars into a.js");
+    await runUntil(clock, () => c.snapshot().wheel.state === "driving");
+    expect(c.snapshot().paused).toBe(true);
+    expect(c.snapshot().playback.behind).toBe(false);
+    // The agent's next call is held: not run, not answered.
+    let held: string | undefined;
+    void call(port, "2", "replace_code", { path: "a.js", find: "two", replace: "2", explanation: "Short." }).then((r) => (held = r));
+    await runUntil(clock, () => false, 20);
+    expect(held).toBeUndefined();
+    expect(port.files.get("/ws/a.js")).toBe("one\ntwo\n");
+    // The navigator edits; it is saved 500 ms after typing stops.
+    await c.driveOpen("a.js");
+    expect(c.snapshot().wheel.files["a.js"]).toMatchObject({ content: "one\ntwo\n", created: false });
+    c.driveEdit("a.js", "one\nTWO\n");
+    await clock.advance(300);
+    await flush();
+    expect(port.files.get("/ws/a.js")).toBe("one\ntwo\n");
+    await clock.advance(300);
+    await flush();
+    await flush();
+    expect(port.files.get("/ws/a.js")).toBe("one\nTWO\n");
+    expect(c.snapshot().wheel.savedAt).not.toBeNull();
+    const nav = last(c.snapshot().playback.chapters)!;
+    expect(nav).toMatchObject({ author: "navigator", file: "a.js", added: 1, removed: 1 });
+    await c.handBack("kept it upper case");
+    await runUntil(clock, () => held !== undefined);
+    expect(held).toMatch(/^NOT RUN: the navigator took the wheel and changed files\./);
+    expect(held).toContain("a.js (modified, +1 −1)");
+    expect(held).toContain("-two\n+TWO");
+    expect(held).toContain('Their note: "kept it upper case"');
+    expect(port.files.get("/ws/a.js")).toBe("one\nTWO\n");
+    expect(c.snapshot().wheel.state).toBe("agent");
+    expect(c.snapshot().paused).toBe(false);
+    expect(c.snapshot().transcript.some((e) => e.role === "navigator" && /Handed back/.test(e.text))).toBe(true);
+  });
+
+  it("Take it now ends the step early through the interrupt path", async () => {
+    const { c, port, clock } = setup();
+    c.start("build it");
+    let first: string | undefined;
+    void call(port, "1", "type_code", { path: "a.js", code: "x".repeat(400), explanation: "Typing." }).then((r) => (first = r));
+    await runUntil(clock, () => c.snapshot().status === "typing");
+    await runUntil(clock, () => (c.snapshot().liveDoc?.content.length ?? 0) > 10);
+    c.takeWheel();
+    c.takeWheelNow();
+    await runUntil(clock, () => first !== undefined);
+    expect(first).toMatch(/^INTERRUPTED by the navigator\. Their words: "I'm taking the wheel/);
+    expect(first).toContain("PARTLY applied");
+    await runUntil(clock, () => c.snapshot().wheel.state === "driving");
+  });
+
+  it("taking the wheel while rewound jumps to live first; the player is refused while driving", async () => {
+    const { c, port, clock } = setup();
+    c.start("build it");
+    await runUntil(clock, () => false, 10);
+    void c.seek(0);
+    expect(c.snapshot().playback.behind).toBe(true);
+    c.takeWheel();
+    expect(c.snapshot().playback.behind).toBe(false);
+    // The agent is thinking (no step): driving at once.
+    expect(c.snapshot().wheel.state).toBe("driving");
+    const cli = (cmd: string, params: Record<string, unknown> = {}) => port.cli!({ requestId: "r", cmd, params });
+    for (const [cmd, params] of [["pair.seek", { edit: -1 }], ["pair.speed", { value: 2 }], ["pair.live", {}], ["pair.say", { text: "hi" }], ["pair.resume", {}]] as const) {
+      await expect(cli(cmd, params)).rejects.toMatchObject({ code: "PAIR_DRIVING" });
+    }
+    c.playPause();
+    void c.seek(0);
+    c.stepPlaySpeed(1);
+    expect(c.snapshot().playback.behind).toBe(false);
+    expect(c.snapshot().playback.speed).toBe(1);
+    expect(c.snapshot().paused).toBe(true);
+  });
+
+  it("an idle agent is not held; handing back sends it a new prompt with the report", async () => {
+    const { c, port, clock } = setup();
+    port.files.set("/ws/a.js", "one\n");
+    c.takeWheel();
+    expect(c.snapshot().wheel.state).toBe("driving");
+    await c.driveOpen("a.js");
+    c.driveEdit("a.js", "uno\n");
+    await c.handBack("");
+    expect(port.files.get("/ws/a.js")).toBe("uno\n");
+    const sent = last(port.sends)!;
+    expect(sent.prompt).toMatch(/^The navigator drove and changed:/);
+    expect(sent.prompt).toContain("a.js (modified, +1 −1)");
+    expect(c.snapshot().turnActive).toBe(true);
+    await runUntil(clock, () => false, 2);
+  });
+
+  it("nothing changed and no note: the held call runs as asked, and an idle agent gets nothing", async () => {
+    const { c, port, clock } = setup();
+    c.takeWheel();
+    await c.handBack("");
+    expect(port.sends).toHaveLength(0);
+    c.start("build it");
+    c.takeWheel();
+    let held: string | undefined;
+    void call(port, "1", "say", { text: "Hello." }).then((r) => (held = r));
+    await runUntil(clock, () => false, 10);
+    expect(held).toBeUndefined();
+    await c.handBack(" ");
+    await runUntil(clock, () => held !== undefined);
+    expect(held).toBe("said");
+  });
+
+  it("creates a file in the workspace (never outside it), saved on hand back, as a navigator chapter", async () => {
+    const { c, port } = setup();
+    c.takeWheel();
+    await expect(c.driveOpen("../escape.js", { create: true })).rejects.toThrow(/outside the workspace/);
+    await expect(c.driveOpen("missing.js")).rejects.toThrow(/does not exist/);
+    await c.driveOpen("notes/todo.md", { create: true });
+    expect(c.snapshot().wheel.files["notes/todo.md"]).toMatchObject({ content: "", created: true });
+    expect(port.files.get("/ws/notes/todo.md")).toBe("");
+    c.driveEdit("notes/todo.md", "- ship it\n");
+    await c.handBack("");
+    expect(port.files.get("/ws/notes/todo.md")).toBe("- ship it\n");
+    expect(last(port.sends)!.prompt).toContain("notes/todo.md (created, +1 −0)");
+    expect(last(c.snapshot().playback.chapters)).toMatchObject({ author: "navigator", file: "notes/todo.md", mode: "new" });
+  });
+
+  it("keeps a CRLF file's newlines when writing the navigator's edit", async () => {
+    const { c, port } = setup();
+    port.files.set("/ws/w.txt", "a\r\nb\r\n");
+    c.takeWheel();
+    await c.driveOpen("w.txt");
+    // The editor works in LF; the controller writes the file's own newlines.
+    c.driveEdit("w.txt", "a\nB\n");
+    await c.driveFlush();
+    expect(port.files.get("/ws/w.txt")).toBe("a\r\nB\r\n");
+  });
+
+  it("drives from the CLI: pair.wheel take, then handback with a note", async () => {
+    const { c, port, clock } = setup();
+    port.files.set("/ws/a.js", "one\n");
+    c.start("build it");
+    const cli = (params: Record<string, unknown>) => port.cli!({ requestId: "r", cmd: "pair.wheel", params }) as Promise<ReturnType<PairController["cliStatus"]>>;
+    expect((await cli({ action: "take" })).wheel).toBe("driving");
+    let held: string | undefined;
+    void call(port, "1", "say", { text: "Hello." }).then((r) => (held = r));
+    await c.driveOpen("a.js");
+    c.driveEdit("a.js", "two\n");
+    expect((await cli({ action: "handback", note: "your turn" })).wheel).toBe("agent");
+    await runUntil(clock, () => held !== undefined);
+    expect(held).toContain('Their note: "your turn"');
+    await expect(cli({ action: "steer" })).rejects.toMatchObject({ code: "BAD_PARAMS" });
+    await expect(cli({ action: "handback" })).rejects.toMatchObject({ code: "NOT_DRIVING" });
+    await expect(cli({ action: "now" })).rejects.toMatchObject({ code: "NOT_DRIVING" });
+  });
+
+  it("a report no call took before the turn ended goes as a new prompt", async () => {
+    const { c, port } = setup();
+    port.files.set("/ws/a.js", "one\n");
+    c.start("build it");
+    c.takeWheel();
+    await c.driveOpen("a.js");
+    c.driveEdit("a.js", "two\n");
+    await c.handBack("");
+    const sends = port.sends.length;
+    port.handlers!.onEvent({ kind: "idle", aborted: false });
+    expect(port.sends).toHaveLength(sends + 1);
+    expect(last(port.sends)!.prompt).toMatch(/^The navigator drove and changed:/);
+  });
+
+  it("closing the tile while driving saves the edits and keeps the report for the next message", async () => {
+    const { c, port, persisted } = setup();
+    port.files.set("/ws/a.js", "one\n");
+    c.takeWheel();
+    await c.driveOpen("a.js");
+    c.driveEdit("a.js", "two\n");
+    c.dispose();
+    await flush();
+    expect(port.files.get("/ws/a.js")).toBe("two\n");
+    const report = last(persisted)!.handBack;
+    expect(report).toContain("a.js (modified, +1 −1)");
+    // The next mount sends it with the next message.
+    const next = setup({ ...last(persisted)!, transcript: [{ id: 1, role: "navigator", text: "x", ts: 0 }] });
+    next.c.submit("carry on");
+    expect(last(next.port.sends)!.prompt).toMatch(/^The navigator drove and changed:[\s\S]*The navigator says: "carry on"$/);
+    expect(last(next.persisted)!.handBack ?? null).toBeNull();
+  });
+
+  it("Stop while driving ends driving; the report goes with the next message", async () => {
+    const { c, port, clock } = setup();
+    port.files.set("/ws/a.js", "one\n");
+    c.start("build it");
+    c.takeWheel();
+    await c.driveOpen("a.js");
+    c.driveEdit("a.js", "two\n");
+    await c.stop();
+    await runUntil(clock, () => false, 5);
+    expect(c.snapshot().wheel.state).toBe("agent");
+    expect(port.files.get("/ws/a.js")).toBe("two\n");
+    c.submit("go on");
+    expect(last(port.sends)!.prompt).toMatch(/^The navigator drove and changed:/);
+  });
+});
+
+function last<T>(list: readonly T[]): T | undefined {
+  return list[list.length - 1];
+}
