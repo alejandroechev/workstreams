@@ -960,9 +960,17 @@ pub fn agent_event(event_type: &str, data: &Value, from_subagent: bool) -> Optio
                 .iter()
                 .find_map(|k| args.get(*k).and_then(Value::as_str))
                 .unwrap_or("");
-            Some(
-                json!({"kind": "tool_note", "text": format!("{tool} {target}").trim().to_string()}),
-            )
+            let mut note =
+                json!({"kind": "tool_note", "text": format!("{tool} {target}").trim().to_string()});
+            // The read's id, so the tile counts it until it ends (ADR 055 review #2).
+            if let Some(id) = data.get("toolCallId").and_then(Value::as_str) {
+                note["readId"] = json!(id);
+            }
+            Some(note)
+        }
+        "tool.execution_complete" => {
+            let id = data.get("toolCallId").and_then(Value::as_str)?;
+            Some(json!({"kind": "tool_end", "callId": id}))
         }
         // The model's reasoning summary, when it streams one (ADR 054): the thinking card's latest line.
         "assistant.reasoning_delta" => {
@@ -3357,10 +3365,23 @@ mod tests {
         assert_eq!(
             agent_event(
                 "tool.execution_start",
-                &json!({"toolName": "view", "arguments": {"path": "a.js"}}),
+                &json!({"toolName": "view", "toolCallId": "c1", "arguments": {"path": "a.js"}}),
                 false
             ),
-            Some(json!({"kind": "tool_note", "text": "view a.js"}))
+            Some(json!({"kind": "tool_note", "text": "view a.js", "readId": "c1"}))
+        );
+        // ADR 055 review #2: a read's end, so a handover waits for reads the engine runs.
+        assert_eq!(
+            agent_event(
+                "tool.execution_complete",
+                &json!({"toolCallId": "c1", "success": true}),
+                false
+            ),
+            Some(json!({"kind": "tool_end", "callId": "c1"}))
+        );
+        assert_eq!(
+            agent_event("tool.execution_complete", &json!({}), false),
+            None
         );
         assert_eq!(
             agent_event("tool.execution_start", &json!({"toolName": "say"}), false),

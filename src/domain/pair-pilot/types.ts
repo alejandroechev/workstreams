@@ -24,7 +24,10 @@ export type PairAgentEvent = (
   /** The engine opened (or resumed) the tile's session. */
   | { kind: "session"; sessionId: string }
   | { kind: "message"; text: string }
-  | { kind: "tool_note"; text: string }
+  /** `readId`: a built-in read started in the engine, counted until its `tool_end` (ADR 055 review #2). */
+  | { kind: "tool_note"; text: string; readId?: string }
+  /** A tool call ended in the engine. */
+  | { kind: "tool_end"; callId: string }
   | { kind: "idle"; aborted: boolean }
   | { kind: "error"; message: string }
   /** The model's reasoning summary (ADR 054), when the SDK streams one: a delta extends block `id`. */

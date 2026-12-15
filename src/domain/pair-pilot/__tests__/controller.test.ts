@@ -1738,3 +1738,278 @@ describe("PairController: take the wheel (ADR 055)", () => {
 function last<T>(list: readonly T[]): T | undefined {
   return list[list.length - 1];
 }
+
+describe("PairController: take the wheel — review fixes (ADR 055)", () => {
+  const call = (port: StubPort, id: string, name: string, args: Record<string, unknown>) => port.handlers!.onToolCall({ callId: id, name, args });
+  /** Holds every commit until `release()`; `outcome` replaces the stub's own when set. */
+  function slowCommits(port: StubPort) {
+    const commit = port.commitFile.bind(port);
+    const ctl = { held: [] as Array<() => void>, outcome: null as null | (() => Promise<CommitOutcome>), release: () => ctl.held.splice(0).forEach((r) => r()) };
+    port.commitFile = async (root, p, c, h, op) => {
+      await new Promise<void>((r) => ctl.held.push(r));
+      return ctl.outcome ? ctl.outcome() : commit(root, p, c, h, op);
+    };
+    return ctl;
+  }
+
+  it("#1 after a Stop with a command still running, taking the wheel (and Take it now) waits for it to end", async () => {
+    const { c, port, clock } = setup();
+    let end!: (r: PairCommandResult) => void;
+    port.runCommand = () => new Promise<PairCommandResult>((r) => (end = r));
+    c.start("build it");
+    void call(port, "1", "run_command", { command: "node slow.js", explanation: "" });
+    await runUntil(clock, () => c.gate.inFlight().includes("command"));
+    await c.stop();
+    expect(c.gate.inFlight()).toContain("command");
+    c.takeWheel();
+    expect(c.snapshot().wheel.state).toBe("handing");
+    c.takeWheelNow();
+    await runUntil(clock, () => false, 10);
+    expect(c.snapshot().wheel.state).toBe("handing");
+    end({ code: null, output: "", timedOut: false, killed: true });
+    await runUntil(clock, () => c.snapshot().wheel.state === "driving");
+    expect(c.gate.inFlight()).toEqual([]);
+  });
+
+  it("#2 a read approved before the take is drained before driving; no read is admitted while handing over or driving", async () => {
+    const { c, port, clock } = setup();
+    c.start("build it");
+    expect(await port.handlers!.onGate!({ callId: "g1" })).toBe("approved");
+    port.handlers!.onEvent({ kind: "tool_note", text: "view a.js", readId: "r1" });
+    c.takeWheel();
+    expect(c.snapshot().wheel.state).toBe("handing");
+    let second: string | undefined;
+    void port.handlers!.onGate!({ callId: "g2" }).then((r) => (second = r));
+    await runUntil(clock, () => false, 10);
+    expect(c.snapshot().wheel.state).toBe("handing");
+    expect(second).toBeUndefined();
+    port.handlers!.onEvent({ kind: "tool_end", callId: "r1" });
+    await runUntil(clock, () => c.snapshot().wheel.state === "driving");
+    await runUntil(clock, () => false, 10);
+    expect(second).toBeUndefined();
+    await c.handBack("");
+    await runUntil(clock, () => second !== undefined);
+    expect(second).toBe("approved");
+  });
+
+  it("#3 hand back freezes editing and saves the last revision, even one typed while an autosave was in flight", async () => {
+    const { c, port, clock } = setup();
+    port.files.set("/ws/a.js", "one\n");
+    c.takeWheel();
+    await c.driveOpen("a.js");
+    const slow = slowCommits(port);
+    c.driveEdit("a.js", "v1\n");
+    await clock.advance(600);
+    expect(slow.held).toHaveLength(1);
+    c.driveEdit("a.js", "v2\n");
+    const done = c.handBack("note");
+    await flush();
+    expect(c.snapshot().wheel.finishing).toBe(true);
+    // Frozen: typing during the hand back is refused.
+    c.driveEdit("a.js", "v3\n");
+    for (let i = 0; i < 5; i++) {
+      slow.release();
+      await flush();
+    }
+    expect(await done).toBe(true);
+    expect(port.files.get("/ws/a.js")).toBe("v2\n");
+    expect(c.snapshot().wheel.state).toBe("agent");
+    expect(last(port.sends)!.prompt).toContain("+v2");
+  });
+
+  it("#3 a failed save keeps the wheel and your draft, says why, and the hand back can be retried", async () => {
+    const { c, port, clock } = setup();
+    port.files.set("/ws/a.js", "one\n");
+    c.start("build it");
+    c.takeWheel();
+    await c.driveOpen("a.js");
+    const commit = port.commitFile.bind(port);
+    port.commitFile = async () => {
+      throw new Error("disk full");
+    };
+    c.driveEdit("a.js", "two\n");
+    expect(await c.handBack("my note")).toBe(false);
+    expect(c.snapshot().wheel).toMatchObject({ state: "driving", finishing: false });
+    expect(c.snapshot().wheel.error).toMatch(/disk full/);
+    expect(c.snapshot().wheel.files["a.js"]!.content).toBe("two\n");
+    port.commitFile = commit;
+    expect(await c.handBack("my note")).toBe(true);
+    expect(port.files.get("/ws/a.js")).toBe("two\n");
+    await runUntil(clock, () => false, 2);
+  });
+
+  it("#4 a write landing right after your save is a conflict: never overwritten; you keep your draft and choose", async () => {
+    const { c, port, clock } = setup();
+    port.files.set("/ws/a.js", "one\n");
+    c.takeWheel();
+    await c.driveOpen("a.js");
+    const commit = port.commitFile.bind(port);
+    port.commitFile = async (root, p, content, h, op) => {
+      const out = await commit(root, p, content, h, op);
+      // Someone else writes between the commit and its readback.
+      port.files.set(p, "external\n");
+      return out;
+    };
+    c.driveEdit("a.js", "mine\n");
+    await c.driveFlush();
+    port.commitFile = commit;
+    expect(c.snapshot().wheel.conflicts).toEqual(["a.js"]);
+    expect(c.snapshot().wheel.error).toMatch(/a\.js changed on disk/);
+    expect(c.snapshot().wheel.files["a.js"]!.content).toBe("mine\n");
+    // Autosave never overwrites it, and the hand back waits for a choice.
+    c.driveEdit("a.js", "mine 2\n");
+    await clock.advance(600);
+    await flush();
+    expect(port.files.get("/ws/a.js")).toBe("external\n");
+    expect(await c.handBack("")).toBe(false);
+    await c.driveResolve("a.js", "mine");
+    expect(port.files.get("/ws/a.js")).toBe("mine 2\n");
+    expect(c.snapshot().wheel.conflicts).toEqual([]);
+    expect(await c.handBack("")).toBe(true);
+  });
+
+  it("#3 pair.wheel handback fails with SAVE_FAILED while a save is refused, keeping the wheel", async () => {
+    const { c, port } = setup();
+    port.files.set("/ws/a.js", "one\n");
+    c.takeWheel();
+    await c.driveOpen("a.js");
+    port.commitFile = async () => {
+      throw new Error("disk full");
+    };
+    c.driveEdit("a.js", "two\n");
+    await expect(port.cli!({ requestId: "r", cmd: "pair.wheel", params: { action: "handback" } })).rejects.toMatchObject({ code: "SAVE_FAILED", message: expect.stringMatching(/disk full/) });
+    expect(c.snapshot().wheel.state).toBe("driving");
+  });
+
+  it("#4 choosing the disk's version takes it into the editor", async () => {
+    const { c, port } = setup();
+    port.files.set("/ws/a.js", "one\n");
+    c.takeWheel();
+    await c.driveOpen("a.js");
+    port.files.set("/ws/a.js", "external\n");
+    c.driveEdit("a.js", "mine\n");
+    await c.driveFlush();
+    expect(c.snapshot().wheel.conflicts).toEqual(["a.js"]);
+    await c.driveResolve("a.js", "disk");
+    expect(c.snapshot().wheel.files["a.js"]!.content).toBe("external\n");
+    expect(port.files.get("/ws/a.js")).toBe("external\n");
+    expect(c.snapshot().wheel.conflicts).toEqual([]);
+  });
+
+  it("#5 creating a file goes through the drive's queue: a hand back waits for it and reports it", async () => {
+    const { c, port } = setup();
+    c.takeWheel();
+    const slow = slowCommits(port);
+    const created = c.driveOpen("new.md", { create: true });
+    await flush();
+    const done = c.handBack("");
+    await flush();
+    expect(port.files.has("/ws/new.md")).toBe(false);
+    for (let i = 0; i < 5; i++) {
+      slow.release();
+      await flush();
+    }
+    await created;
+    expect(await done).toBe(true);
+    expect(port.files.get("/ws/new.md")).toBe("");
+    expect(last(port.sends)!.prompt).toContain("new.md (created, +0 −0)");
+  });
+
+  it("#5 Stop reports only what was confirmed saved, and the next turn waits for the saves to settle", async () => {
+    const { c, port, clock } = setup();
+    port.files.set("/ws/a.js", "one\n");
+    port.files.set("/ws/b.js", "bee\n");
+    c.start("build it");
+    c.takeWheel();
+    await c.driveOpen("a.js");
+    await c.driveOpen("b.js");
+    const slow = slowCommits(port);
+    let n = 0;
+    // a.js is saved; b.js changed on disk meanwhile, so its save is refused.
+    slow.outcome = async () => (++n === 1 ? (port.files.set("/ws/a.js", "two\n"), "committed") : "conflict");
+    c.driveEdit("a.js", "two\n");
+    c.driveEdit("b.js", "BEE\n");
+    await c.stop();
+    const sends = port.sends.length;
+    c.submit("go on");
+    await flush();
+    expect(port.sends).toHaveLength(sends);
+    for (let i = 0; i < 8; i++) {
+      slow.release();
+      await flush();
+    }
+    await runUntil(clock, () => port.sends.length > sends);
+    const prompt = last(port.sends)!.prompt;
+    expect(prompt).toContain("a.js (modified, +1 −1)");
+    expect(prompt).not.toContain("b.js");
+    expect(prompt).toMatch(/The navigator says: "go on"$/);
+  });
+
+  it("#6 taken while the agent asks its question: the hold starts once the question waits; the hand back answers it", async () => {
+    const { c, port, v, clock } = setup();
+    let spoken!: () => void;
+    v.speak = (_t, signal) =>
+      new Promise<void>((r) => {
+        spoken = r;
+        signal.addEventListener("abort", () => r(), { once: true });
+      });
+    port.files.set("/ws/a.js", "one\n");
+    c.start("build it");
+    let answer: string | undefined;
+    void call(port, "1", "ask_navigator", { question: "Add a runner?" }).then((r) => (answer = r));
+    await runUntil(clock, () => c.snapshot().status === "speaking");
+    c.takeWheel();
+    expect(c.snapshot().wheel.state).toBe("handing");
+    spoken();
+    await runUntil(clock, () => c.snapshot().wheel.state === "driving");
+    expect(answer).toBeUndefined();
+    await c.driveOpen("a.js");
+    c.driveEdit("a.js", "uno\n");
+    await c.handBack("no runner");
+    await runUntil(clock, () => answer !== undefined);
+    expect(answer).toMatch(/^The navigator answered: "I took the wheel instead of answering\./);
+    expect(answer).toContain("a.js (modified, +1 −1)");
+    expect(answer).toContain("no runner");
+  });
+
+  it("#7 handing back to a waiting question: calls queued before it are NOT RUN, never run stale", async () => {
+    const { c, port, clock } = setup();
+    port.files.set("/ws/a.js", "one\n");
+    c.start("build it");
+    let answer: string | undefined;
+    let queued: string | undefined;
+    void call(port, "1", "ask_navigator", { question: "Add a runner?" }).then((r) => (answer = r));
+    void call(port, "2", "type_code", { path: "a.js", code: "agent\n", explanation: "" }).then((r) => (queued = r));
+    await runUntil(clock, () => c.snapshot().waitingQuestion !== null);
+    c.takeWheel();
+    await runUntil(clock, () => c.snapshot().wheel.state === "driving");
+    await c.driveOpen("a.js");
+    c.driveEdit("a.js", "mine\n");
+    await c.handBack("");
+    await runUntil(clock, () => answer !== undefined && queued !== undefined);
+    expect(answer).toContain("I took the wheel instead of answering");
+    expect(queued).toMatch(/^NOT RUN: the navigator took the wheel while this call waited/);
+    expect(port.files.get("/ws/a.js")).toBe("mine\n");
+  });
+
+  it("#8 a mixed-newline file edited, saved and undone is byte-identical: nothing to report, the held call runs", async () => {
+    const { c, port, clock } = setup();
+    const raw = "a\r\nb\nc\n";
+    port.files.set("/ws/m.txt", raw);
+    c.start("build it");
+    c.takeWheel();
+    let held: string | undefined;
+    void call(port, "1", "say", { text: "Hello." }).then((r) => (held = r));
+    await c.driveOpen("m.txt");
+    c.driveEdit("m.txt", "a\nbX\nc\n");
+    await c.driveFlush();
+    // A changed line keeps its own newline; the others are untouched.
+    expect(port.files.get("/ws/m.txt")).toBe("a\r\nbX\nc\n");
+    c.driveEdit("m.txt", "a\nb\nc\n");
+    await c.driveFlush();
+    expect(port.files.get("/ws/m.txt")).toBe(raw);
+    await c.handBack("");
+    await runUntil(clock, () => held !== undefined);
+    expect(held).toBe("said");
+  });
+});

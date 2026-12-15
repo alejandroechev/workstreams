@@ -607,3 +607,30 @@ describe("take the wheel (ADR 055)", () => {
     await waitFor(() => expect(screen.queryByTestId("pp-driving-banner")).toBeNull());
   });
 });
+
+describe("take the wheel: review fixes (ADR 055)", () => {
+  it("#3/#4 a conflict keeps your draft and the note: the banner offers Keep mine / Use disk's, and the hand back waits", async () => {
+    const { backend } = setup(JSON.stringify({ pair: { transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }), W, { "f.js": "one\n" });
+    fireEvent.click(await screen.findByTestId("pp-take-wheel"));
+    await screen.findByTestId("pp-driving-banner");
+    await openWithSwitcher("f.js");
+    await waitFor(() => expect(screen.getByTestId("pp-editor").getAttribute("data-editable")).toBe("true"));
+    // Someone else changes the file on disk while you edit it.
+    await backend.pairPilot().commitFile(W, `${W}/f.js`, "external\n", (await backend.pairPilot().readFile(W, `${W}/f.js`))!.hash, "ext");
+    fakeMonaco.editor!.type("mine\n");
+    const ask = screen.getByTestId("pp-ask") as HTMLTextAreaElement;
+    fireEvent.change(ask, { target: { value: "my note" } });
+    await waitFor(() => expect(screen.getByTestId("pp-drive-error").textContent).toMatch(/f\.js changed on disk/), { timeout: 3000 });
+    fireEvent.keyDown(ask, { key: "Enter", metaKey: true });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.getByTestId("pp-driving-banner")).toBeTruthy();
+    expect(ask.value).toBe("my note");
+    expect(await backend.readFile(`${W}/f.js`)).toBe("external\n");
+    fireEvent.click(screen.getByTestId("pp-drive-keep-mine"));
+    await waitFor(async () => expect(await backend.readFile(`${W}/f.js`)).toBe("mine\n"));
+    await waitFor(() => expect(screen.queryByTestId("pp-drive-keep-mine")).toBeNull());
+    fireEvent.click(screen.getByTestId("pp-hand-back"));
+    await waitFor(() => expect(screen.queryByTestId("pp-driving-banner")).toBeNull());
+    expect(ask.value).toBe("");
+  }, 15_000);
+});

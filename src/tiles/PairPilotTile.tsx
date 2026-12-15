@@ -61,6 +61,7 @@ export function writePairConfig(configJson: string | undefined, pair: PairTileCo
 }
 
 const PERSIST_MS = 400;
+const bannerBtn: React.CSSProperties = { background: "transparent", border: "1px solid #94e2d5", borderRadius: 4, color: "#94e2d5", fontSize: 11, padding: "1px 6px", cursor: "pointer", whiteSpace: "nowrap" };
 /** How often the player redraws while a chapter card counts down. */
 const CARD_TICK_MS = 100;
 const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent || "");
@@ -435,10 +436,12 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   };
 
   // Take the wheel, take it now, or hand back with the note in the ask box (ADR 055).
+  // The note is cleared only once the hand back went through; a failed save keeps the wheel, the draft and the note.
   const handBack = () => {
     const note = ask;
-    setAsk("");
-    void controller.handBack(note);
+    void controller.handBack(note).then((ok) => {
+      if (ok) setAsk((now) => (now === note ? "" : now));
+    });
   };
   const toggleWheel = () => {
     if (wheelState === "agent") controller.takeWheel();
@@ -597,7 +600,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
           style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, position: "relative", boxShadow: driving ? `inset 0 0 0 2px ${NAVIGATOR_COLOR}` : undefined }}
         >
           {driving && (
-            <div data-testid="pp-driving-banner" style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 10px", background: "#1f3532", color: NAVIGATOR_COLOR, fontSize: 12, flexShrink: 0 }}>
+            <div data-testid="pp-driving-banner" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, padding: "4px 10px", background: "#1f3532", color: NAVIGATOR_COLOR, fontSize: 12, flexShrink: 0 }}>
               <HandRaisedIcon style={{ width: 14, height: 14, flexShrink: 0 }} />
               <span>You&apos;re driving — the agent is waiting. Hand back when done.</span>
               {(driveError ?? snapshot.wheel.error) && (
@@ -605,12 +608,22 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
                   {driveError ?? snapshot.wheel.error}
                 </span>
               )}
+              {snapshot.wheel.conflicts.map((path) => (
+                <span key={path} style={{ display: "inline-flex", gap: 4, flexShrink: 0 }}>
+                  <button data-testid="pp-drive-keep-mine" title={`Write your version of ${path} over the disk's`} onClick={() => void controller.driveResolve(path, "mine")} style={bannerBtn}>
+                    Keep mine
+                  </button>
+                  <button data-testid="pp-drive-use-disk" title={`Take the disk's version of ${path} into the editor`} onClick={() => void controller.driveResolve(path, "disk")} style={bannerBtn}>
+                    Use disk&apos;s
+                  </button>
+                </span>
+              ))}
             </div>
           )}
           <PairEditor
             path={shownPath}
             content={editorContent}
-            editable={driveFile !== null}
+            editable={driveFile !== null && !snapshot.wheel.finishing}
             onEdit={(text) => shownPath && controller.driveEdit(shownPath, text)}
             live={viewPath === null ? agentDoc : null}
             scope={`pair-pilot/${tileId}`}

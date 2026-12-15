@@ -32,7 +32,7 @@ const snapshot = (over: Partial<PairSnapshot> = {}): PairSnapshot => ({
   view: { doc: null, subtitle: null, command: null, stage: null },
   toolCalls: [],
   thinking: null,
-  wheel: { state: "agent", files: {}, saving: false, savedAt: null, error: null },
+  wheel: { state: "agent", files: {}, saving: false, savedAt: null, error: null, finishing: false, conflicts: [] },
   ...over,
 });
 

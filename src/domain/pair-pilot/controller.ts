@@ -8,7 +8,7 @@ import { InterruptRouter } from "./router";
 import { ABORTED_RESULT, ToolHost, type PairUiEvent, type WorkspaceIo } from "./tool-host";
 import { PathError, normalizeRel, relativeTo, resolveInWorkspace } from "./paths";
 import { TAKE_WHEEL_WORDS, driveReport, handBackPrompt, notRunResult, type WheelState } from "./wheel";
-import { eolOf, fromLf } from "./eol";
+import { restoreEol } from "./eol";
 import {
   DEFAULT_PAIR_MODEL,
   type PairAgentEvent,
@@ -127,28 +127,37 @@ export interface PairWheel {
   /** When the last save landed (clock ms), and the last save problem. */
   savedAt: number | null;
   error: string | null;
+  /** Handing back: editing is frozen while the last edits are saved. */
+  finishing: boolean;
+  /** Files that changed on disk while the navigator drove. */
+  conflicts: string[];
 }
 
 interface DriveFile {
   path: string;
   abs: string;
-  eol: "\n" | "\r\n";
   /** The file as the drive found it; null: the navigator created it. */
   before: string | null;
+  /** The draft, and what a confirmed save last left on disk (with its hash). */
   content: string;
-  saved: string | null;
+  saved: string;
   hash: string | null;
+  /** The disk changed under the navigator: nothing is written until they choose. */
+  conflict: boolean;
 }
 
 interface Drive {
   seq: number;
   files: Map<string, DriveFile>;
   timer: AbortController | null;
-  saving: Promise<void>;
+  /** Creates and saves, one after another. */
+  queue: Promise<void>;
   pending: number;
   savedAt: number | null;
   error: string | null;
   ops: number;
+  /** Handing back (or ending): editing is frozen. */
+  finishing: boolean;
 }
 
 /** A playhead position, captured once. */
@@ -371,7 +380,9 @@ export class PairController {
   private wheelSeq = 0;
   private drive: Drive | null = null;
   private driveSeq = 0;
-  private handingBack = false;
+  /** A drive ended by Stop or close, still saving: the next prompt waits for it (review #5). */
+  private driveFinal: Promise<void> | null = null;
+  private questionWaiters: Array<() => void> = [];
   /** The report a held call will be answered with, until one takes it. */
   private pendingReport: string | null = null;
   /** A report the agent has not been told yet: it goes with the next message (persisted). */
@@ -494,7 +505,8 @@ export class PairController {
     const d = this.drive;
     const files: PairWheel["files"] = {};
     for (const f of d?.files.values() ?? []) files[f.path] = { content: f.content, created: f.before === null, before: f.before };
-    return { state: this.wheel, files, saving: (d?.pending ?? 0) > 0, savedAt: d?.savedAt ?? null, error: d?.error ?? null };
+    const conflicts = [...(d?.files.values() ?? [])].filter((f) => f.conflict).map((f) => f.path);
+    return { state: this.wheel, files, saving: (d?.pending ?? 0) > 0, savedAt: d?.savedAt ?? null, error: d?.error ?? null, finishing: d?.finishing ?? false, conflicts };
   }
 
   /** The settings the live agent runs at: the player's speed scales typing and shortens the card's pause (ADR 054). */
@@ -1014,6 +1026,8 @@ export class PairController {
       .finally(() => {
         timer.abort();
         this.stopping = null;
+        // The stopped turn's reads are over.
+        this.tools.clearReads();
         const queued = this.afterStop.splice(0);
         this.changed();
         if (queued.length > 0 && !this.disposed) {
@@ -1187,7 +1201,7 @@ export class PairController {
           this.takeWheelNow();
         } else if (action === "handback") {
           if (this.wheel === "agent") throw new PairCliError("NOT_DRIVING", "The agent has the wheel: there is nothing to hand back.");
-          await this.handBack(String(p.note ?? ""));
+          if (!(await this.handBack(String(p.note ?? "")))) throw new PairCliError("SAVE_FAILED", this.drive?.error ?? "The navigator's edits could not all be saved; they keep the wheel.");
         } else throw new PairCliError("BAD_PARAMS", "action must be take, now or handback.");
         break;
       }
@@ -1203,7 +1217,6 @@ export class PairController {
    * The navigator asks for the wheel. Rewound, the player goes live first.
    * The agent's step in progress finishes (playing); then the agent is held
    * — its next call neither runs nor returns — and the navigator drives.
-   * An idle or thinking agent hands over at once.
    */
   takeWheel(): void {
     if (this.wheel !== "agent" || this.disposed) return;
@@ -1218,41 +1231,70 @@ export class PairController {
     this.tools.holdWheel();
     this.wheel = "handing";
     const seq = ++this.wheelSeq;
-    if (!this.turnActive || this.router.state === "asking" || this.tools.stepsRunning === 0) this.startDriving();
-    else {
-      this.addTranscript("system", "Handing over after this step…");
-      void this.tools.whenStepsSettled().then(() => {
-        if (this.wheel === "handing" && this.wheelSeq === seq) this.startDriving();
-      });
-    }
     this.applyGate();
+    if (this.tools.stepsRunning > 0 && this.router.state !== "asking") this.addTranscript("system", "Handing over after this step…");
+    void this.completeHandover(seq);
     this.changed();
   }
 
-  /** "Take it now": the step in progress ends early, interrupted as by a message. */
+  /** "Take it now": the step in progress ends early, interrupted as by a message; the handover still waits for what is in flight. */
   takeWheelNow(): void {
     if (this.wheel !== "handing") return;
     if (this.router.state === "tool") this.router.onUtterance(TAKE_WHEEL_WORDS);
-    else this.startDriving();
+  }
+
+  /**
+   * Drives only once nothing of the agent's is under way (review #1, #2, #6):
+   * its step has returned (or its question is waiting for an answer), no
+   * command or write holds an effect token (a Stop's command included), and
+   * every read the engine was allowed has ended. Rechecked after each wait,
+   * for this same handover only.
+   */
+  private async completeHandover(seq: number): Promise<void> {
+    const current = () => this.wheel === "handing" && this.wheelSeq === seq && !this.disposed;
+    for (;;) {
+      if (!current()) return;
+      if (this.tools.stepsRunning > 0 && this.router.state !== "asking") await Promise.race([this.tools.whenStepsSettled(), this.nextQuestion()]);
+      else if (this.gate.busy) await this.gate.drained();
+      else if (this.tools.readsInFlight > 0) await this.tools.whenReadsSettled();
+      else break;
+    }
+    this.startDriving();
+  }
+
+  /** Resolves when the agent's question starts waiting for an answer. */
+  private nextQuestion(): Promise<void> {
+    return new Promise((r) => this.questionWaiters.push(r));
   }
 
   private startDriving(): void {
     this.wheel = "driving";
-    this.drive = { seq: ++this.driveSeq, files: new Map(), timer: null, saving: Promise.resolve(), pending: 0, savedAt: null, error: null, ops: 0 };
+    this.drive = { seq: ++this.driveSeq, files: new Map(), timer: null, queue: Promise.resolve(), pending: 0, savedAt: null, error: null, ops: 0, finishing: false };
     this.deps.voice.cancel();
     this.addTranscript("system", "You have the wheel. The agent waits until you hand it back.");
     this.applyGate();
     this.changed();
   }
 
+  /** Runs `op` after the drive's earlier creates and saves (review #5): one queue per drive. */
+  private enqueue<T>(d: Drive, op: () => Promise<T>): Promise<T> {
+    const run = d.queue.then(op);
+    d.queue = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
+  }
+
   /**
    * Opens a workspace file for the navigator to edit (its text as on disk);
-   * `create`: a missing one is created empty. Confined to the workspace like
-   * the agent's tools.
+   * `create`: a missing one is created empty, in the drive's queue. Confined
+   * to the workspace like the agent's tools.
    */
   async driveOpen(path: string, opts: { create?: boolean } = {}): Promise<void> {
     const d = this.drive;
     if (!d) throw new PairCliError("NOT_DRIVING", "Take the wheel first.");
+    if (d.finishing) throw new PairCliError("NOT_DRIVING", "You are handing back.");
     let abs: string;
     try {
       abs = resolveInWorkspace(this.deps.workspace, path);
@@ -1262,29 +1304,37 @@ export class PairController {
     const rel = normalizeRel(path);
     if (d.files.has(rel)) return;
     const { port, workspace } = this.deps;
-    let file = await port.readFile(workspace, abs);
-    let before: string | null = file?.content ?? null;
-    if (file === null) {
-      if (!opts.create) throw new PairCliError("BAD_PARAMS", `${rel} does not exist.`);
+    const file = await port.readFile(workspace, abs);
+    if (this.drive !== d || d.files.has(rel)) return;
+    if (file !== null) {
+      d.files.set(rel, { path: rel, abs, before: file.content, content: file.content, saved: file.content, hash: file.hash, conflict: false });
+      this.changed();
+      return;
+    }
+    if (!opts.create) throw new PairCliError("BAD_PARAMS", `${rel} does not exist.`);
+    await this.enqueue(d, async () => {
+      if (d.files.has(rel)) return;
       const outcome = await port.commitFile(workspace, abs, "", null, this.driveOp(d));
       if (outcome !== "committed") throw new PairCliError("BAD_PARAMS", `Could not create ${rel}: it ${outcome === "conflict" ? "appeared meanwhile" : "was cancelled"}.`);
-      file = await port.readFile(workspace, abs);
-      before = null;
+      const now = await port.readFile(workspace, abs).catch(() => null);
+      // Known only once its creation is confirmed: a report never names a file that is not there.
+      d.files.set(rel, { path: rel, abs, before: null, content: "", saved: "", hash: now?.content === "" ? now.hash : null, conflict: now?.content !== "" });
       this.timeline.recordNavigatorSave(d.seq, rel, null, "");
       this.filesVersion++;
-    }
-    if (this.drive !== d || d.files.has(rel)) return;
-    const content = file?.content ?? "";
-    d.files.set(rel, { path: rel, abs, eol: eolOf(content), before, content, saved: content, hash: file?.hash ?? null });
-    this.changed();
+      this.changed();
+    });
   }
 
-  /** The navigator's text for an open file (the editor's, in LF): saved {@link DRIVE_AUTOSAVE_MS} after the typing stops. */
+  /**
+   * The navigator's text for an open file (the editor's, in LF; each line
+   * keeps the file's own newline): saved {@link DRIVE_AUTOSAVE_MS} after the
+   * typing stops. Frozen while handing back.
+   */
   driveEdit(path: string, text: string): void {
     const d = this.drive;
     const f = d?.files.get(normalizeRel(path));
-    if (!d || !f) return;
-    const content = fromLf(text, f.eol);
+    if (!d || !f || d.finishing) return;
+    const content = restoreEol(f.content, text);
     if (content === f.content) return;
     f.content = content;
     d.timer?.abort();
@@ -1296,85 +1346,131 @@ export class PairController {
     this.changed();
   }
 
-  /** Saves what the navigator typed now (on a file switch, before a hand back). */
+  /** Saves what the navigator typed now (on a file switch, before a hand back), after what is queued. */
   driveFlush(): Promise<void> {
     const d = this.drive;
     if (!d) return Promise.resolve();
     d.timer?.abort();
     d.timer = null;
-    d.saving = d.saving.then(() => this.saveDrive(d));
-    return d.saving;
+    return this.enqueue(d, () => this.saveDrive(d));
   }
 
   private driveOp(d: Drive): string {
     return `${this.deps.tileId}:${this.mountId}:drive${d.seq}-${++d.ops}`;
   }
 
-  /** Each changed file through the same conditional write as the agent's edits. */
+  /**
+   * Each changed file through the same conditional write as the agent's
+   * edits. A save is confirmed only if reading it back gives exactly the
+   * bytes written (review #4); otherwise, or when the file changed on disk,
+   * it is a conflict: the draft is kept and nothing more is written there
+   * until the navigator chooses (see {@link driveResolve}).
+   */
   private async saveDrive(d: Drive): Promise<void> {
     const { port, workspace } = this.deps;
     for (const f of d.files.values()) {
       const content = f.content;
-      if (content === f.saved) continue;
+      if (content === f.saved || f.conflict) continue;
       d.pending++;
       this.changed();
       try {
         const outcome = await port.commitFile(workspace, f.abs, content, f.hash, this.driveOp(d));
         const now = await port.readFile(workspace, f.abs).catch(() => null);
-        if (outcome === "committed") {
-          f.saved = content;
-          f.hash = now?.hash ?? f.hash;
-          d.savedAt = (this.deps.clock ?? realClock).now();
-          d.error = null;
-          this.timeline.recordNavigatorSave(d.seq, f.path, f.before, content);
-          if (this.liveDoc?.path === f.path) this.liveDoc = { ...this.liveDoc, content, caret: null, highlight: null };
-          this.filesVersion++;
-        } else {
-          d.error = `${f.path} changed on disk, so your edit there was not saved; it shows the file as it is now.`;
-          if (now) {
-            f.content = now.content;
-            f.saved = now.content;
-            f.hash = now.hash;
-          }
-        }
+        if (outcome === "committed" && now?.content === content) this.confirmSave(d, f, content, now.hash);
+        else if (outcome === "cancelled") d.error = `Could not save ${f.path}: the save was cancelled.`;
+        else f.conflict = true;
       } catch (e) {
         d.error = `Could not save ${f.path}: ${e instanceof Error ? e.message : String(e)}`;
       } finally {
         d.pending--;
+        this.driveError(d);
         this.changed();
       }
     }
   }
 
-  /** What the agent is told about a drive: the files as saved, and the note. */
-  private reportOf(d: Drive, note: string, unsaved = false): string {
-    const changes = [...d.files.values()].map((f) => ({ path: f.path, before: f.before, after: unsaved ? f.content : f.saved ?? f.content }));
+  private confirmSave(d: Drive, f: DriveFile, content: string, hash: string): void {
+    f.saved = content;
+    f.hash = hash;
+    d.savedAt = (this.deps.clock ?? realClock).now();
+    d.error = null;
+    this.timeline.recordNavigatorSave(d.seq, f.path, f.before, content);
+    if (this.liveDoc?.path === f.path) this.liveDoc = { ...this.liveDoc, content, caret: null, highlight: null };
+    this.filesVersion++;
+  }
+
+  /** A conflict's message wins over any other save problem. */
+  private driveError(d: Drive): void {
+    const conflicts = [...d.files.values()].filter((f) => f.conflict).map((f) => f.path);
+    if (conflicts.length > 0) d.error = `${conflicts.join(", ")} changed on disk while you drove. Your version is kept in the editor: keep yours (overwrite the disk) or use the disk's.`;
+  }
+
+  /** Settles a conflict: write the navigator's version over the disk's, or take the disk's into the editor. */
+  async driveResolve(path: string, choice: "mine" | "disk"): Promise<void> {
+    const d = this.drive;
+    const f = d?.files.get(normalizeRel(path));
+    if (!d || !f) return;
+    await this.enqueue(d, async () => {
+      const { port, workspace } = this.deps;
+      const now = await port.readFile(workspace, f.abs);
+      if (choice === "disk") {
+        f.content = now?.content ?? "";
+        f.saved = f.content;
+        f.hash = now?.hash ?? null;
+        f.conflict = false;
+      } else {
+        const content = f.content;
+        const outcome = await port.commitFile(workspace, f.abs, content, now?.hash ?? null, this.driveOp(d));
+        const back = await port.readFile(workspace, f.abs).catch(() => null);
+        if (outcome === "committed" && back?.content === content) {
+          f.conflict = false;
+          this.confirmSave(d, f, content, back.hash);
+        }
+      }
+      if ([...d.files.values()].every((x) => !x.conflict)) d.error = null;
+      this.driveError(d);
+      this.filesVersion++;
+      this.changed();
+    });
+  }
+
+  /** What the agent is told: the files as their saves were confirmed (review #5), and the note. */
+  private reportOf(d: Drive, note: string): string {
+    const changes = [...d.files.values()].map((f) => ({ path: f.path, before: f.before, after: f.saved ?? f.before ?? "" }));
     return driveReport(changes, note);
   }
 
   /**
-   * Hands the wheel back (ADR 055): saves, then the agent's held call is not
-   * run and gets the report (or, idle, the agent gets it as a new prompt);
-   * playback resumes, live. While still handing over, it just cancels.
+   * Hands the wheel back (ADR 055). Editing freezes, every file's last
+   * revision is saved after what is queued (review #3); if a save fails or a
+   * file is in conflict, the navigator keeps the wheel and the draft (false).
+   * Otherwise the agent's held call is not run and gets the report (idle, it
+   * gets a new prompt), calls queued before are not run either, and playback
+   * resumes, live (true). While still handing over, it just cancels.
    */
-  async handBack(note = ""): Promise<void> {
+  async handBack(note = ""): Promise<boolean> {
     if (this.wheel === "handing") {
       this.wheel = "agent";
       this.tools.releaseWheel(null);
       this.addTranscript("system", "The agent keeps the wheel.");
       this.applyGate();
       this.changed();
-      return;
+      return true;
     }
     const d = this.drive;
-    if (this.wheel !== "driving" || !d || this.handingBack) return;
-    this.handingBack = true;
-    try {
-      await this.driveFlush();
-    } finally {
-      this.handingBack = false;
+    if (this.wheel !== "driving" || !d || d.finishing) return false;
+    d.finishing = true;
+    d.timer?.abort();
+    this.changed();
+    await this.enqueue(d, () => this.saveDrive(d));
+    if (this.drive !== d) return false;
+    if ([...d.files.values()].some((f) => f.conflict || f.content !== f.saved)) {
+      d.finishing = false;
+      this.driveError(d);
+      d.error ??= "Your edits are not all saved yet; try again.";
+      this.changed();
+      return false;
     }
-    if (this.drive !== d) return;
     const report = this.reportOf(d, note);
     this.drive = null;
     this.wheel = "agent";
@@ -1384,7 +1480,8 @@ export class PairController {
     this.userPaused = false;
     if (!report) this.tools.releaseWheel(null);
     else if (this.turnActive && this.router.state === "asking") {
-      this.tools.releaseWheel(null);
+      // The question gets the report; calls queued behind it are stale (review #7).
+      this.tools.releaseWheel(null, true);
       this.router.onUtterance(`I took the wheel instead of answering. ${report}`);
     } else if (this.turnActive) {
       this.pendingReport = report;
@@ -1397,27 +1494,45 @@ export class PairController {
     }
     this.applyGate();
     this.changed();
+    return true;
   }
 
-  /** The drive ends without a hand back (Stop, the tile closing): saved, and told with the next message. */
+  /**
+   * The drive ends without a hand back (Stop, the tile closing): editing
+   * stops, the last edits are saved after what is queued, and only what was
+   * confirmed is reported with the next message — which waits for it (review #5).
+   */
   private endDriveUntold(): void {
     const d = this.drive;
     this.wheel = "agent";
     this.drive = null;
     this.tools.releaseWheel(null);
     if (!d) return;
-    const report = this.reportOf(d, "", true);
-    void d.saving.then(() => this.saveDrive(d));
-    if (report) {
-      this.undelivered = report;
-      this.persistAndChange(true);
-    }
+    d.finishing = true;
+    d.timer?.abort();
+    const final: Promise<void> = this.enqueue(d, () => this.saveDrive(d)).then(() => {
+      const report = this.reportOf(d, "");
+      if (report) {
+        this.undelivered = report;
+        this.persistAndChange(true);
+      }
+    });
+    const fence: Promise<void> = final.finally(() => {
+      if (this.driveFinal === fence) this.driveFinal = null;
+    });
+    this.driveFinal = fence;
   }
 
   // ---- engine side ----
 
   private send(message: string): void {
     if (this.disposed) return;
+    // A drive ended by Stop or close is still saving: its report goes first, once known (review #5).
+    if (this.driveFinal) {
+      const fence = this.driveFinal;
+      void fence.then(() => this.send(message));
+      return;
+    }
     // The navigator's drive the agent has not heard of goes first (ADR 055).
     const report = this.undelivered;
     if (report !== null) {
@@ -1492,6 +1607,7 @@ export class PairController {
         if (event.text.trim()) this.addTranscript("note", event.text.trim());
         return;
       case "tool_note":
+        if (event.readId) this.tools.readStarted(event.readId);
         this.addTranscript("tool", event.text);
         this.addToolCall({ tool: "note", result: event.text });
         this.changed();
@@ -1507,7 +1623,11 @@ export class PairController {
         if (this.status === "thinking") this.changed();
         return;
       }
+      case "tool_end":
+        this.tools.readEnded(event.callId);
+        return;
       case "idle":
+        this.tools.clearReads();
         if (this.turnActive) this.endTurn();
         return;
     }
@@ -1590,6 +1710,8 @@ export class PairController {
         break;
       case "waiting_for_navigator":
         this.waitingQuestion = msg.question;
+        // A handover waits for the question to wait (review #6).
+        for (const w of this.questionWaiters.splice(0)) w();
         break;
       case "tool_result":
         if (msg.tool === "ask_navigator") this.waitingQuestion = null;

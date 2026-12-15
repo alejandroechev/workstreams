@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { PauseGate, gatedSleep } from "../pacing";
 import { InterruptRouter } from "../router";
-import { STOP_SETTLE_MS, ToolHost, type PairUiEvent, type SpeechPort, type UiPort, type WorkspaceIo } from "../tool-host";
+import { READ_DRAIN_MS, STOP_SETTLE_MS, ToolHost, type PairUiEvent, type SpeechPort, type UiPort, type WorkspaceIo } from "../tool-host";
 import { readingTimeMs } from "../sentences";
 import type { CommitOutcome, PairCommandResult, PairFile, PairSettings, PairStatus, TranscriptRole } from "../types";
 import { HostileGate, ManualClock } from "./fake-clock";
@@ -1459,5 +1459,47 @@ describe("ToolHost: the navigator takes the wheel (ADR 055)", () => {
     expect(t.host.dropWheelAnswer()).toBe(true);
     expect(t.host.dropWheelAnswer()).toBe(false);
     expect(await t.run(t.host.say({ text: "Hi." }))).toBe("said");
+  });
+});
+
+describe("ToolHost: reads and the wheel (ADR 055 review #2)", () => {
+  it("counts approved reads until the engine says they ended, and admits none while the wheel is held", async () => {
+    const t = setup();
+    expect(await t.run(t.host.readGate())).toBe("approved");
+    expect(t.host.readsInFlight).toBe(1);
+    t.host.readStarted("r1");
+    let settled = false;
+    void t.host.whenReadsSettled().then(() => (settled = true));
+    await settle();
+    expect(settled).toBe(false);
+    t.host.readEnded("other");
+    t.host.readEnded("r1");
+    await settle();
+    expect(settled).toBe(true);
+    expect(t.host.readsInFlight).toBe(0);
+    t.host.holdWheel();
+    let answer: string | undefined;
+    void t.host.readGate().then((a) => (answer = a));
+    for (let i = 0; i < 10; i++) {
+      await settle();
+      await t.clock.advance(100);
+    }
+    expect(answer).toBeUndefined();
+    t.host.releaseWheel(null);
+    await t.run(Promise.resolve());
+    expect(answer).toBe("approved");
+  });
+
+  it("a read whose end never comes stops counting after a bound, and the turn's end clears them", async () => {
+    const t = setup();
+    await t.run(t.host.readGate());
+    let settled = false;
+    void t.host.whenReadsSettled().then(() => (settled = true));
+    await t.clock.advance(READ_DRAIN_MS + 100);
+    await settle();
+    expect(settled).toBe(true);
+    await t.run(t.host.readGate());
+    t.host.clearReads();
+    expect(t.host.readsInFlight).toBe(0);
   });
 });

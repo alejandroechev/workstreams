@@ -175,6 +175,9 @@ class ToolRun implements Interruptible {
   }
 }
 
+/** How long an approved read may go without its end before a handover stops waiting for it. */
+export const READ_DRAIN_MS = 15_000;
+
 /** How long a Stop lets a write already under way report its outcome before retiring the turn. */
 export const STOP_SETTLE_MS = 2_000;
 
@@ -234,6 +237,10 @@ export class ToolHost {
   private wheelAnswer: string | null = null;
   /** Steps started and not yet returned. */
   private running = 0;
+  /** Built-in reads approved and not yet ended in the engine (review #2), and those the engine said it started. */
+  private reads = 0;
+  private readonly readIds = new Set<string>();
+  private readWaiters: Array<() => void> = [];
   private settleWaiters: Array<() => void> = [];
 
   constructor(private readonly deps: ToolHostDeps) {}
@@ -270,6 +277,48 @@ export class ToolHost {
     return this.running;
   }
 
+  /** Built-in reads approved whose end the engine has not reported. */
+  get readsInFlight(): number {
+    return this.reads;
+  }
+
+  /** The engine started a built-in read (`tool.execution_start`). */
+  readStarted(id: string): void {
+    this.readIds.add(id);
+  }
+
+  /** The engine finished a tool call: a read it started no longer counts. */
+  readEnded(id: string): void {
+    if (!this.readIds.delete(id)) return;
+    this.reads = Math.max(0, this.reads - 1);
+    if (this.reads === 0) this.flushReads();
+  }
+
+  /** No read is in flight any more (the turn ended, or was stopped). */
+  clearReads(): void {
+    this.reads = 0;
+    this.readIds.clear();
+    this.flushReads();
+  }
+
+  private flushReads(): void {
+    for (const w of this.readWaiters.splice(0)) w();
+  }
+
+  /**
+   * Resolves once every approved read has ended in the engine; a read whose
+   * end never arrives stops counting after {@link READ_DRAIN_MS}.
+   */
+  whenReadsSettled(): Promise<void> {
+    if (this.reads === 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.readWaiters.push(resolve);
+      void this.deps.clock.sleep(READ_DRAIN_MS).then(() => {
+        if (this.readWaiters.includes(resolve)) this.clearReads();
+      });
+    });
+  }
+
   /** Resolves once no step is running (its result returned). */
   whenStepsSettled(): Promise<void> {
     return this.running === 0 ? Promise.resolve() : new Promise((r) => this.settleWaiters.push(r));
@@ -280,11 +329,10 @@ export class ToolHost {
    * run and gets it as its result, and calls asked for before now are not
    * run either; without one (nothing changed, no note) held calls run.
    */
-  releaseWheel(answer: string | null): void {
-    if (answer !== null) {
-      this.driveSeq++;
-      this.wheelAnswer = answer;
-    }
+  releaseWheel(answer: string | null, invalidate = answer !== null): void {
+    // Calls asked for before now are stale (the navigator changed things): they are not run.
+    if (invalidate) this.driveSeq++;
+    if (answer !== null) this.wheelAnswer = answer;
     this.wheel = false;
     this.releaseWheelWaiters();
     this.wheelReleased = new Promise((r) => (this.releaseWheelWaiters = r));
@@ -334,8 +382,19 @@ export class ToolHost {
   async readGate(): Promise<"approved" | "denied"> {
     const epoch = this.epoch;
     const turn = this.turn;
-    const answer = await this.atLive("step", undefined, () => (this.epoch === epoch && this.turn === turn ? "approved" : "denied"));
-    return answer!.value;
+    const turnEnded = this.turnEnded;
+    for (;;) {
+      // Counted until the engine says it ended, so a handover waits for it; none is admitted while
+      // the navigator has (or is taking) the wheel (review #2).
+      const answer = await this.atLive("step", undefined, (): "approved" | "denied" | typeof HELD => {
+        if (this.epoch !== epoch || this.turn !== turn) return "denied";
+        if (this.wheel) return HELD;
+        this.reads++;
+        return "approved";
+      });
+      if (answer!.value !== HELD) return answer!.value;
+      await Promise.race([this.wheelReleased, turnEnded]);
+    }
   }
 
   say(args: { text: string }): Promise<string> {
