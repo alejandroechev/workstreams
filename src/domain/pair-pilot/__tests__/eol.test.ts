@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { eolOf, fromLf, lfOffset, rawOffset, rawSlice, toLf } from "../eol";
+import { eolOf, fromLf, lfOffset, rawOffset, rawSlice, restoreEol, toLf } from "../eol";
 
 describe("one newline form for the editor (review #6)", () => {
   const raw = "a\r\nbc\rd\ne";
@@ -27,5 +27,17 @@ describe("writing the navigator's edits back (ADR 055)", () => {
     expect(eolOf("")).toBe("\n");
     expect(fromLf("a\nb\n", "\r\n")).toBe("a\r\nb\r\n");
     expect(fromLf("a\nb\n", "\n")).toBe("a\nb\n");
+  });
+});
+
+describe("restoreEol: the navigator's LF text back in the file's own newlines (ADR 055 review #8)", () => {
+  it("keeps every unchanged line's newline, a changed line's own, and gives new lines the file's most common one", () => {
+    const raw = "a\r\nb\nc\n";
+    expect(restoreEol(raw, "a\nb\nc\n")).toBe(raw);
+    expect(restoreEol(raw, "a\nbX\nc\n")).toBe("a\r\nbX\nc\n");
+    expect(restoreEol(raw, "a\nb\nnew\nc\n")).toBe("a\r\nb\nnew\nc\n");
+    expect(restoreEol("x\r\ny\r\n", "x\r\nz\ny\n".replace(/\r/g, ""))).toBe("x\r\nz\r\ny\r\n");
+    expect(restoreEol("no newline", "no newline!")).toBe("no newline!");
+    expect(restoreEol("", "fresh\n")).toBe("fresh\n");
   });
 });

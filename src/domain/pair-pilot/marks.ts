@@ -123,11 +123,17 @@ export function navigatorLines(edits: ReadonlyArray<{ before: string; after: str
 /** The changes, those the navigator made marked as theirs. */
 export function attributeChanges(changes: LineChange[], lines: ReadonlySet<number>): LineChange[] {
   if (lines.size === 0) return changes;
-  return changes.map((c) => {
-    let theirs = false;
-    if (c.kind === "deleted") theirs = lines.has(-c.startLine);
-    else for (let l = c.startLine; l <= c.endLine && !theirs; l++) theirs = lines.has(l);
-    return theirs ? { ...c, author: "navigator" as const } : c;
+  return changes.flatMap((c): LineChange[] => {
+    if (c.kind === "deleted") return lines.has(-c.startLine) ? [{ ...c, author: "navigator" }] : [c];
+    // Split at author boundaries (review #9): the first part keeps what the run replaced.
+    const parts: LineChange[] = [];
+    for (let l = c.startLine; l <= c.endLine; l++) {
+      const theirs = lines.has(l);
+      const prev = parts[parts.length - 1];
+      if (prev && (prev.author === "navigator") === theirs) prev.endLine = l;
+      else parts.push({ kind: c.kind, startLine: l, endLine: l, removed: parts.length === 0 ? c.removed : [], ...(theirs ? { author: "navigator" as const } : {}) });
+    }
+    return parts.length === 1 && parts[0]!.author === undefined ? [c] : parts;
   });
 }
 

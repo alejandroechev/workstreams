@@ -72,3 +72,12 @@ describe("the hand-back texts (ADR 055)", () => {
     expect(TAKE_WHEEL_WORDS).toMatch(/taking the wheel/i);
   });
 });
+
+describe("summarizeDrive: raw bytes decide (ADR 055 review #8)", () => {
+  it("a change of newlines only is a change, said so", () => {
+    const s = summarizeDrive([{ path: "m.txt", before: "a\r\nb\n", after: "a\nb\n" }]);
+    expect(s.files).toEqual([{ path: "m.txt", change: "modified", added: 0, removed: 0 }]);
+    expect(s.diff).toContain("(line endings changed)");
+    expect(driveReport([{ path: "m.txt", before: "a\r\nb\n", after: "a\nb\n" }], "")).not.toBe("");
+  });
+});

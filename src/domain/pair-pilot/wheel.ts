@@ -41,9 +41,17 @@ export function summarizeDrive(changes: readonly DriveChange[], maxLines = HANDB
     else truncated = true;
   };
   for (const c of changes) {
+    // Raw bytes decide what changed (review #8): a change of newlines only is still a change.
+    if (c.before !== null && c.before === c.after) continue;
     const before = toLf(c.before ?? "");
     const after = toLf(c.after);
-    if (c.before !== null && before === after) continue;
+    if (c.before !== null && before === after) {
+      files.push({ path: c.path, change: "modified", added: 0, removed: 0 });
+      push(`--- ${c.path}`);
+      push(`+++ ${c.path}`);
+      push("(line endings changed)");
+      continue;
+    }
     const x = splitLines(before);
     const y = splitLines(after);
     const hunks = lineHunks(before, after);

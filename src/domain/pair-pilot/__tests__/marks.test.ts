@@ -176,3 +176,25 @@ describe("AuthorMemo (ADR 055)", () => {
     expect(memo.get(null, edits, "x")).toBeNull();
   });
 });
+
+describe("marks split at author boundaries (ADR 055 review #9)", () => {
+  it("adjacent insertions by you and the agent are two marks, each with its author", () => {
+    const base = "a\nz\n";
+    const nav = "a\nyours\nz\n";
+    const current = "a\nyours\nagent\nz\n";
+    const changes = lineChanges(base, current);
+    expect(changes).toHaveLength(1);
+    expect(attributeChanges(changes, navigatorLines([{ before: base, after: nav }], current))).toEqual([
+      { kind: "added", startLine: 2, endLine: 2, removed: [], author: "navigator" },
+      { kind: "added", startLine: 3, endLine: 3, removed: [] },
+    ]);
+  });
+
+  it("a modified run split in two keeps what it replaced on its first part", () => {
+    const changes = [{ kind: "modified" as const, startLine: 2, endLine: 4, removed: ["old"] }];
+    expect(attributeChanges(changes, new Set([3, 4]))).toEqual([
+      { kind: "modified", startLine: 2, endLine: 2, removed: ["old"] },
+      { kind: "modified", startLine: 3, endLine: 4, removed: [], author: "navigator" },
+    ]);
+  });
+});

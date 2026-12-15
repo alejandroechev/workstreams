@@ -5,6 +5,8 @@
  * cut from the raw text, newlines as they were.
  */
 
+import { lineHunks, splitLines } from "./diff";
+
 export function toLf(text: string): string {
   return text.replace(/\r\n?/g, "\n");
 }
@@ -36,4 +38,45 @@ export function eolOf(text: string): "\n" | "\r\n" {
 /** The editor's LF text in a file's newline form. */
 export function fromLf(text: string, eol: "\n" | "\r\n"): string {
   return eol === "\n" ? text : text.replace(/\n/g, eol);
+}
+
+/**
+ * The editor's LF text `lf` back in the newlines of `raw`, the file's text
+ * before it (ADR 055 review #8): unchanged lines keep theirs exactly, a
+ * changed line keeps its own, and new lines take the file's most common one
+ * — so an edit that is undone is byte-identical again, even in a file with
+ * mixed newlines.
+ */
+export function restoreEol(raw: string, lf: string): string {
+  const old: Array<{ text: string; eol: string }> = [];
+  for (const m of raw.matchAll(/([^\r\n]*)(\r\n|\n|\r|$)/g)) {
+    if (m[0] === "" && m.index === raw.length) break;
+    old.push({ text: m[1]!, eol: m[2]! });
+  }
+  let crlf = 0;
+  let plain = 0;
+  for (const l of old) {
+    if (l.eol === "\r\n") crlf++;
+    else if (l.eol === "\n") plain++;
+  }
+  const common = crlf > plain ? "\r\n" : "\n";
+  const lines = splitLines(lf);
+  const out: string[] = [];
+  let oi = 0;
+  const same = (count: number) => {
+    for (let k = 0; k < count; k++) out.push(old[oi + k]!.text + old[oi + k]!.eol);
+    oi += count;
+  };
+  for (const h of lineHunks(toLf(raw), lf)) {
+    same(h.oldStart - oi);
+    for (let k = 0; k < h.newCount; k++) {
+      const line = lines[h.newStart + k]!;
+      const body = line.endsWith("\n") ? line.slice(0, -1) : line;
+      const own = k < h.oldCount ? old[h.oldStart + k]!.eol : "";
+      out.push(line.endsWith("\n") ? body + (own || common) : body);
+    }
+    oi = h.oldStart + h.oldCount;
+  }
+  same(old.length - oi);
+  return out.join("");
 }
