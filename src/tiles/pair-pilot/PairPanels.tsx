@@ -12,7 +12,6 @@ import {
   CodeBracketIcon,
   Cog6ToothIcon,
   CommandLineIcon,
-  MicrophoneIcon,
   PaperAirplaneIcon,
   PlayIcon,
   QueueListIcon,
@@ -74,7 +73,7 @@ export function StartScreen(props: {
     <div data-testid="pp-start-screen" style={{ padding: 20, display: "flex", flexDirection: "column", gap: 10, color: "#cdd6f4", maxWidth: 640 }}>
       <div style={{ fontSize: 14, fontWeight: 600 }}>Pair Pilot</div>
       <div style={{ fontSize: 11, color: "#a6adc8" }}>
-        The agent drives: it types code at human pace and explains each step aloud. You navigate: type (or dictate) into the ask box to pause or interrupt it.
+        The agent drives: it types code at human pace and explains each step aloud. You navigate: type into the ask box (or dictate into it with your dictation tool) to pause or interrupt it.
       </div>
       <div style={{ fontSize: 11, color: "#6c7086" }}>
         Workspace: <span data-testid="pp-workspace">{props.workspace}</span>
@@ -898,17 +897,11 @@ export const ASK_MIN_LINES = 3;
 export const ASK_MAX_LINES = 8;
 const ASK_LINE_PX = 18;
 
-/** Browser dictation, when the WebView has it. */
-type Recognition = { start(): void; stop(): void; continuous: boolean; interimResults: boolean; onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null; onend: (() => void) | null };
-function recognition(): (new () => Recognition) | null {
-  const w = typeof window === "undefined" ? undefined : (window as unknown as { SpeechRecognition?: new () => Recognition; webkitSpeechRecognition?: new () => Recognition });
-  return w?.SpeechRecognition ?? w?.webkitSpeechRecognition ?? null;
-}
-
 /**
  * The ask box (ADR 054): a text box that grows with what you type (3 to 8
- * lines), the selection chips on their own wrapping row above it, and the
- * mic and Send stacked on the right. Enter sends; Shift+Enter is a new line.
+ * lines), the selection chips on their own wrapping row above it, and Send
+ * on the right. Enter sends; Shift+Enter is a new line. There is no in-app
+ * dictation: an external dictation tool types into it like a keyboard.
  * The agent's question shows as a subtitle, so here it only changes the hint.
  */
 export const AskBox = forwardRef<
@@ -926,10 +919,6 @@ export const AskBox = forwardRef<
 >(function AskBox(p, ref) {
   const note = p.mode === "note";
   const inner = useRef<HTMLTextAreaElement | null>(null);
-  const [dictating, setDictating] = useState<Recognition | null>(null);
-  const [hint, setHint] = useState(false);
-  const valueRef = useRef(p.value);
-  valueRef.current = p.value;
   const setRefs = (el: HTMLTextAreaElement | null) => {
     inner.current = el;
     if (typeof ref === "function") ref(el);
@@ -944,31 +933,6 @@ export const AskBox = forwardRef<
     const max = ASK_MAX_LINES * ASK_LINE_PX + 10;
     el.style.height = `${Math.min(max, Math.max(min, el.scrollHeight))}px`;
   }, [p.value]);
-  const dictate = () => {
-    if (dictating) {
-      dictating.stop();
-      return;
-    }
-    const Make = recognition();
-    if (!Make) {
-      // No dictation API in this WebView: the system's dictation types into the box.
-      setHint(true);
-      inner.current?.focus();
-      return;
-    }
-    const r = new Make();
-    r.continuous = true;
-    r.interimResults = false;
-    const start = valueRef.current;
-    r.onresult = (e) => {
-      const heard = Array.from(e.results, (res) => res[0]?.transcript ?? "").join(" ");
-      p.onChange(`${start}${start && heard ? " " : ""}${heard}`);
-    };
-    r.onend = () => setDictating(null);
-    setDictating(r);
-    r.start();
-    inner.current?.focus();
-  };
   return (
     <div data-testid="pp-ask-box" style={{ display: "flex", flexDirection: "column", gap: 4, padding: 6, borderTop: "1px solid #313244" }}>
       {(p.chips ?? []).length > 0 && (
@@ -1003,9 +967,6 @@ export const AskBox = forwardRef<
           style={{ flex: 1, minWidth: 160, background: "#181825", color: "#cdd6f4", border: "1px solid #45475a", borderRadius: 4, padding: "4px 8px", fontSize: 12, lineHeight: `${ASK_LINE_PX}px`, resize: "none", fontFamily: "inherit", boxSizing: "border-box" }}
         />
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <button data-testid="pp-mic" aria-label="Dictate" aria-pressed={dictating !== null} title={hint ? "Dictation: press the Fn key twice (macOS), or use the system's dictation" : "Dictate"} onClick={dictate} style={{ ...btn, justifyContent: "center", flex: 1, background: dictating ? "#f38ba8" : btn.background }}>
-            <MicrophoneIcon style={{ width: 15, height: 15 }} />
-          </button>
           {note ? (
             <button data-testid="pp-send" aria-label="Hand back" title="Hand back with this note (⌘/Ctrl+Enter)" onClick={() => p.onSubmit(p.value)} style={{ ...btn, justifyContent: "center", flex: 1, background: "#94e2d5", color: "#11111b", border: "none", whiteSpace: "nowrap" }}>
               <ArrowUturnRightIcon style={{ width: 13, height: 13 }} />
@@ -1018,11 +979,6 @@ export const AskBox = forwardRef<
           )}
         </div>
       </div>
-      {hint && (
-        <div data-testid="pp-dictation-hint" style={{ color: "#7f849c", fontSize: 10 }}>
-          Dictation: press the Fn key twice (macOS) — it types into the box.
-        </div>
-      )}
     </div>
   );
 });

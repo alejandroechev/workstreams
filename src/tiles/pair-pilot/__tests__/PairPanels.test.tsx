@@ -461,7 +461,6 @@ describe("StartScreen, ModelSelect and AskBox", () => {
     expect(onSubmit).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTestId("pp-send"));
     expect(onSubmit).toHaveBeenCalledWith("why?");
-    expect(screen.getByTestId("pp-mic").querySelector("svg")).not.toBeNull();
   });
 
   it("grows from 3 to 8 lines with its content", () => {
@@ -475,39 +474,21 @@ describe("StartScreen, ModelSelect and AskBox", () => {
     expect(ask.style.height).toBe(`${ASK_MAX_LINES * 18 + 10}px`);
   });
 
-  it("the mic dictates into the box where the WebView can, and otherwise says how", () => {
+  it("has no in-app dictation: an external dictation tool types into the box like a keyboard (it still pauses)", () => {
     const onChange = vi.fn();
-    const { unmount } = render(<AskBox value="" waiting={false} onChange={onChange} onSubmit={vi.fn()} />);
-    fireEvent.click(screen.getByTestId("pp-mic"));
-    expect(screen.getByTestId("pp-dictation-hint").textContent).toMatch(/Fn key twice/);
-    unmount();
-    class FakeRecognition {
-      static made: FakeRecognition[] = [];
-      continuous = false;
-      interimResults = true;
-      onresult: ((e: unknown) => void) | null = null;
-      onend: (() => void) | null = null;
-      start = vi.fn();
-      stop = vi.fn(() => this.onend?.());
-      constructor() {
-        FakeRecognition.made.push(this);
-      }
-    }
-    (window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition = FakeRecognition;
+    (window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition = class {};
     try {
-      render(<AskBox value="so" waiting={false} onChange={onChange} onSubmit={vi.fn()} />);
-      fireEvent.click(screen.getByTestId("pp-mic"));
-      expect(screen.getByTestId("pp-mic").getAttribute("aria-pressed")).toBe("true");
-      act(() => FakeRecognition.made[0]!.onresult!({ results: [[{ transcript: "why fifteen" }]] }));
-      expect(onChange).toHaveBeenCalledWith("so why fifteen");
-      fireEvent.click(screen.getByTestId("pp-mic"));
-      expect(screen.getByTestId("pp-mic").getAttribute("aria-pressed")).toBe("false");
+      render(<AskBox value="" waiting={false} onChange={onChange} onSubmit={vi.fn()} />);
+      expect(screen.queryByTestId("pp-mic")).toBeNull();
+      expect(screen.queryByTestId("pp-dictation-hint")).toBeNull();
+      expect(screen.queryByLabelText("Dictate")).toBeNull();
+      fireEvent.change(screen.getByTestId("pp-ask"), { target: { value: "why fifteen" } });
+      expect(onChange).toHaveBeenCalledWith("why fifteen");
     } finally {
       delete (window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition;
     }
   });
 });
-
 
 describe("PairEditor change marks (ADR 054)", () => {
   const ed = () => fakeMonaco.editor as FakeEditor;
