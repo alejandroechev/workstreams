@@ -95,6 +95,8 @@ interface StorageLike {
 export interface MemoryPairPilotDeps {
   readFile(path: string): string | null;
   writeFile(path: string, content: string): void;
+  /** Removes a file (delete_file). */
+  removeFile?(path: string): void;
   listPaths(): string[];
   /** The Pair Pilot tile in a workstream, for the CLI relay. */
   findPairTile(workstreamId: string): string | null;
@@ -297,6 +299,23 @@ export class MemoryPairPilot implements PairPilotPort {
     if (!matches) return "conflict";
     this.deps.writeFile(path, content);
     return "committed";
+  }
+
+  /** delete_file, in memory: a file, or every file under a folder. */
+  async deletePath(root: string, path: string): Promise<{ removed: Array<{ path: string; content: string | null }>; dir: boolean } | null> {
+    const rel = relativeTo(root, path);
+    if (rel === null || rel === "") throw new Error(`${path} is outside the workspace.`);
+    const remove = (p: string) => (this.deps.removeFile ? this.deps.removeFile(p) : this.deps.writeFile(p, ""));
+    const one = this.deps.readFile(path);
+    if (one !== null) {
+      remove(path);
+      return { removed: [{ path: rel, content: one }], dir: false };
+    }
+    const under = this.deps.listPaths().filter((p) => p.startsWith(`${path.replace(/\/+$/, "")}/`));
+    if (under.length === 0) return null;
+    const removed = under.filter((p) => !p.endsWith(".dir")).map((p) => ({ path: relativeTo(root, p)!, content: this.deps.readFile(p) }));
+    for (const p of under) remove(p);
+    return { removed, dir: true };
   }
 
   async cancelOp(opId: string): Promise<void> {

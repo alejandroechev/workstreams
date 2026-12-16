@@ -43,6 +43,9 @@ describe("TauriPairPilot", () => {
       ["pair_cancel_op", { opId: "op2" }],
       ["pair_kill_command", { tileId: "t1", mountId: "m1", runId: "r1" }],
     ]);
+    invoke.mockResolvedValueOnce({ removed: [{ path: "a.js", content: "x" }], dir: false });
+    expect(await port.deletePath("/w", "/w/a.js")).toEqual({ removed: [{ path: "a.js", content: "x" }], dir: false });
+    expect(invoke).toHaveBeenLastCalledWith("pair_delete_path", { root: "/w", path: "/w/a.js" });
     invoke.mockResolvedValueOnce(null).mockResolvedValueOnce(["a.js"]);
     expect(await port.readFile("/w", "/w/none")).toBeNull();
     expect(invoke).toHaveBeenLastCalledWith("pair_read_file", { root: "/w", path: "/w/none" });

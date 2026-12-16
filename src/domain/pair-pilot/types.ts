@@ -142,6 +142,8 @@ export interface PairPilotPort {
    * not exist, when null) and the operation `opId` was not cancelled.
    */
   commitFile(root: string, path: string, content: string, expectedHash: string | null, opId: string): Promise<CommitOutcome>;
+  /** Deletes a file, or a folder and everything in it, inside `root` (delete_file); null when nothing is there. */
+  deletePath(root: string, path: string): Promise<{ removed: Array<{ path: string; content: string | null }>; dir: boolean; total?: number } | null>;
   /** Cancels an operation's commit; once resolved, it has happened or never will. */
   cancelOp(opId: string): Promise<void>;
   /** Workspace-relative files, skipping ignored folders. */

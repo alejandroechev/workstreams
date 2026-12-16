@@ -70,6 +70,12 @@ class StubPort implements PairPilotPort {
     onOutput("FizzBuzz\n");
     return Promise.resolve({ code: 0, output: "FizzBuzz\n", timedOut: false, killed: false });
   }
+  async deletePath(_root: string, abs: string) {
+    const content = this.files.get(abs);
+    if (content === undefined) return null;
+    this.files.delete(abs);
+    return { removed: [{ path: abs.replace(/^\/ws\//, ""), content }], dir: false };
+  }
   async killCommand(_t: string, mountId: string, runId: string) {
     this.killed.push(`${mountId}/${runId}`);
   }
@@ -1513,6 +1519,31 @@ describe("PairController at 16×", () => {
     await runUntil(clock, () => port.files.get("/ws/a.js") === code, 400);
     // 640 chars at 20 × 16 = 320 chars/s: about 2 s, not the 32 s of 1×.
     expect(clock.now() - started).toBeLessThan(4_000);
+  });
+});
+
+describe("PairController: delete_file (user-requested)", () => {
+  const call = (port: StubPort, id: string, name: string, args: Record<string, unknown>) => port.handlers!.onToolCall({ callId: id, name, args });
+
+  it("deletes the file: a Deleted step; rewound before it the file shows again, after it it is gone", async () => {
+    const { c, port, clock } = setup();
+    c.start("build it");
+    let typed: string | undefined;
+    void call(port, "1", "type_code", { path: "old.js", code: "one\n", explanation: "" }).then((r) => (typed = r));
+    await runUntil(clock, () => typed !== undefined);
+    let deleted: string | undefined;
+    void call(port, "2", "delete_file", { path: "old.js", explanation: "Not needed." }).then((r) => (deleted = r));
+    await runUntil(clock, () => deleted !== undefined);
+    expect(deleted).toBe("deleted old.js");
+    expect(port.files.has("/ws/old.js")).toBe(false);
+    const step = c.snapshot().playback.chapters.slice(-1)[0]!;
+    expect(step).toMatchObject({ file: "old.js", mode: "delete", title: "Deleted `old.js`", before: "one\n", after: "" });
+    expect(c.timeline.versionAt("old.js", c.timeline.now())).toEqual({ state: "absent" });
+    expect(c.timeline.versionAt("old.js", step.t - 1)).toEqual({ state: "known", content: "one\n" });
+    // At the step's start (where a rewind lands), the file still shows: it goes after its card.
+    expect(c.timeline.versionAt("old.js", step.t)).toEqual({ state: "known", content: "one\n" });
+    expect(c.snapshot().playback.chapters.filter((ch) => ch.mode === "delete")).toHaveLength(1);
+    expect(step).toMatchObject({ added: 0, removed: 1 });
   });
 });
 

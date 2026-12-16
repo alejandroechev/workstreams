@@ -38,6 +38,7 @@ describe("EditCard (ADR 054)", () => {
   it("words new files, single lines and plans without changes", () => {
     expect(planText(stage({ mode: "new", plan: { added: 4, removed: 0, modified: 0 } }))).toBe("new file · +4");
     expect(planText(stage({ mode: "append", startLine: 9, endLine: 9, plan: undefined }))).toBe("append 1 line");
+    expect(planText(stage({ mode: "delete", startLine: 1, endLine: 3, plan: { added: 0, removed: 3, modified: 0 } }))).toBe("deletes the file · −3");
     render(<EditCard stage={stage({ startLine: 2, endLine: 2 })} position={1000} total={1} />);
     expect(screen.getByTestId("pp-edit-card-head").textContent).toContain("line 2");
   });

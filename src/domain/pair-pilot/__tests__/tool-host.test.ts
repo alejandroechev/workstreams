@@ -49,6 +49,20 @@ class MemIo implements WorkspaceIo {
   async cancel(opId: string) {
     this.cancelled.add(opId);
   }
+  /** A file, or every file under a folder; null when there is nothing there. */
+  async deletePath(abs: string): Promise<{ removed: Array<{ path: string; content: string | null }>; dir: boolean } | null> {
+    const rel = (k: string) => k.slice(ws.length + 1);
+    if (this.files.has(abs)) {
+      const content = this.files.get(abs)!;
+      this.files.delete(abs);
+      return { removed: [{ path: rel(abs), content }], dir: false };
+    }
+    const under = [...this.files.keys()].filter((k) => k.startsWith(`${abs}/`));
+    if (under.length === 0) return null;
+    const removed = under.map((k) => ({ path: rel(k), content: this.files.get(k)! }));
+    for (const k of under) this.files.delete(k);
+    return { removed, dir: true };
+  }
   ran: string[] = [];
   async snapshot(): Promise<Record<string, string>> {
     const out: Record<string, string> = {};
@@ -752,6 +766,77 @@ describe("ToolHost: Enter during the narration of a complete edit (round 3 f9)",
     void s.host.cancelActive();
     expect(await s.run(q)).toMatch(/^ABORTED/);
     expect(s.io.files.get(at("a.js"))).toBe("let b = 2;\n");
+  });
+});
+
+describe("ToolHost.deleteFile (user-requested)", () => {
+  it("deletes a file like an edit: its card over the file for the pause, then it goes — a Deleted step with what it held", async () => {
+    const t = setup({ speed: 0, files: { "old.js": "one\ntwo\n", "keep.js": "k" } });
+    t.settings.pauseMs = 1000;
+    const p = t.host.deleteFile({ path: "old.js", explanation: "Removing the unused opponent." });
+    // The explanation is spoken first; then the card shows over the file.
+    for (let i = 0; i < 200 && t.ui.of("edit_chapter").length === 0; i++) {
+      await t.clock.advance(50);
+      await settle();
+    }
+    expect(t.ui.of("edit_chapter")).toEqual([
+      { type: "edit_chapter", file: "old.js", title: "Deleted `old.js`", mode: "delete", startLine: 1, endLine: 2, switched: false, previous: null, explanation: "Removing the unused opponent.", plan: { added: 0, removed: 2, modified: 0 } },
+    ]);
+    expect(t.ui.of("editor_open")).toMatchObject([{ path: "old.js", content: "one\ntwo\n" }]);
+    expect(t.io.files.has(at("old.js"))).toBe(true);
+    const r = await t.run(p);
+    expect(r).toBe("deleted old.js");
+    expect(t.io.files.has(at("old.js"))).toBe(false);
+    expect(t.io.files.has(at("keep.js"))).toBe(true);
+    expect(t.ui.of("file_deleted")).toEqual([{ type: "file_deleted", path: "old.js", before: "one\ntwo\n", title: "Deleted `old.js`", staged: true }]);
+    expect(t.ui.of("edit_phase").map((m) => m.phase)).toEqual(["card", "end"]);
+    expect(t.ui.transcriptLog.map((e) => e.text)).toContain("Removing the unused opponent.");
+  });
+
+  it("deletes a folder: one step per file it held", async () => {
+    const t = setup({ speed: 0, files: { "lib/a.js": "a", "lib/b.js": "b", "x.js": "x" } });
+    const r = await t.run(t.host.deleteFile({ path: "lib", explanation: "" }));
+    expect(r).toBe("deleted directory lib (2 files)");
+    expect(t.ui.of("file_deleted").map((m) => [m.path, m.title])).toEqual([
+      ["lib/a.js", "Deleted `lib`"],
+      ["lib/b.js", "Deleted `lib`"],
+    ]);
+    expect([...t.io.files.keys()]).toEqual([at("x.js")]);
+  });
+
+  it("a folder whose files go unlisted (node_modules) is still one Deleted step, with the real count", async () => {
+    const t = setup({ speed: 0 });
+    t.io.deletePath = async () => ({ removed: [], dir: true, total: 1234 });
+    expect(await t.run(t.host.deleteFile({ path: "node_modules", explanation: "" }))).toBe("deleted directory node_modules (1234 files)");
+    expect(t.ui.of("file_deleted")).toEqual([{ type: "file_deleted", path: "node_modules", before: null, title: "Deleted `node_modules`" }]);
+  });
+
+  it("refuses what is missing, outside the workspace, the workspace itself or .git", async () => {
+    const t = setup({ speed: 0, files: { "a.js": "a" } });
+    expect(await t.run(t.host.deleteFile({ path: "nope.js", explanation: "" }))).toMatch(/^ERROR: nope\.js does not exist/);
+    expect(await t.run(t.host.deleteFile({ path: "../etc/passwd", explanation: "" }))).toMatch(/^ERROR: .*outside/);
+    expect(await t.run(t.host.deleteFile({ path: ".", explanation: "" }))).toMatch(/^ERROR: .*the workspace itself/);
+    expect(await t.run(t.host.deleteFile({ path: ".git/config", explanation: "" }))).toMatch(/^ERROR: .*\.git/);
+    expect(t.io.files.has(at("a.js"))).toBe(true);
+    expect(t.ui.of("file_deleted")).toEqual([]);
+  });
+
+  it("waits while the gate is held", async () => {
+    const t = setup({ speed: 0, files: { "a.js": "a" } });
+    t.gate.pause();
+    const p = t.host.deleteFile({ path: "a.js", explanation: "" });
+    await t.clock.advance(5000);
+    await settle();
+    expect(t.io.files.has(at("a.js"))).toBe(true);
+    t.gate.resume();
+    expect(await t.run(p)).toBe("deleted a.js");
+  });
+
+  it("a built-in delete request is a delete_file", async () => {
+    const t = setup({ speed: 0, files: { "a.js": "a" } });
+    const r = await t.run(t.host.builtinWrite({ kind: "write", toolCallId: "c1", path: at("a.js"), content: null, intention: "Remove it", deleted: true, moved: false }));
+    expect(r).toBe("applied");
+    expect(t.io.files.has(at("a.js"))).toBe(false);
   });
 });
 
@@ -1597,11 +1682,11 @@ describe("ToolHost: the built-in tools, made visible (ADR 057)", () => {
     expect(t.io.files.get(at("b.js"))).toBe("b\n");
   });
 
-  it("refuses writes outside the workspace, deletes and moves, saying why", async () => {
+  it("refuses writes outside the workspace and moves, saying why (a delete is a delete_file)", async () => {
     const t = setup({ files: { "a.js": "x" } });
     expect(await t.run(t.host.builtinWrite({ kind: "write", path: "/elsewhere/x.js", content: "y", intention: "" }))).toMatch(/^refused:.*outside the workspace/);
     expect(await t.run(t.host.builtinWrite({ kind: "write", path: "../x.js", content: "y", intention: "" }))).toMatch(/^refused:.*outside the workspace/);
-    expect(await t.run(t.host.builtinWrite({ kind: "write", path: at("a.js"), content: null, intention: "", deleted: true }))).toMatch(/^refused:.*delete/i);
+    expect(await t.run(t.host.builtinWrite({ kind: "write", path: "/elsewhere/x.js", content: null, intention: "", deleted: true }))).toMatch(/^refused:.*outside the workspace/);
     expect(await t.run(t.host.builtinWrite({ kind: "write", path: at("a.js"), content: "y", intention: "", moved: true }))).toMatch(/^refused:.*move/i);
     expect(t.io.files.get(at("a.js"))).toBe("x");
   });

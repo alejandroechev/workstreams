@@ -25,6 +25,7 @@ export function planText(stage: EditStage): string {
     if (plan.removed - plan.modified > 0) parts.push(`−${plan.removed - plan.modified}`);
     if (plan.modified > 0) parts.push(`~${plan.modified}`);
   }
+  if (c.mode === "delete") return `deletes the file${plan && plan.removed > 0 ? ` · −${plan.removed}` : ""}`;
   const what = c.mode === "new" ? "new file" : `${MODE_TEXT[c.mode] ?? c.mode} ${lines} line${lines === 1 ? "" : "s"}`;
   return [what, parts.join(" ")].filter(Boolean).join(" · ");
 }
@@ -57,7 +58,7 @@ export function EditCard({ stage, position, total }: { stage: EditStage; positio
         {c.previous && <div style={{ color: "#6c7086", fontFamily: "ui-monospace, monospace", fontSize: 12, textDecoration: "line-through" }}>{c.previous}</div>}
         <div style={{ color: "#f5f5f5", fontFamily: "ui-monospace, monospace", fontSize: 16, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 8 }}>
           <ArrowRightIcon style={{ width: 16, height: 16 }} /> {c.file}
-          <span style={{ color: "#a6adc8", fontWeight: 400 }}>· {c.mode === "new" ? "new file" : `edit ${c.index} of ${total}`}</span>
+          <span style={{ color: "#a6adc8", fontWeight: 400 }}>· {c.mode === "new" ? "new file" : c.mode === "delete" ? "deleted" : `edit ${c.index} of ${total}`}</span>
         </div>
         {c.explanation && <div style={{ color: "#a6adc8", fontSize: 12, maxWidth: "70%", textAlign: "center" }}>“{c.explanation}”</div>}
         <CountdownRing progress={progress} phase={stage.phase} />

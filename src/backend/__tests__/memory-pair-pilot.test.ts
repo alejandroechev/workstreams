@@ -110,6 +110,17 @@ describe("MemoryPairPilot", () => {
     await port.close("t1", "m");
   });
 
+  it("deletes a file, or a folder with what it held, inside the workspace only (delete_file)", async () => {
+    const { port, files } = setup();
+    files.set("/w/a.js", "a");
+    files.set("/w/lib/b.js", "b");
+    files.set("/w/lib/c.js", "c");
+    expect(await port.deletePath("/w", "/w/a.js")).toEqual({ removed: [{ path: "a.js", content: "a" }], dir: false });
+    expect(await port.deletePath("/w", "/w/lib")).toEqual({ removed: [{ path: "lib/b.js", content: "b" }, { path: "lib/c.js", content: "c" }], dir: true });
+    expect(await port.deletePath("/w", "/w/none")).toBeNull();
+    await expect(port.deletePath("/w", "/etc/passwd")).rejects.toThrow(/outside/);
+  });
+
   it("reads, writes and lists workspace files", async () => {
     const { port, files } = setup();
     expect(await port.commitFile("/w", "/w/src/a.js", "x", null, "op1")).toBe("committed");

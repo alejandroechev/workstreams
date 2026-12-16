@@ -216,7 +216,9 @@ instead of buried behind tabs.
   is stopped before the other resumes. Agents can use `pair.switch`
   ([ADR 053](docs/adrs/053-pair-pilot-session-switch.md)). In the workstream
   list a pairing workstream shows a green Pair icon, and its working dot is
-  green while it pairs.
+  green while it pairs. The agent runs project tooling itself and deletes
+  files with its own `delete_file` tool, each a visible, rewindable step
+  ([ADR 059](docs/adrs/059-pair-pilot-delete-file.md)).
 - **Live plan graph** — the Plan tile's Graph tab draws a plan's todos as an
   interactive graph (pan, zoom, fit) that updates as a run's agent works
   through them, with a one-minute refresh for interactive sessions. Click a

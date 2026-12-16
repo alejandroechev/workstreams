@@ -39,7 +39,9 @@ export type PairUiEvent =
   /** An edit's beat: its card (the pause), its narration, then its typing. */
   | { type: "edit_phase"; phase: EditPhase; ms?: number }
   /** A file a shell command changed (ADR 057): its own step, before (null: new) and after. */
-  | { type: "file_changed"; path: string; before: string | null; after: string; title: string };
+  | { type: "file_changed"; path: string; before: string | null; after: string; title: string }
+  /** A file delete_file removed: its own step, with what it held (null: not text). */
+  | { type: "file_deleted"; path: string; before: string | null; title: string; staged?: boolean };
 
 export interface UiPort {
   broadcast(msg: PairUiEvent): void;
@@ -65,6 +67,16 @@ export interface WorkspaceIo {
   snapshot?(): Promise<Record<string, string>>;
   /** Runs `command` in the workspace; aborting `signal` kills it. */
   runCommand(command: string, signal: AbortSignal, onData: (data: string) => void, timeoutMs: number): Promise<PairCommandResult>;
+  /** Deletes a file, or a folder with everything in it; what it removed (workspace-relative, text or null), or null when nothing was there. */
+  deletePath?(abs: string): Promise<DeleteOutcome | null>;
+}
+
+export interface DeleteOutcome {
+  /** The files it lists (those the timeline can show). */
+  removed: Array<{ path: string; content: string | null }>;
+  dir: boolean;
+  /** Every file it deleted (dependency folders go unlisted); unset: as listed. */
+  total?: number;
 }
 
 export interface ToolHostDeps {
@@ -334,7 +346,12 @@ export class ToolHost {
    * or move, an interruption or error).
    */
   async builtinWrite(r: Extract<BuiltinRequest, { kind: "write" }>): Promise<"applied" | `refused:${string}`> {
-    if (r.deleted || r.content === null) return "refused:Deleting files is not allowed in Pair Pilot; ask the navigator to delete it.";
+    if (r.deleted || r.content === null) {
+      const rel = this.relPath(r.path);
+      if (rel === null) return `refused:${r.path} is outside the workspace; nothing was deleted.`;
+      const result = await this.deleteFile({ path: rel, explanation: r.intention });
+      return result.startsWith("deleted ") ? "applied" : `refused:${result}`;
+    }
     if (r.moved) return "refused:Moving files is not allowed in Pair Pilot; ask the navigator to move it.";
     const absolute = r.path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(r.path);
     const rel = absolute ? relativeTo(this.deps.workspace, r.path) : r.path;
@@ -526,6 +543,9 @@ export class ToolHost {
   }
   askNavigator(args: { question: string }): Promise<string> {
     return this.serialized("ask_navigator", () => this.askNavigatorImpl(args));
+  }
+  deleteFile(args: { path: string; explanation?: string; title?: string }): Promise<string> {
+    return this.serialized("delete_file", () => this.deleteFileImpl(args), args.path);
   }
 
   /**
@@ -1026,6 +1046,71 @@ export class ToolHost {
     return writing.value;
   }
 
+
+  /**
+   * Deletes a file or a folder in the workspace (user-requested), after saying
+   * why, at a live moment: each file it removed is a "Deleted" step with what
+   * it held, so a rewind shows it again. Never the workspace itself or .git.
+   */
+  private async deleteFileImpl(args: { path: string; explanation?: string; title?: string }): Promise<string> {
+    const path = String(args.path ?? "").trim().replace(/\/+$/, "");
+    if (!path) return "ERROR: path is empty.";
+    this.afterEdit = false;
+    if (path === "." || path === "./") return "ERROR: that is the workspace itself; delete files or folders inside it.";
+    let abs: string;
+    try {
+      abs = resolveInWorkspace(this.deps.workspace, path);
+    } catch (e) {
+      return `ERROR: ${(e as Error).message}`;
+    }
+    const rel = relativeTo(this.deps.workspace, abs);
+    if (rel === null) return `ERROR: ${path} is outside the workspace; nothing was deleted.`;
+    if (rel === "" || rel === ".") return "ERROR: that is the workspace itself; delete files or folders inside it.";
+    if (rel === ".git" || rel.startsWith(".git/")) return "ERROR: .git is the repository; it is never deleted.";
+    if (!this.deps.io.deletePath) return "ERROR: deleting files is not available here.";
+    return this.paced(
+      (u) => `INTERRUPTED before deleting ${rel}: the navigator said: "${u}". Nothing was deleted.`,
+      async (run) => {
+        const { ui } = this.deps;
+        if (args.explanation?.trim()) ui.transcript("agent", args.explanation.trim());
+        ui.setStatus("speaking");
+        await this.speak(args.explanation ?? "", run.signal);
+        if (run.signal.aborted) return "aborted";
+        const title = args.title?.trim() || `Deleted \`${rel}\``;
+        // A file goes like an edit: its card over it for the pause, then it is deleted (so a rewind to the step shows it).
+        const file = await this.deps.io.readFile(abs).catch(() => null);
+        if (file) {
+          const lines = Math.max(1, file.content.split("\n").length - (file.content.endsWith("\n") ? 1 : 0));
+          const pauseMs = Math.max(0, this.deps.settings().pauseMs ?? 0);
+          const previous = this.lastEditFile;
+          const opened = await this.atLive("step", run.signal, () => {
+            this.lastEditFile = rel;
+            ui.broadcast({ type: "edit_chapter", file: rel, title, mode: "delete", startLine: 1, endLine: lines, switched: previous !== null && previous !== rel, previous, explanation: args.explanation?.trim() ?? "", plan: { added: 0, removed: lines, modified: 0 } });
+            ui.broadcast({ type: "editor_open", path: rel, content: file.content });
+            ui.broadcast({ type: "edit_phase", phase: "card", ms: pauseMs });
+          });
+          if (!opened) return "aborted";
+          if (pauseMs > 0) await gatedSleep(this.deps.clock, this.deps.gate, pauseMs, run.signal);
+          if (run.signal.aborted) {
+            ui.broadcast({ type: "edit_phase", phase: "end" });
+            return "aborted";
+          }
+        }
+        const done = await this.atLive("step", run.signal, async () => {
+          const out = await this.deps.io.deletePath!(abs);
+          if (file) ui.broadcast({ type: "edit_phase", phase: "end" });
+          if (!out) return `ERROR: ${rel} does not exist; nothing was deleted.`;
+          for (const f of out.removed) ui.broadcast({ type: "file_deleted", path: f.path, before: f.content, title, ...(file && !out.dir ? { staged: true } : {}) });
+          // A folder whose files went unlisted (node_modules): still one step.
+          if (out.removed.length === 0) ui.broadcast({ type: "file_deleted", path: rel, before: null, title });
+          ui.filesChanged();
+          return out.dir ? `deleted directory ${rel} (${out.total ?? out.removed.length} files)` : `deleted ${rel}`;
+        });
+        if (!done) return "aborted";
+        return done.value;
+      },
+    );
+  }
 
   private async runCommandImpl(args: RunCommandArgs): Promise<string> {
     const command = String(args.command ?? "").trim();

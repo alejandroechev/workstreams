@@ -235,3 +235,14 @@ describe("FakePairAgent after the navigator drove (ADR 055)", () => {
     expect(t.calls.map((c) => c.args.text)).toEqual(["Thanks for driving. I see you changed fizzbuzz.js. You said: use b. I'll carry on from there.", "You said: and now?. Got it, thanks."]);
   });
 });
+
+describe("the delete scenario (delete_file)", () => {
+  it("deletes old.js with a reason, then says so", async () => {
+    const t = host(() => "ok");
+    await agent().runTurn(taskPrompt("Delete the old file"), t.h, "s1");
+    expect(t.calls.map((c) => [c.name, c.args.path ?? c.args.text])).toEqual([
+      ["delete_file", "old.js"],
+      ["say", "Old dot js is gone."],
+    ]);
+  });
+});

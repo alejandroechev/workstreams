@@ -3079,6 +3079,7 @@ export class MemoryBackend implements Backend {
       this.pair = new MemoryPairPilot({
         readFile: (p) => this.files.get(p) ?? null,
         writeFile: (p, c) => void this.files.set(p, c),
+        removeFile: (p) => void this.files.delete(p),
         listPaths: () => [...this.files.keys()],
         findPairTile: (ws) => [...this.tiles.values()].find((t) => t.workstream_id === ws && t.tile_type === "pair_pilot")?.id ?? null,
         thinkMs: w?.__WS_PAIR_FAKE_THINK_MS__ ?? 150,

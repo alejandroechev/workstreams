@@ -50,12 +50,13 @@ pub const WRITE_BUILTINS: [&str; 3] = ["edit", "create", "apply_patch"];
 
 /// What a built-in write the tile applied tells the agent (it is a denial to the SDK).
 pub const APPLIED_RESULT: &str = "Applied in the navigator's shared editor (typed live). The file now contains your change; do not retry.";
-pub const CUSTOM_TOOLS: [&str; 5] = [
+pub const CUSTOM_TOOLS: [&str; 6] = [
     "say",
     "type_code",
     "replace_code",
     "run_command",
     "ask_navigator",
+    "delete_file",
 ];
 
 /// The result a tool call gets when the turn was stopped under it.
@@ -69,11 +70,11 @@ How to work:
 - Work in small, visible steps. Prefer edits of about 5–40 lines; never dump a large file at once — build files up across several type_code (mode "append") or replace_code calls.
 - Before each edit, explain WHAT you're about to do and WHY in one or two short, spoken-style sentences. Put that in the tool's "explanation" argument — it is spoken aloud before you type. Do not call say separately for the same explanation.
 - Give every type_code and replace_code call a "title": a 2–5 word chapter title for the edit, like "Handle 15 first" or "Add the test runner". The navigator sees each edit as a chapter with that title.
-- Prefer type_code and replace_code for every code change: the navigator watches them typed. The built-in edit and create tools also work — they are typed live in the navigator's shared editor, and their result says "Applied in the navigator's shared editor (typed live)": that means it worked, do not retry. Move or rename files with `git mv` (run_command); to delete one, ask the navigator.
+- Prefer type_code and replace_code for every code change: the navigator watches them typed. The built-in edit and create tools also work — they are typed live in the navigator's shared editor, and their result says "Applied in the navigator's shared editor (typed live)": that means it worked, do not retry. Move or rename files with `git mv` (run_command). To delete a file or a folder, use delete_file — never ask the navigator to delete things.
 - Prefer run_command for running and testing. The built-in shell (bash) also works and its output shows in the navigator's terminal; files it changes are recorded but not typed, so never change code through the shell.
 - Run project tooling yourself with run_command — it may write the files it generates: installing dependencies (npm install, pnpm/yarn/bun add, pip install, cargo add, …), builds, code generators and formatters. Don't ask the navigator to run them. The files they change show to the navigator as steps. Only hand-written source must be typed with type_code or replace_code.
 - You may read files with view, glob and grep, and use web_fetch, web_search, the MCP servers' tools and sub-agents (task) when they help; the navigator sees each call and its result. Everything waits while the navigator is rewound or has the wheel.
-- Never create, edit, move or delete files with run_command (except a move with `git mv`, below; no touch, rm, mv, cp, mkdir, sed -i, redirections like > or >>, tee, heredocs into files, git checkout/restore/apply, or scripts that write files) — not even if the navigator asks. Every file change must be typed with type_code or replace_code so the navigator watches it; an empty file is type_code with empty code. such commands are refused (project tooling is fine, above). To move or rename a file, use run_command with `git mv` (it shows as a step; plain mv is refused). If a file must be deleted, ask the navigator to do it.
+- Never create, edit, move or delete files with run_command (except a move with `git mv`, below; no touch, rm, mv, cp, mkdir, sed -i, redirections like > or >>, tee, heredocs into files, git checkout/restore/apply, or scripts that write files) — not even if the navigator asks. Every file change must be typed with type_code or replace_code so the navigator watches it; an empty file is type_code with empty code. such commands are refused (project tooling is fine, above). To move or rename a file, use run_command with `git mv` (it shows as a step; plain mv is refused). To delete a file or a folder, use delete_file (rm is refused).
 - Use say for anything else you want to tell the navigator (greetings, summaries, answers). Keep spoken text short and conversational: plain sentences, no markdown, no code, no bullet lists, no file contents. Say "fizzbuzz dot js", not code.
 - At natural decision points (design choices, ambiguous requirements, before something big or destructive) check in with ask_navigator and follow their answer. When you need the navigator to run something (a command you may not run, a login, a manual step), put the exact command in the question — they can copy it from the card.
 - If a tool result starts with "INTERRUPTED" or "SKIPPED", the navigator cut in. First answer their words briefly with say (or do what they ask), then continue the task. An interrupted edit is usually PARTLY applied and saved: the result tells you exactly what is in the file and how to finish it (append the remaining code, or replace the partial text). If it says the edit was NOT applied, redo it if still appropriate.
@@ -120,7 +121,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "run_command",
-            description: "Run a shell command in the workspace (the navigator watches the output in a terminal panel). For running, testing, inspecting and project tooling (it installs dependencies, builds, generates and formats; the files those change show as steps) — never to write source files by hand: commands that write files (touch, rm, mv, cp, mkdir, sed -i, > or >> redirections, tee, git checkout/restore/apply, …) are REFUSED without running; use type_code / replace_code instead. `git mv` is allowed, to move or rename a file (shown as a step). Speaks `explanation` first. 120 s timeout. Returns the exit code and the last ~4 KB of output (plus a WARNING naming any files the command changed anyway), or an INTERRUPTED message.",
+            description: "Run a shell command in the workspace (the navigator watches the output in a terminal panel). For running, testing, inspecting and project tooling (it installs dependencies, builds, generates and formats; the files those change show as steps) — never to write source files by hand: commands that write files (touch, rm, mv, cp, mkdir, sed -i, > or >> redirections, tee, git checkout/restore/apply, …) are REFUSED without running; use type_code / replace_code instead, and delete_file to delete. `git mv` is allowed, to move or rename a file (shown as a step). Speaks `explanation` first. 120 s timeout. Returns the exit code, the files it changed (shown to the navigator as steps) and the last ~4 KB of output, or an INTERRUPTED message.",
             parameters: json!({"type":"object","properties":{
                 "command":{"type":"string","description":"Shell command to run from the workspace root."},
                 "explanation":{"type":"string","description":"One spoken sentence on why you're running it."}},
@@ -130,6 +131,15 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             name: "ask_navigator",
             description: "Ask the navigator a question out loud and wait for their answer. Use at natural decision points. If they need to run a command, put the exact command in the question (they can copy it). Returns their answer.",
             parameters: json!({"type":"object","properties":{"question":{"type":"string","description":"A short spoken question; when they need to run something, put the exact command in the question."}},"required":["question"]}),
+        },
+        ToolSpec {
+            name: "delete_file",
+            description: "Delete a file, or a folder with everything in it, in the workspace (never the workspace itself or .git). Speaks `explanation` first; the navigator sees it as a \"Deleted\" step on the timeline, and rewinding shows the file again. Returns \"deleted <path>\" (or \"deleted directory <path> (N files)\"), an ERROR, or an INTERRUPTED message.",
+            parameters: json!({"type":"object","properties":{
+                "path":{"type":"string","description":"Workspace-relative file or folder path."},
+                "explanation":{"type":"string","description":"One short spoken sentence: why it goes."},
+                "title":{"type":"string","description":"A 2–5 word chapter title (default: Deleted `path`)."}
+            },"required":["path","explanation"]}),
         },
     ]
 }
@@ -1387,6 +1397,106 @@ mod anchored {
         let _ = rustix::fs::fsync(dir);
     }
 
+    /// What a name in a folder is, without following it.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Kind {
+        File,
+        Dir,
+        Other,
+    }
+
+    // The mode types differ by platform (u16 on macOS, u32 on Linux).
+    #[allow(clippy::unnecessary_cast)]
+    pub fn kind(dir: &OwnedFd, name: &str) -> Option<Kind> {
+        let stat = rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).ok()?;
+        Some(
+            match rustix::fs::FileType::from_raw_mode(stat.st_mode as rustix::fs::RawMode) {
+                rustix::fs::FileType::RegularFile => Kind::File,
+                rustix::fs::FileType::Directory => Kind::Dir,
+                _ => Kind::Other,
+            },
+        )
+    }
+
+    /// Removes `name` from `dir` — a folder depth first, through descriptors
+    /// opened with NOFOLLOW — listing what it removed into `out` (`list`:
+    /// false under dependency and build folders, which go unlisted).
+    pub fn remove(
+        dir: &OwnedFd,
+        name: &str,
+        rel: &str,
+        path: &str,
+        kind: Kind,
+        list: bool,
+        out: &mut super::DeleteOutcome,
+    ) -> Result<(), String> {
+        match kind {
+            Kind::Dir => {
+                let sub = openat(
+                    dir,
+                    name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| refused(path, e))?;
+                let names: Vec<String> = rustix::fs::Dir::read_from(&sub)
+                    .map_err(|e| refused(path, e))?
+                    .filter_map(Result::ok)
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .filter(|n| n != "." && n != "..")
+                    .collect();
+                for child in names {
+                    let Some(k) = kind_of(&sub, &child) else {
+                        continue;
+                    };
+                    let child_list =
+                        list && !(k == Kind::Dir && super::SNAPSHOT_SKIP.contains(&child.as_str()));
+                    remove(
+                        &sub,
+                        &child,
+                        &format!("{rel}/{child}"),
+                        path,
+                        k,
+                        child_list,
+                        out,
+                    )?;
+                }
+                rustix::fs::unlinkat(dir, name, rustix::fs::AtFlags::REMOVEDIR)
+                    .map_err(|e| refused(path, e))
+            }
+            Kind::File | Kind::Other => {
+                let content =
+                    if list && kind == Kind::File && out.removed.len() < super::DELETE_LIST_MAX {
+                        match open(dir, name, path, Flags::RDONLY, 0) {
+                            Ok(Some(mut f))
+                                if f.metadata().map(|m| m.len()).unwrap_or(u64::MAX)
+                                    <= super::DELETE_TEXT_MAX =>
+                            {
+                                super::read_text(&mut f, path).ok().map(|r| r.content)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                rustix::fs::unlinkat(dir, name, rustix::fs::AtFlags::empty())
+                    .map_err(|e| refused(path, e))?;
+                out.total += 1;
+                if list && out.removed.len() < super::DELETE_LIST_MAX {
+                    out.removed.push(super::DeletedFile {
+                        path: rel.to_string(),
+                        content,
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn kind_of(dir: &OwnedFd, name: &str) -> Option<Kind> {
+        kind(dir, name)
+    }
+
     pub use rustix::fs::OFlags as Flags;
 }
 
@@ -1541,6 +1651,63 @@ pub fn commit_file_with(
             Err(e)
         }
     }
+}
+
+/// A file `delete_path` removed: workspace-relative, with its text when it
+/// was a text file small enough to show (else `None`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeletedFile {
+    pub path: String,
+    pub content: Option<String>,
+}
+
+/// What `delete_path` removed: the files it lists (the ones the timeline can
+/// show), whether it was a folder, and how many files went in all.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeleteOutcome {
+    pub removed: Vec<DeletedFile>,
+    pub dir: bool,
+    pub total: usize,
+}
+
+/// At most this many deleted files are listed (with their text) for the timeline.
+const DELETE_LIST_MAX: usize = 200;
+/// A deleted file larger than this is listed without its text.
+const DELETE_TEXT_MAX: u64 = 256 * 1024;
+
+/// Deletes a file, or a folder with everything in it, inside `root`
+/// (delete_file). Walks from the root's descriptor like every other workspace
+/// operation, never following a symlink: one inside the folder is removed as
+/// a link. Never the workspace itself or `.git`. `None` when nothing is there.
+#[cfg(unix)]
+pub fn delete_path(root: &str, path: &str) -> Result<Option<DeleteOutcome>, String> {
+    let parts = components(root, path)?;
+    if parts.iter().any(|p| p == ".git") {
+        return Err(format!(
+            "{path} is in .git, the repository; it is never deleted"
+        ));
+    }
+    let anchored::Walk::Found(dir) = anchored::parent(root, path, &parts, false)? else {
+        return Ok(None);
+    };
+    let name = parts.last().unwrap();
+    let rel = parts.join("/");
+    let Some(kind) = anchored::kind(&dir, name) else {
+        return Ok(None);
+    };
+    let mut out = DeleteOutcome {
+        removed: Vec::new(),
+        dir: kind == anchored::Kind::Dir,
+        total: 0,
+    };
+    anchored::remove(&dir, name, &rel, path, kind, true, &mut out)?;
+    anchored::sync_dir(&dir);
+    Ok(Some(out))
+}
+
+#[cfg(not(unix))]
+pub fn delete_path(_root: &str, _path: &str) -> Result<Option<DeleteOutcome>, String> {
+    Err("Pair Pilot is macOS only".to_string())
 }
 
 #[cfg(not(unix))]
@@ -2649,6 +2816,14 @@ pub async fn pair_commit_file(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// delete_file: a file, or a folder with everything in it, inside the workspace.
+#[tauri::command]
+pub async fn pair_delete_path(root: String, path: String) -> Result<Option<DeleteOutcome>, String> {
+    tauri::async_runtime::spawn_blocking(move || delete_path(&root, &path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// A Stop for an edit: once this returns, its commit has happened or never will.
@@ -4476,6 +4651,15 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("Only hand-written source must be typed"));
         assert!(run.description.contains("installs dependencies"));
         assert!(!SYSTEM_PROMPT.contains("Deleting or moving files is not allowed"));
+        // Deleting is its own tool (user-requested), never the navigator's job.
+        assert!(CUSTOM_TOOLS.contains(&"delete_file"));
+        assert!(SYSTEM_PROMPT.contains("To delete a file or a folder, use delete_file"));
+        assert!(!SYSTEM_PROMPT.contains("ask the navigator to do it"));
+        let del = tool_specs()
+            .into_iter()
+            .find(|t| t.name == "delete_file")
+            .unwrap();
+        assert!(del.description.contains("Deleted"));
         // Moves have nothing to type: git mv is allowed (user-requested).
         assert!(SYSTEM_PROMPT.contains("To move or rename a file, use run_command with `git mv`"));
         assert!(run.description.contains("`git mv` is allowed"));
@@ -4488,6 +4672,52 @@ mod tests {
             .description
             .contains("put the exact command in the question"));
         assert!(SYSTEM_PROMPT.contains("put the exact command in the question"));
+    }
+
+    #[test]
+    fn delete_path_removes_a_file_or_a_folder_with_what_it_held_never_following_a_symlink() {
+        let dir = scratch("delete");
+        let root = dir.to_string_lossy().to_string();
+        let outside = scratch("delete-outside");
+        std::fs::write(outside.join("keep.txt"), "keep").unwrap();
+        std::fs::write(dir.join("old.js"), "one\n").unwrap();
+        std::fs::create_dir_all(dir.join("lib/deep")).unwrap();
+        std::fs::write(dir.join("lib/a.js"), "a").unwrap();
+        std::fs::write(dir.join("lib/deep/b.js"), "b").unwrap();
+        std::fs::create_dir_all(dir.join("lib/node_modules/x")).unwrap();
+        std::fs::write(dir.join("lib/node_modules/x/i.js"), "dep").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("lib/out")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+        // A file: removed, with its text.
+        let one = delete_path(&root, "old.js").unwrap().unwrap();
+        assert!(!one.dir);
+        assert_eq!(one.total, 1);
+        assert_eq!(
+            one.removed,
+            vec![DeletedFile {
+                path: "old.js".into(),
+                content: Some("one\n".into())
+            }]
+        );
+        assert!(!dir.join("old.js").exists());
+        // A folder: everything in it goes; a symlink inside is removed, never followed;
+        // dependencies are deleted but not listed.
+        let lib = delete_path(&root, "lib").unwrap().unwrap();
+        assert!(lib.dir);
+        let mut listed: Vec<_> = lib.removed.iter().map(|f| f.path.as_str()).collect();
+        listed.sort();
+        assert_eq!(listed, vec!["lib/a.js", "lib/deep/b.js", "lib/out"]);
+        assert_eq!(lib.total, 4);
+        assert!(!dir.join("lib").exists());
+        assert!(outside.join("keep.txt").exists());
+        // Through a symlink: refused; missing: none; .git and the root: refused.
+        assert!(delete_path(&root, "link/keep.txt").is_err());
+        assert!(outside.join("keep.txt").exists());
+        assert_eq!(delete_path(&root, "nope.js").unwrap(), None);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        assert!(delete_path(&root, ".git").unwrap_err().contains(".git"));
+        assert!(delete_path(&root, ".").is_err());
+        assert!(delete_path(&root, "../x").is_err());
     }
 
     #[test]

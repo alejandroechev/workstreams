@@ -1716,6 +1716,8 @@ export class PairController {
         return this.tools.runCommand({ command: s("command"), explanation: s("explanation") });
       case "ask_navigator":
         return this.tools.askNavigator({ question: s("question") });
+      case "delete_file":
+        return this.tools.deleteFile({ path: s("path"), explanation: s("explanation"), title });
       default:
         return `ERROR: unknown tool ${call.name}.`;
     }
@@ -1847,6 +1849,17 @@ export class PairController {
         if (this.liveDoc?.path === msg.path) this.liveDoc = { ...this.liveDoc, content: msg.after, caret: null, highlight: null };
         return tl.now();
       }
+      case "file_deleted": {
+        // Staged: its card already opened the step over the file; it only goes now.
+        if (msg.staged) tl.recordRemoved(msg.path);
+        else {
+          // What it held: as the tool said, else the content the timeline last knew.
+          const before = msg.before ?? (tl.hasFile(msg.path) ? tl.fileAt(msg.path, tl.now()) : null);
+          tl.recordFileDelete(msg.path, before, msg.title);
+        }
+        if (this.liveDoc?.path === msg.path) this.liveDoc = null;
+        return tl.now();
+      }
     }
     return undefined;
   }
@@ -1898,6 +1911,7 @@ export class PairController {
       commit: (abs, content, expectedHash, opId) => port.commitFile(workspace, abs, content, expectedHash, `${tileId}:${this.mountId}:${opId}`),
       cancel: (opId) => port.cancelOp(`${tileId}:${this.mountId}:${opId}`),
       snapshot: () => port.snapshot(workspace),
+      deletePath: (abs) => port.deletePath(workspace, abs),
       runCommand: (command, signal, onData, timeoutMs) => {
         if (signal.aborted) return Promise.resolve({ code: null, output: "", timedOut: false, killed: true });
         const runId = `r${++this.runSeq}`;

@@ -642,4 +642,21 @@ describe("Timeline: the agent's other tools (ADR 057)", () => {
     expect(tl.versionAt("hello.txt", 50)).toEqual({ state: "absent" });
     expect(tl.editStageAt(250)).toBeNull();
   });
+
+  it("records a deletion as its own step: a Deleted chapter (every line removed); after it the file is absent, before it as it was", async () => {
+    const { tl, at } = setup();
+    await at(100);
+    tl.recordFileChange("old.js", null, "one\ntwo\n", "Changed by `gen`");
+    await at(200);
+    tl.recordFileDelete("old.js", "one\ntwo\n", "Deleted `old.js`");
+    const last = tl.chapters().slice(-1)[0]!;
+    expect([last.file, last.mode, last.title, last.before, last.after, last.added, last.removed]).toEqual(["old.js", "delete", "Deleted `old.js`", "one\ntwo\n", "", 0, 2]);
+    expect(tl.versionAt("old.js", 150)).toEqual({ state: "known", content: "one\ntwo\n" });
+    expect(tl.versionAt("old.js", 250)).toEqual({ state: "absent" });
+    // A file it never showed: still a step, with what it held unknown.
+    await at(300);
+    tl.recordFileDelete("x.txt", null, "Deleted `x.txt`");
+    expect(tl.chapters().slice(-1)[0]).toMatchObject({ file: "x.txt", mode: "delete", before: "", after: "" });
+    expect(tl.versionAt("x.txt", 350)).toEqual({ state: "absent" });
+  });
 });

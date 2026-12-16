@@ -123,6 +123,7 @@ export class FakePairAgent {
       if (/shell command/i.test(task)) return this.shellWrites(host);
       if (/long file/i.test(task)) return this.longFile(host);
       if (/new tools/i.test(task)) return this.tools(host);
+      if (/delete the old file/i.test(task)) return this.deleteOld(host);
       if (!this.remember(task, sessionId)) return this.fizzbuzz(host, task);
       await this.step(host, { name: "say", args: { text: "Got it, I'll remember that." } });
       return;
@@ -203,6 +204,15 @@ export class FakePairAgent {
       { name: "type_code", args: { path: "long.js", code: FAKE_LONG, explanation: "A long file.", title: "Write the long file" } },
       { name: "replace_code", args: { path: "long.js", find: "const line110 = 110;\n", replace: "const line110 = 1100;\n", explanation: "A change near the end.", title: "Change line 110" } },
       { name: "say", args: { text: "Done with the long file." } },
+    ];
+    for (const s of steps) if ((await this.step(host, s)) === false) return;
+  }
+
+  /** delete_file (user-requested): it says why, deletes old.js, then says so. */
+  private async deleteOld(host: FakeAgentHost): Promise<void> {
+    const steps: Call[] = [
+      { name: "delete_file", args: { path: "old.js", explanation: "Old dot js is not used any more, so I'm deleting it." } },
+      { name: "say", args: { text: "Old dot js is gone." } },
     ];
     for (const s of steps) if ((await this.step(host, s)) === false) return;
   }

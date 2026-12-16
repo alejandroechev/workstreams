@@ -108,6 +108,10 @@ export class TauriPairPilot implements PairPilotPort {
     return invoke<CommitOutcome>("pair_commit_file", { root, path, content, expectedHash, opId });
   }
 
+  async deletePath(root: string, path: string): Promise<{ removed: Array<{ path: string; content: string | null }>; dir: boolean; total?: number } | null> {
+    return (await invoke<{ removed: Array<{ path: string; content: string | null }>; dir: boolean; total: number } | null>("pair_delete_path", { root, path })) ?? null;
+  }
+
   async cancelOp(opId: string): Promise<void> {
     await invoke("pair_cancel_op", { opId });
   }

@@ -732,7 +732,9 @@ tile; it works in the workstream's folder or worktree.
   `sed -i`, …) is refused with a warning chip. Project tooling runs: the agent
   installs dependencies, builds, generates and formats itself, and every file
   a command changes (a lockfile, a snapshot) is a "Changed by `cmd`" step on
-  the timeline (very large ones are only named).
+  the timeline (very large ones are only named). It deletes files and folders
+  with its own **delete_file** tool (ADR 059): the file shows under a
+  "Deleted" card for the pause, then goes; rewinding shows it again.
 - **Each edit is a chapter (ADR 054).** A card slides in — "Edit 3 of 7 ·
   fizzbuzz.js · lines 4–5", the edit's title and what it will do — while the
   editor scrolls smoothly to the target lines and outlines them. After the

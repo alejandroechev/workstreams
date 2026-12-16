@@ -15,6 +15,8 @@ export type TimelineInput =
   | { kind: "insert"; path: string; at: number; text: string }
   | { kind: "delete"; path: string; from: number; to: number }
   | { kind: "highlight"; path: string; from: number; to: number }
+  /** The file was deleted (the delete_file tool): absent from here on. */
+  | { kind: "removed"; path: string }
   /** `reasoning`: the agent's reasoning summary, read as narration (shown "Thinking: …"). */
   | { kind: "sentence"; text: string; reasoning?: boolean }
   | { kind: "sentence_end" }
@@ -35,7 +37,7 @@ export type TimelineInput =
 export type EditPhase = "card" | "narrate" | "type" | "end";
 /** What the change marks compare against (ADR 054). */
 export type ChangeBaseline = "session" | "message" | "edit";
-export type EditMode = "replace" | "new" | "overwrite" | "append";
+export type EditMode = "replace" | "new" | "overwrite" | "append" | "delete";
 
 /** What a chapter card says about an edit. */
 export interface ChapterInfo {
@@ -128,8 +130,8 @@ export interface TimelineMarker {
   label: string;
 }
 
-const EDITOR_KINDS = new Set(["open", "saved", "rollback", "insert", "delete", "highlight"]);
-const SNAPSHOT_KINDS = new Set(["open", "saved", "rollback"]);
+const EDITOR_KINDS = new Set(["open", "saved", "rollback", "insert", "delete", "highlight", "removed"]);
+const SNAPSHOT_KINDS = new Set(["open", "saved", "rollback", "removed"]);
 
 function isEditor(e: TimelineEvent): e is EditorEvent {
   return EDITOR_KINDS.has(e.kind);
@@ -212,7 +214,7 @@ export class Timeline {
       if (a.doc === null && e.kind === "open") a.before = e.content;
       if (a.doc !== null || e.kind === "open") a.doc = applyEditor(a.doc ?? { path: e.path, content: "", caret: null, highlight: null }, e);
       // A settled file gets exact stats at once.
-      if (e.kind === "saved" || e.kind === "rollback") a.dirty = true;
+      if (e.kind === "saved" || e.kind === "rollback" || e.kind === "removed") a.dirty = true;
     }
     if (isEditor(e)) {
       this.editor.push(e);
@@ -429,6 +431,9 @@ export class Timeline {
 
   /** `path` at `t`: before its first edit, what it was then (or that it did not exist); never touched: unknown. */
   versionAt(path: string, t: number): FileVersion {
+    const list = this.byPath.get(path);
+    const k = list ? upTo(list, t) : 0;
+    if (list && k > 0 && list[k - 1]!.kind === "removed") return { state: "absent" };
     const doc = this.docAt(t, path);
     if (doc) return { state: "known", content: doc.content };
     if (!this.baselines.has(path)) return { state: "unknown" };
@@ -512,6 +517,20 @@ export class Timeline {
    * ADR 057): its own step — a chapter with the file before (null: it did
    * not exist) and after, no typing — so it is marked and replays.
    */
+  /** A file the agent deleted (delete_file): a "Deleted" chapter removing every line it held (`before`; null: unknown). */
+  recordFileDelete(path: string, before: string | null, title: string): void {
+    const lines = Math.max(1, (before ?? "").split("\n").length - ((before ?? "").endsWith("\n") ? 1 : 0));
+    const removed = before ? lines : 0;
+    this.record({ kind: "chapter", file: path, title, mode: "delete", startLine: 1, endLine: lines, plan: { added: 0, removed, modified: 0 }, switched: false, previous: null, explanation: "" });
+    this.record({ kind: "open", path, content: before ?? "" });
+    this.record({ kind: "removed", path });
+  }
+
+  /** The file of the chapter just opened (a delete's card) is now gone. */
+  recordRemoved(path: string): void {
+    this.record({ kind: "removed", path });
+  }
+
   recordFileChange(path: string, before: string | null, after: string, title: string): void {
     this.record({ kind: "chapter", file: path, title, mode: before === null ? "new" : "overwrite", ...changedLines(before ?? "", after), switched: false, previous: null, explanation: "" });
     this.record(before === null ? { kind: "open", path, content: "", original: null } : { kind: "open", path, content: before });
@@ -573,6 +592,8 @@ export function applyEditor(doc: TimelineDoc, e: EditorInput): TimelineDoc {
       return { ...doc, content: c.slice(0, e.from) + c.slice(e.to), caret: e.from, highlight: null };
     case "highlight":
       return { ...doc, highlight: { from: e.from, to: e.to } };
+    case "removed":
+      return { path: e.path, content: "", caret: null, highlight: null };
   }
 }
 
