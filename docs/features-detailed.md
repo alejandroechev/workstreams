@@ -775,14 +775,12 @@ tile; it works in the workstream's folder or worktree.
   in System Settings → Accessibility → Spoken Content → Manage Voices.
 - **Thinking.** While the agent works out its next step, a card over the
   slightly dimmed editor shows "Thinking… 0:07", what it did last ("after:
-  node --test → exit 0"), the latest line of its reasoning when the model
-  streams one, and after 20 s "Still working — type to steer". While a tool
-  works with nothing typed or spoken, the card says what it waits on:
-  "Running `node --test`… 0:12", "Reading fizzbuzz.js…", "Searching for
-  `fizzbuzz`…", or "Waiting for a tool…". The reasoning is also read aloud
-  (at 1×) and shown as an italic "Thinking: …" subtitle, each sentence once;
-  the agent's own words always win. Its questions are never cut short: a long
-  one scrolls in its own box.
+  node --test → exit 0"), its reasoning **in full** when the model streams
+  one (every line, wrapping, its own scroll when very long — never spoken and
+  never a subtitle), and after 20 s "Still working — type to steer". While a
+  tool works with nothing typed or spoken, the card says what it waits on
+  ("Running a command… 0:12", "Reading a file…", "Searching…", "Waiting for
+  a tool…") with the command, path or URL beneath it, smaller and dimmer.
 - **Interrupting.** The ask box keeps focus while the tile is focused, so a
   dictation tool types straight into it. It grows from 3 to 8 lines as you
   type (Shift+Enter for a new line), with the selection chips on their own row
@@ -817,7 +815,9 @@ tile; it works in the workstream's folder or worktree.
   (hover one for its time, title, file, +/− and a code preview; click anywhere
   to jump), with marks for commands and your messages; at its end **● live**,
   or "0:12 behind · Back to live". The speed paces the live agent too; the
-  voice speaks only at 1×; at any other speed only subtitles show. There is no
+  voice speaks only at 1×; at any other speed only subtitles show, and the
+  player says so ("Voice off · 1× only") next to a **1×** button that goes
+  back (**Option+0**). There is no
   reverse playback. Keys while the tile is focused (they win over the ask
   box): **Option+Space** play/pause, **Option+−/=** slower/faster,
   **Option+←** start of this edit (twice: the previous one), **Option+→**

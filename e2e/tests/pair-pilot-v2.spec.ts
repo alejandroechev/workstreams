@@ -200,7 +200,7 @@ test("AT-5: subtitles — the agent's sentence, my message, the agent's question
   // The agent's sentence, while muted, in at most two lines.
   await expect(subtitle(page)).toHaveAttribute("data-role", "agent", { timeout: 20_000 });
   const said = (await subtitle(page).textContent()) ?? "";
-  // Any sentence of the greeting or the first edit (the reasoning, read first, shows as "reasoning").
+  // Any sentence of the greeting or the first edit.
   expect(said).toMatch(/^Hi! I'll drive\.|^You asked|^Let's start|^I'm writing the fizzbuzz function\.|^It loops/);
   const box = (await subtitle(page).boundingBox())!;
   expect(box.height).toBeLessThanOrEqual(2 * 20 + 10);
@@ -234,10 +234,9 @@ test("AT-5: subtitles — the agent's sentence, my message, the agent's question
   await expect(question(page)).toHaveText("Should I add a little runner that prints the first fifteen values?");
   await page.getByTestId("pp-ask").fill("yes");
   await page.getByTestId("pp-ask").press("Enter");
-  // Answered: the question goes; my answer shows until the agent's next words (its reasoning, read as "Thinking: …", or a sentence).
+  // Answered: the question goes; my answer shows until the agent's next sentence (its reasoning is only on the thinking card).
   await expect(question(page)).toHaveCount(0);
-  await expect(subtitle(page)).toHaveAttribute("data-role", /^(navigator|reasoning|agent)$/);
-  await expect(page.locator('[data-testid="pp-subtitle"][data-role="reasoning"]')).toContainText(/^Thinking: /, { timeout: 15_000 });
+  await expect(subtitle(page)).toHaveAttribute("data-role", /^(navigator|agent)$/);
 });
 
 test("AT-6: the player bar — icon buttons (play, −/+, start of edit, next edit), no Stop; pause and play; typing still pauses", async ({ page }) => {

@@ -5,7 +5,7 @@
  */
 import { forwardRef, useState } from "react";
 import { PlayIcon } from "@heroicons/react/24/solid";
-import { ArrowUturnLeftIcon, ArrowUturnRightIcon, CheckIcon, ClipboardDocumentIcon, ForwardIcon, GlobeAltIcon, HandRaisedIcon, MinusIcon, PauseIcon, PlayIcon as PlayOutlineIcon, PlusIcon } from "@heroicons/react/24/outline";
+import { ArrowUturnLeftIcon, ArrowUturnRightIcon, CheckIcon, ClipboardDocumentIcon, ForwardIcon, GlobeAltIcon, HandRaisedIcon, MinusIcon, PauseIcon, PlayIcon as PlayOutlineIcon, PlusIcon, SpeakerXMarkIcon } from "@heroicons/react/24/outline";
 import type { PairPlayback } from "../../domain/pair-pilot/controller";
 import { PLAY_SPEEDS, formatClock, type Chapter, type CommandState, type MarkerKind, type Subtitle, type ToolStep } from "../../domain/pair-pilot/timeline";
 import { chapterPreview, chapterSegments, speedLabel } from "../../domain/pair-pilot/view";
@@ -176,6 +176,8 @@ export interface PlayerBarProps {
   onPlayPause(): void;
   onSlower(): void;
   onFaster(): void;
+  /** Back to 1× (the voice plays again). */
+  onNormalSpeed(): void;
   /** ↺: the start of this edit (twice quickly: the previous one). */
   onRestart(): void;
   onNextEdit(): void;
@@ -235,7 +237,7 @@ export function PlayerBar(p: PlayerBarProps) {
         <button data-testid="pp-play" aria-label={p.paused ? "Play" : "Pause"} title="Play / pause (Option+Space)" disabled={p.disabled} onClick={p.onPlayPause} style={{ ...playerBtn, background: "#89b4fa", color: "#11111b", border: "none" }}>
           {p.paused ? <PlayOutlineIcon style={playerIcon} /> : <PauseIcon style={playerIcon} />}
         </button>
-        <span data-testid="pp-speed" style={{ display: "inline-flex", alignItems: "center", border: "1px solid #45475a", borderRadius: 4, overflow: "hidden" }}>
+        <span data-testid="pp-speed" title="Playback speed — the voice only plays at 1×; at other speeds, subtitles only" style={{ display: "inline-flex", alignItems: "center", border: "1px solid #45475a", borderRadius: 4, overflow: "hidden" }}>
           <button data-testid="pp-slower" aria-label="Slower" title="Slower (Option+−)" disabled={(p.disabled && !p.speedEnabled) || speed <= PLAY_SPEEDS[0]} onClick={p.onSlower} style={{ ...playerBtn, border: "none", borderRadius: 0 }}>
             <MinusIcon style={playerIcon} />
           </button>
@@ -246,6 +248,17 @@ export function PlayerBar(p: PlayerBarProps) {
             <PlusIcon style={playerIcon} />
           </button>
         </span>
+        {speed !== 1 && (
+          <>
+            <button data-testid="pp-normal-speed" aria-label="Back to 1×" title="Back to 1× (Option+0)" disabled={p.disabled && !p.speedEnabled} onClick={p.onNormalSpeed} style={{ ...playerBtn, fontSize: 11, fontWeight: 600, padding: "0 6px" }}>
+              1×
+            </button>
+            <span data-testid="pp-voice-off" title="The voice only plays at 1×: at this speed you get subtitles only. Press 1× to hear it again." style={{ display: "inline-flex", alignItems: "center", gap: 3, color: "#f9e2af", fontSize: 10, whiteSpace: "nowrap", border: "1px solid #f9e2af55", borderRadius: 9, padding: "0 6px" }}>
+              <SpeakerXMarkIcon style={{ width: 11, height: 11 }} />
+              Voice off · 1× only
+            </span>
+          </>
+        )}
         <button data-testid="pp-restart" aria-label="Start of this edit" title="Start of this edit; twice: the previous edit (Option+←)" disabled={p.disabled || chapters.length === 0} onClick={p.onRestart} style={playerBtn}>
           <ArrowUturnLeftIcon style={playerIcon} />
         </button>

@@ -108,8 +108,11 @@ export function ThinkingCard({ thinking }: { thinking: PairThinking }) {
           </div>
         )}
         {thinking.reasoning && (
-          <div data-testid="pp-thinking-reasoning" style={{ color: "#bac2de", fontSize: 12, fontStyle: "italic", marginTop: 4 }}>
-            “{thinking.reasoning}”
+          <div
+            data-testid="pp-thinking-reasoning"
+            style={{ color: "#bac2de", fontSize: 12, fontStyle: "italic", marginTop: 6, whiteSpace: "pre-wrap", wordBreak: "break-word", textAlign: "left", maxHeight: "55cqh", overflowY: "auto", pointerEvents: "auto" }}
+          >
+            {thinking.reasoning}
           </div>
         )}
         {thinking.elapsedMs >= STEER_HINT_MS && (

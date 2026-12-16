@@ -113,15 +113,13 @@ export function lastActionLabel(tool: string, target: string | undefined, result
   }
 }
 
-/** The latest line of the model's reasoning summary, without markdown, at most 120 chars; null when empty. */
-export function latestReasoningLine(text: string): string | null {
+/** The agent's reasoning for the thinking card: in full (user-requested), plain, blank lines dropped; null when empty. */
+export function reasoningText(text: string): string | null {
   const lines = text
     .split("\n")
     .map((l) => l.replace(/[*_`#>]+/g, "").trim())
     .filter(Boolean);
-  const last = lines[lines.length - 1];
-  if (!last) return null;
-  return last.length > 120 ? `${last.slice(0, 119)}…` : last;
+  return lines.length > 0 ? lines.join("\n") : null;
 }
 
 /** One segment of the chapter timeline: its span and the chapters merged into it (none: before the first edit). */

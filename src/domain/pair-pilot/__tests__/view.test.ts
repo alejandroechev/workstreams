@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fileListEntries, isNarrow, statusLabel, NARROW_WIDTH, togglePane, readPane, playerStatus, baseSpeed, speedLabel, lastActionLabel, latestReasoningLine, chapterSegments, ringProgress, chapterPreview, miniDiff, waitLabel } from "../view";
+import { fileListEntries, isNarrow, statusLabel, NARROW_WIDTH, togglePane, readPane, playerStatus, baseSpeed, speedLabel, lastActionLabel, reasoningText, chapterSegments, ringProgress, chapterPreview, miniDiff, waitLabel } from "../view";
 import { DEFAULT_SPEED, MAX_SPEED, MIN_SPEED } from "../pacing";
 
 describe("fileListEntries", () => {
@@ -101,11 +101,11 @@ describe("lastActionLabel (ADR 054)", () => {
   });
 });
 
-describe("latestReasoningLine", () => {
-  it("is the last non-empty line, plain and capped", () => {
-    expect(latestReasoningLine("**Planning**\n\nDeciding how to cover the edge cases.\n")).toBe("Deciding how to cover the edge cases.");
-    expect(latestReasoningLine("   ")).toBeNull();
-    expect(latestReasoningLine("x".repeat(300))!.length).toBeLessThanOrEqual(120);
+describe("reasoningText", () => {
+  it("is the whole reasoning, plain (no markdown marks), never capped (user-requested)", () => {
+    expect(reasoningText("**Planning**\n\nDeciding how to cover the edge cases.\n")).toBe("Planning\nDeciding how to cover the edge cases.");
+    expect(reasoningText("   ")).toBeNull();
+    expect(reasoningText("x".repeat(300))).toHaveLength(300);
   });
 });
 

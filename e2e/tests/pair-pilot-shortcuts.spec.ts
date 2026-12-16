@@ -40,6 +40,18 @@ test("Pair Pilot by keyboard alone: header toggles, panes, voice, the player, an
   await page.keyboard.press("Alt+Space");
   await expect(page.getByTestId("pp-status")).not.toHaveText("Paused");
 
+  // Away from 1× the voice is off (said so); ⌥0 and the 1× button go back.
+  await page.keyboard.press("Alt+Equal");
+  await expect(page.getByTestId("pp-speed-value")).not.toHaveText("1×");
+  await expect(page.getByTestId("pp-voice-off")).toHaveText("Voice off · 1× only");
+  await page.keyboard.press("Alt+Digit0");
+  await expect(page.getByTestId("pp-speed-value")).toHaveText("1×");
+  await expect(page.getByTestId("pp-voice-off")).toHaveCount(0);
+  await page.keyboard.press("Alt+Equal");
+  await page.getByTestId("pp-normal-speed").click();
+  await expect(page.getByTestId("pp-speed-value")).toHaveText("1×");
+  await expect(page.getByTestId("pp-normal-speed")).toHaveCount(0);
+
   // Rebind Follow file to ⌥J in the Shortcuts pane, by keyboard.
   await page.keyboard.press("Alt+Slash");
   await expect(pane).toHaveAttribute("data-pane", "shortcuts");

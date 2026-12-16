@@ -540,6 +540,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       case "playPause": return controller.playPause();
       case "slower": return controller.stepPlaySpeed(-1);
       case "faster": return controller.stepPlaySpeed(1);
+      case "normalSpeed": return void controller.setPlaySpeed(1);
       case "restartEdit": return void controller.restartEdit();
       case "nextEdit": return void controller.nextEdit();
       case "live": return controller.goLive();
@@ -570,7 +571,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     if (hit === null) return;
     // Not the agent's turn at the wheel: the player's keys stay the editor's (word jumps).
     // Handing over, the speed keys still work: the agent's last step plays on.
-    const speedKey = hit === "slower" || hit === "faster";
+    const speedKey = hit === "slower" || hit === "faster" || hit === "normalSpeed";
     if (wheelState !== "agent" && (hit === "none" || shortcutDef(hit).playback) && !(speedKey && wheelState === "handing")) return;
     e.preventDefault();
     e.stopPropagation();
@@ -760,6 +761,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         onPlayPause={() => controller.playPause()}
         onSlower={() => controller.stepPlaySpeed(-1)}
         onFaster={() => controller.stepPlaySpeed(1)}
+        onNormalSpeed={() => controller.setPlaySpeed(1)}
         onRestart={() => void controller.restartEdit()}
         onNextEdit={() => void controller.nextEdit()}
         onLive={() => controller.goLive()}

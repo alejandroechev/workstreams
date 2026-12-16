@@ -257,7 +257,7 @@ test("6: while the agent thinks, a centred card shows the time, the last action 
   await expect(page.getByTestId("pp-thinking-shimmer")).toBeAttached();
   // After the greeting: "spoke", and the model's reasoning line.
   await expect(page.getByTestId("pp-thinking-after")).toHaveText("after: spoke", { timeout: 15_000 });
-  await expect(page.getByTestId("pp-thinking-reasoning")).toHaveText("“Deciding the next step: type code.”");
+  await expect(page.getByTestId("pp-thinking-reasoning")).toHaveText("Deciding the next step: type code.");
   await expect(page.getByTestId("pp-thinking-hint")).toHaveCount(0);
   // It goes when the agent acts.
   await expect(thinking).toHaveCount(0, { timeout: 15_000 });
@@ -535,15 +535,12 @@ test("header: two rows, wrapping in a narrow tile", async ({ page }) => {
   }
 });
 
-test("the agent's reasoning shows as a 'Thinking:' subtitle and is read aloud once, at 1×", async ({ page }) => {
+test("the agent's reasoning shows in full on the thinking card, never as a subtitle or the voice (user-requested)", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 30 })], thinkMs: 1500, msPerChar: 10 });
   await startPairing(page);
-  await expect(page.locator('[data-testid="pp-subtitle"][data-role="reasoning"]')).toHaveText("Thinking: Deciding the next step: say.", { timeout: 15_000 });
-  await expect.poll(async () => (await spoken(page)).map((u) => u.text), { timeout: 15_000 }).toContain("Deciding the next step: say.");
-  await expect.poll(async () => (await spoken(page)).map((u) => u.text), { timeout: 20_000 }).toContain("Deciding the next step: type code.");
+  await expect(page.getByTestId("pp-thinking-reasoning")).toHaveText("Deciding the next step: say.", { timeout: 15_000 });
+  await expect.poll(async () => (await spoken(page)).map((u) => u.text), { timeout: 20_000 }).toContain("Let's start with a FizzBuzz function.");
   const texts = (await spoken(page)).map((u) => u.text);
-  expect(texts.filter((t) => t === "Deciding the next step: say.")).toHaveLength(1);
-  // Recorded: a replay shows it again.
-  await page.getByTestId("pp-timeline").click({ position: { x: 1, y: 5 } });
-  await expect(page.locator('[data-testid="pp-subtitle"][data-role="reasoning"]')).toBeVisible({ timeout: 15_000 });
+  expect(texts.filter((t) => t.startsWith("Deciding the next step"))).toEqual([]);
+  await expect(page.locator('[data-testid="pp-subtitle"][data-role="reasoning"]')).toHaveCount(0);
 });

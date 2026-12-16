@@ -46,6 +46,7 @@ describe("EXTERNAL_KEY_BINDINGS", () => {
     expect(pair.map((binding) => binding.macCombo)).toEqual([
       "Option+Space",
       "Option+- / Option+=",
+      "Option+0",
       "Option+←",
       "Option+→",
       "Option+L",

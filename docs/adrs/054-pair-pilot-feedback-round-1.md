@@ -148,7 +148,10 @@ Amended 2026-12-16 (user feedback):
   fizzbuzz.js…", "Searching for `fizzbuzz`…", "Finding `*.js`…") and, for
   anything else, "Waiting for a tool…". The question waiting for an answer
   keeps its own subtitle; nothing shows while rewound or driving.
-- The reasoning summary is also narration: each complete sentence, once (no
+- *Superseded 2026-12-16 (user-requested): the reasoning is no longer
+  narrated — no "Thinking: …" subtitle, no voice; the thinking card shows it in
+  full instead (no one-line cap). Away from 1× the player shows "Voice off · 1×
+  only" and a 1× button (Option+0).* Previously: the reasoning summary was also narration: each complete sentence, once (no
   partial streaming deltas, no repeats, bold headings skipped, at most two per
   update), shows as an italic, dimmer "Thinking: …" subtitle and is spoken (at
   1× only; muted, the subtitle alone). It is recorded like the agent's

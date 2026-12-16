@@ -36,6 +36,7 @@ describe("defaultKeymap", () => {
     expect(matchShortcut(alt("ArrowUp"), map)).toBe("prevChange");
     expect(matchShortcut(alt("ArrowDown"), map)).toBe("nextChange");
     expect(matchShortcut(alt("KeyH"), map)).toBe("wheel");
+    expect(matchShortcut(alt("Digit0"), map)).toBe("normalSpeed");
     expect(matchShortcut(ev("KeyP", { metaKey: true }), map)).toBe("openFile");
     expect(matchShortcut(ev("KeyP", { ctrlKey: true }), map)).toBeNull();
     expect(matchShortcut(ev("KeyP", { ctrlKey: true }), defaultKeymap(false))).toBe("openFile");

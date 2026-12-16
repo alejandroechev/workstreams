@@ -1349,7 +1349,7 @@ describe("PairController feedback round 1 (ADR 054)", () => {
     expect(result).toBe("said");
   });
 
-  it("shows the thinking card at live: elapsed time, the last action and the reasoning line", async () => {
+  it("shows the thinking card at live: elapsed time, the last action and the whole reasoning so far", async () => {
     const t = setupTimed();
     await edit(t, "1", "a.js", "a\n");
     await flush();
@@ -1359,7 +1359,8 @@ describe("PairController feedback round 1 (ADR 054)", () => {
     t.port.handlers!.onEvent({ kind: "reasoning", id: "r1", text: " to test it", delta: true });
     const th = t.c.snapshot().thinking!;
     expect(th.lastAction).toBe("typed a.js");
-    expect(th.reasoning).toBe("Deciding how to test it");
+    // In full, not one line (user-requested); markdown bold markers dropped.
+    expect(th.reasoning).toBe("Plan\nDeciding how to test it");
     expect(th.elapsedMs).toBeGreaterThanOrEqual(3000);
     t.port.handlers!.onEvent({ kind: "reasoning", id: "r2", text: "Final summary." });
     expect(t.c.snapshot().thinking!.reasoning).toBe("Final summary.");
@@ -2071,46 +2072,16 @@ describe("PairController: the card while a tool works (user-reported)", () => {
   });
 });
 
-describe("PairController: the reasoning, read aloud as 'Thinking' subtitles (user-reported)", () => {
-  it("reads each complete reasoning sentence once, recorded for replay; the agent's own narration wins", async () => {
-    const { c, port, v, clock } = setup();
-    const pending: Array<{ text: string; done: () => void }> = [];
-    v.speak = (text, signal) =>
-      new Promise<void>((done) => {
-        v.spoken.push(text);
-        pending.push({ text, done });
-        signal.addEventListener("abort", () => done(), { once: true });
-      });
-    c.start("build it");
-    port.handlers!.onEvent({ kind: "reasoning", id: "r1", text: "One is here. Two is", delta: true });
-    await runUntil(clock, () => v.spoken.length > 0, 10);
-    expect(v.spoken).toEqual(["One is here."]);
-    expect(c.snapshot().view.subtitle).toEqual({ role: "reasoning", text: "One is here." });
-    port.handlers!.onEvent({ kind: "reasoning", id: "r1", text: " here.", delta: true });
-    // The same block again in full: nothing is read twice.
-    port.handlers!.onEvent({ kind: "reasoning", id: "r1", text: "One is here. Two is here." });
-    await runUntil(clock, () => false, 5);
-    expect(v.spoken).toEqual(["One is here."]);
-    // The agent speaks: the reasoning stops and what was queued is dropped.
-    let said: string | undefined;
-    void port.handlers!.onToolCall({ callId: "1", name: "say", args: { text: "Hello." } }).then((r) => (said = r));
-    await runUntil(clock, () => v.spoken.includes("Hello."), 20);
-    // The agent's sentence is the subtitle: the stopped reasoning ended before it began.
-    expect(c.snapshot().view.subtitle).toEqual({ role: "agent", text: "Hello." });
-    pending.find((p) => p.text === "Hello.")?.done();
-    await runUntil(clock, () => said !== undefined);
-    expect(v.spoken).toEqual(["One is here.", "Hello."]);
-    const reasoned = c.timeline.events.filter((e) => e.kind === "sentence" && e.reasoning);
-    expect(reasoned.map((e) => (e as { text: string }).text)).toEqual(["One is here."]);
-  });
-
-  it("no reasoning is read while rewound or driving", async () => {
+describe("PairController: the reasoning shows only on the thinking card (user-requested)", () => {
+  it("is never read aloud, never a subtitle and never recorded as a sentence", async () => {
     const { c, port, v, clock } = setup();
     c.start("build it");
-    c.takeWheel();
-    port.handlers!.onEvent({ kind: "reasoning", id: "r1", text: "Should not be read." });
-    await runUntil(clock, () => false, 5);
+    port.handlers!.onEvent({ kind: "reasoning", id: "r1", text: "One is here. Two is here.", delta: true });
+    await runUntil(clock, () => false, 10);
     expect(v.spoken).toEqual([]);
+    expect(c.snapshot().view.subtitle?.role).not.toBe("reasoning");
+    expect(c.timeline.events.filter((e) => e.kind === "sentence")).toEqual([]);
+    expect(c.snapshot().thinking?.reasoning).toBe("One is here. Two is here.");
   });
 });
 

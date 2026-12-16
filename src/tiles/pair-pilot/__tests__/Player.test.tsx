@@ -85,6 +85,7 @@ describe("PlayerBar (ADR 054)", () => {
       label: "1× · Replaying",
       status: "typing",
       onPlayPause: vi.fn(),
+      onNormalSpeed: vi.fn(),
       onSlower: vi.fn(),
       onFaster: vi.fn(),
       onRestart: vi.fn(),
@@ -128,6 +129,23 @@ describe("PlayerBar (ADR 054)", () => {
     bar({ playback: playback({ speed: 16 }) });
     expect((screen.getByTestId("pp-faster") as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByTestId("pp-speed-value").textContent).toBe("16×");
+  });
+
+  it("away from 1×: a 1× button goes back, and a badge says the voice only plays at 1×; at 1× neither shows", () => {
+    const p = bar({ playback: playback({ speed: 2 }) });
+    const back = screen.getByTestId("pp-normal-speed");
+    expect(back.textContent).toBe("1×");
+    fireEvent.click(back);
+    expect(p.onNormalSpeed).toHaveBeenCalledTimes(1);
+    const badge = screen.getByTestId("pp-voice-off");
+    expect(badge.textContent).toBe("Voice off · 1× only");
+    expect(badge.getAttribute("title")).toMatch(/voice only plays at 1×/i);
+    expect(badge.querySelector("svg")).not.toBeNull();
+    expect(screen.getByTestId("pp-speed").getAttribute("title")).toMatch(/voice only plays at 1×/i);
+    cleanup();
+    bar({ playback: playback({ speed: 1 }) });
+    expect(screen.queryByTestId("pp-normal-speed")).toBeNull();
+    expect(screen.queryByTestId("pp-voice-off")).toBeNull();
   });
 
   it("handing over (disabled, but the speed stays): only the speed stepper works", () => {
@@ -218,6 +236,7 @@ describe("PlayerBar while the navigator drives (ADR 055)", () => {
     onPlayPause: vi.fn(),
     onSlower: vi.fn(),
     onFaster: vi.fn(),
+    onNormalSpeed: vi.fn(),
     onRestart: vi.fn(),
     onNextEdit: vi.fn(),
     onLive: vi.fn(),

@@ -53,13 +53,26 @@ describe("ThinkingCard (ADR 054)", () => {
     const { rerender } = render(<ThinkingCard thinking={{ elapsedMs: 7_000, lastAction: "node --test → exit 0", reasoning: "Deciding how to cover the edge cases" }} />);
     expect(screen.getByTestId("pp-thinking-time").textContent).toBe("0:07");
     expect(screen.getByTestId("pp-thinking-after").textContent).toBe("after: node --test → exit 0");
-    expect(screen.getByTestId("pp-thinking-reasoning").textContent).toBe("“Deciding how to cover the edge cases”");
+    expect(screen.getByTestId("pp-thinking-reasoning").textContent).toBe("Deciding how to cover the edge cases");
     expect(screen.getByTestId("pp-thinking-shimmer")).toBeTruthy();
     expect(screen.queryByTestId("pp-thinking-hint")).toBeNull();
     rerender(<ThinkingCard thinking={{ elapsedMs: STEER_HINT_MS, lastAction: null, reasoning: null }} />);
     expect(screen.getByTestId("pp-thinking-hint").textContent).toBe("Still working — type to steer");
     expect(screen.queryByTestId("pp-thinking-after")).toBeNull();
     expect(screen.queryByTestId("pp-thinking-reasoning")).toBeNull();
+  });
+});
+
+describe("ThinkingCard: the reasoning in full (user-requested)", () => {
+  it("shows every line, wrapping, never clamped or cut, with its own scroll when very long", () => {
+    const long = "Planning the tests\n" + "Deciding how to cover every edge case of the runner, one by one. ".repeat(12);
+    render(<ThinkingCard thinking={{ elapsedMs: 1_000, lastAction: null, reasoning: long }} />);
+    const r = screen.getByTestId("pp-thinking-reasoning");
+    expect(r.textContent).toBe(long);
+    expect(r.style.whiteSpace).toBe("pre-wrap");
+    expect(r.style.overflowY).toBe("auto");
+    expect(r.style.webkitLineClamp).toBe("");
+    expect(r.style.textAlign).toBe("left");
   });
 });
 

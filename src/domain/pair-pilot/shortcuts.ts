@@ -12,6 +12,7 @@ export type ShortcutId =
   | "playPause"
   | "slower"
   | "faster"
+  | "normalSpeed"
   | "restartEdit"
   | "nextEdit"
   | "live"
@@ -59,6 +60,7 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
   { id: "playPause", label: "Play / pause", group: "Player", playback: true },
   { id: "slower", label: "Slower", group: "Player", playback: true },
   { id: "faster", label: "Faster", group: "Player", playback: true },
+  { id: "normalSpeed", label: "Back to 1× (the voice plays only at 1×)", group: "Player", playback: true },
   { id: "restartEdit", label: "Start of this edit (twice: the previous)", group: "Player", playback: true },
   { id: "nextEdit", label: "Next edit", group: "Player", playback: true },
   { id: "live", label: "Go live", group: "Player", playback: true },
@@ -94,6 +96,7 @@ export function defaultKeymap(mac: boolean): Keymap {
     playPause: opt("Space"),
     slower: opt("Minus"),
     faster: opt("Equal"),
+    normalSpeed: opt("Digit0"),
     restartEdit: opt("ArrowLeft"),
     nextEdit: opt("ArrowRight"),
     live: opt("KeyL"),

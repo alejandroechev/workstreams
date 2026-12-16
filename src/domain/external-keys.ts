@@ -112,6 +112,13 @@ export const EXTERNAL_KEY_BINDINGS: readonly ExternalKeyBinding[] = [
     surface: "Pair Pilot",
   },
   {
+    id: "pair-normal-speed",
+    combo: "Alt+0 (Pair Pilot)",
+    macCombo: "Option+0",
+    description: "Put the Pair Pilot player back to 1×, where the agent's voice plays (at other speeds: subtitles only)",
+    surface: "Pair Pilot",
+  },
+  {
     id: "pair-restart-edit",
     combo: "Alt+ArrowLeft (Pair Pilot)",
     macCombo: "Option+←",
