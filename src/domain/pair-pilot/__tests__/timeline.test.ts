@@ -618,7 +618,8 @@ describe("Timeline: the agent's other tools (ADR 057)", () => {
     tl.record({ kind: "tool", id: "t1", tool: "web_search", text: "web_search fizzbuzz", args: '{"query":"fizzbuzz"}' });
     await at(300);
     tl.record({ kind: "tool_end", id: "t1", success: true, result: "Results: FizzBuzz is a game." });
-    expect(tl.toolAt(200)).toEqual({ id: "t1", tool: "web_search", text: "web_search fizzbuzz", args: '{"query":"fizzbuzz"}', result: null, done: false, success: null });
+    // Replayed at its start, the step already shows the result it got; it is done only from its end.
+    expect(tl.toolAt(200)).toEqual({ id: "t1", tool: "web_search", text: "web_search fizzbuzz", args: '{"query":"fizzbuzz"}', result: "Results: FizzBuzz is a game.", done: false, success: true });
     expect(tl.toolAt(400)).toMatchObject({ result: "Results: FizzBuzz is a game.", done: true, success: true });
     expect(tl.markers()).toContainEqual({ t: 100, kind: "tool", label: "web_search fizzbuzz" });
     await at(500);

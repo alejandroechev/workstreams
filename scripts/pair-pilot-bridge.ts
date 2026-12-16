@@ -7,7 +7,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { join, resolve } from "node:path";
 import type { PairVoice } from "../src/domain/pair-pilot/controller";
-import type { CommitOutcome, PairFile, PairAgentHandlers, PairCliRequest, PairCommandResult, PairPilotPort, PairSendRequest } from "../src/domain/pair-pilot/types";
+import type { BuiltinRequest, CommitOutcome, PairFile, PairAgentHandlers, PairCliRequest, PairCommandResult, PairPilotPort, PairSendRequest } from "../src/domain/pair-pilot/types";
 
 export const ROOT = resolve(__dirname, "..");
 export const BRIDGE = join(ROOT, "src-tauri/target/debug/examples/pair_bridge");
@@ -63,7 +63,7 @@ export class BridgePort implements PairPilotPort {
       const callId = String(payload.callId);
       const asked = Date.now();
       void this.call("tool_ack", { tileId: this.tile, mountId, callId })
-        .then(() => (handlers.onGate ? handlers.onGate({ callId, generation: payload.generation as number | undefined, mountId }) : "denied"))
+        .then(() => (handlers.onGate ? handlers.onGate({ callId, generation: payload.generation as number | undefined, mountId, request: payload.request as BuiltinRequest | undefined }) : "denied"))
         .then((result) => {
           this.gates.push({ asked, answered: Date.now(), result });
           return this.call("tool_result", { tileId: this.tile, mountId, callId, result });

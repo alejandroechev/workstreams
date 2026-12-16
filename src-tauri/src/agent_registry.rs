@@ -907,7 +907,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pair.status",
         log_params: &[],
-        summary: "Read the Pair Pilot tile's state (running, paused, idle), active file, model, session, latest transcript lines, playhead {behind_ms, speed, chapter}, settings {pause_ms, narrate_first, follow_file, follow_scroll}, the edits as chapters [{index, file, title, at_ms, added, removed, author}] and who drives (wheel: agent, handing or driving)",
+        summary: "Read the Pair Pilot tile's state (running, paused, idle), active file, model, session, latest transcript lines, playhead {behind_ms, speed, chapter}, settings {pause_ms, narrate_first, follow_file, follow_scroll}, the edits as chapters [{index, file, title, at_ms, added, removed, author}], who drives (wheel: agent, handing or driving) and the latest steps [{kind: tool (web, MCP, sub-agent: tool, text, done, success, result) or command (shell or run_command: text, done, success, code), at_ms}] (ADR 057)",
         requires_identity: true,
         destructive: false,
         handler: pair_status,

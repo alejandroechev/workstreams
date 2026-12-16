@@ -880,6 +880,16 @@ tile; it works in the workstream's folder or worktree.
   - Each switch's first turn costs a prompt-cache rebuild. Right after
     switching back, the CLI model may try a Pair Pilot tool once and recover.
   - Agents use `pair.switch tile=<id> to=pair|copilot`.
+- **More tools, all visible (ADR 057).** Besides its paced tools the agent
+  may use the web (`web_search`, `web_fetch`), your MCP servers' tools and
+  sub-agents: each is a step on the timeline (a tick and a chip; replayed,
+  what it asked and what came back) and in the Tools pane, and the thinking
+  card says "Searching the web…", "Fetching <url>…", "Calling <tool>…" or
+  "Running a sub-agent…". Its built-in `edit`/`create` are typed in the
+  shared editor like its own edits (marked, a chapter, rewindable). Its
+  built-in shell commands show in the terminal as they run, and each file one
+  changed becomes its own marked step ("Changed by `…`"). All of them wait
+  while you are rewound, paused behind live or driving.
 - **Agents** drive it with `pair.start`, `pair.say` (with optional
   `selections`), `pair.pause`, `pair.resume`, `pair.status` (with the
   `playhead`, the edit `settings` and the `chapters`), the player's `pair.seek

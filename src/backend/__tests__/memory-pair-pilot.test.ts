@@ -308,3 +308,33 @@ describe("MemoryPairPilot: a test run that updates a snapshot (AT-5)", () => {
     expect(files.get("/w/fizzbuzz.test.js.snapshot")).toBe("exports[`fizzbuzz 1`] = `\"1\"`;\n");
   });
 });
+
+describe("MemoryPairPilot: the built-in tools (ADR 057)", () => {
+  it("asks the tile's gate for web, write and shell tools, as the engine does, mirroring their events", async () => {
+    const { port, files } = setup();
+    const events: PairAgentEvent[] = [];
+    const gates: unknown[] = [];
+    port.connect("t1", {
+      onToolCall: async () => "said",
+      onEvent: (e) => events.push(e),
+      onGate: async (g) => {
+        gates.push(g.request);
+        if (g.request?.kind === "write") {
+          files.set(`/w/${g.request.path}`, g.request.content ?? "");
+          return "applied";
+        }
+        return "approved";
+      },
+    });
+    await port.send("t1", { mountId: "m", cwd: "/w", model: "m", prompt: taskPrompt("Try the new tools"), sessionId: null });
+    await until(() => events.some((e) => e.kind === "idle"));
+    expect(gates.map((g) => (g as { kind: string }).kind)).toEqual(["url", "write", "shell"]);
+    const note = events.find((e) => e.kind === "tool_note" && e.tool === "web_search");
+    expect(note).toMatchObject({ text: "web_search fizzbuzz rules", args: '{"query":"fizzbuzz rules"}' });
+    expect(events.find((e) => e.kind === "tool_end" && e.callId === (note as { readId: string }).readId)).toMatchObject({ success: true, result: expect.stringContaining("FizzBuzz") });
+    expect(files.get("/w/fizzbuzz.js")).toContain("function fizzbuzz");
+    expect(events.find((e) => e.kind === "tool_output")).toMatchObject({ text: "hello\n" });
+    expect(files.get("/w/hello.txt")).toBe("hello\n");
+    expect(port.log.filter((l) => l.kind === "tool_result").map((l) => [l.name, l.result])).toContainEqual(["edit", "Applied in the navigator's shared editor (typed live). The file now contains your change; do not retry."]);
+  });
+});

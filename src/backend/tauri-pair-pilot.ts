@@ -6,6 +6,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  BuiltinRequest,
   CommitOutcome,
   PairFile,
   PairAgentEvent,
@@ -58,11 +59,11 @@ export class TauriPairPilot implements PairPilotPort {
         .then((result) => invoke("pair_tool_result", { tileId, mountId, callId: p.callId, result }));
     });
     // A built-in read asks the tile's gate; it is answered (approved) only at live.
-    const offGates = subscribe<Tagged<{ callId: string; generation?: number; mountId?: string }>>(PAIR_GATE_EVENT, (p) => {
+    const offGates = subscribe<Tagged<{ callId: string; generation?: number; mountId?: string; request?: BuiltinRequest }>>(PAIR_GATE_EVENT, (p) => {
       if (p.tileId !== tileId) return;
       const mountId = p.mountId ?? "";
       void invoke("pair_tool_ack", { tileId, mountId, callId: p.callId })
-        .then(() => (handlers.onGate ? handlers.onGate({ callId: p.callId, generation: p.generation, mountId: p.mountId }) : "denied"))
+        .then(() => (handlers.onGate ? handlers.onGate({ callId: p.callId, generation: p.generation, mountId: p.mountId, request: p.request }) : "denied"))
         .catch(() => "denied")
         .then((result) => invoke("pair_tool_result", { tileId, mountId, callId: p.callId, result }));
     });

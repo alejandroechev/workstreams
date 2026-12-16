@@ -494,9 +494,13 @@ export class Timeline {
       if (e.kind === "open" || e.kind === "command") return null;
       if (e.kind !== "tool") continue;
       const step: ToolStep = { id: e.id, tool: e.tool, text: e.text, args: e.args, result: null, done: false, success: null };
-      for (let k = i + 1; k < end; k++) {
+      // Its result, once known (replayed, it shows from the step's start); done only from its end.
+      for (let k = i + 1; k < this.all.length; k++) {
         const x = this.all[k]!;
-        if (x.kind === "tool_end" && x.id === e.id) Object.assign(step, { result: x.result, done: true, success: x.success });
+        if (x.kind === "tool_end" && x.id === e.id) {
+          Object.assign(step, { result: x.result, success: x.success, done: k < end });
+          break;
+        }
       }
       return step;
     }

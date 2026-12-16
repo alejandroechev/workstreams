@@ -21,6 +21,35 @@ pub const TERM_EVENT: &str = "pair-pilot-term";
 pub const CLI_EVENT: &str = "pair-pilot-cli";
 
 pub const READ_ONLY_BUILTINS: [&str; 3] = ["view", "glob", "grep"];
+
+/// The built-in tools opened up by ADR 057, each approved only at live by the
+/// tile's gate: the web, the shell (mirrored into the navigator's terminal)
+/// and sub-agents. MCP servers' tools are allowed as `mcp:*`.
+pub const OPEN_BUILTINS: [&str; 16] = [
+    "web_fetch",
+    "web_search",
+    "bash",
+    "read_bash",
+    "write_bash",
+    "stop_bash",
+    "list_bash",
+    "powershell",
+    "read_powershell",
+    "write_powershell",
+    "stop_powershell",
+    "list_powershell",
+    "task",
+    "read_agent",
+    "write_agent",
+    "list_agents",
+];
+
+/// The built-in file writes (ADR 057): never the SDK's own — the tile types
+/// each one in the shared editor and the SDK's write is denied as done.
+pub const WRITE_BUILTINS: [&str; 3] = ["edit", "create", "apply_patch"];
+
+/// What a built-in write the tile applied tells the agent (it is a denial to the SDK).
+pub const APPLIED_RESULT: &str = "Applied in the navigator's shared editor (typed live). The file now contains your change; do not retry.";
 pub const CUSTOM_TOOLS: [&str; 5] = [
     "say",
     "type_code",
@@ -40,7 +69,9 @@ How to work:
 - Work in small, visible steps. Prefer edits of about 5–40 lines; never dump a large file at once — build files up across several type_code (mode "append") or replace_code calls.
 - Before each edit, explain WHAT you're about to do and WHY in one or two short, spoken-style sentences. Put that in the tool's "explanation" argument — it is spoken aloud before you type. Do not call say separately for the same explanation.
 - Give every type_code and replace_code call a "title": a 2–5 word chapter title for the edit, like "Handle 15 first" or "Add the test runner". The navigator sees each edit as a chapter with that title.
-- Write code ONLY with type_code / replace_code. Run commands ONLY with run_command. You may read files with view, glob and grep. You have no other way to change the workspace.
+- Prefer type_code and replace_code for every code change: the navigator watches them typed. The built-in edit and create tools also work — they are typed live in the navigator's shared editor, and their result says "Applied in the navigator's shared editor (typed live)": that means it worked, do not retry. Deleting or moving files is not allowed (ask the navigator).
+- Prefer run_command for running and testing. The built-in shell (bash) also works and its output shows in the navigator's terminal; files it changes are recorded but not typed, so never change code through the shell.
+- You may read files with view, glob and grep, and use web_fetch, web_search, the MCP servers' tools and sub-agents (task) when they help; the navigator sees each call and its result. Everything waits while the navigator is rewound or has the wheel.
 - Never create, edit, move or delete files with run_command (no touch, rm, mv, cp, mkdir, sed -i, redirections like > or >>, tee, heredocs into files, git checkout/restore/apply, or scripts that write files) — not even if the navigator asks. Every file change must be typed with type_code or replace_code so the navigator watches it; an empty file is type_code with empty code. run_command is only for running, testing and inspecting; such commands are refused. If a file must be moved or deleted, ask the navigator to do it.
 - Use say for anything else you want to tell the navigator (greetings, summaries, answers). Keep spoken text short and conversational: plain sentences, no markdown, no code, no bullet lists, no file contents. Say "fizzbuzz dot js", not code.
 - At natural decision points (design choices, ambiguous requirements, before something big or destructive) check in with ask_navigator and follow their answer.
@@ -434,11 +465,12 @@ impl ToolRelay {
     /// pending, no Stop since). It holds the request while the navigator is
     /// behind; one nobody picks up in time, a fenced session, a dropped reply
     /// or any other answer is a no.
-    pub async fn gate(&self, tile_id: &str, key: u64) -> bool {
+    pub async fn gate_answer(&self, tile_id: &str, key: u64, request: Value) -> String {
+        let denied = || "denied".to_string();
         let Some(mount) = self.with_tile(tile_id, |t| {
             (t.session_key == Some(key)).then(|| t.mount.clone().unwrap_or_default())
         }) else {
-            return false;
+            return denied();
         };
         let generation = self.generation(tile_id);
         let call_id = format!("gate-{}", uuid::Uuid::new_v4());
@@ -462,13 +494,13 @@ impl ToolRelay {
         let _forget = Forget(self, (tile_id.to_string(), call_id.clone()));
         self.emitter.emit(
             GATE_EVENT,
-            json!({"tileId": tile_id, "callId": call_id, "mountId": mount, "generation": generation}),
+            json!({"tileId": tile_id, "callId": call_id, "mountId": mount, "generation": generation, "request": request}),
         );
         match tokio::time::timeout(self.ack_timeout, ack_rx).await {
             Ok(Ok(())) => {}
-            _ => return false,
+            _ => return denied(),
         }
-        matches!(result_rx.await.as_deref(), Ok("approved"))
+        result_rx.await.unwrap_or_else(|_| denied())
     }
 
     /// The tile picked a call up.
@@ -935,6 +967,16 @@ pub fn requested_custom_calls(data: &Value) -> Vec<String> {
         .collect()
 }
 
+/// At most `max` characters of `text`, cut on a character boundary.
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 /// Maps an SDK session event to what the tile shows, or nothing.
 pub fn agent_event(event_type: &str, data: &Value, from_subagent: bool) -> Option<Value> {
     if from_subagent {
@@ -951,26 +993,75 @@ pub fn agent_event(event_type: &str, data: &Value, from_subagent: bool) -> Optio
             (!text.is_empty()).then(|| json!({"kind": "message", "text": text}))
         }
         "tool.execution_start" => {
-            let tool = data.get("toolName").and_then(Value::as_str)?;
-            if !READ_ONLY_BUILTINS.contains(&tool) {
+            let name = data.get("toolName").and_then(Value::as_str)?;
+            // Our own tools are relayed; a built-in write becomes the tile's own typed step (ADR 057).
+            if CUSTOM_TOOLS.contains(&name) || WRITE_BUILTINS.contains(&name) {
                 return None;
             }
             let args = data.get("arguments").cloned().unwrap_or(Value::Null);
-            let target = ["path", "pattern", "query"]
-                .iter()
-                .find_map(|k| args.get(*k).and_then(Value::as_str))
-                .unwrap_or("");
+            let mcp = data
+                .get("mcpServerName")
+                .and_then(Value::as_str)
+                .map(|server| {
+                    let tool = data
+                        .get("mcpToolName")
+                        .and_then(Value::as_str)
+                        .unwrap_or(name);
+                    format!("{server}/{tool}")
+                });
+            let (tool, target) = match mcp {
+                Some(target) => ("mcp".to_string(), target),
+                None => {
+                    let target = [
+                        "path",
+                        "pattern",
+                        "query",
+                        "url",
+                        "command",
+                        "prompt",
+                        "description",
+                        "agent_id",
+                    ]
+                    .iter()
+                    .find_map(|k| args.get(*k).and_then(Value::as_str))
+                    .unwrap_or("");
+                    (name.to_string(), target.to_string())
+                }
+            };
             let mut note =
                 json!({"kind": "tool_note", "text": format!("{tool} {target}").trim().to_string()});
-            // The read's id, so the tile counts it until it ends (ADR 055 review #2).
+            // The tool's id, so the tile counts it until it ends (ADR 055 review #2).
             if let Some(id) = data.get("toolCallId").and_then(Value::as_str) {
                 note["readId"] = json!(id);
+            }
+            // What it was asked, for the timeline step (ADR 057).
+            if !READ_ONLY_BUILTINS.contains(&name) {
+                note["tool"] = json!(tool);
+                note["args"] = json!(truncate_chars(&args.to_string(), 500));
             }
             Some(note)
         }
         "tool.execution_complete" => {
             let id = data.get("toolCallId").and_then(Value::as_str)?;
-            Some(json!({"kind": "tool_end", "callId": id}))
+            let success = data.get("success").and_then(Value::as_bool).unwrap_or(true);
+            let result = data
+                .get("result")
+                .and_then(|r| r.get("content"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    data.get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("");
+            Some(
+                json!({"kind": "tool_end", "callId": id, "success": success, "result": truncate_chars(result, 2000)}),
+            )
+        }
+        "tool.shell_output" => {
+            let id = data.get("toolCallId").and_then(Value::as_str)?;
+            let text = data.get("text").and_then(Value::as_str).unwrap_or("");
+            Some(json!({"kind": "tool_output", "callId": id, "text": text}))
         }
         // The model's reasoning summary, when it streams one (ADR 054): the thinking card's latest line.
         "assistant.reasoning_delta" => {
@@ -2135,6 +2226,9 @@ fn sdk_tools(tile_id: &str, key: u64, relay: &Arc<ToolRelay>) -> Vec<copilot_sdk
 fn available_tools() -> Result<Vec<String>, String> {
     let mut set = copilot_sdk::mode::ToolSet::new()
         .add_builtin_many(READ_ONLY_BUILTINS)
+        .and_then(|s| s.add_builtin_many(OPEN_BUILTINS))
+        .and_then(|s| s.add_builtin_many(WRITE_BUILTINS))
+        .and_then(|s| s.add_mcp("*"))
         .map_err(|e| e.to_string())?;
     for name in CUSTOM_TOOLS {
         set = set.add_custom(name).map_err(|e| e.to_string())?;
@@ -2142,26 +2236,105 @@ fn available_tools() -> Result<Vec<String>, String> {
     Ok(set.to_vec())
 }
 
-/// Only reads and our own tools are approved; nothing else is available
-/// anyway. A built-in read (view, glob, grep) runs inside the SDK, so it is
-/// gated here: approved only once the tile's gate grants it, i.e. at live
-/// (ADR 052). Our own tools are gated in the tile itself.
+/// What the tile's gate is asked for a permission request (ADR 057): its
+/// kind and what the tile needs — a read's path, a URL, an MCP tool, a shell
+/// command with the paths it may touch, or a write with the file's complete
+/// new content (null for a delete) — from the SDK's request.
+pub(crate) fn gate_request(
+    kind: Option<copilot_sdk::types::PermissionRequestKind>,
+    raw: &Value,
+    tool_call_id: Option<&str>,
+) -> Value {
+    use copilot_sdk::types::PermissionRequestKind as Kind;
+    let text = |k: &str| raw.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let mut req = match kind {
+        Some(Kind::Write) => {
+            let edit = raw
+                .get("fileEdits")
+                .and_then(Value::as_array)
+                .and_then(|e| e.first());
+            let after = edit.and_then(|e| e.get("after"));
+            let content = raw
+                .get("newFileContents")
+                .and_then(Value::as_str)
+                .or_else(|| after.and_then(|a| a.get("content")).and_then(Value::as_str))
+                .map(|c| json!(c))
+                .unwrap_or(Value::Null);
+            let path_of = |side: &str| {
+                edit.and_then(|e| e.get(side))
+                    .and_then(|s| s.get("path"))
+                    .and_then(Value::as_str)
+            };
+            let moved =
+                matches!((path_of("before"), path_of("after")), (Some(b), Some(a)) if a != b);
+            json!({
+                "kind": "write",
+                "path": text("fileName"),
+                "content": content,
+                "intention": text("intention"),
+                "deleted": edit.is_some() && after.is_none(),
+                "moved": moved,
+            })
+        }
+        Some(Kind::Shell) => json!({
+            "kind": "shell",
+            "command": text("fullCommandText"),
+            "possiblePaths": raw.get("possiblePaths").cloned().unwrap_or(json!([])),
+        }),
+        Some(Kind::Url) => json!({"kind": "url", "url": text("url")}),
+        Some(Kind::Mcp) => {
+            json!({"kind": "mcp", "server": text("serverName"), "tool": text("toolName")})
+        }
+        Some(Kind::Read) => json!({"kind": "read", "path": text("path")}),
+        _ => json!({"kind": "other", "name": text("kind")}),
+    };
+    if let Some(id) = tool_call_id {
+        req["toolCallId"] = json!(id);
+    }
+    req
+}
+
+/// The built-in tools wait for the tile's gate (ADR 052, ADR 057): reads,
+/// URLs, MCP tools and shell commands are approved only once the tile grants
+/// them — at a live moment, not while the navigator is behind or drives. A
+/// write is never the SDK's: the tile types it in the shared editor, and the
+/// SDK's write is denied with what happened (applied, or why not). Our own
+/// tools are gated in the tile itself; anything else is refused.
 pub(crate) async fn permission_decision<F, Fut>(
     kind: Option<copilot_sdk::types::PermissionRequestKind>,
+    request: Value,
     gate: F,
 ) -> copilot_sdk::handler::PermissionResult
 where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = bool>,
+    F: FnOnce(Value) -> Fut,
+    Fut: std::future::Future<Output = String>,
 {
     use copilot_sdk::handler::PermissionResult;
     use copilot_sdk::types::PermissionRequestKind as Kind;
     match kind {
         Some(Kind::CustomTool) => PermissionResult::approve_once(),
-        Some(Kind::Read) if gate().await => PermissionResult::approve_once(),
-        Some(Kind::Read) => PermissionResult::reject(Some(
-            "Not read: the navigator stopped the pairing. Wait for their next message.".to_string(),
-        )),
+        Some(Kind::Read | Kind::Url | Kind::Mcp | Kind::Shell) => {
+            if gate(request).await == "approved" {
+                PermissionResult::approve_once()
+            } else {
+                PermissionResult::reject(Some(
+                    "Not run: the navigator stopped the pairing. Wait for their next message."
+                        .to_string(),
+                ))
+            }
+        }
+        Some(Kind::Write) => {
+            let answer = gate(request).await;
+            let message = if answer == "applied" {
+                APPLIED_RESULT.to_string()
+            } else if let Some(why) = answer.strip_prefix("refused:") {
+                why.to_string()
+            } else {
+                "Not written: the navigator stopped the pairing. Wait for their next message."
+                    .to_string()
+            };
+            PermissionResult::reject(Some(message))
+        }
         _ => PermissionResult::reject(None),
     }
 }
@@ -2181,7 +2354,12 @@ impl copilot_sdk::handler::PermissionHandler for GatedPermissions {
         _request_id: copilot_sdk::RequestId,
         data: copilot_sdk::types::PermissionRequestData,
     ) -> copilot_sdk::handler::PermissionResult {
-        permission_decision(data.kind, || self.relay.gate(&self.tile_id, self.key)).await
+        let raw = Value::from(&data);
+        let request = gate_request(data.kind, &raw, data.tool_call_id.as_deref());
+        permission_decision(data.kind, request, |req| {
+            self.relay.gate_answer(&self.tile_id, self.key, req)
+        })
+        .await
     }
 }
 
@@ -3377,7 +3555,7 @@ mod tests {
                 &json!({"toolCallId": "c1", "success": true}),
                 false
             ),
-            Some(json!({"kind": "tool_end", "callId": "c1"}))
+            Some(json!({"kind": "tool_end", "callId": "c1", "success": true, "result": ""}))
         );
         assert_eq!(
             agent_event("tool.execution_complete", &json!({}), false),
@@ -3386,6 +3564,62 @@ mod tests {
         assert_eq!(
             agent_event("tool.execution_start", &json!({"toolName": "say"}), false),
             None
+        );
+        // ADR 057: the opened tools are notes with what they were asked; a built-in write is the tile's own step.
+        assert_eq!(
+            agent_event(
+                "tool.execution_start",
+                &json!({"toolName": "web_fetch", "toolCallId": "w1", "arguments": {"url": "https://example.com"}}),
+                false
+            ),
+            Some(
+                json!({"kind": "tool_note", "text": "web_fetch https://example.com", "readId": "w1", "tool": "web_fetch", "args": "{\"url\":\"https://example.com\"}"})
+            )
+        );
+        assert_eq!(
+            agent_event(
+                "tool.execution_start",
+                &json!({"toolName": "github-list_issues", "toolCallId": "m1", "mcpServerName": "github", "mcpToolName": "list_issues", "arguments": {}}),
+                false
+            ),
+            Some(
+                json!({"kind": "tool_note", "text": "mcp github/list_issues", "readId": "m1", "tool": "mcp", "args": "{}"})
+            )
+        );
+        assert_eq!(
+            agent_event(
+                "tool.execution_start",
+                &json!({"toolName": "bash", "toolCallId": "b1", "arguments": {"command": "node --test", "description": "run"}}),
+                false
+            )
+            .unwrap()["text"],
+            "bash node --test"
+        );
+        assert_eq!(
+            agent_event(
+                "tool.execution_start",
+                &json!({"toolName": "edit", "toolCallId": "e1"}),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            agent_event(
+                "tool.shell_output",
+                &json!({"toolCallId": "b1", "text": "ok\n", "sequence": 1}),
+                false
+            ),
+            Some(json!({"kind": "tool_output", "callId": "b1", "text": "ok\n"}))
+        );
+        assert_eq!(
+            agent_event(
+                "tool.execution_complete",
+                &json!({"toolCallId": "w1", "success": true, "result": {"content": "Example Domain"}}),
+                false
+            ),
+            Some(
+                json!({"kind": "tool_end", "callId": "w1", "success": true, "result": "Example Domain"})
+            )
         );
         assert_eq!(
             agent_event("session.error", &json!({"message": "boom"}), false),
@@ -3399,51 +3633,136 @@ mod tests {
     }
 
     #[test]
-    fn only_read_only_builtins_and_the_five_custom_tools_are_available() {
+    fn the_opened_tool_set_is_available_adr_057() {
         let names: Vec<&str> = tool_specs().iter().map(|s| s.name).collect();
         assert_eq!(names, CUSTOM_TOOLS);
         let allowed = available_tools().unwrap();
-        assert_eq!(allowed.len(), 8);
-        for name in READ_ONLY_BUILTINS {
-            assert!(allowed.iter().any(|a| a.ends_with(name)), "{allowed:?}");
-        }
-        assert!(!allowed
+        for name in READ_ONLY_BUILTINS
             .iter()
-            .any(|a| a.contains("bash") || a.contains("edit") || a.contains("create")));
+            .chain(OPEN_BUILTINS.iter())
+            .chain(WRITE_BUILTINS.iter())
+        {
+            assert!(
+                allowed.contains(&format!("builtin:{name}")),
+                "{name}: {allowed:?}"
+            );
+        }
+        for name in ["bash", "web_fetch", "web_search", "task", "edit", "create"] {
+            assert!(allowed.contains(&format!("builtin:{name}")), "{name}");
+        }
+        assert!(allowed.contains(&"mcp:*".to_string()));
+        for name in CUSTOM_TOOLS {
+            assert!(allowed.contains(&format!("custom:{name}")));
+        }
         for spec in tool_specs() {
             assert_eq!(spec.parameters["type"], "object");
         }
     }
 
+    #[test]
+    fn a_permission_request_becomes_the_tiles_gate_request_adr_057() {
+        use copilot_sdk::types::PermissionRequestKind as Kind;
+        let write = gate_request(
+            Some(Kind::Write),
+            &json!({"kind": "write", "fileName": "/ws/a.js", "intention": "Add two", "newFileContents": "one\ntwo\n", "diff": "x"}),
+            Some("c1"),
+        );
+        assert_eq!(
+            write,
+            json!({"kind": "write", "toolCallId": "c1", "path": "/ws/a.js", "content": "one\ntwo\n", "intention": "Add two", "deleted": false, "moved": false})
+        );
+        // Without newFileContents, the complete after side of the file edit.
+        let edits = gate_request(
+            Some(Kind::Write),
+            &json!({"fileName": "/ws/a.js", "intention": "", "fileEdits": [{"before": {"path": "/ws/a.js", "content": "a"}, "after": {"path": "/ws/b.js", "content": "b"}}]}),
+            None,
+        );
+        assert_eq!(edits["content"], "b");
+        assert_eq!(edits["moved"], true);
+        let deleted = gate_request(
+            Some(Kind::Write),
+            &json!({"fileName": "/ws/a.js", "fileEdits": [{"before": {"path": "/ws/a.js", "content": "a"}}]}),
+            None,
+        );
+        assert_eq!(deleted["deleted"], true);
+        assert_eq!(deleted["content"], Value::Null);
+        assert_eq!(
+            gate_request(
+                Some(Kind::Shell),
+                &json!({"fullCommandText": "node --test", "possiblePaths": ["a.js"]}),
+                Some("s1")
+            ),
+            json!({"kind": "shell", "toolCallId": "s1", "command": "node --test", "possiblePaths": ["a.js"]})
+        );
+        assert_eq!(
+            gate_request(Some(Kind::Url), &json!({"url": "https://x"}), None),
+            json!({"kind": "url", "url": "https://x"})
+        );
+        assert_eq!(
+            gate_request(
+                Some(Kind::Mcp),
+                &json!({"serverName": "github", "toolName": "list_issues"}),
+                Some("m1")
+            ),
+            json!({"kind": "mcp", "toolCallId": "m1", "server": "github", "tool": "list_issues"})
+        );
+        assert_eq!(
+            gate_request(Some(Kind::Read), &json!({"path": "/ws/a.js"}), None),
+            json!({"kind": "read", "path": "/ws/a.js"})
+        );
+    }
+
     #[tokio::test]
-    async fn built_in_reads_wait_for_the_tiles_gate_and_nothing_else_is_approved() {
+    async fn built_in_tools_wait_for_the_tiles_gate_and_writes_are_applied_by_the_tile() {
         use copilot_sdk::handler::PermissionResult;
         use copilot_sdk::types::PermissionRequestKind as Kind;
         let approved = |r: &PermissionResult| format!("{r:?}").contains("ApproveOnce");
+        let says = |r: &PermissionResult, text: &str| format!("{r:?}").contains(text);
         let gate_asked = std::sync::atomic::AtomicUsize::new(0);
-        let gate = |open: bool| {
+        let gate = |answer: &'static str| {
             gate_asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            async move { open }
+            move |_req: Value| async move { answer.to_string() }
         };
-        // A read is approved only when the tile's gate grants it.
+        // Reads, URLs, MCP tools and shell commands: approved only when the tile's gate grants them (at live).
+        for kind in [Kind::Read, Kind::Url, Kind::Mcp, Kind::Shell] {
+            assert!(approved(
+                &permission_decision(Some(kind), json!({}), gate("approved")).await
+            ));
+            assert!(!approved(
+                &permission_decision(Some(kind), json!({}), gate("denied")).await
+            ));
+        }
+        // A write is never the SDK's: the tile types it; the agent is told it succeeded.
+        let applied = permission_decision(Some(Kind::Write), json!({}), gate("applied")).await;
+        assert!(!approved(&applied));
+        assert!(says(
+            &applied,
+            "Applied in the navigator's shared editor (typed live)"
+        ));
+        assert!(says(&applied, "do not retry"));
+        let refused = permission_decision(
+            Some(Kind::Write),
+            json!({}),
+            gate("refused:x.js is outside the workspace"),
+        )
+        .await;
+        assert!(!approved(&refused));
+        assert!(says(&refused, "x.js is outside the workspace"));
+        // Our own tools are gated in the tile itself; memory, hooks and the unknown are never approved.
         assert!(approved(
-            &permission_decision(Some(Kind::Read), || gate(true)).await
+            &permission_decision(Some(Kind::CustomTool), json!({}), gate("denied")).await
+        ));
+        let asked = gate_asked.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(!approved(
+            &permission_decision(Some(Kind::Memory), json!({}), gate("approved")).await
         ));
         assert!(!approved(
-            &permission_decision(Some(Kind::Read), || gate(false)).await
+            &permission_decision(None, json!({}), gate("approved")).await
         ));
-        // Our own tools are gated in the tile itself; nothing else is ever approved.
-        assert!(approved(
-            &permission_decision(Some(Kind::CustomTool), || gate(false)).await
-        ));
-        assert!(!approved(
-            &permission_decision(Some(Kind::Shell), || gate(true)).await
-        ));
-        assert!(!approved(
-            &permission_decision(Some(Kind::Write), || gate(true)).await
-        ));
-        assert!(!approved(&permission_decision(None, || gate(true)).await));
-        assert_eq!(gate_asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            gate_asked.load(std::sync::atomic::Ordering::SeqCst),
+            asked + 2
+        );
     }
 
     #[tokio::test]
@@ -3451,7 +3770,10 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let relay = relay(&recorder);
         let r = relay.clone();
-        let pending = tokio::spawn(async move { r.gate("t1", KEY).await });
+        let pending = tokio::spawn(async move {
+            r.gate_answer("t1", KEY, json!({"kind": "url", "url": "https://x"}))
+                .await
+        });
         settle().await;
         let asked: Vec<Value> = recorder
             .events
@@ -3464,16 +3786,21 @@ mod tests {
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0]["tileId"], "t1");
         assert_eq!(asked[0]["mountId"], "m");
+        // The tile sees what the tool asks for (ADR 057).
+        assert_eq!(
+            asked[0]["request"],
+            json!({"kind": "url", "url": "https://x"})
+        );
         let call = asked[0]["callId"].as_str().unwrap().to_string();
         relay.ack("t1", "m", &call).unwrap();
         // Held while the tile has not answered (the navigator is behind live).
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         assert!(!pending.is_finished());
         relay.resolve("t1", "m", &call, "approved".into()).unwrap();
-        assert!(pending.await.unwrap());
+        assert_eq!(pending.await.unwrap(), "approved");
         // Denied by the tile (a Stop), not picked up in time, or a fenced session: no read.
         let r = relay.clone();
-        let denied = tokio::spawn(async move { r.gate("t1", KEY).await });
+        let denied = tokio::spawn(async move { r.gate_answer("t1", KEY, json!({})).await });
         settle().await;
         let call = recorder
             .events
@@ -3489,11 +3816,16 @@ mod tests {
             .to_string();
         relay.ack("t1", "m", &call).unwrap();
         relay.resolve("t1", "m", &call, "denied".into()).unwrap();
-        assert!(!denied.await.unwrap());
-        assert!(!relay.gate("t1", KEY).await, "nobody picks it up");
+        assert_eq!(denied.await.unwrap(), "denied");
+        assert_eq!(
+            relay.gate_answer("t1", KEY, json!({})).await,
+            "denied",
+            "nobody picks it up"
+        );
         relay.fence("t1");
-        assert!(
-            !relay.gate("t1", KEY).await,
+        assert_eq!(
+            relay.gate_answer("t1", KEY, json!({})).await,
+            "denied",
             "a fenced session reads nothing"
         );
     }
@@ -4126,6 +4458,10 @@ mod tests {
         // ADR 055: the navigator may take the wheel; after a hand back, re-read and acknowledge.
         assert!(SYSTEM_PROMPT.contains("NOT RUN: the navigator took the wheel"));
         assert!(SYSTEM_PROMPT.contains("re-read every changed file with view before editing it"));
+        // ADR 057: the opened tool set.
+        assert!(SYSTEM_PROMPT.contains("Prefer type_code and replace_code"));
+        assert!(SYSTEM_PROMPT.contains("Applied in the navigator's shared editor"));
+        assert!(SYSTEM_PROMPT.contains("web_fetch, web_search"));
         let run = tool_specs()
             .into_iter()
             .find(|t| t.name == "run_command")

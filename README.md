@@ -192,9 +192,13 @@ instead of buried behind tabs.
   and Settings (voice and a voice lab, rate, mute, pause between edits,
   narrate first, base typing speed, model) open from a right rail; the
   Settings tab is global, shared live by every Pair Pilot tile
-  ([ADR 056](docs/adrs/056-pair-pilot-global-settings.md)). The agent
-  can only change things through its paced tools, and a pairing resumes after
-  a restart. Agents drive it with `pair.*`
+  ([ADR 056](docs/adrs/056-pair-pilot-global-settings.md)). Everything the
+  agent does is shown and replayable: besides its paced tools it can search
+  and fetch the web, use your MCP servers and sub-agents, and its built-in
+  edits are typed in the shared editor while its shell commands stream into
+  the terminal, the files they change marked
+  ([ADR 057](docs/adrs/057-pair-pilot-opened-tool-set.md)); nothing runs
+  while you are rewound or driving. A pairing resumes after a restart. Agents drive it with `pair.*`
   ([ADR 051](docs/adrs/051-pair-pilot.md), [ADR 052](docs/adrs/052-pair-pilot-v2.md),
   [ADR 054](docs/adrs/054-pair-pilot-feedback-round-1.md)).
   **Take the wheel** (Option+H) to edit the code yourself: the agent

@@ -5,7 +5,7 @@
  * remembers per-session facts so a resumed session "remembers".
  */
 import { stripContext } from "./context";
-import type { PairAgentEvent } from "./types";
+import type { BuiltinRequest, PairAgentEvent } from "./types";
 
 /** A test run that, as a side effect, writes a snapshot file (the memory port simulates it). */
 export const FAKE_SNAPSHOT_COMMAND = "node --test --test-update-snapshots";
@@ -51,7 +51,15 @@ export function fakeReasoning(tool: string): string {
 export interface FakeAgentHost {
   call(name: string, args: Record<string, unknown>): Promise<string>;
   event(e: PairAgentEvent): void;
+  /** A built-in tool (ADR 057), run by the engine after the tile's gate grants its request. */
+  builtin?(name: string, args: Record<string, unknown>, request: BuiltinRequest): Promise<string>;
 }
+
+/** What a built-in write the tile applied tells the agent (the engine's APPLIED_RESULT). */
+export const APPLIED_RESULT = "Applied in the navigator's shared editor (typed live). The file now contains your change; do not retry.";
+
+/** The fake's tools scenario (ADR 057): a web search, a built-in edit, a shell command. */
+export const FAKE_TOOLS_COMMAND = "echo hello | tee hello.txt";
 
 export interface FakeMemory {
   get(key: string): string | null;
@@ -114,6 +122,7 @@ export class FakePairAgent {
       if (/parallel/i.test(task)) return this.parallel(host);
       if (/shell command/i.test(task)) return this.shellWrites(host);
       if (/long file/i.test(task)) return this.longFile(host);
+      if (/new tools/i.test(task)) return this.tools(host);
       if (!this.remember(task, sessionId)) return this.fizzbuzz(host, task);
       await this.step(host, { name: "say", args: { text: "Got it, I'll remember that." } });
       return;
@@ -196,6 +205,18 @@ export class FakePairAgent {
       { name: "say", args: { text: "Done with the long file." } },
     ];
     for (const s of steps) if ((await this.step(host, s)) === false) return;
+  }
+
+  /** The opened tool set (ADR 057): the web, a built-in edit (typed by the tile), a shell command. */
+  private async tools(host: FakeAgentHost): Promise<void> {
+    if (!host.builtin) return;
+    const search = await host.builtin("web_search", { query: "fizzbuzz rules" }, { kind: "url", url: "https://www.bing.com/search?q=fizzbuzz+rules" });
+    if (search.startsWith("ABORTED") || this.opts.isAborted()) return;
+    const edit = await host.builtin("edit", { path: "fizzbuzz.js" }, { kind: "write", path: "fizzbuzz.js", content: FAKE_FIZZBUZZ, intention: "Writing fizzbuzz with the built-in edit tool." });
+    if (edit.startsWith("ABORTED") || this.opts.isAborted()) return;
+    const shell = await host.builtin("bash", { command: FAKE_TOOLS_COMMAND }, { kind: "shell", command: FAKE_TOOLS_COMMAND, possiblePaths: ["hello.txt"] });
+    if (shell.startsWith("ABORTED") || this.opts.isAborted()) return;
+    await this.step(host, { name: "say", args: { text: "Done with the new tools." } });
   }
 
   /** Three calls at once, as models sometimes do; the tile must run them in order. */

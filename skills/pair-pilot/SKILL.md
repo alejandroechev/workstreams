@@ -195,7 +195,10 @@ lines (`agent`, `navigator`, `tool`, `system`, `interrupt`, `note`, `warning`);
 which edit (chapter) it is in; `chapters` lists every edit with its file,
 title, time, lines added and removed and `author` (`agent`, or `navigator`
 for the human's edits while driving); `wheel` says who drives (`agent`,
-`handing` or `driving`).
+`handing` or `driving`); `steps` lists the latest web, MCP and sub-agent
+calls (`kind: "tool"`, with `tool`, `text`, `done`, `success` and a short
+`result`) and commands (`kind: "command"`, shell or run_command, with `text`,
+`done`, `success` and `code`) — ADR 057.
 
 ## Errors
 

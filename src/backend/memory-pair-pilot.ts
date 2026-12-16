@@ -3,9 +3,10 @@
  * the Copilot SDK, the memory backend's files as the workspace, simulated
  * commands, and a pair.* CLI relay — so dev and E2E run fully offline.
  */
-import { FAKE_SNAPSHOT_COMMAND, FakePairAgent } from "../domain/pair-pilot/fake-agent";
+import { APPLIED_RESULT, FAKE_SNAPSHOT_COMMAND, FakePairAgent } from "../domain/pair-pilot/fake-agent";
 import { relativeTo } from "../domain/pair-pilot/paths";
 import type {
+  BuiltinRequest,
   CommitOutcome,
   PairFile,
   PairAgentEvent,
@@ -196,6 +197,7 @@ export class MemoryPairPilot implements PairPilotPort {
             return result;
           },
           event: emit,
+          builtin: (name, args, request) => this.builtin(tileId, req.cwd, name, args, request, handler, emit, state, mountId),
         }, sessionId);
       } finally {
         this.running.delete(tileId);
@@ -204,6 +206,50 @@ export class MemoryPairPilot implements PairPilotPort {
       }
     })();
     return { sessionId };
+  }
+
+  /**
+   * A built-in tool, as the engine runs one (ADR 057): its start note, the
+   * tile's gate for its request (a write is the tile's: applied or refused),
+   * then — approved — the fake's result (a canned web result; a shell
+   * command's output and its file), and its end.
+   */
+  private async builtin(
+    tileId: string,
+    cwd: string,
+    name: string,
+    args: Record<string, unknown>,
+    request: BuiltinRequest,
+    handler: () => PairAgentHandlers | undefined,
+    emit: (e: PairAgentEvent) => void,
+    state: { aborted: boolean },
+    mountId: string,
+  ): Promise<string> {
+    const h = handler();
+    if (!h || state.aborted) return "ABORTED: the tile closed.";
+    const id = `b${++this.seq}`;
+    const target = String(args.query ?? args.url ?? args.command ?? args.path ?? "");
+    if (request.kind !== "write") emit({ kind: "tool_note", text: `${name} ${target}`.trim(), readId: id, tool: name, args: JSON.stringify(args) });
+    this.record({ kind: "tool_call", tileId, name, args });
+    const answer = h.onGate ? await h.onGate({ callId: `g${id}`, request: { ...request, toolCallId: id }, generation: this.relay(tileId).generation, mountId }) : "denied";
+    let result: string;
+    let success = true;
+    if (request.kind === "write") {
+      result = answer === "applied" ? APPLIED_RESULT : answer.startsWith("refused:") ? answer.slice("refused:".length) : "Not written.";
+      success = false;
+    } else if (answer !== "approved") {
+      result = "Not run: denied.";
+      success = false;
+    } else if (request.kind === "shell") {
+      // `echo X | tee F` and `echo X > F`: the output, and the file written.
+      const m = /^echo (.*?) (?:\| tee|>) (\S+)$/.exec(request.command);
+      result = m ? `${m[1]}\n` : "";
+      if (m) this.deps.writeFile(`${cwd.replace(/\/+$/, "")}/${m[2]}`, `${m[1]}\n`);
+      if (result && /tee/.test(request.command)) emit({ kind: "tool_output", callId: id, text: result });
+    } else result = `Results for "${target}": FizzBuzz prints Fizz for multiples of 3, Buzz for 5 and FizzBuzz for 15.`;
+    if (request.kind !== "write") emit({ kind: "tool_end", callId: id, success, result });
+    this.record({ kind: "tool_result", tileId, name, args, result });
+    return result;
   }
 
   /** Stops the turn; resolves (bounded) once it ended, with the new generation. */

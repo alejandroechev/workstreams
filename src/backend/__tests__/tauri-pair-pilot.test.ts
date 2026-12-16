@@ -89,6 +89,17 @@ describe("TauriPairPilot", () => {
     expect(invoke).toHaveBeenCalledWith("pair_tool_result", { tileId: "t1", mountId: "m1", callId: "g1", result: "approved" });
   });
 
+  it("passes a built-in tool's request to the gate and answers with what the tile says, a write's applied too (ADR 057)", async () => {
+    const seen: unknown[] = [];
+    port.connect("t1", { onToolCall: async () => "x", onEvent: () => {}, onGate: async (g) => (seen.push(g.request), "applied") });
+    await flush();
+    const request = { kind: "write", path: "/w/a.js", content: "x", intention: "", deleted: false, moved: false };
+    emit("pair-pilot-gate", { tileId: "t1", callId: "g2", mountId: "m1", request });
+    await flush();
+    expect(seen).toEqual([request]);
+    expect(invoke).toHaveBeenCalledWith("pair_tool_result", { tileId: "t1", mountId: "m1", callId: "g2", result: "applied" });
+  });
+
   it("a tile without a gate handler denies built-in reads", async () => {
     port.connect("t1", { onToolCall: async () => "x", onEvent: () => {} });
     await flush();
