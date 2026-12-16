@@ -374,14 +374,8 @@ const PAIR_FIELDS: Record<keyof PairDefaults, (v: unknown) => boolean> = {
   rate: (v) => typeof v === "number" && Number.isFinite(v),
   muted: (v) => typeof v === "boolean",
   speed: (v) => typeof v === "number" && Number.isFinite(v),
-  playSpeed: (v) => typeof v === "number" && Number.isFinite(v),
   pauseMs: (v) => typeof v === "number" && Number.isFinite(v),
   narrateFirst: (v) => typeof v === "boolean",
-  followFile: (v) => typeof v === "boolean",
-  followScroll: (v) => typeof v === "boolean",
-  marks: (v) => v === "marks" || v === "inline" || v === "off",
-  baseline: (v) => v === "session" || v === "message" || v === "edit",
-  pane: (v) => v === null || v === "changes" || v === "chat" || v === "tools" || v === "settings",
 };
 
 /** Only the known Pair Pilot settings, each of the right type. */

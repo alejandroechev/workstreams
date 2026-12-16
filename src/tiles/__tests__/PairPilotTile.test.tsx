@@ -5,7 +5,7 @@ import { MemoryBackend } from "../../backend/memory-backend";
 import PairPilotTile, { readPairConfig, writePairConfig } from "../PairPilotTile";
 import { FAKE_FIZZBUZZ } from "../../domain/pair-pilot/fake-agent";
 import { fakeMonaco } from "../pair-pilot/__tests__/fake-monaco";
-import { _resetAppSettingsCacheForTests, getPairDefaults } from "../../domain/app-settings";
+import { _resetAppSettingsCacheForTests, getPairDefaults, setPairDefaults } from "../../domain/app-settings";
 
 vi.mock("@monaco-editor/react", async () => ({ default: (await import("../pair-pilot/__tests__/fake-monaco")).FakeMonacoEditor }));
 vi.mock("../RepoExplorerTile", () => ({
@@ -664,11 +664,10 @@ describe("Pair Pilot settings are global (user-requested)", () => {
     await waitFor(() => expect(within("a").querySelector('[data-testid="pp-tile"]')).not.toBeNull());
     fireEvent.click(within("a").querySelector('[data-testid="pp-rail-settings"]')!);
     fireEvent.click(within("a").querySelector('[data-testid="pp-mute"]')!);
-    fireEvent.click(within("a").querySelector('[data-testid="pp-marks-inline"]')!);
-    expect(getPairDefaults()).toMatchObject({ muted: true, marks: "inline", pane: "settings" });
-    // Tile b follows at once: muted, inline marks, the Settings pane open.
+    expect(getPairDefaults()).toMatchObject({ muted: true });
+    // Tile b follows at once (its Settings pane opened by hand: the pane is each tile's own).
+    fireEvent.click(within("b").querySelector('[data-testid="pp-rail-settings"]')!);
     await waitFor(() => expect(within("b").querySelector('[data-testid="pp-mute"]')?.getAttribute("aria-pressed")).toBe("true"));
-    expect(within("b").querySelector('[data-testid="pp-marks-inline"]')!.getAttribute("aria-pressed")).toBe("true");
     // A new tile starts with them.
     rerender(
       <BackendProvider backend={backend}>
@@ -677,13 +676,45 @@ describe("Pair Pilot settings are global (user-requested)", () => {
         {tile("c", started)}
       </BackendProvider>,
     );
+    fireEvent.click(within("c").querySelector('[data-testid="pp-rail-settings"]')!);
     await waitFor(() => expect(within("c").querySelector('[data-testid="pp-mute"]')?.getAttribute("aria-pressed")).toBe("true"));
-    expect(within("c").querySelector('[data-testid="pp-marks-inline"]')!.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("Follow file, Follow scroll, the open pane and the marks stay each tile's own: never another tile's, never stored", async () => {
+    const { backend, tile } = two();
+    render(
+      <BackendProvider backend={backend}>
+        {tile("a", started)}
+        {tile("b", started)}
+      </BackendProvider>,
+    );
+    const within = (id: string) => screen.getByTestId(`wrap-${id}`);
+    const q = (id: string, testId: string) => within(id).querySelector(`[data-testid="${testId}"]`)!;
+    await waitFor(() => expect(within("b").querySelector('[data-testid="pp-tile"]')).not.toBeNull());
+    // The global record already holds the Settings tab's values (as after any change there).
+    setPairDefaults({ model: "claude-opus-5.5", voice: "Samantha", rate: 1, muted: false, speed: 18, pauseMs: 1200, narrateFirst: true });
+    await new Promise((r) => setTimeout(r, 20));
+    const stored = () => JSON.stringify(getPairDefaults());
+    const before = stored();
+    fireEvent.click(q("a", "pp-follow"));
+    fireEvent.click(q("a", "pp-follow-scroll"));
+    fireEvent.click(q("a", "pp-rail-chat"));
+    fireEvent.click(q("a", "pp-marks-off"));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(q("a", "pp-follow").getAttribute("aria-pressed")).toBe("false");
+    expect(q("b", "pp-follow").getAttribute("aria-pressed")).toBe("true");
+    expect(q("b", "pp-follow-scroll").getAttribute("aria-pressed")).toBe("true");
+    expect(q("b", "pp-marks-marks").getAttribute("aria-pressed")).toBe("true");
+    expect(within("b").querySelector('[data-testid="pp-pane"]')?.getAttribute("data-pane")).toBe("changes");
+    expect(within("a").querySelector('[data-testid="pp-pane"]')?.getAttribute("data-pane")).toBe("chat");
+    expect(stored()).toBe(before);
+    for (const key of ["followFile", "followScroll", "pane", "marks", "baseline", "playSpeed"]) expect(getPairDefaults() ?? {}).not.toHaveProperty(key);
   });
 
   it("with no global settings yet, they are seeded from the tile's own saved ones", async () => {
     setup(JSON.stringify({ pair: { ...started, speed: 41, narrateFirst: false, marks: "off", voice: "Daniel" } }));
     await screen.findByTestId("pp-tile");
-    await waitFor(() => expect(getPairDefaults()).toMatchObject({ speed: 41, narrateFirst: false, marks: "off", voice: "Daniel" }));
+    await waitFor(() => expect(getPairDefaults()).toMatchObject({ speed: 41, narrateFirst: false, voice: "Daniel" }));
+    expect(getPairDefaults()).not.toHaveProperty("marks");
   });
 });

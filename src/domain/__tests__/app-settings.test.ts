@@ -398,25 +398,30 @@ describe("Pair Pilot settings, global for every tile (user-requested)", () => {
     expect(getPairDefaults()).toBeNull();
     const seen: unknown[] = [];
     const off = subscribePairDefaults((d) => seen.push(d));
-    setPairDefaults({ speed: 30, voice: "id.ava", marks: "inline" });
-    expect(getPairDefaults()).toEqual({ speed: 30, voice: "id.ava", marks: "inline" });
+    setPairDefaults({ speed: 30, voice: "id.ava", pauseMs: 400 });
+    expect(getPairDefaults()).toEqual({ speed: 30, voice: "id.ava", pauseMs: 400 });
     await Promise.resolve();
-    expect(JSON.parse(sqlStore.get("pair.defaults")!)).toEqual({ speed: 30, voice: "id.ava", marks: "inline" });
+    expect(JSON.parse(sqlStore.get("pair.defaults")!)).toEqual({ speed: 30, voice: "id.ava", pauseMs: 400 });
     setPairDefaults({ speed: 30 });
     expect(seen).toHaveLength(1);
     setPairDefaults({ muted: true });
-    expect(getPairDefaults()).toEqual({ speed: 30, voice: "id.ava", marks: "inline", muted: true });
+    expect(getPairDefaults()).toEqual({ speed: 30, voice: "id.ava", pauseMs: 400, muted: true });
     expect(seen).toHaveLength(2);
     off();
   });
 
   it("hydrate reads them back, keeping only known settings of the right type", async () => {
-    sqlStore.set("pair.defaults", JSON.stringify({ speed: 25, pane: "chat", bogus: 1, muted: "yes", baseline: "edit", playSpeed: 2 }));
+    sqlStore.set("pair.defaults", JSON.stringify({ speed: 25, narrateFirst: false, bogus: 1, muted: "yes", rate: 1.2 }));
     await hydrateAppSettings();
-    expect(getPairDefaults()).toEqual({ speed: 25, pane: "chat", baseline: "edit", playSpeed: 2 });
+    expect(getPairDefaults()).toEqual({ speed: 25, narrateFirst: false, rate: 1.2 });
   });
 
-  it("sanitizePairDefaults keeps nulls where a setting allows them (no voice, no pane)", () => {
-    expect(sanitizePairDefaults({ voice: null, pane: null, model: "", rate: Number.NaN, followFile: false })).toEqual({ voice: null, pane: null, followFile: false });
+  it("sanitizePairDefaults keeps nulls where a setting allows them (no voice)", () => {
+    expect(sanitizePairDefaults({ voice: null, model: "", rate: Number.NaN })).toEqual({ voice: null });
+  });
+
+  it("holds only the Settings tab's settings: never Follow file/scroll, the open pane, the marks or the player's speed", () => {
+    const all = { model: "m", voice: "v", rate: 1.1, muted: true, speed: 30, pauseMs: 0, narrateFirst: false, followFile: false, followScroll: false, pane: "chat", marks: "off", baseline: "edit", playSpeed: 2 };
+    expect(sanitizePairDefaults(all)).toEqual({ model: "m", voice: "v", rate: 1.1, muted: true, speed: 30, pauseMs: 0, narrateFirst: false });
   });
 });

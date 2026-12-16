@@ -853,11 +853,12 @@ tile; it works in the workstream's folder or worktree.
   of tool calls with their results) and **Settings** (voice and voice lab,
   speech rate, mute, pause between edits, narrate before typing, base typing
   speed, model) — narrowing the editor, or over it when the tile is under
-  about 760 px. Every setting — model, voice, rate, mute, base typing speed,
-  player speed, pause between edits, narrate first, Follow file, Follow
-  scroll, the marks' mode and baseline, the open pane — is **global**: change
-  it in one Pair Pilot tile and every other tile (and every new one) uses it,
-  live ([ADR 056](adrs/056-pair-pilot-global-settings.md)).
+  about 760 px. The Settings tab is **global** — model, voice, rate, mute,
+  base typing speed, pause between edits, narrate first: change one in a Pair
+  Pilot tile and every other tile (and every new one) uses it, live
+  ([ADR 056](adrs/056-pair-pilot-global-settings.md)). Follow file, Follow
+  scroll, the open pane, the marks and the player's speed stay each tile's
+  own.
 - **After a restart** the tile shows the transcript, and the next thing you
   send continues the same Copilot session.
 - **Switching with a Copilot session tile (ADR 053).** The **Switch** button

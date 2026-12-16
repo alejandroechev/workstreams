@@ -85,7 +85,8 @@ export default function PairPilotTile({ tileId, workstreamDir, isFocused, workst
 function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, configJson, onConfigChange }: Omit<Props, "workstreamDir"> & { workspace: string }) {
   const backend = useBackend();
   const port = useMemo(() => backend.pairPilot(), [backend]);
-  // The Pair Pilot settings are global (user-requested): they win over the tile's own saved ones.
+  // The Settings tab's settings are global (ADR 056): they win over the tile's own saved ones.
+  // Follow file/scroll, the open pane, the marks and the player's speed stay the tile's.
   const initial = useRef<PairTileConfig>({ ...readPairConfig(configJson), ...(getPairDefaults() ?? {}) });
   const latestConfig = useRef(configJson);
   latestConfig.current = configJson;
@@ -177,9 +178,6 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         speaker.setRate(next.rate);
         replaySpeaker.setRate(next.rate);
       }
-      if (d.marks !== undefined && d.marks !== next.marks) setMarks((next.marks = d.marks));
-      if (d.baseline !== undefined && d.baseline !== next.baseline) setBaseline((next.baseline = d.baseline));
-      if (d.pane !== undefined && d.pane !== next.pane) setPane((next.pane = d.pane));
       extras.current = next;
       controller.applySettings(d);
     });

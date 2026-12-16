@@ -1115,8 +1115,9 @@ export class PairController {
 
   /**
    * The global Pair Pilot settings, changed in another tile (user-requested):
-   * applies what differs, persisting once. The voice, rate and the tile's own
-   * view settings are the tile's to apply.
+   * applies what differs, persisting once. Only the Settings tab's settings
+   * (ADR 056); the voice and rate are the tile's to apply, and Follow
+   * file/scroll and the player's speed are never another tile's.
    */
   applySettings(d: PairDefaults): void {
     let changed = false;
@@ -1138,14 +1139,8 @@ export class PairController {
       this.settings.pauseMs = clampPause(d.pauseMs);
       changed = true;
     }
-    for (const key of ["narrateFirst", "followFile", "followScroll"] as const) {
-      if (d[key] !== undefined && d[key] !== this.settings[key]) {
-        this.settings[key] = d[key];
-        changed = true;
-      }
-    }
-    if (d.playSpeed !== undefined && d.playSpeed !== this.playback.speed && this.playback.setSpeed(d.playSpeed)) {
-      this.applyVoiceSpeed();
+    if (d.narrateFirst !== undefined && d.narrateFirst !== this.settings.narrateFirst) {
+      this.settings.narrateFirst = d.narrateFirst;
       changed = true;
     }
     if (changed) this.persistAndChange();
