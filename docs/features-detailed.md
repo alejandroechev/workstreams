@@ -734,11 +734,19 @@ tile; it works in the workstream's folder or worktree.
 - **Each edit is a chapter (ADR 054).** A card slides in — "Edit 3 of 7 ·
   fizzbuzz.js · lines 4–5", the edit's title and what it will do — while the
   editor scrolls smoothly to the target lines and outlines them. After the
-  **pause between edits** (Settings, 0–3 s, default 1.2 s) the explanation is
+  **pause between edits** (Settings, 0–10 s, default 1.2 s; right after another
+  edit, half of it lingers on that edit before the card moves on) the explanation is
   spoken **in full before typing** (Settings: *Narrate before typing*, on by
   default), with a countdown ring on the card; then it types. When the next
   edit is in another file, a short interstitial says so ("→
-  fizzbuzz.test.js · new file"). These beats are recorded: rewinding replays
+  fizzbuzz.test.js · new file"). Inside one edit that changes several places,
+  the **pause between changes** (Settings, 0–10 s, default 0.8 s) lingers on
+  each finished change before moving to the next. A `git mv` is allowed and
+  shows as a "Renamed `a` → `b`" step. The agent's question is a centred
+  **Needs your input** card (yellow border, a raised hand, white text) with a
+  **Copy** button; a command it needs you to run is in the question. The
+  thinking card names what a tool waits on, with its command, path or URL
+  beneath in a smaller, dimmer font. These beats are recorded: rewinding replays
   them, and faster speeds shrink them. The agent gives each edit a short title;
   without one, the explanation's first sentence is used.
 - **What the agent changed.** Changed lines are marked in the editor as the

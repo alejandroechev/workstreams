@@ -10,8 +10,8 @@
 const WRITERS = new Set(["touch", "rm", "rmdir", "mv", "cp", "mkdir", "ln", "truncate", "install", "rsync", "unlink", "shred", "patch", "mkfifo"]);
 /** Prefixes that run the next word as the command. */
 const WRAPPERS = new Set(["sudo", "env", "command", "exec", "time", "nohup", "xargs", "nice", "builtin", "doas"]);
-/** git subcommands that rewrite the working tree. */
-const GIT_WRITERS = new Set(["checkout", "restore", "apply", "reset", "stash", "clean", "mv", "rm", "switch", "merge", "rebase", "pull", "am", "cherry-pick", "revert"]);
+/** git subcommands that rewrite the working tree. `git mv` is allowed: a move has nothing to type, and it is shown as a step. */
+const GIT_WRITERS = new Set(["checkout", "restore", "apply", "reset", "stash", "clean", "rm", "switch", "merge", "rebase", "pull", "am", "cherry-pick", "revert"]);
 /** Where output may go without touching the workspace. */
 const HARMLESS_TARGETS = /^(\/dev\/null|\/dev\/stdout|\/dev\/stderr|\/dev\/tty)$/;
 /** Code that writes files, in an inline script (`node -e`, `python -c`, …). */
@@ -116,5 +116,15 @@ export function fileWritingReason(command: string): string | null {
 
 /** The tool result for a refused command. */
 export function refusedCommand(command: string, reason: string): string {
-  return `REFUSED: \`${command}\` was NOT run because ${reason}. run_command is only for running, testing and inspecting. Create or change files with type_code or replace_code, so the navigator watches every change being typed. You cannot move or delete files; if that is needed, ask the navigator to do it with ask_navigator.`;
+  return `REFUSED: \`${command}\` was NOT run because ${reason}. run_command is only for running, testing and inspecting. Create or change files with type_code or replace_code, so the navigator watches every change being typed. To move or rename a file use \`git mv\`; you cannot delete files — if that is needed, ask the navigator to do it with ask_navigator.`;
+}
+
+/** `git mv` somewhere in the command: its moved files are shown as a step, not warned about. */
+export function isGitMove(command: string): boolean {
+  return maskQuotes(stripHeredocBodies(command))
+    .split(/\|\||&&|\$\(|[;|&\n()`]/)
+    .some((segment) => {
+      const words = segment.trim().split(/\s+/).filter(Boolean);
+      return base(words[0] ?? "") === "git" && words.slice(1).find((a) => !a.startsWith("-")) === "mv";
+    });
 }

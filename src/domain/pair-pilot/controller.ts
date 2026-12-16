@@ -50,7 +50,10 @@ export const PLAYBACK_TICK_MS = 50;
 export const TOOL_CALL_LIMIT = 200;
 /** The pause on each edit's chapter card, by default (ADR 054). */
 export const DEFAULT_PAUSE_MS = 1_200;
-export const MAX_PAUSE_MS = 3_000;
+/** The linger on each finished change of an edit, before its next one. */
+export const DEFAULT_CHANGE_PAUSE_MS = 800;
+/** Both pauses go up to 10 s (user-requested). */
+export const MAX_PAUSE_MS = 10_000;
 /** "Start of this edit" pressed again within this long goes to the previous edit. */
 export const RESTART_TWICE_MS = 1_500;
 /** The navigator's edits are saved this long after they stop typing (ADR 055). */
@@ -128,8 +131,10 @@ export interface PairThinking {
   reasoning: string | null;
   /** What it waits on; "thinking" (model generation) when unset. */
   kind?: "thinking" | "command" | "read" | "tool";
-  /** "Thinking…", "Running `node --test`…", "Reading a.js…", "Waiting for a tool…". */
+  /** "Thinking…", "Running a command…", "Reading a file…", "Waiting for a tool…". */
   label?: string;
+  /** What it runs or reads ("node --test", "a.js", a URL), shown smaller beneath the label. */
+  detail?: string;
 }
 
 /** A tool's waiting state shows only once it has lasted this long (no flash for quick steps). */
@@ -296,7 +301,7 @@ export interface PairCliStatus {
   waiting_question: string | null;
   transcript: Array<{ role: TranscriptRole; text: string }>;
   playhead: { behind_ms: number; speed: PlaySpeed; chapter: number | null };
-  settings: { pause_ms: number; narrate_first: boolean; follow_file: boolean; follow_scroll: boolean };
+  settings: { pause_ms: number; change_pause_ms: number; narrate_first: boolean; follow_file: boolean; follow_scroll: boolean };
   chapters: Array<{ index: number; file: string; title: string; at_ms: number; added: number; removed: number; author: "agent" | "navigator" }>;
   wheel: WheelState;
   /** The latest tool steps and commands (ADR 057): web, MCP, sub-agents, shell and run_command. */
@@ -400,7 +405,7 @@ export class PairController {
   private reasoningRun: { ac: AbortController; chain: Promise<void>; showing: boolean } | null = null;
   /** The command running, and the built-in reads in flight (for the thinking card's state). */
   private commandRun: { command: string; since: number } | null = null;
-  private readonly readsShown = new Map<string, { label: string; since: number }>();
+  private readonly readsShown = new Map<string, { label: string; detail?: string; since: number }>();
   /** Tool steps started and not yet ended (ADR 057). */
   private readonly toolSteps = new Map<string, { tool: string; text: string }>();
   /** When "start of this edit" was last pressed (clock ms). */
@@ -434,6 +439,7 @@ export class PairController {
       speed: init.speed ?? DEFAULT_SPEED,
       muted: init.muted ?? false,
       pauseMs: clampPause(init.pauseMs ?? DEFAULT_PAUSE_MS),
+      changePauseMs: clampPause(init.changePauseMs ?? DEFAULT_CHANGE_PAUSE_MS),
       narrateFirst: init.narrateFirst ?? true,
       followFile: init.followFile ?? true,
       followScroll: init.followScroll ?? true,
@@ -554,7 +560,12 @@ export class PairController {
   /** The settings the live agent runs at: the player's speed scales typing and shortens the card's pause (ADR 054). */
   private liveSettings(): PairSettings {
     const f = this.playback.speed;
-    return { ...this.settings, speed: this.settings.speed * f, pauseMs: Math.round((this.settings.pauseMs ?? DEFAULT_PAUSE_MS) / f) };
+    return {
+      ...this.settings,
+      speed: this.settings.speed * f,
+      pauseMs: Math.round((this.settings.pauseMs ?? DEFAULT_PAUSE_MS) / f),
+      changePauseMs: Math.round((this.settings.changePauseMs ?? DEFAULT_CHANGE_PAUSE_MS) / f),
+    };
   }
 
   private setStatus(s: PairStatus): void {
@@ -573,13 +584,13 @@ export class PairController {
     // A command running: nothing is typed or spoken meanwhile.
     if (this.status === "running" && this.commandRun) {
       const elapsedMs = now - this.commandRun.since;
-      return elapsedMs < WAIT_CARD_DELAY_MS ? null : { kind: "command", label: `Running \`${this.commandRun.command}\`…`, elapsedMs, lastAction: null, reasoning: null };
+      return elapsedMs < WAIT_CARD_DELAY_MS ? null : { kind: "command", label: "Running a command…", detail: this.commandRun.command, elapsedMs, lastAction: null, reasoning: null };
     }
     if (this.status !== "thinking" || this.thinkingSince === null) return null;
     const base = { lastAction: this.lastAction, reasoning: this.reasoning ? latestReasoningLine(this.reasoning.text) : null };
     // The latest built-in read the engine runs, once it has lasted a moment.
     const read = [...this.readsShown.values()].pop();
-    if (read && now - read.since >= WAIT_CARD_DELAY_MS) return { ...base, kind: read.label === "Waiting for a tool…" ? "tool" : "read", label: read.label, elapsedMs: now - read.since };
+    if (read && now - read.since >= WAIT_CARD_DELAY_MS) return { ...base, kind: read.label === "Waiting for a tool…" ? "tool" : "read", label: read.label, ...(read.detail ? { detail: read.detail } : {}), elapsedMs: now - read.since };
     return { ...base, kind: "thinking", label: "Thinking…", elapsedMs: Math.max(0, now - this.thinkingSince) };
   }
 
@@ -860,14 +871,15 @@ export class PairController {
 
   /** The −/+ stepper: one speed slower (−1) or faster (+1). */
   stepPlaySpeed(delta: 1 | -1): void {
-    if (this.wheel !== "agent") return;
+    // Handing over, the agent's last step still plays: its speed can change; driving, there is nothing to play.
+    if (this.wheel === "driving") return;
     this.playback.stepSpeed(delta);
     this.afterSpeed();
   }
 
   /** One of {@link PLAY_SPEEDS} (the CLI); false for any other value. */
   setPlaySpeed(speed: number): boolean {
-    if (this.wheel !== "agent" || !this.playback.setSpeed(speed)) return false;
+    if (this.wheel === "driving" || !this.playback.setSpeed(speed)) return false;
     this.afterSpeed();
     return true;
   }
@@ -1111,9 +1123,15 @@ export class PairController {
     this.persistAndChange();
   }
 
-  /** The pause on each edit's chapter card, 0–3 s (ADR 054). */
+  /** The pause between edits, 0–10 s (ADR 054): half lingers on the last edit, half is the new card's. */
   setPauseMs(ms: number): void {
     this.settings.pauseMs = clampPause(ms);
+    this.persistAndChange();
+  }
+
+  /** The linger on each finished change before the next one in the same edit, 0–10 s. */
+  setChangePauseMs(ms: number): void {
+    this.settings.changePauseMs = clampPause(ms);
     this.persistAndChange();
   }
 
@@ -1163,6 +1181,10 @@ export class PairController {
       this.settings.pauseMs = clampPause(d.pauseMs);
       changed = true;
     }
+    if (d.changePauseMs !== undefined && clampPause(d.changePauseMs) !== this.settings.changePauseMs) {
+      this.settings.changePauseMs = clampPause(d.changePauseMs);
+      changed = true;
+    }
     if (d.narrateFirst !== undefined && d.narrateFirst !== this.settings.narrateFirst) {
       this.settings.narrateFirst = d.narrateFirst;
       changed = true;
@@ -1183,6 +1205,7 @@ export class PairController {
       playhead: { behind_ms: this.playback.behindMs(live), speed: this.playback.speed, chapter: this.chapterAt(this.playback.position(live))?.index ?? null },
       settings: {
         pause_ms: this.settings.pauseMs ?? DEFAULT_PAUSE_MS,
+        change_pause_ms: this.settings.changePauseMs ?? DEFAULT_CHANGE_PAUSE_MS,
         narrate_first: this.settings.narrateFirst !== false,
         follow_file: this.settings.followFile !== false,
         follow_scroll: this.settings.followScroll !== false,
@@ -1288,10 +1311,14 @@ export class PairController {
         break;
       }
       case "pair.settings": {
-        if (p.pause_ms !== undefined) {
-          const ms = Number(p.pause_ms);
-          if (!Number.isFinite(ms) || ms < 0 || ms > MAX_PAUSE_MS) throw new PairCliError("BAD_PARAMS", `pause_ms must be from 0 to ${MAX_PAUSE_MS}.`);
-          this.setPauseMs(ms);
+        for (const [key, set] of [
+          ["pause_ms", (ms: number) => this.setPauseMs(ms)],
+          ["change_pause_ms", (ms: number) => this.setChangePauseMs(ms)],
+        ] as const) {
+          if (p[key] === undefined) continue;
+          const ms = Number(p[key]);
+          if (!Number.isFinite(ms) || ms < 0 || ms > MAX_PAUSE_MS) throw new PairCliError("BAD_PARAMS", `${key} must be from 0 to ${MAX_PAUSE_MS}.`);
+          set(ms);
         }
         for (const [key, set] of [
           ["narrate_first", (on: boolean) => this.setNarrateFirst(on)],
@@ -1776,7 +1803,7 @@ export class PairController {
       case "tool_note":
         if (event.readId) {
           this.tools.readStarted(event.readId);
-          this.readsShown.set(event.readId, { label: waitLabel(event.text), since: (this.deps.clock ?? realClock).now() });
+          this.readsShown.set(event.readId, { ...waitLabel(event.text), since: (this.deps.clock ?? realClock).now() });
           // Web, MCP and sub-agent tools are steps on the timeline, with what they were asked (ADR 057).
           if (event.tool && STEP_TOOLS(event.tool)) {
             this.toolSteps.set(event.readId, { tool: event.tool, text: event.text });
@@ -1977,6 +2004,7 @@ export class PairController {
       muted: this.settings.muted,
       switchedIn: this.switchedIn,
       pauseMs: this.settings.pauseMs,
+      changePauseMs: this.settings.changePauseMs,
       narrateFirst: this.settings.narrateFirst,
       followFile: this.settings.followFile,
       followScroll: this.settings.followScroll,

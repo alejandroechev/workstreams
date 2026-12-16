@@ -19,7 +19,7 @@ describe("Subtitles", () => {
 
   it("highlights the agent's question and colours my message blue", () => {
     const { rerender } = render(<Subtitles subtitle={{ role: "question", text: "Add a runner?" }} command={null} onCommand={vi.fn()} />);
-    expect(screen.getByTestId("pp-subtitle").style.border).toContain("solid");
+    expect(screen.getByTestId("pp-question-card").style.border).toContain("solid");
     rerender(<Subtitles subtitle={{ role: "navigator", text: "why?" }} command={null} onCommand={vi.fn()} />);
     expect(screen.getByTestId("pp-subtitle").style.color).toBe("rgb(137, 180, 250)");
   });
@@ -130,6 +130,15 @@ describe("PlayerBar (ADR 054)", () => {
     expect(screen.getByTestId("pp-speed-value").textContent).toBe("16×");
   });
 
+  it("handing over (disabled, but the speed stays): only the speed stepper works", () => {
+    const p = bar({ disabled: true, speedEnabled: true, playback: playback({ speed: 1 }) });
+    expect((screen.getByTestId("pp-play") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("pp-restart") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("pp-faster"));
+    expect(p.onFaster).toHaveBeenCalledTimes(1);
+    expect((screen.getByTestId("pp-slower") as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it("splits the timeline into chapter segments, the current one raised; a click on one seeks where it lands", () => {
     const p = bar();
     const segs = screen.getAllByTestId("pp-chapter-seg");
@@ -237,17 +246,36 @@ describe("PlayerBar while the navigator drives (ADR 055)", () => {
   });
 });
 
-describe("the agent's question is always readable (user-reported)", () => {
-  it("a long question is not clamped: it wraps, capped at ~40% of the editor with its own scroll; sentences keep two lines", () => {
-    const long = "Should I add a runner that prints the first fifteen values? It would use console.log in a loop. Or would you rather keep the module pure and add a separate script? I can also add a test for the runner itself, if you want that too.";
-    const { rerender } = render(<Subtitles subtitle={{ role: "question", text: long }} command={null} onCommand={vi.fn()} />);
+describe("the agent's question: a centred Needs-your-input card (user-reported)", () => {
+  const long = "Should I add a runner that prints the first fifteen values? Run `node fizzbuzz.js` and tell me what it prints. Or would you rather keep the module pure and add a separate script?";
+
+  it("is centred like the Thinking card: white text, a yellow border, an icon, wrapping in full with its own scroll", () => {
+    render(<Subtitles subtitle={{ role: "question", text: long }} command={null} onCommand={vi.fn()} />);
+    const card = screen.getByTestId("pp-question-card");
+    expect(card.parentElement!.style.alignItems).toBe("center");
+    expect(card.parentElement!.style.justifyContent).toBe("center");
+    expect(card.style.border).toBe("1px solid rgb(249, 226, 175)");
+    expect(card.querySelector('[data-testid="pp-question-icon"]')).not.toBeNull();
     const q = screen.getByTestId("pp-subtitle");
+    expect(q.getAttribute("data-role")).toBe("question");
     expect(q.textContent).toBe(long);
+    expect(q.style.color).toBe("rgb(245, 245, 245)");
     expect(q.style.webkitLineClamp).toBe("");
-    expect(q.style.maxHeight).toBe("40cqh");
     expect(q.style.overflowY).toBe("auto");
-    expect(q.style.pointerEvents).toBe("auto");
-    rerender(<Subtitles subtitle={{ role: "agent", text: long }} command={null} onCommand={vi.fn()} />);
+  });
+
+  it("Copy copies the agent's message", async () => {
+    const writeText = vi.fn(async () => {});
+    Object.assign(navigator, { clipboard: { writeText } });
+    render(<Subtitles subtitle={{ role: "question", text: long }} command={null} onCommand={vi.fn()} />);
+    fireEvent.click(screen.getByTestId("pp-question-copy"));
+    expect(writeText).toHaveBeenCalledWith(long);
+    await screen.findByText("Copied");
+  });
+
+  it("other subtitles stay at the bottom, two lines", () => {
+    render(<Subtitles subtitle={{ role: "agent", text: long }} command={null} onCommand={vi.fn()} />);
+    expect(screen.queryByTestId("pp-question-card")).toBeNull();
     expect(screen.getByTestId("pp-subtitle").style.webkitLineClamp).toBe("2");
   });
 });

@@ -907,7 +907,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pair.status",
         log_params: &[],
-        summary: "Read the Pair Pilot tile's state (running, paused, idle), active file, model, session, latest transcript lines, playhead {behind_ms, speed, chapter}, settings {pause_ms, narrate_first, follow_file, follow_scroll}, the edits as chapters [{index, file, title, at_ms, added, removed, author}], who drives (wheel: agent, handing or driving) and the latest steps [{kind: tool (web, MCP, sub-agent: tool, text, done, success, result) or command (shell or run_command: text, done, success, code), at_ms}] (ADR 057)",
+        summary: "Read the Pair Pilot tile's state (running, paused, idle), active file, model, session, latest transcript lines, playhead {behind_ms, speed, chapter}, settings {pause_ms, change_pause_ms, narrate_first, follow_file, follow_scroll}, the edits as chapters [{index, file, title, at_ms, added, removed, author}], who drives (wheel: agent, handing or driving) and the latest steps [{kind: tool (web, MCP, sub-agent: tool, text, done, success, result) or command (shell or run_command: text, done, success, code), at_ms}] (ADR 057)",
         requires_identity: true,
         destructive: false,
         handler: pair_status,
@@ -938,8 +938,8 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "pair.settings",
-        log_params: &["pause_ms", "narrate_first", "follow_file", "follow_scroll"],
-        summary: "Set how the Pair Pilot tile introduces each edit and follows the agent, like its Settings pane and file header (params: pause_ms = 0–3000, the pause on each edit's chapter card; narrate_first = true|false, speak the explanation in full before typing; follow_file = true|false, show the agent's file; follow_scroll = true|false, scroll with the agent)",
+        log_params: &["pause_ms", "change_pause_ms", "narrate_first", "follow_file", "follow_scroll"],
+        summary: "Set how the Pair Pilot tile introduces each edit and follows the agent, like its Settings pane and file header (params: pause_ms = 0–10000, the pause between edits (half lingers on the last edit, half on the new chapter card); change_pause_ms = 0–10000, the linger on each finished change before the next one in the same edit; narrate_first = true|false, speak the explanation in full before typing; follow_file = true|false, show the agent's file; follow_scroll = true|false, scroll with the agent)",
         requires_identity: true,
         destructive: false,
         handler: pair_settings,
@@ -3631,14 +3631,16 @@ fn pair_relay(
         }
     }
     if cmd == "pair.settings" {
-        if params.get("pause_ms").is_some()
-            && !matches!(whole_number(params.get("pause_ms")), Some(n) if (0..=3000).contains(&n))
-        {
-            return Err(AgentError::new(
-                "BAD_PARAMS",
-                "pair.settings's pause_ms is a whole number from 0 to 3000",
-                "Pass pause_ms=1200.",
-            ));
+        for (key, example) in [("pause_ms", 1200), ("change_pause_ms", 800)] {
+            if params.get(key).is_some()
+                && !matches!(whole_number(params.get(key)), Some(n) if (0..=10_000).contains(&n))
+            {
+                return Err(AgentError::new(
+                    "BAD_PARAMS",
+                    format!("pair.settings's {key} is a whole number from 0 to 10000"),
+                    format!("Pass {key}={example}."),
+                ));
+            }
         }
         for key in ["narrate_first", "follow_file", "follow_scroll"] {
             if !matches!(text(key), None | Some("true" | "false"))
@@ -8599,7 +8601,15 @@ mod tests {
             serde_json::json!({"pause_ms": "1200", "narrate_first": "false"}),
         );
         ok("pair.settings", serde_json::json!({"narrate_first": true}));
-        bad("pair.settings", serde_json::json!({"pause_ms": "3001"}));
+        ok(
+            "pair.settings",
+            serde_json::json!({"pause_ms": "10000", "change_pause_ms": "2500"}),
+        );
+        bad("pair.settings", serde_json::json!({"pause_ms": "10001"}));
+        bad(
+            "pair.settings",
+            serde_json::json!({"change_pause_ms": "-1"}),
+        );
         bad(
             "pair.settings",
             serde_json::json!({"narrate_first": "maybe"}),

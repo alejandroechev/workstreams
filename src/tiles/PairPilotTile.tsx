@@ -569,7 +569,9 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     const hit = matchShortcut(e, keymap);
     if (hit === null) return;
     // Not the agent's turn at the wheel: the player's keys stay the editor's (word jumps).
-    if (wheelState !== "agent" && (hit === "none" || shortcutDef(hit).playback)) return;
+    // Handing over, the speed keys still work: the agent's last step plays on.
+    const speedKey = hit === "slower" || hit === "faster";
+    if (wheelState !== "agent" && (hit === "none" || shortcutDef(hit).playback) && !(speedKey && wheelState === "handing")) return;
     e.preventDefault();
     e.stopPropagation();
     if (hit !== "none") runShortcut(hit);
@@ -616,6 +618,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         }}
         onModel={(m) => controller.setModel(m)}
         onPauseMs={(ms) => controller.setPauseMs(ms)}
+        onChangePauseMs={(ms) => controller.setChangePauseMs(ms)}
         onNarrateFirst={(on) => controller.setNarrateFirst(on)}
         onLabPlay={playLab}
         onLabStop={stopLab}
@@ -752,6 +755,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         paused={snapshot.paused}
         label={driving ? "You're driving" : wheelState === "handing" ? "Handing over after this step…" : playerStatus({ ...snapshot, behind: snapshot.playback.behind, speed: snapshot.playback.speed, pending: snapshot.playback.pending })}
         disabled={wheelState !== "agent"}
+        speedEnabled={wheelState === "handing"}
         status={snapshot.stopping ? "stopping" : snapshot.paused ? "paused" : snapshot.status}
         onPlayPause={() => controller.playPause()}
         onSlower={() => controller.stepPlaySpeed(-1)}
@@ -820,6 +824,7 @@ function controllerConfig(s: PairSnapshot): PairTileConfig {
     muted: s.settings.muted,
     switchedIn: s.switchedIn,
     pauseMs: s.settings.pauseMs,
+    changePauseMs: s.settings.changePauseMs,
     narrateFirst: s.settings.narrateFirst,
     playSpeed: s.playback.speed,
   };

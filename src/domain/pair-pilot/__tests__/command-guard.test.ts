@@ -14,6 +14,9 @@ describe("fileWritingReason: run_command never writes files", () => {
     "ls -la",
     "cat README.md",
     "git status",
+    // A move has nothing to type: git mv is allowed (user-requested); plain mv stays refused.
+    "git mv old.js src/new.js",
+    "git mv -v a.js b.js",
     "git diff --stat",
     "git log --oneline -5",
     'echo "a > b"',

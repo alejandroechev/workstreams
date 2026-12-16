@@ -76,19 +76,20 @@ export function baseSpeed(stored: number | undefined): number {
 }
 
 /** What a built-in tool is doing, from its tool note ("view a.js"), for the thinking card. */
-export function waitLabel(note: string): string {
+export function waitLabel(note: string): { label: string; detail?: string } {
   const [tool = "", ...rest] = note.trim().split(/\s+/);
   const target = rest.join(" ");
-  if (tool === "view") return target ? `Reading ${target}…` : "Reading a file…";
-  if (tool === "grep") return target ? `Searching for \`${target}\`…` : "Searching…";
-  if (tool === "glob") return target ? `Finding \`${target}\`…` : "Finding files…";
+  const withDetail = (label: string) => (target ? { label, detail: target } : { label });
+  if (tool === "view") return withDetail("Reading a file…");
+  if (tool === "grep") return withDetail("Searching…");
+  if (tool === "glob") return withDetail("Finding files…");
   // The opened tool set (ADR 057).
-  if (tool === "web_search") return "Searching the web…";
-  if (tool === "web_fetch") return target ? `Fetching ${target}…` : "Fetching a page…";
-  if (tool === "mcp") return target ? `Calling ${target}…` : "Calling a tool…";
-  if (tool === "task" || tool.endsWith("_agent") || tool === "list_agents") return "Running a sub-agent…";
-  if (tool === "bash" || tool === "powershell") return target ? `Running \`${target}\`…` : "Running a command…";
-  return "Waiting for a tool…";
+  if (tool === "web_search") return withDetail("Searching the web…");
+  if (tool === "web_fetch") return withDetail("Fetching a page…");
+  if (tool === "mcp") return withDetail("Calling a tool…");
+  if (tool === "task" || tool.endsWith("_agent") || tool === "list_agents") return { label: "Running a sub-agent…" };
+  if (tool === "bash" || tool === "powershell") return withDetail("Running a command…");
+  return { label: "Waiting for a tool…" };
 }
 
 /** What the agent did last, for the thinking card's "after: …" (ADR 054). */

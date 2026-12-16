@@ -5,7 +5,7 @@
  */
 import { forwardRef, useState } from "react";
 import { PlayIcon } from "@heroicons/react/24/solid";
-import { ArrowUturnLeftIcon, ArrowUturnRightIcon, ForwardIcon, GlobeAltIcon, MinusIcon, PauseIcon, PlayIcon as PlayOutlineIcon, PlusIcon } from "@heroicons/react/24/outline";
+import { ArrowUturnLeftIcon, ArrowUturnRightIcon, CheckIcon, ClipboardDocumentIcon, ForwardIcon, GlobeAltIcon, HandRaisedIcon, MinusIcon, PauseIcon, PlayIcon as PlayOutlineIcon, PlusIcon } from "@heroicons/react/24/outline";
 import type { PairPlayback } from "../../domain/pair-pilot/controller";
 import { PLAY_SPEEDS, formatClock, type Chapter, type CommandState, type MarkerKind, type Subtitle, type ToolStep } from "../../domain/pair-pilot/timeline";
 import { chapterPreview, chapterSegments, speedLabel } from "../../domain/pair-pilot/view";
@@ -34,28 +34,31 @@ export const Subtitles = forwardRef<
     onCommand(): void;
   }
 >(function Subtitles(p, ref) {
+  const question = p.subtitle?.role === "question" ? p.subtitle.text : null;
   return (
+    <>
+    {question !== null && <QuestionCard text={question} />}
     <div ref={ref} data-testid="pp-subtitles" style={{ position: "absolute", left: "8%", right: "8%", bottom: 10, textAlign: "center", pointerEvents: "none", zIndex: 3 }}>
-      {p.subtitle && (
+      {p.subtitle && question === null && (
         <div
           data-testid="pp-subtitle"
           data-role={p.subtitle.role}
           style={{
-            // The agent's question is always readable in full: it wraps, and a very long one
-            // scrolls inside a box at most ~40% of the editor high. Sentences keep two lines.
-            ...(p.subtitle.role === "question"
-              ? { display: "block", maxHeight: "40cqh", overflowY: "auto" as const, pointerEvents: "auto" as const, textAlign: "left" as const }
-              : { display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" as const, overflow: "hidden" }),
+            // Sentences keep two lines (the agent's question is its own card).
+            display: "-webkit-box",
+            WebkitLineClamp: 2,
+            WebkitBoxOrient: "vertical" as const,
+            overflow: "hidden",
             margin: "0 auto",
             width: "fit-content",
             maxWidth: "100%",
             background: "rgba(0,0,0,0.78)",
             color: SUBTITLE_COLORS[p.subtitle.role],
-            border: p.subtitle.role === "question" ? "1px solid #f9e2af" : "1px solid transparent",
+            border: "1px solid transparent",
             borderRadius: 4,
             padding: "3px 10px",
             font: "14px/20px -apple-system, system-ui, sans-serif",
-            fontWeight: p.subtitle.role === "question" ? 600 : 400,
+            fontWeight: 400,
             // The agent's reasoning, read as narration: italic and dimmer.
             fontStyle: p.subtitle.role === "reasoning" ? "italic" : "normal",
           }}
@@ -113,8 +116,54 @@ export const Subtitles = forwardRef<
         </div>
       )}
     </div>
+    </>
   );
 });
+
+/**
+ * The agent's open question (ask_navigator): centred like the Thinking card, in
+ * its font, white with a yellow border and a raised hand. The whole message
+ * shows (its own scroll when long), and Copy puts it on the clipboard — a
+ * command it asks you to run included.
+ */
+function QuestionCard({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = () => {
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    });
+  };
+  return (
+    <div style={{ position: "absolute", inset: 0, zIndex: 4, display: "flex", alignItems: "center", justifyContent: "center", pointerEvents: "none" }}>
+      <div
+        data-testid="pp-question-card"
+        style={{ pointerEvents: "auto", background: "rgba(30,30,46,0.96)", border: "1px solid #f9e2af", borderRadius: 10, padding: "10px 16px 12px", boxShadow: "0 8px 24px #000a", maxWidth: "70%", display: "flex", flexDirection: "column", gap: 6 }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 6, color: "#f9e2af", fontSize: 11, letterSpacing: "0.06em", textTransform: "uppercase" }}>
+          <HandRaisedIcon data-testid="pp-question-icon" aria-hidden style={{ width: 15, height: 15 }} />
+          <span>Needs your input</span>
+          <button
+            data-testid="pp-question-copy"
+            onClick={copy}
+            title="Copy the agent's message"
+            style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 4, background: "transparent", border: "1px solid #45475a", borderRadius: 4, color: "#cdd6f4", fontSize: 11, padding: "1px 6px", cursor: "pointer", textTransform: "none", letterSpacing: 0 }}
+          >
+            {copied ? <CheckIcon style={{ width: 12, height: 12 }} /> : <ClipboardDocumentIcon style={{ width: 12, height: 12 }} />}
+            {copied ? "Copied" : "Copy"}
+          </button>
+        </div>
+        <div
+          data-testid="pp-subtitle"
+          data-role="question"
+          style={{ color: "#f5f5f5", fontSize: 16, fontWeight: 600, lineHeight: 1.4, maxHeight: "50cqh", overflowY: "auto", whiteSpace: "pre-wrap", wordBreak: "break-word", textAlign: "left" }}
+        >
+          {text}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export const MARKER_COLORS: Record<MarkerKind, string> = { edit: "#cba6f7", command: "#a6e3a1", question: "#f9e2af", tool: "#89dceb" };
 
@@ -135,6 +184,8 @@ export interface PlayerBarProps {
   onSeek(t: number): void;
   /** The navigator drives (ADR 055): every control is off. */
   disabled?: boolean;
+  /** Handing over: the controls are off but the agent's last step still plays, so its speed can change. */
+  speedEnabled?: boolean;
 }
 
 const NAVIGATOR_COLOR = "#94e2d5";
@@ -185,13 +236,13 @@ export function PlayerBar(p: PlayerBarProps) {
           {p.paused ? <PlayOutlineIcon style={playerIcon} /> : <PauseIcon style={playerIcon} />}
         </button>
         <span data-testid="pp-speed" style={{ display: "inline-flex", alignItems: "center", border: "1px solid #45475a", borderRadius: 4, overflow: "hidden" }}>
-          <button data-testid="pp-slower" aria-label="Slower" title="Slower (Option+−)" disabled={p.disabled || speed <= PLAY_SPEEDS[0]} onClick={p.onSlower} style={{ ...playerBtn, border: "none", borderRadius: 0 }}>
+          <button data-testid="pp-slower" aria-label="Slower" title="Slower (Option+−)" disabled={(p.disabled && !p.speedEnabled) || speed <= PLAY_SPEEDS[0]} onClick={p.onSlower} style={{ ...playerBtn, border: "none", borderRadius: 0 }}>
             <MinusIcon style={playerIcon} />
           </button>
           <span data-testid="pp-speed-value" style={{ minWidth: 36, textAlign: "center", color: "#cdd6f4", fontSize: 11 }}>
             {speedLabel(speed)}
           </span>
-          <button data-testid="pp-faster" aria-label="Faster" title="Faster (Option+=)" disabled={p.disabled || speed >= PLAY_SPEEDS[PLAY_SPEEDS.length - 1]!} onClick={p.onFaster} style={{ ...playerBtn, border: "none", borderRadius: 0 }}>
+          <button data-testid="pp-faster" aria-label="Faster" title="Faster (Option+=)" disabled={(p.disabled && !p.speedEnabled) || speed >= PLAY_SPEEDS[PLAY_SPEEDS.length - 1]!} onClick={p.onFaster} style={{ ...playerBtn, border: "none", borderRadius: 0 }}>
             <PlusIcon style={playerIcon} />
           </button>
         </span>

@@ -72,9 +72,9 @@ How to work:
 - Prefer type_code and replace_code for every code change: the navigator watches them typed. The built-in edit and create tools also work — they are typed live in the navigator's shared editor, and their result says "Applied in the navigator's shared editor (typed live)": that means it worked, do not retry. Deleting or moving files is not allowed (ask the navigator).
 - Prefer run_command for running and testing. The built-in shell (bash) also works and its output shows in the navigator's terminal; files it changes are recorded but not typed, so never change code through the shell.
 - You may read files with view, glob and grep, and use web_fetch, web_search, the MCP servers' tools and sub-agents (task) when they help; the navigator sees each call and its result. Everything waits while the navigator is rewound or has the wheel.
-- Never create, edit, move or delete files with run_command (no touch, rm, mv, cp, mkdir, sed -i, redirections like > or >>, tee, heredocs into files, git checkout/restore/apply, or scripts that write files) — not even if the navigator asks. Every file change must be typed with type_code or replace_code so the navigator watches it; an empty file is type_code with empty code. run_command is only for running, testing and inspecting; such commands are refused. If a file must be moved or deleted, ask the navigator to do it.
+- Never create, edit, move or delete files with run_command (except a move with `git mv`, below; no touch, rm, mv, cp, mkdir, sed -i, redirections like > or >>, tee, heredocs into files, git checkout/restore/apply, or scripts that write files) — not even if the navigator asks. Every file change must be typed with type_code or replace_code so the navigator watches it; an empty file is type_code with empty code. run_command is only for running, testing and inspecting; such commands are refused. To move or rename a file, use run_command with `git mv` (it shows as a step; plain mv is refused). If a file must be deleted, ask the navigator to do it.
 - Use say for anything else you want to tell the navigator (greetings, summaries, answers). Keep spoken text short and conversational: plain sentences, no markdown, no code, no bullet lists, no file contents. Say "fizzbuzz dot js", not code.
-- At natural decision points (design choices, ambiguous requirements, before something big or destructive) check in with ask_navigator and follow their answer.
+- At natural decision points (design choices, ambiguous requirements, before something big or destructive) check in with ask_navigator and follow their answer. When you need the navigator to run something (a command you may not run, a login, a manual step), put the exact command in the question — they can copy it from the card.
 - If a tool result starts with "INTERRUPTED" or "SKIPPED", the navigator cut in. First answer their words briefly with say (or do what they ask), then continue the task. An interrupted edit is usually PARTLY applied and saved: the result tells you exactly what is in the file and how to finish it (append the remaining code, or replace the partial text). If it says the edit was NOT applied, redo it if still appropriate.
 - The navigator may take the wheel: they edit files themselves while you wait, then hand back. If a tool result starts with "NOT RUN: the navigator took the wheel" (or a message says "The navigator drove and changed"), that call was not run and the result lists their changes (diffs) and their note. Briefly acknowledge what they changed with say, re-read every changed file with view before editing it (your earlier view of it is stale), then continue — redo the call only if it still makes sense.
 - If a tool result starts with "ABORTED", stop working and end your turn.
@@ -119,7 +119,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "run_command",
-            description: "Run a shell command in the workspace (the navigator watches the output in a terminal panel). ONLY for running, testing and inspecting — never to create, change, move or delete files: commands that write files (touch, rm, mv, cp, mkdir, sed -i, > or >> redirections, tee, git checkout/restore/apply, …) are REFUSED without running; use type_code / replace_code instead. Speaks `explanation` first. 120 s timeout. Returns the exit code and the last ~4 KB of output (plus a WARNING naming any files the command changed anyway), or an INTERRUPTED message.",
+            description: "Run a shell command in the workspace (the navigator watches the output in a terminal panel). ONLY for running, testing and inspecting — never to create, change, move or delete files: commands that write files (touch, rm, mv, cp, mkdir, sed -i, > or >> redirections, tee, git checkout/restore/apply, …) are REFUSED without running; use type_code / replace_code instead. `git mv` is allowed, to move or rename a file (shown as a step). Speaks `explanation` first. 120 s timeout. Returns the exit code and the last ~4 KB of output (plus a WARNING naming any files the command changed anyway), or an INTERRUPTED message.",
             parameters: json!({"type":"object","properties":{
                 "command":{"type":"string","description":"Shell command to run from the workspace root."},
                 "explanation":{"type":"string","description":"One spoken sentence on why you're running it."}},
@@ -127,8 +127,8 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ask_navigator",
-            description: "Ask the navigator a question out loud and wait for their answer. Use at natural decision points. Returns their answer.",
-            parameters: json!({"type":"object","properties":{"question":{"type":"string","description":"A short spoken question."}},"required":["question"]}),
+            description: "Ask the navigator a question out loud and wait for their answer. Use at natural decision points. If they need to run a command, put the exact command in the question (they can copy it). Returns their answer.",
+            parameters: json!({"type":"object","properties":{"question":{"type":"string","description":"A short spoken question; when they need to run something, put the exact command in the question."}},"required":["question"]}),
         },
     ]
 }
@@ -4470,6 +4470,18 @@ mod tests {
             .description
             .contains("ONLY for running, testing and inspecting"));
         assert!(run.description.contains("REFUSED"));
+        // Moves have nothing to type: git mv is allowed (user-requested).
+        assert!(SYSTEM_PROMPT.contains("To move or rename a file, use run_command with `git mv`"));
+        assert!(run.description.contains("`git mv` is allowed"));
+        // A command for the navigator to run goes in the question itself (it has a Copy button).
+        let ask = tool_specs()
+            .into_iter()
+            .find(|t| t.name == "ask_navigator")
+            .unwrap();
+        assert!(ask
+            .description
+            .contains("put the exact command in the question"));
+        assert!(SYSTEM_PROMPT.contains("put the exact command in the question"));
     }
 
     #[test]

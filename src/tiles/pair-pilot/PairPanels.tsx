@@ -183,6 +183,7 @@ export interface SettingsPaneProps {
   onRate(rate: number): void;
   onModel(model: string): void;
   onPauseMs(ms: number): void;
+  onChangePauseMs(ms: number): void;
   onNarrateFirst(on: boolean): void;
   /** The voice lab: play `text` in a voice at a rate, or stop. `labPlaying`: the voice playing now. */
   onLabPlay(voiceId: string, text: string, rate: number): void;
@@ -244,6 +245,7 @@ export function SettingsPane(p: SettingsPaneProps) {
   const s = p.snapshot;
   const row: React.CSSProperties = { display: "flex", flexDirection: "column", gap: 3, fontSize: 11, color: "#a6adc8" };
   const pauseMs = s.settings.pauseMs ?? 1200;
+  const changePauseMs = s.settings.changePauseMs ?? 800;
   return (
     <div data-testid="pp-settings" style={{ display: "flex", flexDirection: "column", gap: 12, padding: 8, overflowY: "auto" }}>
       <label style={row}>
@@ -275,6 +277,12 @@ export function SettingsPane(p: SettingsPaneProps) {
           Pause between edits: <span data-testid="pp-pause-value">{(pauseMs / 1000).toFixed(1)}</span> s
         </span>
         <input data-testid="pp-pause" aria-label="Pause between edits" type="range" min={0} max={MAX_PAUSE_MS} step={100} value={pauseMs} onChange={(e) => p.onPauseMs(Number(e.target.value))} />
+      </label>
+      <label style={row}>
+        <span>
+          Pause between changes: <span data-testid="pp-change-pause-value">{(changePauseMs / 1000).toFixed(1)}</span> s
+        </span>
+        <input data-testid="pp-change-pause" aria-label="Pause between changes" title="Within one edit: how long to stay on each change before moving to the next" type="range" min={0} max={MAX_PAUSE_MS} step={100} value={changePauseMs} onChange={(e) => p.onChangePauseMs(Number(e.target.value))} />
       </label>
       <label style={{ ...row, flexDirection: "row", alignItems: "center", gap: 6 }}>
         <input data-testid="pp-narrate-first" type="checkbox" checked={s.settings.narrateFirst !== false} onChange={(e) => p.onNarrateFirst(e.target.checked)} />

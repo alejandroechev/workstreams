@@ -97,6 +97,11 @@ export function ThinkingCard({ thinking }: { thinking: PairThinking }) {
         <div data-testid="pp-thinking-label" style={{ color: "#f5f5f5", fontSize: 16, fontWeight: 600 }}>
           {thinking.label ?? "Thinking…"} <span data-testid="pp-thinking-time" style={{ fontFamily: "ui-monospace, monospace", fontWeight: 400 }}>{formatClock(thinking.elapsedMs)}</span>
         </div>
+        {thinking.detail && (
+          <div data-testid="pp-thinking-detail" title={thinking.detail} style={{ color: "#7f849c", fontSize: 11, fontFamily: "ui-monospace, monospace", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+            {thinking.detail}
+          </div>
+        )}
         {thinking.lastAction && (
           <div data-testid="pp-thinking-after" style={{ color: "#a6adc8", fontSize: 12, marginTop: 2 }}>
             after: {thinking.lastAction}

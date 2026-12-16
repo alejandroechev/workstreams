@@ -63,6 +63,12 @@ class MemIo implements WorkspaceIo {
       this.files.set(at("a.js"), "changed");
       this.files.delete(at("old.txt"));
     }
+    // git mv: the file moves, content unchanged.
+    const mv = /^git mv (\S+) (\S+)$/.exec(command);
+    if (mv) {
+      this.files.set(at(mv[2]!), this.files.get(at(mv[1]!)) ?? "");
+      this.files.delete(at(mv[1]!));
+    }
     if (command.startsWith("sleep")) {
       return new Promise((resolve) => signal.addEventListener("abort", () => resolve({ code: null, output: "", timedOut: false, killed: true }), { once: true }));
     }
@@ -770,6 +776,17 @@ describe("ToolHost.runCommand never writes files (AT-5)", () => {
     expect(t.ui.transcriptLog.filter((e) => e.role === "warning").map((e) => e.text)).toEqual(["The command changed files: a.js, gen/out.json, old.txt"]);
   });
 
+  it("git mv runs (a move has nothing to type): the move is a step, Renamed `a` → `b`, with no warning", async () => {
+    const t = setup({ speed: 0, files: { "old.js": "let a = 1;\n" } });
+    const r = await t.run(t.host.runCommand({ command: "git mv old.js src/new.js", explanation: "Moving it." }));
+    expect(t.io.ran).toEqual(["git mv old.js src/new.js"]);
+    expect(r).toMatch(/exit code 0/);
+    expect(r).toMatch(/Moved: old\.js → src\/new\.js/);
+    expect(r).not.toMatch(/WARNING/);
+    expect(t.ui.of("file_changed")).toEqual([{ type: "file_changed", path: "src/new.js", before: null, after: "let a = 1;\n", title: "Renamed `old.js` → `src/new.js`" }]);
+    expect(t.ui.transcriptLog.filter((e) => e.role === "warning")).toEqual([]);
+  });
+
   it("a command that changes nothing gets no warning", async () => {
     const t = setup({ speed: 0, files: { "a.js": "x" } });
     const r = await t.run(t.host.runCommand({ command: "echo ok", explanation: "" }));
@@ -1189,6 +1206,52 @@ describe("ToolHost edit transitions (ADR 054)", () => {
     t.pendingSpeech.shift()!();
     expect(await t.run(p)).toMatch(/^replaced/);
     expect(beats(t)).toEqual(["edit_chapter", "editor_open", "editor_highlight", "phase:card", "phase:narrate", "sentence_start", "phase:type", "editor_delete", "editor_insert", "editor_saved"]);
+  });
+
+  it("lingers on each finished change for the pause between changes, then moves to the next and starts it at once", async () => {
+    const t = setup({ speed: 0, files: { "a.js": "a\nb\nc\nd\ne\n" } });
+    t.settings.pauseMs = 0;
+    t.settings.changePauseMs = 500;
+    const inserts = () => t.ui.of("editor_insert").map((m) => m.text).join("");
+    const p = t.host.replaceCode({ path: "a.js", find: "a\nb\nc\nd\ne\n", replace: "A\nb\nc\nd\nE\n", explanation: "" });
+    await settle();
+    await t.clock.advance(10);
+    await settle();
+    // Bottom-up: the last line's change first, then a linger on it.
+    expect(inserts()).toBe("E");
+    await t.clock.advance(400);
+    await settle();
+    expect(inserts()).toBe("E");
+    await t.clock.advance(150);
+    await settle();
+    expect(inserts()).toBe("EA");
+    expect(await t.run(p)).toMatch(/^replaced/);
+    expect(t.io.files.get(at("a.js"))).toBe("A\nb\nc\nd\nE\n");
+  });
+
+  it("between two edits it lingers on the finished one for half the pause, then shows the next card for the other half", async () => {
+    const t = setup({ speed: 0 });
+    t.settings.pauseMs = 1000;
+    await t.run(t.host.typeCode({ path: "a.js", code: "a\n", explanation: "" }));
+    expect(t.ui.of("edit_phase").filter((m) => m.phase === "card")).toEqual([{ type: "edit_phase", phase: "card", ms: 1000 }]);
+    const p = t.host.typeCode({ path: "b.js", code: "b\n", explanation: "" });
+    await settle();
+    expect(t.ui.of("edit_chapter")).toHaveLength(1);
+    await t.clock.advance(400);
+    await settle();
+    expect(t.ui.of("edit_chapter")).toHaveLength(1);
+    await t.clock.advance(150);
+    await settle();
+    expect(t.ui.of("edit_chapter")).toHaveLength(2);
+    expect(t.ui.of("edit_phase").filter((m) => m.phase === "card").slice(-1)[0]).toEqual({ type: "edit_phase", phase: "card", ms: 500 });
+    await t.run(p);
+    // After something else (a sentence), the next edit's card gets the whole pause.
+    await t.run(t.host.say({ text: "Next." }));
+    const q = t.host.typeCode({ path: "c.js", code: "c\n", explanation: "" });
+    await settle();
+    expect(t.ui.of("edit_chapter")).toHaveLength(3);
+    expect(t.ui.of("edit_phase").filter((m) => m.phase === "card").slice(-1)[0]).toEqual({ type: "edit_phase", phase: "card", ms: 1000 });
+    await t.run(q);
   });
 
   it("titles an edit with the explanation's first sentence when it has no title", async () => {

@@ -166,23 +166,23 @@ describe("miniDiff", () => {
 });
 
 describe("waitLabel: what a built-in tool is doing (user-reported)", () => {
-  it("names reads, searches and finds; anything else is the generic state", () => {
-    expect(waitLabel("view src/a.js")).toBe("Reading src/a.js…");
-    expect(waitLabel("grep fizzbuzz")).toBe("Searching for `fizzbuzz`…");
-    expect(waitLabel("glob **/*.js")).toBe("Finding `**/*.js`…");
-    expect(waitLabel("view")).toBe("Reading a file…");
-    expect(waitLabel("lsp x")).toBe("Waiting for a tool…");
+  it("names reads, searches and finds as a heading, with the target as a quieter detail; anything else is the generic state", () => {
+    expect(waitLabel("view src/a.js")).toEqual({ label: "Reading a file…", detail: "src/a.js" });
+    expect(waitLabel("grep fizzbuzz")).toEqual({ label: "Searching…", detail: "fizzbuzz" });
+    expect(waitLabel("glob **/*.js")).toEqual({ label: "Finding files…", detail: "**/*.js" });
+    expect(waitLabel("view")).toEqual({ label: "Reading a file…" });
+    expect(waitLabel("lsp x")).toEqual({ label: "Waiting for a tool…" });
   });
 });
 
 describe("waitLabel: the opened tool set (ADR 057)", () => {
-  it("names web, MCP, sub-agent and shell tools", () => {
-    expect(waitLabel("web_search fizzbuzz rules")).toBe("Searching the web…");
-    expect(waitLabel("web_fetch https://example.com/a")).toBe("Fetching https://example.com/a…");
-    expect(waitLabel("mcp github/list_issues")).toBe("Calling github/list_issues…");
-    expect(waitLabel("task explore the repo")).toBe("Running a sub-agent…");
-    expect(waitLabel("read_agent a1")).toBe("Running a sub-agent…");
-    expect(waitLabel("bash node --test")).toBe("Running `node --test`…");
-    expect(waitLabel("powershell dir")).toBe("Running `dir`…");
+  it("names web, MCP, sub-agent and shell tools; the URL, tool, query or command is the detail", () => {
+    expect(waitLabel("web_search fizzbuzz rules")).toEqual({ label: "Searching the web…", detail: "fizzbuzz rules" });
+    expect(waitLabel("web_fetch https://example.com/a")).toEqual({ label: "Fetching a page…", detail: "https://example.com/a" });
+    expect(waitLabel("mcp github/list_issues")).toEqual({ label: "Calling a tool…", detail: "github/list_issues" });
+    expect(waitLabel("task explore the repo")).toEqual({ label: "Running a sub-agent…" });
+    expect(waitLabel("read_agent a1")).toEqual({ label: "Running a sub-agent…" });
+    expect(waitLabel("bash node --test")).toEqual({ label: "Running a command…", detail: "node --test" });
+    expect(waitLabel("powershell dir")).toEqual({ label: "Running a command…", detail: "dir" });
   });
 });

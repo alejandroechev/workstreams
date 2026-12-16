@@ -100,14 +100,14 @@ test("1: the next edit in another file is an interstitial; the pause follows Set
   await expect(sw).toContainText("b.js· new file");
   await expect(sw).toContainText("“Then b dot js.”");
   await expect(status(page)).toHaveText(/ · Idle$/, { timeout: 30_000 });
-  // 3 s at 2× is 1.5 s.
+  // 3 s at 2× is 1.5 s; right after the first edit, half of it lingers there and the next card gets the rest.
   const ms = (await events(page)).filter((e) => e.type === "edit_phase" && e.phase === "card").map((e) => Number(e.ms));
-  expect(ms).toEqual([1500, 1500]);
+  expect(ms).toEqual([1500, 750]);
   // Rewound, the interstitial replays.
   await page.getByTestId("pp-restart").click();
   await expect(behindChip(page)).toBeVisible();
   await expect(page.getByTestId("pp-file-switch")).toBeVisible();
-  // Settings: the pause (0–3 s) and narrating first.
+  // Settings: the pause (0–10 s) and narrating first.
   await openPane(page, "settings");
   await expect(page.getByTestId("pp-pause-value")).toHaveText("3.0");
   await expect(page.getByTestId("pp-narrate-first")).toBeChecked();

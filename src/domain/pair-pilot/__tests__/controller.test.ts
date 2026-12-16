@@ -1276,7 +1276,7 @@ describe("PairController feedback round 1 (ADR 054)", () => {
 
   it("runs each edit as a card, a pause and a narration before typing, by default", async () => {
     const t = setupTimed();
-    expect(t.c.cliStatus().settings).toMatchObject({ pause_ms: 1200, narrate_first: true });
+    expect(t.c.cliStatus().settings).toMatchObject({ pause_ms: 1200, change_pause_ms: 800, narrate_first: true });
     void edit(t, "1", "a.js", "a\n", "Make a");
     await flush();
     expect(t.c.snapshot().view.stage).toMatchObject({ phase: "card", ms: 1200, chapter: { index: 1, title: "Make a", file: "a.js" } });
@@ -1393,14 +1393,18 @@ describe("PairController feedback round 1 (ADR 054)", () => {
     await expect(cli("pair.seek", { edit: 0 })).rejects.toThrow(/edit/);
     st = await cli("pair.settings", { pause_ms: "0", narrate_first: "false" });
     expect(st.settings).toMatchObject({ pause_ms: 0, narrate_first: false });
-    await expect(cli("pair.settings", { pause_ms: "4000" })).rejects.toThrow(/pause_ms/);
+    // Both pauses go from 0 to 10 s.
+    st = await cli("pair.settings", { pause_ms: "9500", change_pause_ms: "2500" });
+    expect(st.settings).toMatchObject({ pause_ms: 9500, change_pause_ms: 2500 });
+    await expect(cli("pair.settings", { pause_ms: "10001" })).rejects.toThrow(/pause_ms must be from 0 to 10000/);
+    await expect(cli("pair.settings", { change_pause_ms: "-1" })).rejects.toThrow(/change_pause_ms must be from 0 to 10000/);
     await expect(cli("pair.settings", { narrate_first: "maybe" })).rejects.toThrow(/narrate_first/);
   });
 
   it("restores the pause, narration and speed from the tile config", () => {
     const port = new StubPort();
-    const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: voice(), clock: new ManualClock(), initial: { pauseMs: 99_000, narrateFirst: false, playSpeed: 0.75 } });
-    expect(c.cliStatus().settings).toMatchObject({ pause_ms: 3000, narrate_first: false });
+    const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: voice(), clock: new ManualClock(), initial: { pauseMs: 99_000, changePauseMs: 99_000, narrateFirst: false, playSpeed: 0.75 } });
+    expect(c.cliStatus().settings).toMatchObject({ pause_ms: 10_000, change_pause_ms: 10_000, narrate_first: false });
     expect(c.snapshot().playback.speed).toBe(0.75);
   });
 });
@@ -1512,6 +1516,21 @@ describe("PairController at 16×", () => {
 
 describe("PairController: take the wheel (ADR 055)", () => {
   const call = (port: StubPort, id: string, name: string, args: Record<string, unknown>) => port.handlers!.onToolCall({ callId: id, name, args });
+
+  it("while handing over, the player's speed still changes (the agent's last step plays faster); driving, it doesn't", async () => {
+    const { c, port, clock } = setup();
+    c.start("build it");
+    void call(port, "1", "type_code", { path: "a.js", code: "one\ntwo\nthree\nfour\n", explanation: "Typing." });
+    await runUntil(clock, () => c.snapshot().status === "typing");
+    c.takeWheel();
+    expect(c.snapshot().wheel.state).toBe("handing");
+    const before = c.snapshot().playback.speed;
+    c.stepPlaySpeed(1);
+    expect(c.snapshot().playback.speed).toBeGreaterThan(before);
+    expect(c.setPlaySpeed(4)).toBe(true);
+    await runUntil(clock, () => c.snapshot().wheel.state === "driving");
+    expect(c.setPlaySpeed(2)).toBe(false);
+  });
 
   it("takes after the current step: it finishes and returns; the next call is held; hand back answers it NOT RUN with the report", async () => {
     const { c, port, clock } = setup();
@@ -2023,7 +2042,7 @@ describe("PairController: the card while a tool works (user-reported)", () => {
     // Quick steps never flash the card.
     expect(c.snapshot().thinking).toBeNull();
     await clock.advance(WAIT_CARD_DELAY_MS + 1500);
-    expect(c.snapshot().thinking).toMatchObject({ kind: "command", label: "Running `node --test`…" });
+    expect(c.snapshot().thinking).toMatchObject({ kind: "command", label: "Running a command…", detail: "node --test" });
     expect(c.snapshot().thinking!.elapsedMs).toBeGreaterThanOrEqual(1500);
     end({ code: 0, output: "", timedOut: false, killed: false });
     await runUntil(clock, () => c.snapshot().status === "thinking");
@@ -2037,7 +2056,7 @@ describe("PairController: the card while a tool works (user-reported)", () => {
     await clock.advance(100);
     expect(c.snapshot().thinking).toMatchObject({ label: "Thinking…" });
     await clock.advance(WAIT_CARD_DELAY_MS);
-    expect(c.snapshot().thinking).toMatchObject({ kind: "read", label: "Reading fizzbuzz.js…" });
+    expect(c.snapshot().thinking).toMatchObject({ kind: "read", label: "Reading a file…", detail: "fizzbuzz.js" });
     port.handlers!.onEvent({ kind: "tool_end", callId: "r1" });
     expect(c.snapshot().thinking).toMatchObject({ kind: "thinking" });
     port.handlers!.onEvent({ kind: "tool_note", text: "grep fizzbuzz", readId: "r2" });
@@ -2045,7 +2064,7 @@ describe("PairController: the card while a tool works (user-reported)", () => {
     await clock.advance(WAIT_CARD_DELAY_MS + 10);
     expect(c.snapshot().thinking!.label).toBe("Waiting for a tool…");
     port.handlers!.onEvent({ kind: "tool_end", callId: "r3" });
-    expect(c.snapshot().thinking!.label).toBe("Searching for `fizzbuzz`…");
+    expect(c.snapshot().thinking).toMatchObject({ label: "Searching…", detail: "fizzbuzz" });
     // Held (rewound) or driving: no card.
     c.takeWheel();
     expect(c.snapshot().thinking).toBeNull();
@@ -2125,7 +2144,7 @@ describe("PairController: the opened tool set (ADR 057)", () => {
     expect(await port.handlers!.onGate!({ callId: "g1", request: { kind: "url", url: "https://example.com", toolCallId: "w1" } })).toBe("approved");
     expect(c.tools.readsInFlight).toBe(1);
     await clock.advance(WAIT_CARD_DELAY_MS + 10);
-    expect(c.snapshot().thinking!.label).toBe("Fetching https://example.com…");
+    expect(c.snapshot().thinking).toMatchObject({ label: "Fetching a page…", detail: "https://example.com" });
     expect(c.snapshot().view.tool).toMatchObject({ tool: "web_fetch", done: false });
     port.handlers!.onEvent({ kind: "tool_end", callId: "w1", success: true, result: "Example Domain" });
     expect(c.tools.readsInFlight).toBe(0);

@@ -105,6 +105,7 @@ retry when it has finished.
 
 ```sh
 workstreams agent call pair.settings pause_ms=1200 narrate_first=true
+workstreams agent call pair.settings change_pause_ms=800   # linger on each change of an edit before the next (0–10000)
 workstreams agent call pair.settings pause_ms=0 narrate_first=false   # no card pause; speak while typing
 workstreams agent call pair.settings follow_file=true follow_scroll=false   # keep the human's scroll position
 ```

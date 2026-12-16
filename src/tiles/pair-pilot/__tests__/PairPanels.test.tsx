@@ -73,6 +73,7 @@ describe("Rail and panes", () => {
     onRate: vi.fn(),
     onModel: vi.fn(),
     onPauseMs: vi.fn(),
+    onChangePauseMs: vi.fn(),
     onNarrateFirst: vi.fn(),
     onLabPlay: vi.fn(),
     onLabStop: vi.fn(),
@@ -109,14 +110,19 @@ describe("Rail and panes", () => {
     expect((screen.getByTestId("pp-base-speed") as HTMLInputElement).value).toBe("80");
   });
 
-  it("Settings sets the pause between edits (0–3 s) and narrating before typing (ADR 054)", () => {
-    const p = settingsProps({ snapshot: snapshot({ settings: { speed: 30, muted: false, pauseMs: 1200, narrateFirst: true } }) });
+  it("Settings sets the pauses between edits and between changes (0–10 s each) and narrating before typing (ADR 054)", () => {
+    const p = settingsProps({ snapshot: snapshot({ settings: { speed: 30, muted: false, pauseMs: 1200, changePauseMs: 800, narrateFirst: true } }) });
     render(<SettingsPane {...p} />);
     expect(screen.getByTestId("pp-pause-value").textContent).toBe("1.2");
     const pause = screen.getByTestId("pp-pause") as HTMLInputElement;
-    expect([pause.min, pause.max]).toEqual(["0", "3000"]);
-    fireEvent.change(pause, { target: { value: "2500" } });
-    expect(p.onPauseMs).toHaveBeenCalledWith(2500);
+    expect([pause.min, pause.max]).toEqual(["0", "10000"]);
+    fireEvent.change(pause, { target: { value: "7500" } });
+    expect(p.onPauseMs).toHaveBeenCalledWith(7500);
+    expect(screen.getByTestId("pp-change-pause-value").textContent).toBe("0.8");
+    const change = screen.getByTestId("pp-change-pause") as HTMLInputElement;
+    expect([change.min, change.max]).toEqual(["0", "10000"]);
+    fireEvent.change(change, { target: { value: "3000" } });
+    expect(p.onChangePauseMs).toHaveBeenCalledWith(3000);
     const narrate = screen.getByTestId("pp-narrate-first") as HTMLInputElement;
     expect(narrate.checked).toBe(true);
     fireEvent.click(narrate);

@@ -161,6 +161,8 @@ copied and adapted (no shared package) into `src/domain/pair-pilot/`:
   (redirections other than to `/dev/null` or stream duplication, `tee`,
   `touch`, `rm`, `mv`, `cp`, `mkdir`, `sed -i`, `perl -i`, git subcommands
   that rewrite the tree, `find -delete`, inline scripts that write files, ...)
+  — except `git mv` (amended 2026-12-16, user-requested: a move has nothing to
+  type; it runs and the moved file is a "Renamed `a` → `b`" timeline step) —
   are refused unrun with a result pointing to `type_code`/`replace_code` and
   a warning chip in the transcript. The workspace is snapshotted (path to
   hash, skipping `node_modules`, `.git` and build output) before and after

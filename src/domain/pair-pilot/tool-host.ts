@@ -4,7 +4,7 @@
  * partial-edit saving on interruption and rollback on Stop. It lives in the
  * tile, so the native engine and the in-memory fake agent share it.
  */
-import { fileWritingReason, refusedCommand } from "./command-guard";
+import { fileWritingReason, isGitMove, refusedCommand } from "./command-guard";
 import { backspaceOut, gatedSleep, typeOut, type Clock, type EffectKind, type PauseGate, type Rng } from "./pacing";
 import { LiveEdit, findExactlyOnce, uniqueSpan } from "./edits";
 import { PathError, normalizeRel, relativeTo, resolveInWorkspace } from "./paths";
@@ -229,6 +229,8 @@ export class ToolHost {
   private opSeq = 0;
   /** The file of the last edit, so a card can say it switches files (ADR 054). */
   private lastEditFile: string | null = null;
+  /** The last step was an edit: the next edit first lingers on it (half its pause) before moving on. */
+  private afterEdit = false;
   /** The navigator has (or is taking) the wheel: no step starts (ADR 055). */
   private wheel = false;
   private releaseWheelWaiters: () => void = () => {};
@@ -670,6 +672,7 @@ export class ToolHost {
   private async sayImpl(args: { text: string }): Promise<string> {
     const text = String(args.text ?? "").trim();
     if (!text) return "ERROR: text is empty.";
+    this.afterEdit = false;
     return this.paced(interruptedSay, async (run) => {
       this.deps.ui.transcript("agent", text);
       this.deps.ui.setStatus("speaking");
@@ -693,9 +696,15 @@ export class ToolHost {
   ): Promise<{ speaking: Promise<void> } | null> {
     const { ui } = this.deps;
     const s = this.deps.settings();
-    const pauseMs = Math.max(0, s.pauseMs ?? legacyHoldMs);
+    const fullPause = Math.max(0, s.pauseMs ?? legacyHoldMs);
+    // Right after another edit, half the pause lingers on it, the other half is the new card's.
+    const linger = this.afterEdit ? Math.round(fullPause / 2) : 0;
+    this.afterEdit = true;
+    const pauseMs = fullPause - linger;
     const narrateFirst = s.narrateFirst === true;
     const previous = this.lastEditFile;
+    if (linger > 0) await gatedSleep(this.deps.clock, this.deps.gate, linger, run.signal);
+    if (run.signal.aborted) return null;
     const opened = await this.atLive("step", run.signal, () => {
       this.lastEditFile = chapter.file;
       ui.broadcast({ type: "edit_chapter", ...chapter, switched: previous !== null && previous !== chapter.file, previous });
@@ -742,8 +751,14 @@ export class ToolHost {
     const opts = { speed: () => this.deps.settings().speed, clock: this.deps.clock, gate: this.deps.gate, signal: run.signal };
     let removed = 0;
     let inserted = 0;
-    for (const step of steps) {
+    for (const [i, step] of steps.entries()) {
       if (run.signal.aborted) return { removed, inserted, complete: false };
+      // Before moving to the next change, linger on the one just made (then start the next at once).
+      const linger = i > 0 ? Math.max(0, this.deps.settings().changePauseMs ?? 0) : 0;
+      if (linger > 0) {
+        await gatedSleep(this.deps.clock, this.deps.gate, linger, run.signal);
+        if (run.signal.aborted) return { removed, inserted, complete: false };
+      }
       if (step.atomic) {
         // Too big to diff (review #4): the whole region in one live step, never half erased.
         const done = await this.atLive("step", run.signal, () => {
@@ -1015,6 +1030,7 @@ export class ToolHost {
   private async runCommandImpl(args: RunCommandArgs): Promise<string> {
     const command = String(args.command ?? "").trim();
     if (!command) return "ERROR: command is empty.";
+    this.afterEdit = false;
     // Files change only by being typed: commands that plainly write them are refused unrun.
     const writes = fileWritingReason(command);
     if (writes) {
@@ -1045,20 +1061,37 @@ export class ToolHost {
             ui.broadcast({ type: "term_exit", id, code: res.code, timedOut: res.timedOut, killed: res.killed });
             ui.transcript("tool", `■ exit ${res.code ?? "?"}${res.timedOut ? " (timed out)" : ""}${res.killed ? " (killed)" : ""}`);
             ui.filesChanged();
-            const changed = before ? diffSnapshots(before, (await this.snapshot()) ?? before) : [];
+            let changed = before ? diffSnapshots(before, (await this.snapshot()) ?? before) : [];
+            // A git mv: what it moved is a step (the file arrives, as it was), not a warning.
+            const moved = isGitMove(command) ? await this.recordMoves(command, changed) : "";
+            if (moved) changed = changed.filter((c) => c.change === "modified");
             if (changed.length > 0) ui.transcript("warning", `The command changed files: ${changed.map((c) => c.path).join(", ")}`);
             const status = res.timedOut ? `TIMED OUT after ${Math.round(timeoutMs / 1000)} s and was killed` : `exit code ${res.code}`;
             const warning =
               changed.length > 0
                 ? `\nWARNING: this command changed files in the workspace: ${changed.map((c) => `${c.path} (${c.change})`).join(", ")}. Files must only change through type_code or replace_code; never use commands to write them.`
                 : "";
-            return `Command \`${command}\` finished: ${status}.${warning}\nOutput (last ${res.output.length} chars):\n${res.output}`;
+            return `Command \`${command}\` finished: ${status}.${moved}${warning}\nOutput (last ${res.output.length} chars):\n${res.output}`;
           });
         }, run);
         if (!launched) return "aborted";
         return launched.value;
       },
     );
+  }
+
+  /** A git mv's moves as timeline steps ("Renamed `a` → `b`"); the result's note, or "" when nothing moved. */
+  private async recordMoves(command: string, changed: ReadonlyArray<{ path: string; change: string }>): Promise<string> {
+    const added = changed.filter((c) => c.change === "added").map((c) => c.path);
+    const deleted = changed.filter((c) => c.change === "deleted").map((c) => c.path);
+    if (added.length === 0) return "";
+    const short = command.length > 60 ? `${command.slice(0, 59)}…` : command;
+    const title = added.length === 1 && deleted.length === 1 ? `Renamed \`${deleted[0]}\` → \`${added[0]}\`` : `Moved by \`${short}\``;
+    for (const rel of added) {
+      const now = await this.deps.io.readFile(resolveInWorkspace(this.deps.workspace, rel)).catch(() => null);
+      if (now) this.deps.ui.broadcast({ type: "file_changed", path: rel, before: null, after: now.content, title });
+    }
+    return added.length === 1 && deleted.length === 1 ? `\nMoved: ${deleted[0]} → ${added[0]}.` : `\nMoved: ${deleted.join(", ")} → ${added.join(", ")}.`;
   }
 
   /** The workspace's files and hashes, or null when unavailable. */
@@ -1073,6 +1106,7 @@ export class ToolHost {
   private async askNavigatorImpl(args: { question: string }): Promise<string> {
     const question = String(args.question ?? "").trim();
     if (!question) return "ERROR: question is empty.";
+    this.afterEdit = false;
     const run = this.newRun();
     const queued = this.deps.router.beginTool(run);
     if (queued !== undefined) return answered(queued);

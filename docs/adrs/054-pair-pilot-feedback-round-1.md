@@ -40,7 +40,12 @@ Each `type_code` / `replace_code` runs four beats in the tool host, each taken
    `editor_open` + `editor_highlight` (the target, outlined). The editor makes
    a smooth camera move to the outlined lines.
 2. **Pause** — `edit_phase card` with its length, then a `gatedSleep` (a pause
-   or rewind stretches it). *Pause between edits*: 0–3 s, default 1.2 s.
+   or rewind stretches it). *Pause between edits*: 0–10 s (was 0–3 s), default
+   1.2 s. Amended 2026-12-16 (user-requested): right after another edit, half
+   of it lingers on that edit before its card, half is the new card's; and a
+   separate *Pause between changes* (0–10 s, default 0.8 s) lingers on each
+   finished change of a multi-place edit before moving to the next. Both are
+   divided by the player's speed and saved globally (ADR 056).
 3. **Narrate** — `edit_phase narrate`: the explanation is spoken **in full
    before any typing** (*Narrate before typing*, default on). The card shows a
    countdown ring for the pause and the narration.

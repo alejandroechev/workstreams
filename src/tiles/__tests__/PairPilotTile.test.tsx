@@ -706,7 +706,7 @@ describe("Pair Pilot settings are global (user-requested)", () => {
     const q = (id: string, testId: string) => within(id).querySelector(`[data-testid="${testId}"]`)!;
     await waitFor(() => expect(within("b").querySelector('[data-testid="pp-tile"]')).not.toBeNull());
     // The global record already holds the Settings tab's values (as after any change there).
-    setPairDefaults({ model: "claude-opus-5.5", voice: "Samantha", rate: 1, muted: false, speed: 18, pauseMs: 1200, narrateFirst: true });
+    setPairDefaults({ model: "claude-opus-5.5", voice: "Samantha", rate: 1, muted: false, speed: 18, pauseMs: 1200, changePauseMs: 800, narrateFirst: true });
     await new Promise((r) => setTimeout(r, 20));
     const stored = () => JSON.stringify(getPairDefaults());
     const before = stored();

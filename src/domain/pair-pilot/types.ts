@@ -183,6 +183,8 @@ export interface PairSettings {
   muted: boolean;
   /** The pause on each edit's chapter card (ADR 054); unset: none (v1's highlight hold for a replacement). */
   pauseMs?: number;
+  /** The linger on each finished change of an edit before moving to its next one; unset: none. */
+  changePauseMs?: number;
   /** Speak an edit's explanation in full before typing it (ADR 054); unset: while typing. */
   narrateFirst?: boolean;
   /** The editor shows the agent's file (Follow file), and scrolls with it (Follow scroll). */
@@ -204,6 +206,8 @@ export interface PairDefaults {
   /** Base typing speed (chars/s). */
   speed?: number;
   pauseMs?: number;
+  /** The linger on each finished change before the next one in the same edit. */
+  changePauseMs?: number;
   narrateFirst?: boolean;
   /** The Shortcuts pane's overrides of the default keys (only what differs). */
   shortcuts?: import("./shortcuts").ShortcutOverrides;
@@ -223,6 +227,8 @@ export interface PairTileConfig {
   pane?: "changes" | "chat" | "tools" | "settings" | "shortcuts" | null;
   /** The pause on each edit's chapter card, in ms (ADR 054). */
   pauseMs?: number;
+  /** The linger between the changes of one edit, in ms. */
+  changePauseMs?: number;
   /** Speak each edit's explanation before typing it (ADR 054). */
   narrateFirst?: boolean;
   /** The player's speed (ADR 054). */
