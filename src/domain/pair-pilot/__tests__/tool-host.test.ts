@@ -793,15 +793,33 @@ describe("ToolHost.deleteFile (user-requested)", () => {
     expect(t.ui.transcriptLog.map((e) => e.text)).toContain("Removing the unused opponent.");
   });
 
-  it("deletes a folder: one step per file it held", async () => {
+  it("deletes a folder file by file: each shows under its card, then goes; the folder goes last", async () => {
     const t = setup({ speed: 0, files: { "lib/a.js": "a", "lib/b.js": "b", "x.js": "x" } });
     const r = await t.run(t.host.deleteFile({ path: "lib", explanation: "" }));
     expect(r).toBe("deleted directory lib (2 files)");
-    expect(t.ui.of("file_deleted").map((m) => [m.path, m.title])).toEqual([
-      ["lib/a.js", "Deleted `lib`"],
-      ["lib/b.js", "Deleted `lib`"],
+    expect(t.ui.of("edit_chapter").map((m) => [m.file, m.mode, m.title])).toEqual([
+      ["lib/a.js", "delete", "Deleted `lib`"],
+      ["lib/b.js", "delete", "Deleted `lib`"],
     ]);
+    expect(t.ui.of("file_deleted").map((m) => [m.path, m.staged])).toEqual([
+      ["lib/a.js", true],
+      ["lib/b.js", true],
+    ]);
+    // Each file goes before the next one's card.
+    const order = t.ui.messages.filter((m) => m.type === "edit_chapter" || m.type === "file_deleted").map((m) => `${m.type}:${"file" in m ? m.file : m.path}`);
+    expect(order).toEqual(["edit_chapter:lib/a.js", "file_deleted:lib/a.js", "edit_chapter:lib/b.js", "file_deleted:lib/b.js"]);
     expect([...t.io.files.keys()]).toEqual([at("x.js")]);
+  });
+
+  it("a delete's card shows at least 300 ms (÷ the player speed), even with no pause between edits", async () => {
+    const t = setup({ speed: 0, files: { "a.js": "a" } });
+    t.settings.pauseMs = 0;
+    await t.run(t.host.deleteFile({ path: "a.js", explanation: "" }));
+    expect(t.ui.of("edit_phase").filter((m) => m.phase === "card")).toEqual([{ type: "edit_phase", phase: "card", ms: 300 }]);
+    t.io.files.set(at("b.js"), "b");
+    t.settings.playSpeed = 2;
+    await t.run(t.host.deleteFile({ path: "b.js", explanation: "" }));
+    expect(t.ui.of("edit_phase").filter((m) => m.phase === "card").slice(-1)[0]).toEqual({ type: "edit_phase", phase: "card", ms: 150 });
   });
 
   it("a folder whose files go unlisted (node_modules) is still one Deleted step, with the real count", async () => {

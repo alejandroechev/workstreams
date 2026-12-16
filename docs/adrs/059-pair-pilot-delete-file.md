@@ -34,8 +34,11 @@ was refused too.
 - **Paced like an edit**: the explanation is spoken; at a live moment the file
   opens under a "Deleted `path`" chapter card (mode `delete`) for the pause
   between edits; then it is deleted, at a live moment (paused, rewound or
-  driving, it waits). A folder is one step per listed file (or one for the
-  folder when none is listed, e.g. `node_modules`).
+  driving, it waits). The card shows at least 300 ms (÷ the player's speed)
+  even with no pause between edits, so a rewind to the step still shows the
+  file. A folder goes file by file — each listed file under its own card,
+  then deleted — and then the folder with the rest (one step for the folder
+  when none is listed, e.g. `node_modules`).
 - **On the timeline**: a new editor event, `removed`, makes the file absent
   from then on; rewinding to the step's start shows it as it was. The Changes
   pane lists it with its removed lines.

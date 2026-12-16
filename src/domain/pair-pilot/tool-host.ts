@@ -1077,39 +1077,73 @@ export class ToolHost {
         await this.speak(args.explanation ?? "", run.signal);
         if (run.signal.aborted) return "aborted";
         const title = args.title?.trim() || `Deleted \`${rel}\``;
-        // A file goes like an edit: its card over it for the pause, then it is deleted (so a rewind to the step shows it).
         const file = await this.deps.io.readFile(abs).catch(() => null);
-        if (file) {
-          const lines = Math.max(1, file.content.split("\n").length - (file.content.endsWith("\n") ? 1 : 0));
-          const pauseMs = Math.max(0, this.deps.settings().pauseMs ?? 0);
-          const previous = this.lastEditFile;
-          const opened = await this.atLive("step", run.signal, () => {
-            this.lastEditFile = rel;
-            ui.broadcast({ type: "edit_chapter", file: rel, title, mode: "delete", startLine: 1, endLine: lines, switched: previous !== null && previous !== rel, previous, explanation: args.explanation?.trim() ?? "", plan: { added: 0, removed: lines, modified: 0 } });
-            ui.broadcast({ type: "editor_open", path: rel, content: file.content });
-            ui.broadcast({ type: "edit_phase", phase: "card", ms: pauseMs });
-          });
-          if (!opened) return "aborted";
-          if (pauseMs > 0) await gatedSleep(this.deps.clock, this.deps.gate, pauseMs, run.signal);
-          if (run.signal.aborted) {
-            ui.broadcast({ type: "edit_phase", phase: "end" });
-            return "aborted";
-          }
+        if (file) return this.stageDelete(run, rel, abs, file.content, title, true, args.explanation?.trim() ?? "");
+        // A folder, file by file (each under its card, then gone), then the folder with the rest.
+        const snap = (await this.snapshot()) ?? {};
+        const listed = Object.keys(snap)
+          .filter((p) => p.startsWith(`${rel}/`))
+          .sort()
+          .slice(0, DELETE_LIST_MAX);
+        let count = 0;
+        for (const [i, p] of listed.entries()) {
+          const pAbs = resolveInWorkspace(this.deps.workspace, p);
+          const f = await this.deps.io.readFile(pAbs).catch(() => null);
+          const one = await this.stageDelete(run, p, pAbs, f && f.content.length <= RECORD_LIMIT ? f.content : null, title, i === 0, i === 0 ? (args.explanation?.trim() ?? "") : "");
+          if (one === "aborted") return "aborted";
+          if (one.startsWith("deleted ")) count++;
         }
         const done = await this.atLive("step", run.signal, async () => {
           const out = await this.deps.io.deletePath!(abs);
-          if (file) ui.broadcast({ type: "edit_phase", phase: "end" });
-          if (!out) return `ERROR: ${rel} does not exist; nothing was deleted.`;
-          for (const f of out.removed) ui.broadcast({ type: "file_deleted", path: f.path, before: f.content, title, ...(file && !out.dir ? { staged: true } : {}) });
+          if (!out && count === 0) return `ERROR: ${rel} does not exist; nothing was deleted.`;
+          for (const f of out?.removed ?? []) ui.broadcast({ type: "file_deleted", path: f.path, before: f.content, title });
           // A folder whose files went unlisted (node_modules): still one step.
-          if (out.removed.length === 0) ui.broadcast({ type: "file_deleted", path: rel, before: null, title });
+          if (count === 0 && (out?.removed.length ?? 0) === 0) ui.broadcast({ type: "file_deleted", path: rel, before: null, title });
           ui.filesChanged();
-          return out.dir ? `deleted directory ${rel} (${out.total ?? out.removed.length} files)` : `deleted ${rel}`;
+          const total = count + (out ? (out.total ?? out.removed.length) : 0);
+          return `deleted directory ${rel} (${total} files)`;
         });
         if (!done) return "aborted";
         return done.value;
       },
     );
+  }
+
+  /**
+   * One file goes like an edit: at a live moment its "Deleted" card opens over
+   * it for the pause (at least {@link MIN_DELETE_BEAT_MS} ÷ the player's speed,
+   * so a rewind to the step still shows it), then, at a live moment, it is
+   * deleted and the timeline marks it absent.
+   */
+  private async stageDelete(run: ToolRun, rel: string, abs: string, content: string | null, title: string, first: boolean, explanation = ""): Promise<string> {
+    const { ui } = this.deps;
+    const s = this.deps.settings();
+    const shown = content ?? "";
+    const lines = Math.max(1, shown.split("\n").length - (shown.endsWith("\n") ? 1 : 0));
+    const minBeat = Math.round(MIN_DELETE_BEAT_MS / (s.playSpeed ?? 1));
+    const pauseMs = Math.max(first ? Math.max(0, s.pauseMs ?? 0) : 0, minBeat);
+    const previous = this.lastEditFile;
+    const opened = await this.atLive("step", run.signal, () => {
+      this.lastEditFile = rel;
+      ui.broadcast({ type: "edit_chapter", file: rel, title, mode: "delete", startLine: 1, endLine: lines, switched: previous !== null && previous !== rel, previous, explanation, plan: { added: 0, removed: content === null ? 0 : lines, modified: 0 } });
+      ui.broadcast({ type: "editor_open", path: rel, content: shown });
+      ui.broadcast({ type: "edit_phase", phase: "card", ms: pauseMs });
+    });
+    if (!opened) return "aborted";
+    if (pauseMs > 0) await gatedSleep(this.deps.clock, this.deps.gate, pauseMs, run.signal);
+    if (run.signal.aborted) {
+      ui.broadcast({ type: "edit_phase", phase: "end" });
+      return "aborted";
+    }
+    const done = await this.atLive("step", run.signal, async () => {
+      const out = await this.deps.io.deletePath!(abs);
+      ui.broadcast({ type: "edit_phase", phase: "end" });
+      if (!out) return `ERROR: ${rel} does not exist; nothing was deleted.`;
+      ui.broadcast({ type: "file_deleted", path: rel, before: content, title, staged: true });
+      ui.filesChanged();
+      return `deleted ${rel}`;
+    });
+    return done ? done.value : "aborted";
   }
 
   private async runCommandImpl(args: RunCommandArgs): Promise<string> {
@@ -1274,6 +1308,10 @@ function answered(text: string): string {
 /** What changed between two snapshots, sorted by path. */
 /** A changed file larger than this (a lockfile) is named, not recorded as a step. */
 const RECORD_LIMIT = 256_000;
+/** At most this many files of a deleted folder are shown as steps. */
+const DELETE_LIST_MAX = 200;
+/** A delete's card shows at least this long (÷ the player's speed), so a rewind to it still shows the file. */
+const MIN_DELETE_BEAT_MS = 300;
 
 export function diffSnapshots(before: Record<string, string>, after: Record<string, string>): Array<{ path: string; change: "added" | "modified" | "deleted" }> {
   const out: Array<{ path: string; change: "added" | "modified" | "deleted" }> = [];

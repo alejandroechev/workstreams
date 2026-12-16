@@ -187,6 +187,8 @@ export interface PairSettings {
   pauseMs?: number;
   /** The linger on each finished change of an edit before moving to its next one; unset: none. */
   changePauseMs?: number;
+  /** The player's speed the live agent runs at (the controller sets it; unset: 1×). */
+  playSpeed?: number;
   /** Speak an edit's explanation in full before typing it (ADR 054); unset: while typing. */
   narrateFirst?: boolean;
   /** The editor shows the agent's file (Follow file), and scrolls with it (Follow scroll). */

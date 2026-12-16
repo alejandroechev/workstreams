@@ -561,6 +561,7 @@ export class PairController {
       speed: this.settings.speed * f,
       pauseMs: Math.round((this.settings.pauseMs ?? DEFAULT_PAUSE_MS) / f),
       changePauseMs: Math.round((this.settings.changePauseMs ?? DEFAULT_CHANGE_PAUSE_MS) / f),
+      playSpeed: f,
     };
   }
 
