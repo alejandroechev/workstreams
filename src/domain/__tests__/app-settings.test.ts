@@ -424,4 +424,11 @@ describe("Pair Pilot settings, global for every tile (user-requested)", () => {
     const all = { model: "m", voice: "v", rate: 1.1, muted: true, speed: 30, pauseMs: 0, narrateFirst: false, followFile: false, followScroll: false, pane: "chat", marks: "off", baseline: "edit", playSpeed: 2 };
     expect(sanitizePairDefaults(all)).toEqual({ model: "m", voice: "v", rate: 1.1, muted: true, speed: 30, pauseMs: 0, narrateFirst: false });
   });
+
+  it("keeps the Shortcuts pane's overrides too, only known actions with valid keys", () => {
+    expect(sanitizePairDefaults({ shortcuts: { mute: { code: "KeyQ", alt: true }, marks: null, nope: { code: "KeyZ" }, live: { code: 1 } } })).toEqual({
+      shortcuts: { mute: { code: "KeyQ", alt: true }, marks: null },
+    });
+    expect(sanitizePairDefaults({ shortcuts: "x" })).toEqual({});
+  });
 });

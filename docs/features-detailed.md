@@ -814,7 +814,13 @@ tile; it works in the workstream's folder or worktree.
   box): **Option+Space** play/pause, **Option+−/=** slower/faster,
   **Option+←** start of this edit (twice: the previous one), **Option+→**
   next edit, **Option+L** live, **Option+↓/↑** next/previous change, **Option+H** take the
-  wheel. While
+  wheel. Every other action of the main view has a key too (ADR 058):
+  **Shift+Option+F/S** Follow file/scroll, **M** marks, **B** baseline, **V**
+  mute, **D/T/R** the Changes/Chat/Tools panes, **O** Repo Explorer, **K**
+  drop the last chip, **A/W** focus the ask box/editor, **Option+,** Settings
+  and **Option+/** the **Shortcuts** pane, which lists every key and rebinds
+  it (Change, then press the keys; Reset all). The keys are global. While
+  you drive, the player's keys stay the editor's. While
   behind, the editor shows the files as they were and follows the file being
   changed; disk always stays at "now"; **the agent waits** — its current step
   does not finish and no new one starts until playback reaches live. The

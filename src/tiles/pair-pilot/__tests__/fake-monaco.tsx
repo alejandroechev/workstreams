@@ -74,6 +74,8 @@ export function createFakeEditor() {
     model,
     handlers,
     scrollTop: 0,
+    focused: 0,
+    focus: () => void editor.focused++,
     visible: null as null | { top: number; height: number },
     options: {} as Record<string, unknown>,
     getModel: () => model,

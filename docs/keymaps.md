@@ -78,6 +78,17 @@ tile's own handler, or the OS — so they never reach `parseKeyAction`.
 | `Alt+ArrowDown / Alt+ArrowUp (Pair Pilot)` | `Option+↓ / Option+↑` | Move to the next or previous line the agent changed in the shown file | Pair Pilot |
 | `Alt+H (Pair Pilot)` | `Option+H` | Take the wheel from the Pair Pilot agent (it finishes its step, then waits while you edit); while handing over, take it now; while you drive, hand back with the note in the box (also Cmd/Ctrl+Enter there) | Pair Pilot |
 | `Ctrl+P (Pair Pilot)` | `Cmd+P` | Open any workspace file in the Pair Pilot editor by typing part of its name | Pair Pilot |
+| `Alt+Shift+F (Pair Pilot)` | `Shift+Option+F` | Turn Pair Pilot's Follow file on or off (the editor shows the file the agent works on) | Pair Pilot |
+| `Alt+Shift+S (Pair Pilot)` | `Shift+Option+S` | Turn Pair Pilot's Follow scroll on or off (on, it jumps to the agent) | Pair Pilot |
+| `Alt+Shift+M (Pair Pilot)` | `Shift+Option+M` | Cycle Pair Pilot's change marks: marks, inline diff, off | Pair Pilot |
+| `Alt+Shift+B (Pair Pilot)` | `Shift+Option+B` | Cycle what Pair Pilot's changes are measured from: session start, your last message, this edit | Pair Pilot |
+| `Alt+Shift+V (Pair Pilot)` | `Shift+Option+V` | Mute or unmute Pair Pilot's voice | Pair Pilot |
+| `Alt+Shift+D / Alt+Shift+T / Alt+Shift+R (Pair Pilot)` | `Shift+Option+D / T / R` | Open or close Pair Pilot's Changes, Chat or Tools pane | Pair Pilot |
+| `Alt+, (Pair Pilot)` | `Option+,` | Open or close Pair Pilot's Settings pane | Pair Pilot |
+| `Alt+/ (Pair Pilot)` | `Option+/` | Open or close Pair Pilot's Shortcuts pane, where every Pair Pilot key above can be changed | Pair Pilot |
+| `Alt+Shift+O (Pair Pilot)` | `Shift+Option+O` | Open the file Pair Pilot shows in the Repo Explorer | Pair Pilot |
+| `Alt+Shift+K (Pair Pilot)` | `Shift+Option+K` | Remove the last selection chip waiting to go with your next Pair Pilot message | Pair Pilot |
+| `Alt+Shift+A / Alt+Shift+W (Pair Pilot)` | `Shift+Option+A / W` | Move focus to Pair Pilot's ask box or to its editor | Pair Pilot |
 | `Escape` | — | Leave fullscreen, close the open modal, dismiss a context menu or search overlay, or release focus from a terminal | Tile shell |
 
 <!-- END GENERATED KEYMAPS -->

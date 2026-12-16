@@ -24,6 +24,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Project } from "./types";
 import type { PairDefaults } from "./pair-pilot/types";
+import { sanitizeShortcutOverrides } from "./pair-pilot/shortcuts";
 
 const LEGACY_STORAGE_KEY = "ws.app-settings.v1";
 
@@ -376,6 +377,7 @@ const PAIR_FIELDS: Record<keyof PairDefaults, (v: unknown) => boolean> = {
   speed: (v) => typeof v === "number" && Number.isFinite(v),
   pauseMs: (v) => typeof v === "number" && Number.isFinite(v),
   narrateFirst: (v) => typeof v === "boolean",
+  shortcuts: (v) => !!v && typeof v === "object",
 };
 
 /** Only the known Pair Pilot settings, each of the right type. */
@@ -384,7 +386,7 @@ export function sanitizePairDefaults(raw: unknown): PairDefaults {
   if (!raw || typeof raw !== "object") return out;
   for (const [k, ok] of Object.entries(PAIR_FIELDS)) {
     const v = (raw as Record<string, unknown>)[k];
-    if (v !== undefined && ok(v)) out[k] = v;
+    if (v !== undefined && ok(v)) out[k] = k === "shortcuts" ? sanitizeShortcutOverrides(v) : v;
   }
   return out as PairDefaults;
 }

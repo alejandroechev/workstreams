@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fileListEntries, isNarrow, statusLabel, NARROW_WIDTH, togglePane, readPane, playerStatus, baseSpeed, playerKey, speedLabel, lastActionLabel, latestReasoningLine, quickOpenKey, chapterSegments, ringProgress, chapterPreview, miniDiff, waitLabel } from "../view";
+import { fileListEntries, isNarrow, statusLabel, NARROW_WIDTH, togglePane, readPane, playerStatus, baseSpeed, speedLabel, lastActionLabel, latestReasoningLine, chapterSegments, ringProgress, chapterPreview, miniDiff, waitLabel } from "../view";
 import { DEFAULT_SPEED, MAX_SPEED, MIN_SPEED } from "../pacing";
 
 describe("fileListEntries", () => {
@@ -77,49 +77,6 @@ describe("v2 view helpers (ADR 052)", () => {
     expect(baseSpeed(1)).toBe(MIN_SPEED);
     expect(baseSpeed(500)).toBe(MAX_SPEED);
     expect(baseSpeed(30)).toBe(30);
-  });
-});
-
-describe("playerKey (ADR 054)", () => {
-  const key = (code: string, over: Partial<Parameters<typeof playerKey>[0]> = {}) => playerKey({ code, altKey: true, shiftKey: false, metaKey: false, ctrlKey: false, repeat: false, ...over });
-
-  it("maps Option+Space, −/=, ←/→ and L to play/pause, slower/faster, start of edit/next edit and live", () => {
-    expect(key("Space")).toEqual({ kind: "playPause" });
-    expect(key("Minus")).toEqual({ kind: "speed", delta: -1 });
-    expect(key("Equal")).toEqual({ kind: "speed", delta: 1 });
-    expect(key("ArrowLeft")).toEqual({ kind: "restartEdit" });
-    expect(key("ArrowRight")).toEqual({ kind: "nextEdit" });
-    expect(key("KeyL")).toEqual({ kind: "live" });
-  });
-
-  it("maps Option+↓/↑ to the next and previous change mark", () => {
-    expect(key("ArrowDown")).toEqual({ kind: "change", dir: 1 });
-    expect(key("ArrowUp")).toEqual({ kind: "change", dir: -1 });
-  });
-
-  it("swallows a held key instead of repeating it, except the change jumps", () => {
-    expect(key("Space", { repeat: true })).toEqual({ kind: "none" });
-    expect(key("ArrowLeft", { repeat: true })).toEqual({ kind: "none" });
-    expect(key("ArrowDown", { repeat: true })).toEqual({ kind: "change", dir: 1 });
-  });
-
-  it("leaves other keys alone, and Shift (reverse speeds) is gone", () => {
-    expect(key("ArrowLeft", { altKey: false })).toBeNull();
-    expect(key("ArrowLeft", { metaKey: true })).toBeNull();
-    expect(key("ArrowLeft", { ctrlKey: true })).toBeNull();
-    expect(key("ArrowLeft", { shiftKey: true })).toBeNull();
-    expect(key("KeyK")).toBeNull();
-  });
-});
-
-describe("quickOpenKey (ADR 054)", () => {
-  const k = (over: Partial<Parameters<typeof quickOpenKey>[0]>, mac = true) => quickOpenKey({ code: "KeyP", altKey: false, shiftKey: false, metaKey: false, ctrlKey: false, ...over }, mac);
-  it("is Cmd+P on macOS and Ctrl+P elsewhere", () => {
-    expect(k({ metaKey: true })).toBe(true);
-    expect(k({ ctrlKey: true })).toBe(false);
-    expect(k({ ctrlKey: true }, false)).toBe(true);
-    expect(k({ metaKey: true, shiftKey: true })).toBe(false);
-    expect(k({ metaKey: true, code: "KeyO" })).toBe(false);
   });
 });
 
@@ -205,14 +162,6 @@ describe("miniDiff", () => {
       { sign: "+", text: "1" },
       { sign: "+", text: "2" },
     ]);
-  });
-});
-
-describe("playerKey: take the wheel (ADR 055)", () => {
-  it("Option+H takes the wheel (or hands back), on the physical key", () => {
-    expect(playerKey({ code: "KeyH", altKey: true, shiftKey: false, metaKey: false, ctrlKey: false, repeat: false })).toEqual({ kind: "wheel" });
-    expect(playerKey({ code: "KeyH", altKey: true, shiftKey: false, metaKey: false, ctrlKey: false, repeat: true })).toEqual({ kind: "none" });
-    expect(playerKey({ code: "KeyH", altKey: false, shiftKey: false, metaKey: false, ctrlKey: false, repeat: false })).toBeNull();
   });
 });
 

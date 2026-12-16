@@ -39,8 +39,8 @@ export function isNarrow(width: number): boolean {
 }
 
 /** The right rail's panes; at most one is open. Changes is open by default (ADR 054). */
-export type PaneId = "changes" | "chat" | "tools" | "settings";
-const PANES: readonly PaneId[] = ["changes", "chat", "tools", "settings"];
+export type PaneId = "changes" | "chat" | "tools" | "settings" | "shortcuts";
+const PANES: readonly PaneId[] = ["changes", "chat", "tools", "settings", "shortcuts"];
 
 /** Clicking a rail icon: opens its pane, replacing another, or closes it when already open. */
 export function togglePane(open: PaneId | null, clicked: PaneId): PaneId | null {
@@ -73,70 +73,6 @@ export function baseSpeed(stored: number | undefined): number {
   if (stored === undefined || !Number.isFinite(stored)) return DEFAULT_SPEED;
   if (stored <= 0) return MAX_SPEED;
   return Math.min(MAX_SPEED, Math.max(MIN_SPEED, stored));
-}
-
-export type PlayerKeyAction =
-  | { kind: "playPause" }
-  | { kind: "speed"; delta: 1 | -1 }
-  | { kind: "restartEdit" }
-  | { kind: "nextEdit" }
-  | { kind: "live" }
-  | { kind: "change"; dir: 1 | -1 }
-  /** Take the wheel, take it now, or hand back (ADR 055). */
-  | { kind: "wheel" }
-  | { kind: "none" };
-
-type KeyLike = { code: string; altKey: boolean; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean };
-
-/**
- * The player's keys while the tile is focused (ADR 054; they win over the ask
- * box's word jumps and the app's Alt+arrow tile navigation): Option+Space
- * plays or pauses, Option+−/= slower/faster, Option+← the start of this edit
- * (twice: the previous one), Option+→ the next edit, Option+L live,
- * Option+↓/↑ the next or previous change mark, Option+H take the wheel
- * (ADR 055). Matched on the physical key,
- * since Option changes `key` on macOS. A held key is swallowed ("none"),
- * except the change jumps. Null: not a player key.
- */
-export function playerKey(e: KeyLike & { repeat: boolean }): PlayerKeyAction | null {
-  if (!e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return null;
-  let action: PlayerKeyAction;
-  switch (e.code) {
-    case "Space":
-      action = { kind: "playPause" };
-      break;
-    case "Minus":
-      action = { kind: "speed", delta: -1 };
-      break;
-    case "Equal":
-      action = { kind: "speed", delta: 1 };
-      break;
-    case "ArrowLeft":
-      action = { kind: "restartEdit" };
-      break;
-    case "ArrowRight":
-      action = { kind: "nextEdit" };
-      break;
-    case "KeyL":
-      action = { kind: "live" };
-      break;
-    case "KeyH":
-      action = { kind: "wheel" };
-      break;
-    case "ArrowDown":
-      return { kind: "change", dir: 1 };
-    case "ArrowUp":
-      return { kind: "change", dir: -1 };
-    default:
-      return null;
-  }
-  return e.repeat ? { kind: "none" } : action;
-}
-
-/** The tile's "Open file…" switcher: Cmd+P on macOS, Ctrl+P elsewhere (ADR 054). */
-export function quickOpenKey(e: KeyLike, mac: boolean): boolean {
-  if (e.code !== "KeyP" || e.altKey || e.shiftKey) return false;
-  return mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
 }
 
 /** What a built-in tool is doing, from its tool note ("view a.js"), for the thinking card. */

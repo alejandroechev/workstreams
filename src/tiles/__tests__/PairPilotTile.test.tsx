@@ -732,3 +732,78 @@ describe("Pair Pilot settings are global (user-requested)", () => {
     expect(getPairDefaults()).not.toHaveProperty("marks");
   });
 });
+
+describe("keyboard shortcuts (every main-view action has a key)", () => {
+  async function started() {
+    const utils = setup(JSON.stringify({ pair: { speed: 0 } }));
+    fireEvent.change(await screen.findByTestId("pp-task"), { target: { value: "Build FizzBuzz" } });
+    fireEvent.click(screen.getByTestId("pp-start"));
+    await waitFor(() => expect(screen.getByTestId("pp-subtitle").getAttribute("data-role")).toBe("question"), { timeout: 5000 });
+    await waitFor(() => expect(fakeMonaco.editor?.model.getValue()).toBe(FAKE_FIZZBUZZ));
+    return utils;
+  }
+  // The player keys and the Settings/Shortcuts panes are Option+key; the rest Shift+Option+letter.
+  const key = (code: string) => fireEvent.keyDown(screen.getByTestId("pp-ask"), { code, altKey: true, shiftKey: /^Key/.test(code) });
+  const pane = () => screen.queryByTestId("pp-pane")?.getAttribute("data-pane") ?? null;
+
+  it("drives the header, panes, voice, focus and chips by keyboard alone", async () => {
+    await started();
+    key("KeyF");
+    expect(screen.getByTestId("pp-follow").getAttribute("aria-pressed")).toBe("false");
+    key("KeyS");
+    expect(screen.getByTestId("pp-follow-scroll").getAttribute("aria-pressed")).toBe("false");
+    const marksOn = () => ["marks", "inline", "off"].find((m) => screen.queryByTestId(`pp-marks-${m}`)?.getAttribute("aria-pressed") === "true");
+    const before = marksOn();
+    key("KeyM");
+    expect(marksOn()).not.toBe(before);
+    const baseline = (screen.getByTestId("pp-baseline") as HTMLSelectElement).value;
+    key("KeyB");
+    expect((screen.getByTestId("pp-baseline") as HTMLSelectElement).value).not.toBe(baseline);
+    // Panes toggle: open, the same key closes.
+    key("KeyT");
+    expect(pane()).toBe("chat");
+    key("KeyR");
+    expect(pane()).toBe("tools");
+    key("KeyR");
+    expect(pane()).toBeNull();
+    key("KeyD");
+    expect(pane()).toBe("changes");
+    key("Comma");
+    expect(pane()).toBe("settings");
+    key("KeyV");
+    expect(screen.getByTestId("pp-mute").getAttribute("aria-pressed")).toBe("true");
+    key("Slash");
+    expect(pane()).toBe("shortcuts");
+    // Focus the editor, then the ask box.
+    const focused = fakeMonaco.editor!.focused;
+    key("KeyW");
+    expect(fakeMonaco.editor!.focused).toBe(focused + 1);
+    key("KeyA");
+    expect(document.activeElement).toBe(screen.getByTestId("pp-ask"));
+    // A chip, then Option+K drops it.
+    act(() => fakeMonaco.editor!.select(2, 1, 3, 1));
+    await waitFor(() => expect(screen.getAllByTestId("pp-chip")).toHaveLength(1), { timeout: 2000 });
+    key("KeyK");
+    expect(screen.queryAllByTestId("pp-chip")).toHaveLength(0);
+    // Open in Repo Explorer.
+    key("KeyO");
+    expect(screen.getByTestId("pp-explorer-overlay")).toBeTruthy();
+  }, 20_000);
+
+  it("a key rebound in the Shortcuts pane works at once, is saved globally, and the old key does nothing", async () => {
+    await started();
+    key("Slash");
+    const row = screen.getByTestId("pp-shortcut-followFile");
+    const change = row.querySelector('[data-testid="pp-shortcut-change"]') as HTMLButtonElement;
+    fireEvent.click(change);
+    fireEvent.keyDown(change, { code: "KeyJ", altKey: true });
+    // jsdom isn't a Mac: the label is Alt+J there, ⌥J on macOS.
+    expect(row.querySelector('[data-testid="pp-shortcut-key"]')!.textContent).toMatch(/^(⌥J|Alt\+J)$/);
+    expect(getPairDefaults()?.shortcuts).toEqual({ followFile: { code: "KeyJ", alt: true } });
+    key("KeyF");
+    expect(screen.getByTestId("pp-follow").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.keyDown(screen.getByTestId("pp-ask"), { code: "KeyJ", altKey: true });
+    expect(screen.getByTestId("pp-follow").getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByTestId("pp-follow").getAttribute("title")).toMatch(/\((⌥J|Alt\+J)\)$/);
+  }, 20_000);
+});

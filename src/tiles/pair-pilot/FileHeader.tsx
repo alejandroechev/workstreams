@@ -25,6 +25,7 @@ import {
 import type { WheelState } from "../../domain/pair-pilot/wheel";
 import type { ChangeBaseline, Chapter } from "../../domain/pair-pilot/timeline";
 import type { FileMarker } from "../../domain/pair-pilot/view";
+import type { ShortcutId } from "../../domain/pair-pilot/shortcuts";
 
 /** How the agent's changes show in the editor (ADR 054). */
 export type MarkMode = "marks" | "inline" | "off";
@@ -69,6 +70,8 @@ export interface FileHeaderProps {
   canOpenExplorer: boolean;
   /** "⌘P" on macOS, "Ctrl+P" elsewhere. */
   shortcut: string;
+  /** A tooltip with the action's current key (the Shortcuts pane's keymap). */
+  hint?(id: ShortcutId, text: string): string;
   onMarks(mode: MarkMode): void;
   onBaseline(baseline: ChangeBaseline): void;
   onChange(dir: 1 | -1): void;
@@ -136,6 +139,7 @@ function WheelControls(p: FileHeaderProps) {
  * file… and Open in Repo Explorer — wrapping in a narrow tile.
  */
 export function FileHeader(p: FileHeaderProps) {
+  const h = (id: ShortcutId, text: string) => (p.hint ? p.hint(id, text) : text);
   const baselineLabel = BASELINES.find((b) => b.id === p.baseline)?.label.toLowerCase() ?? "";
   const toggle = (on: boolean): React.CSSProperties => ({ ...headBtn, color: on ? "#89b4fa" : "#7f849c", borderColor: on ? "#89b4fa66" : "#45475a" });
   return (
@@ -160,14 +164,14 @@ export function FileHeader(p: FileHeaderProps) {
       <div data-testid="pp-file-header-actions" style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
         <WheelControls {...p} />
         <span style={{ width: 1, height: 16, background: "#313244", margin: "0 2px" }} />
-        <button data-testid="pp-follow" aria-pressed={p.follow} title={p.follow ? "Showing the agent's file" : "Show the agent's file"} onClick={() => p.onFollow(!p.follow)} style={toggle(p.follow)}>
+        <button data-testid="pp-follow" aria-pressed={p.follow} title={h("followFile", p.follow ? "Showing the agent's file" : "Show the agent's file")} onClick={() => p.onFollow(!p.follow)} style={toggle(p.follow)}>
           <MapPinIcon style={icon} /> Follow file
         </button>
-        <button data-testid="pp-follow-scroll" aria-pressed={p.followScroll} title={p.followScroll ? "Scrolling with the agent" : "Scroll with the agent (jumps to it)"} onClick={() => p.onFollowScroll(!p.followScroll)} style={toggle(p.followScroll)}>
+        <button data-testid="pp-follow-scroll" aria-pressed={p.followScroll} title={h("followScroll", p.followScroll ? "Scrolling with the agent" : "Scroll with the agent (jumps to it)")} onClick={() => p.onFollowScroll(!p.followScroll)} style={toggle(p.followScroll)}>
           <ArrowsUpDownIcon style={icon} /> Follow scroll
         </button>
         <span style={{ width: 1, height: 16, background: "#313244", margin: "0 2px" }} />
-        <span role="group" aria-label="Change marks" style={{ display: "inline-flex", border: "1px solid #45475a", borderRadius: 4, overflow: "hidden" }}>
+        <span role="group" aria-label="Change marks" title={h("marks", "Change marks")} style={{ display: "inline-flex", border: "1px solid #45475a", borderRadius: 4, overflow: "hidden" }}>
           {MARK_MODES.map((m) => (
             <button
               key={m.id}
@@ -180,23 +184,23 @@ export function FileHeader(p: FileHeaderProps) {
             </button>
           ))}
         </span>
-        <select data-testid="pp-baseline" aria-label="Changes since" value={p.baseline} onChange={(e) => p.onBaseline(readBaseline(e.target.value))} style={{ background: "#2a2b3d", color: "#cdd6f4", border: "1px solid #45475a", borderRadius: 4, fontSize: 11 }}>
+        <select data-testid="pp-baseline" aria-label="Changes since" title={h("baseline", "Changes since")} value={p.baseline} onChange={(e) => p.onBaseline(readBaseline(e.target.value))} style={{ background: "#2a2b3d", color: "#cdd6f4", border: "1px solid #45475a", borderRadius: 4, fontSize: 11 }}>
           {BASELINES.map((b) => (
             <option key={b.id} value={b.id}>
               {b.label}
             </option>
           ))}
         </select>
-        <button data-testid="pp-prev-change" aria-label="Previous change" title="Previous change (Option+↑)" onClick={() => p.onChange(-1)} style={headBtn}>
+        <button data-testid="pp-prev-change" aria-label="Previous change" title={h("prevChange", "Previous change")} onClick={() => p.onChange(-1)} style={headBtn}>
           <ChevronUpIcon style={icon} />
         </button>
-        <button data-testid="pp-next-change" aria-label="Next change" title="Next change (Option+↓)" onClick={() => p.onChange(1)} style={headBtn}>
+        <button data-testid="pp-next-change" aria-label="Next change" title={h("nextChange", "Next change")} onClick={() => p.onChange(1)} style={headBtn}>
           <ChevronDownIcon style={icon} /> Next change
         </button>
         <button data-testid="pp-open-switcher" title={`Open a file (${p.shortcut})`} onClick={p.onOpenSwitcher} style={headBtn}>
           <DocumentIcon style={icon} /> Open file… <kbd style={{ color: "#7f849c", fontSize: 10 }}>{p.shortcut}</kbd>
         </button>
-        <button data-testid="pp-open-explorer" aria-label="Open in Repo Explorer" title="Open in Repo Explorer" disabled={!p.canOpenExplorer} onClick={p.onOpenExplorer} style={headBtn}>
+        <button data-testid="pp-open-explorer" aria-label="Open in Repo Explorer" title={h("openExplorer", "Open in Repo Explorer")} disabled={!p.canOpenExplorer} onClick={p.onOpenExplorer} style={headBtn}>
           <ArrowTopRightOnSquareIcon style={icon} />
         </button>
       </div>

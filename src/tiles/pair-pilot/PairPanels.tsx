@@ -20,6 +20,7 @@ import {
   StopIcon,
   ExclamationTriangleIcon,
   XMarkIcon,
+  KeyIcon,
 } from "@heroicons/react/24/outline";
 import type { LiveDoc, PairSnapshot, TermRun, ToolCallEntry } from "../../domain/pair-pilot/controller";
 import { baseSpeed, type PaneId } from "../../domain/pair-pilot/view";
@@ -111,10 +112,11 @@ const RAIL: Array<{ id: PaneId; label: string; Icon: typeof ChatBubbleLeftRightI
   { id: "chat", label: "Chat", Icon: ChatBubbleLeftRightIcon },
   { id: "tools", label: "Tools", Icon: CommandLineIcon },
   { id: "settings", label: "Settings", Icon: Cog6ToothIcon },
+  { id: "shortcuts", label: "Shortcuts", Icon: KeyIcon },
 ];
 
-/** The collapsed right rail: Changes, Chat, Tools and Settings. */
-export function Rail({ open, onToggle }: { open: PaneId | null; onToggle(pane: PaneId): void }) {
+/** The collapsed right rail: Changes, Chat, Tools, Settings and Shortcuts; `hint` adds each pane's key to its tooltip. */
+export function Rail({ open, onToggle, hint }: { open: PaneId | null; onToggle(pane: PaneId): void; hint?(pane: PaneId, label: string): string }) {
   return (
     <div data-testid="pp-rail" style={{ width: 32, flexShrink: 0, borderLeft: "1px solid #313244", background: "#181825", display: "flex", flexDirection: "column", alignItems: "center", gap: 8, paddingTop: 8 }}>
       {RAIL.map(({ id, label, Icon }) => (
@@ -123,7 +125,7 @@ export function Rail({ open, onToggle }: { open: PaneId | null; onToggle(pane: P
           data-testid={`pp-rail-${id}`}
           aria-label={label}
           aria-pressed={open === id}
-          title={label}
+          title={hint ? hint(id, label) : label}
           onClick={() => onToggle(id)}
           style={{ width: 24, height: 24, borderRadius: 4, border: "none", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", background: open === id ? "#45475a" : "#2a2b3d", color: open === id ? "#cdd6f4" : "#7f849c" }}
         >
@@ -383,6 +385,7 @@ export function PairEditor({
   autoScroll = true,
   onUserScroll,
   jumpRef,
+  focusRef,
   agentLines = null,
   editable = false,
   onEdit,
@@ -415,6 +418,8 @@ export function PairEditor({
   onUserScroll?(): void;
   /** Set to "scroll to the agent now" (Follow scroll clicked on), while mounted. */
   jumpRef?: { current: (() => void) | null };
+  /** Set to "focus the editor", while mounted (a keyboard shortcut). */
+  focusRef?: { current: (() => void) | null };
   /** Where the agent last worked in this file, when it is not typing (its edit's lines). */
   agentLines?: { startLine: number; endLine: number } | null;
   /** The navigator drives (ADR 055): the editor is theirs to edit. */
@@ -532,6 +537,13 @@ export function PairEditor({
     jumpRef.current = jump;
     return () => {
       jumpRef.current = null;
+    };
+  });
+  useEffect(() => {
+    if (!focusRef) return;
+    focusRef.current = () => editorRef.current?.editor.focus();
+    return () => {
+      focusRef.current = null;
     };
   });
   const wasAuto = useRef(autoScroll);

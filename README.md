@@ -206,6 +206,9 @@ instead of buried behind tabs.
   create one — autosaved, shown as your chapters and marks in teal. Hand back
   with a note and the agent gets your diffs, re-reads the files and carries
   on (`pair.wheel`, [ADR 055](docs/adrs/055-pair-pilot-take-the-wheel.md)).
+  Every action in the tile has a keyboard shortcut, so it works keyboard-only;
+  the **Shortcuts** pane (Option+/) lists and rebinds them
+  ([ADR 058](docs/adrs/058-pair-pilot-keyboard-shortcuts.md)).
   A Copilot session tile's **Switch** button turns it into a Pair Pilot tile
   that continues the **same** Copilot session, and back: plan in the CLI,
   implement in Pair Pilot, keep the conversation. Refused mid-turn (a busy

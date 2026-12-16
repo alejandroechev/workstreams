@@ -41,9 +41,29 @@ describe("EXTERNAL_KEY_BINDINGS", () => {
     expect(EXTERNAL_KEY_BINDINGS.map((binding) => binding.combo)).toContain(combo);
   });
 
-  it("documents the Pair Pilot tile's player keys, Take the wheel (ADR 055) and its Open file… switcher (ADR 054)", () => {
+  it("documents the Pair Pilot tile's keys: the player, Take the wheel (ADR 055), Open file… (ADR 054) and the rest of the main view (ADR 058)", () => {
     const pair = EXTERNAL_KEY_BINDINGS.filter((binding) => binding.surface === "Pair Pilot");
-    expect(pair.map((binding) => binding.macCombo)).toEqual(["Option+Space", "Option+- / Option+=", "Option+←", "Option+→", "Option+L", "Option+↓ / Option+↑", "Option+H", "Cmd+P"]);
+    expect(pair.map((binding) => binding.macCombo)).toEqual([
+      "Option+Space",
+      "Option+- / Option+=",
+      "Option+←",
+      "Option+→",
+      "Option+L",
+      "Option+↓ / Option+↑",
+      "Option+H",
+      "Cmd+P",
+      "Shift+Option+F",
+      "Shift+Option+S",
+      "Shift+Option+M",
+      "Shift+Option+B",
+      "Shift+Option+V",
+      "Shift+Option+D / T / R",
+      "Option+,",
+      "Option+/",
+      "Shift+Option+O",
+      "Shift+Option+K",
+      "Shift+Option+A / W",
+    ]);
   });
 
   it("records the macOS equivalent for the save shortcut", () => {

@@ -15,7 +15,9 @@ import { PauseGate, realClock } from "../domain/pair-pilot/pacing";
 import { WebSpeaker, browserSpeechDeps, clampRate, DEFAULT_RATE } from "../domain/pair-pilot/speech";
 import { nativeSpeechDeps } from "../domain/pair-pilot/native-speech";
 import { DEFAULT_PAIR_MODEL, type PairTileConfig } from "../domain/pair-pilot/types";
-import { baseSpeed, fileListEntries, isNarrow, playerKey, playerStatus, quickOpenKey, readPane, togglePane, type PaneId } from "../domain/pair-pilot/view";
+import { baseSpeed, fileListEntries, isNarrow, playerStatus, readPane, togglePane, type PaneId } from "../domain/pair-pilot/view";
+import { comboLabel, matchShortcut, overridesOf, resolveKeymap, shortcutDef, shortcutHint, type Keymap, type ShortcutId } from "../domain/pair-pilot/shortcuts";
+import { ShortcutsPane } from "./pair-pilot/ShortcutsPane";
 import { statOf } from "../domain/pair-pilot/diff";
 import { AuthorMemo, LiveMarks, lineAt } from "../domain/pair-pilot/marks";
 import { normalizeRel } from "../domain/pair-pilot/paths";
@@ -27,7 +29,7 @@ import { pairActivity } from "../domain/session-switch";
 import { pairRunning } from "../domain/pair-pilot/running";
 import { AskBox, type EditorSelection, Pane, PairEditor, Rail, SettingsPane, StartScreen, ToolsPane, Transcript, type VoiceOption } from "./pair-pilot/PairPanels";
 import { PlayerBar, Subtitles } from "./pair-pilot/Player";
-import { FileHeader, FileSwitcher, NAVIGATOR_COLOR, readBaseline, readMarkMode, type MarkMode } from "./pair-pilot/FileHeader";
+import { BASELINES, FileHeader, FileSwitcher, MARK_MODES, NAVIGATOR_COLOR, readBaseline, readMarkMode, type MarkMode } from "./pair-pilot/FileHeader";
 import { ChangesPane } from "./pair-pilot/ChangesPane";
 import { EditCard, ThinkingCard } from "./pair-pilot/Overlays";
 import RepoExplorerTile from "./RepoExplorerTile";
@@ -66,6 +68,7 @@ const bannerBtn: React.CSSProperties = { background: "transparent", border: "1px
 /** How often the player redraws while a chapter card counts down. */
 const CARD_TICK_MS = 100;
 const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent || "");
+const PANE_SHORTCUT: Record<PaneId, ShortcutId> = { changes: "paneChanges", chat: "paneChat", tools: "paneTools", settings: "paneSettings", shortcuts: "paneShortcuts" };
 
 export default function PairPilotTile({ tileId, workstreamDir, isFocused, workstreamVisible, configJson, onConfigChange }: Props) {
   if (!workstreamDir) {
@@ -448,29 +451,6 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     askRef.current?.focus();
   };
 
-  // The player's keys win over the ask box's word jumps (and the app's tile navigation) while the tile is focused.
-  const onPlayerKey = (e: React.KeyboardEvent) => {
-    if (quickOpenKey(e, IS_MAC)) {
-      e.preventDefault();
-      e.stopPropagation();
-      setSwitcher(true);
-      return;
-    }
-    const action = playerKey(e);
-    if (!action) return;
-    // Not the agent's turn at the wheel: only the wheel's key; the rest stay the editor's (word jumps).
-    if (wheelState !== "agent" && action.kind !== "wheel") return;
-    e.preventDefault();
-    e.stopPropagation();
-    if (action.kind === "wheel") toggleWheel();
-    else if (action.kind === "playPause") controller.playPause();
-    else if (action.kind === "speed") controller.stepPlaySpeed(action.delta);
-    else if (action.kind === "restartEdit") void controller.restartEdit();
-    else if (action.kind === "nextEdit") void controller.nextEdit();
-    else if (action.kind === "live") controller.goLive();
-    else if (action.kind === "change") goToChange(action.dir);
-  };
-
   // Take the wheel, take it now, or hand back with the note in the ask box (ADR 055).
   // The note is cleared only once the hand back went through; a failed save keeps the wheel, the draft and the note.
   const handBack = () => {
@@ -484,6 +464,18 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     else if (wheelState === "handing") controller.takeWheelNow();
     else handBack();
   };
+
+  // The keyboard shortcuts: the defaults with the Shortcuts pane's overrides, global (saved with the Settings tab's).
+  const [keyOverrides, setKeyOverrides] = useState(() => getPairDefaults()?.shortcuts);
+  useEffect(() => subscribePairDefaults((d) => setKeyOverrides(d.shortcuts)), []);
+  const keymap = useMemo(() => resolveKeymap(keyOverrides, IS_MAC), [keyOverrides]);
+  const setKeymap = (next: Keymap) => {
+    const overrides = overridesOf(next, IS_MAC);
+    setKeyOverrides(overrides);
+    setPairDefaults({ shortcuts: overrides });
+  };
+  const hint = (id: ShortcutId, text: string) => shortcutHint(text, id, keymap, IS_MAC);
+  const focusEditor = useRef<(() => void) | null>(null);
 
   // Selections that go with the next message (ADR 052).
   const [chips, setChips] = useState<SelectionChip[]>([]);
@@ -526,6 +518,62 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     extras.current = { ...extras.current, pane: next };
     savePrefs();
   };
+  const onFollowScroll = (on: boolean) => {
+    controller.setFollowScroll(on);
+    if (on) jumpToAgent.current?.();
+  };
+  const onMarks = (m: MarkMode) => {
+    setMarks(m);
+    extras.current = { ...extras.current, marks: m };
+    savePrefs();
+  };
+  const onBaseline = (b: ChangeBaseline) => {
+    setBaseline(b);
+    extras.current = { ...extras.current, baseline: b };
+    savePrefs();
+  };
+  const openExplorer = () => shownPath && setExplorerPath(`${workspace.replace(/\/+$/, "")}/${shownPath}`);
+  const nextOf = <T,>(list: ReadonlyArray<{ id: T }>, now: T): T => list[(list.findIndex((x) => x.id === now) + 1) % list.length]!.id;
+  const runShortcut = (id: ShortcutId) => {
+    switch (id) {
+      case "wheel": return toggleWheel();
+      case "playPause": return controller.playPause();
+      case "slower": return controller.stepPlaySpeed(-1);
+      case "faster": return controller.stepPlaySpeed(1);
+      case "restartEdit": return void controller.restartEdit();
+      case "nextEdit": return void controller.nextEdit();
+      case "live": return controller.goLive();
+      case "prevChange": return goToChange(-1);
+      case "nextChange": return goToChange(1);
+      case "openFile": return setSwitcher(true);
+      case "followFile": return setFollow(!follow);
+      case "followScroll": return onFollowScroll(!followScroll);
+      case "marks": return onMarks(nextOf(MARK_MODES, marks));
+      case "baseline": return onBaseline(nextOf(BASELINES, baseline));
+      case "mute": return controller.setMuted(!snapshot.settings.muted);
+      case "paneChanges": return openPane(togglePane(pane, "changes"));
+      case "paneChat": return openPane(togglePane(pane, "chat"));
+      case "paneTools": return openPane(togglePane(pane, "tools"));
+      case "paneSettings": return openPane(togglePane(pane, "settings"));
+      case "paneShortcuts": return openPane(togglePane(pane, "shortcuts"));
+      case "openExplorer": return void openExplorer();
+      case "removeChip": return setChips((c) => c.slice(0, -1));
+      case "focusAsk": return askRef.current?.focus();
+      case "focusEditor": return focusEditor.current?.();
+    }
+  };
+  // Every action's key (the Shortcuts pane); they win over the ask box's word jumps and the app's tile navigation.
+  const onKey = (e: React.KeyboardEvent) => {
+    // The Shortcuts pane is recording a new key.
+    if ((e.target as HTMLElement).closest?.("[data-pp-recording]")) return;
+    const hit = matchShortcut(e, keymap);
+    if (hit === null) return;
+    // Not the agent's turn at the wheel: the player's keys stay the editor's (word jumps).
+    if (wheelState !== "agent" && (hit === "none" || shortcutDef(hit).playback)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (hit !== "none") runShortcut(hit);
+  };
   const switcherFiles = fileListEntries([...files, ...snapshot.files, ...opened], snapshot.editing, snapshot.unfinished);
   const shownMarker = switcherFiles.find((f) => f.path === shownPath)?.marker ?? null;
   const chapter = snapshot.playback.chapter;
@@ -539,6 +587,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       <Transcript entries={snapshot.transcript} />
     ) : pane === "tools" ? (
       <ToolsPane runs={snapshot.terminal} calls={snapshot.toolCalls} />
+    ) : pane === "shortcuts" ? (
+      <ShortcutsPane keymap={keymap} mac={IS_MAC} onChange={setKeymap} />
     ) : pane === "settings" ? (
       <SettingsPane
         snapshot={snapshot}
@@ -573,7 +623,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       />
     ) : null;
   return (
-    <div ref={rootRef} data-testid="pp-tile" data-narrow={narrow ? "true" : "false"} onMouseUp={refocus} onKeyDownCapture={onPlayerKey} style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, position: "relative" }}>
+    <div ref={rootRef} data-testid="pp-tile" data-narrow={narrow ? "true" : "false"} onMouseUp={refocus} onKeyDownCapture={onKey} style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, position: "relative" }}>
       <FileHeader
         path={shownPath}
         chapter={chapter && chapter.file === shownPath ? chapter : null}
@@ -584,28 +634,18 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         baseline={baseline}
         follow={follow}
         followScroll={followScroll}
-        onFollowScroll={(on) => {
-          controller.setFollowScroll(on);
-          if (on) jumpToAgent.current?.();
-        }}
+        onFollowScroll={onFollowScroll}
         canOpenExplorer={shownPath !== null}
-        shortcut={IS_MAC ? "⌘P" : "Ctrl+P"}
-        onMarks={(m) => {
-          setMarks(m);
-          extras.current = { ...extras.current, marks: m };
-          savePrefs();
-        }}
-        onBaseline={(b) => {
-          setBaseline(b);
-          extras.current = { ...extras.current, baseline: b };
-          savePrefs();
-        }}
+        shortcut={keymap.openFile ? comboLabel(keymap.openFile, IS_MAC) : ""}
+        hint={hint}
+        onMarks={onMarks}
+        onBaseline={onBaseline}
         onChange={goToChange}
         onFollow={setFollow}
         onOpenSwitcher={() => setSwitcher(true)}
-        onOpenExplorer={() => shownPath && setExplorerPath(`${workspace.replace(/\/+$/, "")}/${shownPath}`)}
+        onOpenExplorer={openExplorer}
         wheel={wheelState}
-        wheelKey={IS_MAC ? "⌥H" : "Alt+H"}
+        wheelKey={keymap.wheel ? comboLabel(keymap.wheel, IS_MAC) : undefined}
         saveState={driving ? (snapshot.wheel.error ? "error" : snapshot.wheel.saving ? "saving" : snapshot.wheel.savedAt !== null ? "saved" : null) : null}
         onTakeWheel={() => controller.takeWheel()}
         onTakeNow={() => controller.takeWheelNow()}
@@ -688,6 +728,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
             changeNavRef={changeNav}
             autoScroll={autoScroll}
             jumpRef={jumpToAgent}
+            focusRef={focusEditor}
             agentLines={viewPath === null && chapter && chapter.file === shownPath ? { startLine: chapter.startLine, endLine: Math.max(chapter.startLine, chapter.endLine) } : null}
           />
           {historyNote && !driving && (
@@ -704,7 +745,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
             {paneBody}
           </Pane>
         )}
-        <Rail open={pane} onToggle={(id) => openPane(togglePane(pane, id))} />
+        <Rail open={pane} onToggle={(id) => openPane(togglePane(pane, id))} hint={(id, label) => hint(PANE_SHORTCUT[id], label)} />
       </div>
       <PlayerBar
         playback={snapshot.playback}

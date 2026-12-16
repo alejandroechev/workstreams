@@ -205,6 +205,8 @@ export interface PairDefaults {
   speed?: number;
   pauseMs?: number;
   narrateFirst?: boolean;
+  /** The Shortcuts pane's overrides of the default keys (only what differs). */
+  shortcuts?: import("./shortcuts").ShortcutOverrides;
 }
 
 /** What the tile persists in its config_json under `pair`. */
@@ -218,7 +220,7 @@ export interface PairTileConfig {
   voice?: string | null;
   rate?: number;
   /** The right rail's open pane (ADR 052); unset: Changes, open by default (ADR 054). */
-  pane?: "changes" | "chat" | "tools" | "settings" | null;
+  pane?: "changes" | "chat" | "tools" | "settings" | "shortcuts" | null;
   /** The pause on each edit's chapter card, in ms (ADR 054). */
   pauseMs?: number;
   /** Speak each edit's explanation before typing it (ADR 054). */
