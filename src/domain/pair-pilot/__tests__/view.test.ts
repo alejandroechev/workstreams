@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fileListEntries, isNarrow, statusLabel, NARROW_WIDTH, togglePane, readPane, playerStatus, baseSpeed, playerKey, speedLabel, lastActionLabel, latestReasoningLine, quickOpenKey, chapterSegments, ringProgress, chapterPreview, miniDiff } from "../view";
+import { fileListEntries, isNarrow, statusLabel, NARROW_WIDTH, togglePane, readPane, playerStatus, baseSpeed, playerKey, speedLabel, lastActionLabel, latestReasoningLine, quickOpenKey, chapterSegments, ringProgress, chapterPreview, miniDiff, waitLabel } from "../view";
 import { DEFAULT_SPEED, MAX_SPEED, MIN_SPEED } from "../pacing";
 
 describe("fileListEntries", () => {
@@ -213,5 +213,15 @@ describe("playerKey: take the wheel (ADR 055)", () => {
     expect(playerKey({ code: "KeyH", altKey: true, shiftKey: false, metaKey: false, ctrlKey: false, repeat: false })).toEqual({ kind: "wheel" });
     expect(playerKey({ code: "KeyH", altKey: true, shiftKey: false, metaKey: false, ctrlKey: false, repeat: true })).toEqual({ kind: "none" });
     expect(playerKey({ code: "KeyH", altKey: false, shiftKey: false, metaKey: false, ctrlKey: false, repeat: false })).toBeNull();
+  });
+});
+
+describe("waitLabel: what a built-in tool is doing (user-reported)", () => {
+  it("names reads, searches and finds; anything else is the generic state", () => {
+    expect(waitLabel("view src/a.js")).toBe("Reading src/a.js…");
+    expect(waitLabel("grep fizzbuzz")).toBe("Searching for `fizzbuzz`…");
+    expect(waitLabel("glob **/*.js")).toBe("Finding `**/*.js`…");
+    expect(waitLabel("view")).toBe("Reading a file…");
+    expect(waitLabel("lsp x")).toBe("Waiting for a tool…");
   });
 });

@@ -139,6 +139,16 @@ export function quickOpenKey(e: KeyLike, mac: boolean): boolean {
   return mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
 }
 
+/** What a built-in tool is doing, from its tool note ("view a.js"), for the thinking card. */
+export function waitLabel(note: string): string {
+  const [tool = "", ...rest] = note.trim().split(/\s+/);
+  const target = rest.join(" ");
+  if (tool === "view") return target ? `Reading ${target}…` : "Reading a file…";
+  if (tool === "grep") return target ? `Searching for \`${target}\`…` : "Searching…";
+  if (tool === "glob") return target ? `Finding \`${target}\`…` : "Finding files…";
+  return "Waiting for a tool…";
+}
+
 /** What the agent did last, for the thinking card's "after: …" (ADR 054). */
 export function lastActionLabel(tool: string, target: string | undefined, result: string): string {
   if (/^(INTERRUPTED|SKIPPED)/.test(result)) return "your interruption";

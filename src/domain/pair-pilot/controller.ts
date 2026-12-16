@@ -24,7 +24,7 @@ import {
 import { DEFAULT_SPEED } from "./pacing";
 import { chipLabel, lineCount, sliceLines, withContext, type SelectionChip, type ViewingContext } from "./context";
 import { PLAY_SPEEDS, Playback, Timeline, applyEditor, type Chapter, type EditorInput, type CommandState, type EditStage, type FileVersion, type PlaySpeed, type Subtitle, type TimelineMarker } from "./timeline";
-import { lastActionLabel, latestReasoningLine } from "./view";
+import { lastActionLabel, latestReasoningLine, waitLabel } from "./view";
 import { voiceAt } from "./speech";
 import { SWITCH_PROMPT_NOTE } from "../session-switch";
 
@@ -111,12 +111,23 @@ export interface PairView {
   stage: EditStage | null;
 }
 
-/** The agent is generating its next step (ADR 054): how long, after what, and its latest reasoning line. */
+/**
+ * The agent is generating its next step (ADR 054) — or waiting on a tool with
+ * nothing typed or spoken: a command running, a built-in read: how long,
+ * after what, and its latest reasoning line.
+ */
 export interface PairThinking {
   elapsedMs: number;
   lastAction: string | null;
   reasoning: string | null;
+  /** What it waits on; "thinking" (model generation) when unset. */
+  kind?: "thinking" | "command" | "read" | "tool";
+  /** "Thinking…", "Running `node --test`…", "Reading a.js…", "Waiting for a tool…". */
+  label?: string;
 }
+
+/** A tool's waiting state shows only once it has lasted this long (no flash for quick steps). */
+export const WAIT_CARD_DELAY_MS = 700;
 
 /** Who has the wheel (ADR 055), and the files the navigator has open while driving (their text as on disk, newlines included). */
 export interface PairWheel {
@@ -373,6 +384,9 @@ export class PairController {
   private thinkingSince: number | null = null;
   private lastAction: string | null = null;
   private reasoning: { id: string; text: string } | null = null;
+  /** The command running, and the built-in reads in flight (for the thinking card's state). */
+  private commandRun: { command: string; since: number } | null = null;
+  private readonly readsShown = new Map<string, { label: string; since: number }>();
   /** When "start of this edit" was last pressed (clock ms). */
   private lastRestart = -Infinity;
   /** Take the wheel (ADR 055): who drives, and the navigator's drive. */
@@ -524,12 +538,19 @@ export class PairController {
   }
 
   private thinking(): PairThinking | null {
-    if (this.wheel !== "agent" || !this.turnActive || this.status !== "thinking" || this.thinkingSince === null || this.playback.behind) return null;
-    return {
-      elapsedMs: Math.max(0, (this.deps.clock ?? realClock).now() - this.thinkingSince),
-      lastAction: this.lastAction,
-      reasoning: this.reasoning ? latestReasoningLine(this.reasoning.text) : null,
-    };
+    if (this.wheel !== "agent" || !this.turnActive || this.playback.behind) return null;
+    const now = (this.deps.clock ?? realClock).now();
+    // A command running: nothing is typed or spoken meanwhile.
+    if (this.status === "running" && this.commandRun) {
+      const elapsedMs = now - this.commandRun.since;
+      return elapsedMs < WAIT_CARD_DELAY_MS ? null : { kind: "command", label: `Running \`${this.commandRun.command}\`…`, elapsedMs, lastAction: null, reasoning: null };
+    }
+    if (this.status !== "thinking" || this.thinkingSince === null) return null;
+    const base = { lastAction: this.lastAction, reasoning: this.reasoning ? latestReasoningLine(this.reasoning.text) : null };
+    // The latest built-in read the engine runs, once it has lasted a moment.
+    const read = [...this.readsShown.values()].pop();
+    if (read && now - read.since >= WAIT_CARD_DELAY_MS) return { ...base, kind: read.label === "Waiting for a tool…" ? "tool" : "read", label: read.label, elapsedMs: now - read.since };
+    return { ...base, kind: "thinking", label: "Thinking…", elapsedMs: Math.max(0, now - this.thinkingSince) };
   }
 
   private chapterList(): Chapter[] {
@@ -1607,7 +1628,10 @@ export class PairController {
         if (event.text.trim()) this.addTranscript("note", event.text.trim());
         return;
       case "tool_note":
-        if (event.readId) this.tools.readStarted(event.readId);
+        if (event.readId) {
+          this.tools.readStarted(event.readId);
+          this.readsShown.set(event.readId, { label: waitLabel(event.text), since: (this.deps.clock ?? realClock).now() });
+        }
         this.addTranscript("tool", event.text);
         this.addToolCall({ tool: "note", result: event.text });
         this.changed();
@@ -1625,9 +1649,11 @@ export class PairController {
       }
       case "tool_end":
         this.tools.readEnded(event.callId);
+        if (this.readsShown.delete(event.callId)) this.changed();
         return;
       case "idle":
         this.tools.clearReads();
+        this.readsShown.clear();
         if (this.turnActive) this.endTurn();
         return;
     }
@@ -1700,12 +1726,14 @@ export class PairController {
         this.unfinished = msg.unfinished;
         break;
       case "term_start":
+        this.commandRun = { command: msg.command, since: (this.deps.clock ?? realClock).now() };
         this.terminal = capTerminal([...this.terminal, { id: msg.id, command: msg.command, output: "", code: null, done: false, timedOut: false, killed: false }]);
         break;
       case "term_data":
         this.terminal = capTerminal(this.terminal.map((r) => (r.id === msg.id ? { ...r, output: r.output + msg.data } : r)));
         break;
       case "term_exit":
+        this.commandRun = null;
         this.terminal = this.terminal.map((r) => (r.id === msg.id ? { ...r, code: msg.code, done: true, timedOut: msg.timedOut, killed: msg.killed } : r));
         break;
       case "waiting_for_navigator":

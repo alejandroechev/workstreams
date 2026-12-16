@@ -62,3 +62,13 @@ describe("ThinkingCard (ADR 054)", () => {
     expect(screen.queryByTestId("pp-thinking-reasoning")).toBeNull();
   });
 });
+
+describe("ThinkingCard: what the agent waits on (user-reported)", () => {
+  it("shows the state's label with its time; Thinking… by default", () => {
+    const { rerender } = render(<ThinkingCard thinking={{ elapsedMs: 12_000, lastAction: null, reasoning: null, kind: "command", label: "Running `node --test`…" }} />);
+    expect(screen.getByTestId("pp-thinking-label").textContent).toBe("Running `node --test`… 0:12");
+    expect(screen.getByTestId("pp-thinking").getAttribute("data-kind")).toBe("command");
+    rerender(<ThinkingCard thinking={{ elapsedMs: 1_000, lastAction: null, reasoning: null }} />);
+    expect(screen.getByTestId("pp-thinking-label").textContent).toBe("Thinking… 0:01");
+  });
+});

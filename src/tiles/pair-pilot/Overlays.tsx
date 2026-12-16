@@ -88,14 +88,14 @@ export function EditCard({ stage, position, total }: { stage: EditStage; positio
 /** The thinking card, centred over the dimmed editor, with a shimmer on its top edge. */
 export function ThinkingCard({ thinking }: { thinking: PairThinking }) {
   return (
-    <div data-testid="pp-thinking" style={{ position: "absolute", inset: 0, zIndex: 4, background: "rgba(17,17,27,0.35)", display: "flex", alignItems: "center", justifyContent: "center", pointerEvents: "none" }}>
+    <div data-testid="pp-thinking" data-kind={thinking.kind ?? "thinking"} style={{ position: "absolute", inset: 0, zIndex: 4, background: "rgba(17,17,27,0.35)", display: "flex", alignItems: "center", justifyContent: "center", pointerEvents: "none" }}>
       <style>{"@keyframes pp-shimmer{0%{transform:translateX(-100%)}100%{transform:translateX(300%)}}"}</style>
       <div data-testid="pp-thinking-shimmer" style={{ position: "absolute", top: 0, left: 0, right: 0, height: 2, overflow: "hidden" }}>
         <div style={{ width: "35%", height: "100%", background: "linear-gradient(90deg, transparent, #89b4fa, transparent)", animation: "pp-shimmer 1.6s linear infinite" }} />
       </div>
       <div style={{ background: "rgba(30,30,46,0.96)", border: "1px solid #45475a", borderRadius: 10, padding: "12px 20px", textAlign: "center", boxShadow: "0 8px 24px #000a", maxWidth: "70%" }}>
-        <div style={{ color: "#f5f5f5", fontSize: 16, fontWeight: 600 }}>
-          Thinking… <span data-testid="pp-thinking-time" style={{ fontFamily: "ui-monospace, monospace", fontWeight: 400 }}>{formatClock(thinking.elapsedMs)}</span>
+        <div data-testid="pp-thinking-label" style={{ color: "#f5f5f5", fontSize: 16, fontWeight: 600 }}>
+          {thinking.label ?? "Thinking…"} <span data-testid="pp-thinking-time" style={{ fontFamily: "ui-monospace, monospace", fontWeight: 400 }}>{formatClock(thinking.elapsedMs)}</span>
         </div>
         {thinking.lastAction && (
           <div data-testid="pp-thinking-after" style={{ color: "#a6adc8", fontSize: 12, marginTop: 2 }}>

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { KILL_RETRY_MS, NAV_CLI_TIMEOUT_MS, PairController, PairCliError, STOP_TIMEOUT_MS, TERMINAL_CHAR_LIMIT, TERMINAL_LINE_LIMIT, capTerminal, navigatorPrompt, taskPrompt, type PairVoice } from "../controller";
+import { KILL_RETRY_MS, NAV_CLI_TIMEOUT_MS, PairController, WAIT_CARD_DELAY_MS, PairCliError, STOP_TIMEOUT_MS, TERMINAL_CHAR_LIMIT, TERMINAL_LINE_LIMIT, capTerminal, navigatorPrompt, taskPrompt, type PairVoice } from "../controller";
 import type { CommitOutcome, PairAgentHandlers, PairCliRequest, PairCommandResult, PairPilotPort, PairSendRequest, PairTileConfig } from "../types";
 import { ManualClock, flush } from "./fake-clock";
 import { SWITCH_NOTE, SWITCH_PROMPT_NOTE } from "../../session-switch";
@@ -2009,5 +2009,45 @@ describe("PairController: take the wheel — review fixes (ADR 055)", () => {
     await c.handBack("");
     await runUntil(clock, () => held !== undefined);
     expect(held).toBe("said");
+  });
+});
+
+describe("PairController: the card while a tool works (user-reported)", () => {
+  it("a running command shows 'Running `cmd`… m:ss' after a short delay, then back to thinking", async () => {
+    const { c, port, clock } = setup();
+    let end!: (r: PairCommandResult) => void;
+    port.runCommand = () => new Promise<PairCommandResult>((r) => (end = r));
+    c.start("build it");
+    void port.handlers!.onToolCall({ callId: "1", name: "run_command", args: { command: "node --test", explanation: "" } });
+    await runUntil(clock, () => c.snapshot().status === "running");
+    // Quick steps never flash the card.
+    expect(c.snapshot().thinking).toBeNull();
+    await clock.advance(WAIT_CARD_DELAY_MS + 1500);
+    expect(c.snapshot().thinking).toMatchObject({ kind: "command", label: "Running `node --test`…" });
+    expect(c.snapshot().thinking!.elapsedMs).toBeGreaterThanOrEqual(1500);
+    end({ code: 0, output: "", timedOut: false, killed: false });
+    await runUntil(clock, () => c.snapshot().status === "thinking");
+    expect(c.snapshot().thinking).toMatchObject({ kind: "thinking", label: "Thinking…" });
+  });
+
+  it("a built-in read shows what it reads or searches; an unknown tool the generic state", async () => {
+    const { c, port, clock } = setup();
+    c.start("build it");
+    port.handlers!.onEvent({ kind: "tool_note", text: "view fizzbuzz.js", readId: "r1" });
+    await clock.advance(100);
+    expect(c.snapshot().thinking).toMatchObject({ label: "Thinking…" });
+    await clock.advance(WAIT_CARD_DELAY_MS);
+    expect(c.snapshot().thinking).toMatchObject({ kind: "read", label: "Reading fizzbuzz.js…" });
+    port.handlers!.onEvent({ kind: "tool_end", callId: "r1" });
+    expect(c.snapshot().thinking).toMatchObject({ kind: "thinking" });
+    port.handlers!.onEvent({ kind: "tool_note", text: "grep fizzbuzz", readId: "r2" });
+    port.handlers!.onEvent({ kind: "tool_note", text: "mystery x", readId: "r3" });
+    await clock.advance(WAIT_CARD_DELAY_MS + 10);
+    expect(c.snapshot().thinking!.label).toBe("Waiting for a tool…");
+    port.handlers!.onEvent({ kind: "tool_end", callId: "r3" });
+    expect(c.snapshot().thinking!.label).toBe("Searching for `fizzbuzz`…");
+    // Held (rewound) or driving: no card.
+    c.takeWheel();
+    expect(c.snapshot().thinking).toBeNull();
   });
 });
