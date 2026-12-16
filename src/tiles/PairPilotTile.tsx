@@ -677,7 +677,10 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
                 : { path: shownPath, agoMs: behind && historical ? snapshot.playback.behindMs : 0, current: behind && !historical }
             }
             flushSelectionRef={flushSelection}
-            onSelect={(sel) => setChips((c) => [...c, toChip(sel)])}
+            onSelect={(sel) => {
+              // Driving, a selection is for editing, not context for the agent.
+              if (!driving) setChips((c) => [...c, toChip(sel)]);
+            }}
             changes={changes}
             markMode={marks}
             typingLine={typingLine}

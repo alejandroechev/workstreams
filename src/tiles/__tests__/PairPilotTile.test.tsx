@@ -569,6 +569,18 @@ describe("Follow file and Follow scroll", () => {
 });
 
 describe("take the wheel (ADR 055)", () => {
+  it("selecting code while driving makes no chip (the selection is for editing)", async () => {
+    setup(JSON.stringify({ pair: { transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }), W, { "f.js": "one\ntwo\nthree\n" });
+    const tile = await screen.findByTestId("pp-tile");
+    fireEvent.keyDown(tile, { code: "KeyH", altKey: true });
+    await waitFor(() => expect(screen.getByTestId("pp-driving-banner")).toBeTruthy());
+    await openWithSwitcher("f.js");
+    await waitFor(() => expect(screen.getByTestId("pp-editor").getAttribute("data-editable")).toBe("true"));
+    act(() => fakeMonaco.editor!.select(1, 1, 3, 1));
+    await new Promise((r) => setTimeout(r, 800));
+    expect(screen.queryAllByTestId("pp-chip")).toHaveLength(0);
+  }, 15_000);
+
   it("Option+H takes it; you edit a file (saved), the player is off; ⌘+Enter hands back with the note and the agent acknowledges", async () => {
     const { backend } = setup(JSON.stringify({ pair: { transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }), W, { "f.js": "one\ntwo\n" });
     const tile = await screen.findByTestId("pp-tile");
