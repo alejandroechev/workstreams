@@ -31,10 +31,11 @@ export const Subtitles = forwardRef<HTMLDivElement, { subtitle: Subtitle | null;
           data-testid="pp-subtitle"
           data-role={p.subtitle.role}
           style={{
-            display: "-webkit-box",
-            WebkitLineClamp: 2,
-            WebkitBoxOrient: "vertical",
-            overflow: "hidden",
+            // The agent's question is always readable in full: it wraps, and a very long one
+            // scrolls inside a box at most ~40% of the editor high. Sentences keep two lines.
+            ...(p.subtitle.role === "question"
+              ? { display: "block", maxHeight: "40cqh", overflowY: "auto" as const, pointerEvents: "auto" as const, textAlign: "left" as const }
+              : { display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" as const, overflow: "hidden" }),
             margin: "0 auto",
             width: "fit-content",
             maxWidth: "100%",

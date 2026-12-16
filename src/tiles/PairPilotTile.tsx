@@ -597,7 +597,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         <div
           data-testid="pp-editor-area"
           data-driving={driving ? "true" : "false"}
-          style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, position: "relative", boxShadow: driving ? `inset 0 0 0 2px ${NAVIGATOR_COLOR}` : undefined }}
+          // A size container, so the agent's question can be capped at a share of the editor's height.
+          style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, position: "relative", containerType: "size", boxShadow: driving ? `inset 0 0 0 2px ${NAVIGATOR_COLOR}` : undefined }}
         >
           {driving && (
             <div data-testid="pp-driving-banner" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, padding: "4px 10px", background: "#1f3532", color: NAVIGATOR_COLOR, fontSize: 12, flexShrink: 0 }}>

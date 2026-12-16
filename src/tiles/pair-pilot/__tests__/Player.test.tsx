@@ -236,3 +236,18 @@ describe("PlayerBar while the navigator drives (ADR 055)", () => {
     expect(screen.getByTestId("pp-chapter-hover").textContent).toContain("You");
   });
 });
+
+describe("the agent's question is always readable (user-reported)", () => {
+  it("a long question is not clamped: it wraps, capped at ~40% of the editor with its own scroll; sentences keep two lines", () => {
+    const long = "Should I add a runner that prints the first fifteen values? It would use console.log in a loop. Or would you rather keep the module pure and add a separate script? I can also add a test for the runner itself, if you want that too.";
+    const { rerender } = render(<Subtitles subtitle={{ role: "question", text: long }} command={null} onCommand={vi.fn()} />);
+    const q = screen.getByTestId("pp-subtitle");
+    expect(q.textContent).toBe(long);
+    expect(q.style.webkitLineClamp).toBe("");
+    expect(q.style.maxHeight).toBe("40cqh");
+    expect(q.style.overflowY).toBe("auto");
+    expect(q.style.pointerEvents).toBe("auto");
+    rerender(<Subtitles subtitle={{ role: "agent", text: long }} command={null} onCommand={vi.fn()} />);
+    expect(screen.getByTestId("pp-subtitle").style.webkitLineClamp).toBe("2");
+  });
+});
