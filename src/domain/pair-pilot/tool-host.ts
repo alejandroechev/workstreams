@@ -32,7 +32,7 @@ export type PairUiEvent =
   | { type: "waiting_for_navigator"; question: string }
   | { type: "speech_stop" }
   /** A spoken sentence starts or ends (the subtitles and the timeline's beats). */
-  | { type: "sentence_start"; text: string }
+  | { type: "sentence_start"; text: string; reasoning?: boolean }
   | { type: "sentence_end" }
   /** An edit's chapter card (ADR 054). */
   | ({ type: "edit_chapter" } & ChapterInfo)

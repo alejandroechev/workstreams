@@ -531,3 +531,16 @@ test("header: two rows, wrapping in a narrow tile", async ({ page }) => {
     expect(b.x + b.width, id).toBeLessThanOrEqual(tileBox.x + tileBox.width + 1);
   }
 });
+
+test("the agent's reasoning shows as a 'Thinking:' subtitle and is read aloud once, at 1×", async ({ page }) => {
+  await start(page, { tiles: [pairTile({ speed: 30 })], thinkMs: 1500, msPerChar: 10 });
+  await startPairing(page);
+  await expect(page.locator('[data-testid="pp-subtitle"][data-role="reasoning"]')).toHaveText("Thinking: Deciding the next step: say.", { timeout: 15_000 });
+  await expect.poll(async () => (await spoken(page)).map((u) => u.text), { timeout: 15_000 }).toContain("Deciding the next step: say.");
+  await expect.poll(async () => (await spoken(page)).map((u) => u.text), { timeout: 20_000 }).toContain("Deciding the next step: type code.");
+  const texts = (await spoken(page)).map((u) => u.text);
+  expect(texts.filter((t) => t === "Deciding the next step: say.")).toHaveLength(1);
+  // Recorded: a replay shows it again.
+  await page.getByTestId("pp-timeline").click({ position: { x: 1, y: 5 } });
+  await expect(page.locator('[data-testid="pp-subtitle"][data-role="reasoning"]')).toBeVisible({ timeout: 15_000 });
+});

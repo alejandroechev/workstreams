@@ -10,7 +10,7 @@ import type { PairPlayback } from "../../domain/pair-pilot/controller";
 import { PLAY_SPEEDS, formatClock, type Chapter, type CommandState, type MarkerKind, type Subtitle } from "../../domain/pair-pilot/timeline";
 import { chapterPreview, chapterSegments, speedLabel } from "../../domain/pair-pilot/view";
 
-const SUBTITLE_COLORS: Record<Subtitle["role"], string> = { agent: "#f5f5f5", navigator: "#89b4fa", question: "#f9e2af" };
+const SUBTITLE_COLORS: Record<Subtitle["role"], string> = { agent: "#f5f5f5", navigator: "#89b4fa", question: "#f9e2af", reasoning: "#a6adc8" };
 
 /** A command chip's text: "node f.js → exit 0" (running: "node f.js …"). */
 export function commandChipText(c: CommandState): string {
@@ -46,9 +46,11 @@ export const Subtitles = forwardRef<HTMLDivElement, { subtitle: Subtitle | null;
             padding: "3px 10px",
             font: "14px/20px -apple-system, system-ui, sans-serif",
             fontWeight: p.subtitle.role === "question" ? 600 : 400,
+            // The agent's reasoning, read as narration: italic and dimmer.
+            fontStyle: p.subtitle.role === "reasoning" ? "italic" : "normal",
           }}
         >
-          {p.subtitle.text}
+          {p.subtitle.role === "reasoning" ? `Thinking: ${p.subtitle.text}` : p.subtitle.text}
         </div>
       )}
       {p.command && (

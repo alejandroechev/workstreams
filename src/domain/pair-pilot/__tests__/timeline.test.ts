@@ -597,3 +597,16 @@ describe("Timeline: the navigator's edits while driving (ADR 055)", () => {
     expect(tl.navigatorEdits("c.js", 300)).toEqual([]);
   });
 });
+
+describe("Timeline: reasoning sentences (user-reported)", () => {
+  it("shows as a 'reasoning' subtitle and replays like narration", async () => {
+    const { tl, at } = setup();
+    await at(100);
+    tl.record({ kind: "sentence", text: "Deciding.", reasoning: true });
+    await at(500);
+    expect(tl.subtitleAt(300)).toEqual({ role: "reasoning", text: "Deciding." });
+    tl.record({ kind: "sentence_end" });
+    expect(tl.subtitleAt(600)).toBeNull();
+    expect(tl.sentencesIn(0, 600).map((e) => e.text)).toEqual(["Deciding."]);
+  });
+});

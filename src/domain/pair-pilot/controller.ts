@@ -26,6 +26,7 @@ import { chipLabel, lineCount, sliceLines, withContext, type SelectionChip, type
 import { PLAY_SPEEDS, Playback, Timeline, applyEditor, type Chapter, type EditorInput, type CommandState, type EditStage, type FileVersion, type PlaySpeed, type Subtitle, type TimelineMarker } from "./timeline";
 import { lastActionLabel, latestReasoningLine, waitLabel } from "./view";
 import { voiceAt } from "./speech";
+import { ReasoningNarrator } from "./reasoning";
 import { SWITCH_PROMPT_NOTE } from "../session-switch";
 
 export const TRANSCRIPT_LIMIT = 200;
@@ -384,6 +385,9 @@ export class PairController {
   private thinkingSince: number | null = null;
   private lastAction: string | null = null;
   private reasoning: { id: string; text: string } | null = null;
+  /** The reasoning read aloud (user-reported): its sentences, one after another, until the agent acts. */
+  private readonly narrator = new ReasoningNarrator();
+  private reasoningRun: { ac: AbortController; chain: Promise<void>; showing: boolean } | null = null;
   /** The command running, and the built-in reads in flight (for the thinking card's state). */
   private commandRun: { command: string; since: number } | null = null;
   private readonly readsShown = new Map<string, { label: string; since: number }>();
@@ -476,6 +480,7 @@ export class PairController {
     if (this.disposed) return;
     // Closing while driving ends the drive: the edits are saved, and the agent hears of them with the next message.
     if (this.wheel !== "agent") this.endDriveUntold();
+    this.stopReasoning();
     this.cancelNav();
     if (this.turnActive) void this.stop();
     this.disposed = true;
@@ -530,6 +535,8 @@ export class PairController {
   }
 
   private setStatus(s: PairStatus): void {
+    // The agent acts (speaks, types, runs): its reasoning's narration stops, and what was queued is dropped.
+    if (s !== "thinking") this.stopReasoning();
     if (s === "thinking" && this.status !== "thinking") {
       this.thinkingSince = (this.deps.clock ?? realClock).now();
       this.reasoning = null;
@@ -1007,6 +1014,7 @@ export class PairController {
   stop(): Promise<void> {
     this.cancelNav();
     const wasActive = this.turnActive;
+    this.stopReasoning();
     this.addTranscript("system", "Stopped by the navigator.");
     this.stopped = true;
     // The in-flight edit's commit is cancelled natively before the engine is told.
@@ -1232,6 +1240,60 @@ export class PairController {
     return this.cliStatus();
   }
 
+  // ---- the reasoning, read aloud (user-reported) ----
+
+  /**
+   * Reads a reasoning sentence as narration: a "Thinking: …" subtitle and the
+   * voice (at 1× only, like all speech; muted, the subtitle alone), recorded
+   * on the timeline so a replay shows and speaks it. Only while the agent
+   * thinks at live; never over its own narration, which stops it.
+   */
+  private narrateReasoning(text: string): void {
+    if (this.status !== "thinking" || !this.turnActive || this.wheel !== "agent") return;
+    const run = (this.reasoningRun ??= { ac: new AbortController(), chain: Promise.resolve(), showing: false });
+    const { signal } = run.ac;
+    run.chain = run.chain.then(async () => {
+      // Shown and spoken at a live moment, in one step with the check (as the agent's sentences are).
+      for (;;) {
+        if (signal.aborted) return;
+        await this.gate.wait(signal);
+        if (signal.aborted) return;
+        const release = this.gate.tryEnter("step");
+        if (!release) continue;
+        try {
+          this.onUi({ type: "sentence_start", text, reasoning: true });
+          run.showing = true;
+        } finally {
+          release();
+        }
+        break;
+      }
+      try {
+        await this.deps.voice.speak(text, signal);
+      } catch {
+        /* a voice failure only ends the sentence */
+      } finally {
+        // A stop has ended it already, before whatever stopped it began.
+        if (run.showing) {
+          run.showing = false;
+          this.onUi({ type: "sentence_end" });
+        }
+      }
+    });
+  }
+
+  private stopReasoning(): void {
+    const run = this.reasoningRun;
+    if (!run) return;
+    this.reasoningRun = null;
+    run.ac.abort();
+    // Its subtitle ends now, so the agent's own next sentence shows (not a late end over it).
+    if (run.showing) {
+      run.showing = false;
+      this.onUi({ type: "sentence_end" });
+    }
+  }
+
   // ---- take the wheel (ADR 055) ----
 
   /**
@@ -1289,6 +1351,7 @@ export class PairController {
   }
 
   private startDriving(): void {
+    this.stopReasoning();
     this.wheel = "driving";
     this.drive = { seq: ++this.driveSeq, files: new Map(), timer: null, queue: Promise.resolve(), pending: 0, savedAt: null, error: null, ops: 0, finishing: false };
     this.deps.voice.cancel();
@@ -1644,6 +1707,7 @@ export class PairController {
         const id = event.id ?? "";
         const prior = this.reasoning?.id === id ? this.reasoning.text : "";
         this.reasoning = { id, text: event.delta ? prior + event.text : event.text };
+        for (const sentence of this.narrator.push(id, event.text, event.delta === true)) this.narrateReasoning(sentence);
         if (this.status === "thinking") this.changed();
         return;
       }
@@ -1660,6 +1724,7 @@ export class PairController {
   }
 
   private endTurn(): void {
+    this.stopReasoning();
     this.turnActive = false;
     this.applyGate();
     this.waitingQuestion = null;
@@ -1687,7 +1752,7 @@ export class PairController {
     if (input) return tl.record(input);
     switch (msg.type) {
       case "sentence_start":
-        return tl.record({ kind: "sentence", text: msg.text });
+        return tl.record(msg.reasoning ? { kind: "sentence", text: msg.text, reasoning: true } : { kind: "sentence", text: msg.text });
       case "sentence_end":
         return tl.record({ kind: "sentence_end" });
       case "term_start":

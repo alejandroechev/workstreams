@@ -768,7 +768,13 @@ tile; it works in the workstream's folder or worktree.
 - **Thinking.** While the agent works out its next step, a card over the
   slightly dimmed editor shows "Thinking… 0:07", what it did last ("after:
   node --test → exit 0"), the latest line of its reasoning when the model
-  streams one, and after 20 s "Still working — type to steer".
+  streams one, and after 20 s "Still working — type to steer". While a tool
+  works with nothing typed or spoken, the card says what it waits on:
+  "Running `node --test`… 0:12", "Reading fizzbuzz.js…", "Searching for
+  `fizzbuzz`…", or "Waiting for a tool…". The reasoning is also read aloud
+  (at 1×) and shown as an italic "Thinking: …" subtitle, each sentence once;
+  the agent's own words always win. Its questions are never cut short: a long
+  one scrolls in its own box.
 - **Interrupting.** The ask box keeps focus while the tile is focused, so a
   dictation tool types straight into it. It grows from 3 to 8 lines as you
   type (Shift+Enter for a new line), with the selection chips on their own row

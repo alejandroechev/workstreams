@@ -136,6 +136,23 @@ copilot-sdk 2.0.11, mapped to a `reasoning` event; hidden when absent), a
 "Still working — type to steer" hint after 20 s, and a shimmer on its top
 edge.
 
+Amended 2026-12-16 (user feedback):
+
+- The same card shows what a tool is waiting on, once it has lasted 0.7 s: a
+  command running ("Running `node --test`… 0:12"), a built-in read ("Reading
+  fizzbuzz.js…", "Searching for `fizzbuzz`…", "Finding `*.js`…") and, for
+  anything else, "Waiting for a tool…". The question waiting for an answer
+  keeps its own subtitle; nothing shows while rewound or driving.
+- The reasoning summary is also narration: each complete sentence, once (no
+  partial streaming deltas, no repeats, bold headings skipped, at most two per
+  update), shows as an italic, dimmer "Thinking: …" subtitle and is spoken (at
+  1× only; muted, the subtitle alone). It is recorded like the agent's
+  sentences, so a replay shows and speaks it. The agent's own narration wins:
+  when the agent speaks, types or runs, the reasoning stops and what was
+  queued is dropped.
+- The agent's question subtitle is never clamped: it wraps, and a very long
+  one scrolls in a box at most ~40% of the editor's height.
+
 ### 7 · The ask box
 
 A text box that grows from 3 to 8 lines; the selection chips on their own

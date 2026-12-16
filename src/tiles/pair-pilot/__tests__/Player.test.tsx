@@ -251,3 +251,14 @@ describe("the agent's question is always readable (user-reported)", () => {
     expect(screen.getByTestId("pp-subtitle").style.webkitLineClamp).toBe("2");
   });
 });
+
+describe("reasoning subtitles (user-reported)", () => {
+  it("are prefixed Thinking:, italic and dimmer", () => {
+    render(<Subtitles subtitle={{ role: "reasoning", text: "Deciding how to test it." }} command={null} onCommand={vi.fn()} />);
+    const sub = screen.getByTestId("pp-subtitle");
+    expect(sub.getAttribute("data-role")).toBe("reasoning");
+    expect(sub.textContent).toBe("Thinking: Deciding how to test it.");
+    expect(sub.style.fontStyle).toBe("italic");
+    expect(sub.style.webkitLineClamp).toBe("2");
+  });
+});
