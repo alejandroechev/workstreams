@@ -768,12 +768,30 @@ describe("ToolHost.runCommand never writes files (AT-5)", () => {
     ]);
   });
 
-  it("files a command changed anyway are named in a warning chip and in the result", async () => {
+  it("files a command changed (an install, a build, codegen) are steps the navigator sees, named in the result — no warning", async () => {
     const t = setup({ speed: 0, files: { "a.js": "x", "old.txt": "y" } });
     const r = await t.run(t.host.runCommand({ command: "npm run gen", explanation: "" }));
     expect(r).toMatch(/exit code 0/);
-    expect(r).toMatch(/WARNING: this command changed files in the workspace: a\.js \(modified\), gen\/out\.json \(added\), old\.txt \(deleted\)/);
-    expect(t.ui.transcriptLog.filter((e) => e.role === "warning").map((e) => e.text)).toEqual(["The command changed files: a.js, gen/out.json, old.txt"]);
+    expect(r).not.toMatch(/WARNING/);
+    expect(r).toMatch(/Files it changed \(shown to the navigator as steps\): a\.js \(modified\), gen\/out\.json \(added\), old\.txt \(deleted\)\./);
+    expect(t.ui.of("file_changed")).toEqual([
+      { type: "file_changed", path: "a.js", before: null, after: "changed", title: "Changed by `npm run gen`" },
+      { type: "file_changed", path: "gen/out.json", before: null, after: "{}", title: "Changed by `npm run gen`" },
+    ]);
+    expect(t.ui.transcriptLog.filter((e) => e.role === "warning")).toEqual([]);
+    expect(t.ui.transcriptLog.map((e) => e.text)).toContain("The command deleted old.txt.");
+  });
+
+  it("a very large changed file (a lockfile) is named, not recorded as a step", async () => {
+    const t = setup({ speed: 0, files: { "a.js": "x" } });
+    t.io.runCommand = async (command) => {
+      t.io.ran.push(command);
+      t.io.files.set(at("package-lock.json"), "x".repeat(300_000));
+      return { code: 0, output: "", timedOut: false, killed: false };
+    };
+    const r = await t.run(t.host.runCommand({ command: "npm install", explanation: "" }));
+    expect(r).toMatch(/package-lock\.json \(added\)/);
+    expect(t.ui.of("file_changed")).toEqual([]);
   });
 
   it("git mv runs (a move has nothing to type): the move is a step, Renamed `a` → `b`, with no warning", async () => {

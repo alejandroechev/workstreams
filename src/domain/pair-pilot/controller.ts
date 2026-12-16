@@ -1840,10 +1840,13 @@ export class PairController {
       }
       case "edit_phase":
         return tl.record(msg.ms === undefined ? { kind: "phase", phase: msg.phase } : { kind: "phase", phase: msg.phase, ms: msg.ms });
-      case "file_changed":
-        tl.recordFileChange(msg.path, msg.before, msg.after, msg.title);
+      case "file_changed": {
+        // A command's change comes without its before: the content the timeline last knew, so its marks are right.
+        const before = msg.before ?? (tl.hasFile(msg.path) ? tl.fileAt(msg.path, tl.now()) : null);
+        tl.recordFileChange(msg.path, before, msg.after, msg.title);
         if (this.liveDoc?.path === msg.path) this.liveDoc = { ...this.liveDoc, content: msg.after, caret: null, highlight: null };
         return tl.now();
+      }
     }
     return undefined;
   }

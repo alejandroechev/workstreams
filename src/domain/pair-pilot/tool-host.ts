@@ -1062,22 +1062,41 @@ export class ToolHost {
             ui.transcript("tool", `■ exit ${res.code ?? "?"}${res.timedOut ? " (timed out)" : ""}${res.killed ? " (killed)" : ""}`);
             ui.filesChanged();
             let changed = before ? diffSnapshots(before, (await this.snapshot()) ?? before) : [];
-            // A git mv: what it moved is a step (the file arrives, as it was), not a warning.
+            // A git mv: what it moved is a step (the file arrives, as it was).
             const moved = isGitMove(command) ? await this.recordMoves(command, changed) : "";
             if (moved) changed = changed.filter((c) => c.change === "modified");
-            if (changed.length > 0) ui.transcript("warning", `The command changed files: ${changed.map((c) => c.path).join(", ")}`);
+            // Tooling (an install, a build, codegen) changes files: each is a step the navigator sees.
+            const recorded = await this.recordCommandChanges(command, changed);
             const status = res.timedOut ? `TIMED OUT after ${Math.round(timeoutMs / 1000)} s and was killed` : `exit code ${res.code}`;
-            const warning =
-              changed.length > 0
-                ? `\nWARNING: this command changed files in the workspace: ${changed.map((c) => `${c.path} (${c.change})`).join(", ")}. Files must only change through type_code or replace_code; never use commands to write them.`
-                : "";
-            return `Command \`${command}\` finished: ${status}.${moved}${warning}\nOutput (last ${res.output.length} chars):\n${res.output}`;
+            return `Command \`${command}\` finished: ${status}.${moved}${recorded}\nOutput (last ${res.output.length} chars):\n${res.output}`;
           });
         }, run);
         if (!launched) return "aborted";
         return launched.value;
       },
     );
+  }
+
+  /**
+   * The files a command changed, as timeline steps ("Changed by `cmd`"; the
+   * controller fills in the content it last knew as the before), a deleted one
+   * as a note, a very large one (a lockfile) only named. The result's note, or
+   * "" when nothing changed.
+   */
+  private async recordCommandChanges(command: string, changed: ReadonlyArray<{ path: string; change: string }>): Promise<string> {
+    if (changed.length === 0) return "";
+    const { ui } = this.deps;
+    const short = command.length > 60 ? `${command.slice(0, 59)}…` : command;
+    for (const c of changed) {
+      if (c.change === "deleted") {
+        ui.transcript("system", `The command deleted ${c.path}.`);
+        continue;
+      }
+      const now = await this.deps.io.readFile(resolveInWorkspace(this.deps.workspace, c.path)).catch(() => null);
+      if (now && now.content.length <= RECORD_LIMIT) ui.broadcast({ type: "file_changed", path: c.path, before: null, after: now.content, title: `Changed by \`${short}\`` });
+    }
+    ui.filesChanged();
+    return `\nFiles it changed (shown to the navigator as steps): ${changed.map((c) => `${c.path} (${c.change})`).join(", ")}.`;
   }
 
   /** A git mv's moves as timeline steps ("Renamed `a` → `b`"); the result's note, or "" when nothing moved. */
@@ -1168,6 +1187,9 @@ function answered(text: string): string {
 }
 
 /** What changed between two snapshots, sorted by path. */
+/** A changed file larger than this (a lockfile) is named, not recorded as a step. */
+const RECORD_LIMIT = 256_000;
+
 export function diffSnapshots(before: Record<string, string>, after: Record<string, string>): Array<{ path: string; change: "added" | "modified" | "deleted" }> {
   const out: Array<{ path: string; change: "added" | "modified" | "deleted" }> = [];
   for (const [path, hash] of Object.entries(after)) {

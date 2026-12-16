@@ -1,6 +1,8 @@
 /**
- * run_command is for running, testing and inspecting; every file change goes
- * through type_code / replace_code so the navigator sees it typed (ADR 051).
+ * run_command is for running, testing, inspecting and project tooling (an
+ * install, a build, codegen: what they change is shown as steps); every
+ * hand-written change goes through type_code / replace_code so the navigator
+ * sees it typed (ADR 051).
  * This matcher refuses commands that plainly write files. It is a guard for
  * an honest agent, not a sandbox: the snapshot after each command reports
  * anything that still changed.
@@ -116,7 +118,7 @@ export function fileWritingReason(command: string): string | null {
 
 /** The tool result for a refused command. */
 export function refusedCommand(command: string, reason: string): string {
-  return `REFUSED: \`${command}\` was NOT run because ${reason}. run_command is only for running, testing and inspecting. Create or change files with type_code or replace_code, so the navigator watches every change being typed. To move or rename a file use \`git mv\`; you cannot delete files — if that is needed, ask the navigator to do it with ask_navigator.`;
+  return `REFUSED: \`${command}\` was NOT run because ${reason}. run_command is for running, testing, inspecting and project tooling (installs, builds, codegen, formatters). Create or change source files with type_code or replace_code, so the navigator watches every change being typed. To move or rename a file use \`git mv\`; you cannot delete files — if that is needed, ask the navigator to do it with ask_navigator.`;
 }
 
 /** `git mv` somewhere in the command: its moved files are shown as a step, not warned about. */

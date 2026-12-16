@@ -63,7 +63,8 @@ class StubPort implements PairPilotPort {
   snapshots = 0;
   async snapshot() {
     this.snapshots++;
-    return Object.fromEntries([...this.files].map(([p, c]) => [p, `h:${c}`]));
+    // Relative to the workspace, as the real ports give it.
+    return Object.fromEntries([...this.files].map(([p, c]) => [p.replace(/^\/ws\//, ""), `h:${c}`]));
   }
   runCommand(_t: string, req: { mountId: string; runId: string; command: string }, onOutput: (d: string) => void): Promise<PairCommandResult> {
     onOutput("FizzBuzz\n");
@@ -1512,6 +1513,29 @@ describe("PairController at 16×", () => {
     await runUntil(clock, () => port.files.get("/ws/a.js") === code, 400);
     // 640 chars at 20 × 16 = 320 chars/s: about 2 s, not the 32 s of 1×.
     expect(clock.now() - started).toBeLessThan(4_000);
+  });
+});
+
+describe("PairController: files a command changes are steps (user-requested: tooling may write files)", () => {
+  const call = (port: StubPort, id: string, name: string, args: Record<string, unknown>) => port.handlers!.onToolCall({ callId: id, name, args });
+
+  it("a file a command reformatted is a step whose before is the content the timeline knew", async () => {
+    const { c, port, clock } = setup();
+    c.start("build it");
+    let typed: string | undefined;
+    void call(port, "1", "type_code", { path: "a.js", code: "one\ntwo\n", explanation: "" }).then((r) => (typed = r));
+    await runUntil(clock, () => typed !== undefined);
+    port.runCommand = async (_t, _req, onOutput) => {
+      port.files.set("/ws/a.js", "one\nTWO\n");
+      onOutput("");
+      return { code: 0, output: "", timedOut: false, killed: false };
+    };
+    let ran: string | undefined;
+    void call(port, "2", "run_command", { command: "npm run fmt", explanation: "" }).then((r) => (ran = r));
+    await runUntil(clock, () => ran !== undefined);
+    expect(ran).toMatch(/Files it changed \(shown to the navigator as steps\): a\.js \(modified\)/);
+    const step = c.snapshot().playback.chapters.find((ch) => ch.title === "Changed by `npm run fmt`");
+    expect(step).toMatchObject({ file: "a.js", mode: "overwrite", startLine: 2, endLine: 2 });
   });
 });
 

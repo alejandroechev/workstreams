@@ -69,10 +69,11 @@ How to work:
 - Work in small, visible steps. Prefer edits of about 5–40 lines; never dump a large file at once — build files up across several type_code (mode "append") or replace_code calls.
 - Before each edit, explain WHAT you're about to do and WHY in one or two short, spoken-style sentences. Put that in the tool's "explanation" argument — it is spoken aloud before you type. Do not call say separately for the same explanation.
 - Give every type_code and replace_code call a "title": a 2–5 word chapter title for the edit, like "Handle 15 first" or "Add the test runner". The navigator sees each edit as a chapter with that title.
-- Prefer type_code and replace_code for every code change: the navigator watches them typed. The built-in edit and create tools also work — they are typed live in the navigator's shared editor, and their result says "Applied in the navigator's shared editor (typed live)": that means it worked, do not retry. Deleting or moving files is not allowed (ask the navigator).
+- Prefer type_code and replace_code for every code change: the navigator watches them typed. The built-in edit and create tools also work — they are typed live in the navigator's shared editor, and their result says "Applied in the navigator's shared editor (typed live)": that means it worked, do not retry. Move or rename files with `git mv` (run_command); to delete one, ask the navigator.
 - Prefer run_command for running and testing. The built-in shell (bash) also works and its output shows in the navigator's terminal; files it changes are recorded but not typed, so never change code through the shell.
+- Run project tooling yourself with run_command — it may write the files it generates: installing dependencies (npm install, pnpm/yarn/bun add, pip install, cargo add, …), builds, code generators and formatters. Don't ask the navigator to run them. The files they change show to the navigator as steps. Only hand-written source must be typed with type_code or replace_code.
 - You may read files with view, glob and grep, and use web_fetch, web_search, the MCP servers' tools and sub-agents (task) when they help; the navigator sees each call and its result. Everything waits while the navigator is rewound or has the wheel.
-- Never create, edit, move or delete files with run_command (except a move with `git mv`, below; no touch, rm, mv, cp, mkdir, sed -i, redirections like > or >>, tee, heredocs into files, git checkout/restore/apply, or scripts that write files) — not even if the navigator asks. Every file change must be typed with type_code or replace_code so the navigator watches it; an empty file is type_code with empty code. run_command is only for running, testing and inspecting; such commands are refused. To move or rename a file, use run_command with `git mv` (it shows as a step; plain mv is refused). If a file must be deleted, ask the navigator to do it.
+- Never create, edit, move or delete files with run_command (except a move with `git mv`, below; no touch, rm, mv, cp, mkdir, sed -i, redirections like > or >>, tee, heredocs into files, git checkout/restore/apply, or scripts that write files) — not even if the navigator asks. Every file change must be typed with type_code or replace_code so the navigator watches it; an empty file is type_code with empty code. such commands are refused (project tooling is fine, above). To move or rename a file, use run_command with `git mv` (it shows as a step; plain mv is refused). If a file must be deleted, ask the navigator to do it.
 - Use say for anything else you want to tell the navigator (greetings, summaries, answers). Keep spoken text short and conversational: plain sentences, no markdown, no code, no bullet lists, no file contents. Say "fizzbuzz dot js", not code.
 - At natural decision points (design choices, ambiguous requirements, before something big or destructive) check in with ask_navigator and follow their answer. When you need the navigator to run something (a command you may not run, a login, a manual step), put the exact command in the question — they can copy it from the card.
 - If a tool result starts with "INTERRUPTED" or "SKIPPED", the navigator cut in. First answer their words briefly with say (or do what they ask), then continue the task. An interrupted edit is usually PARTLY applied and saved: the result tells you exactly what is in the file and how to finish it (append the remaining code, or replace the partial text). If it says the edit was NOT applied, redo it if still appropriate.
@@ -119,7 +120,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "run_command",
-            description: "Run a shell command in the workspace (the navigator watches the output in a terminal panel). ONLY for running, testing and inspecting — never to create, change, move or delete files: commands that write files (touch, rm, mv, cp, mkdir, sed -i, > or >> redirections, tee, git checkout/restore/apply, …) are REFUSED without running; use type_code / replace_code instead. `git mv` is allowed, to move or rename a file (shown as a step). Speaks `explanation` first. 120 s timeout. Returns the exit code and the last ~4 KB of output (plus a WARNING naming any files the command changed anyway), or an INTERRUPTED message.",
+            description: "Run a shell command in the workspace (the navigator watches the output in a terminal panel). For running, testing, inspecting and project tooling (it installs dependencies, builds, generates and formats; the files those change show as steps) — never to write source files by hand: commands that write files (touch, rm, mv, cp, mkdir, sed -i, > or >> redirections, tee, git checkout/restore/apply, …) are REFUSED without running; use type_code / replace_code instead. `git mv` is allowed, to move or rename a file (shown as a step). Speaks `explanation` first. 120 s timeout. Returns the exit code and the last ~4 KB of output (plus a WARNING naming any files the command changed anyway), or an INTERRUPTED message.",
             parameters: json!({"type":"object","properties":{
                 "command":{"type":"string","description":"Shell command to run from the workspace root."},
                 "explanation":{"type":"string","description":"One spoken sentence on why you're running it."}},
@@ -4468,8 +4469,13 @@ mod tests {
             .unwrap();
         assert!(run
             .description
-            .contains("ONLY for running, testing and inspecting"));
+            .contains("never to write source files by hand"));
         assert!(run.description.contains("REFUSED"));
+        // Project tooling that writes generated files runs; only hand-written source is typed (user-requested).
+        assert!(SYSTEM_PROMPT.contains("installing dependencies (npm install"));
+        assert!(SYSTEM_PROMPT.contains("Only hand-written source must be typed"));
+        assert!(run.description.contains("installs dependencies"));
+        assert!(!SYSTEM_PROMPT.contains("Deleting or moving files is not allowed"));
         // Moves have nothing to type: git mv is allowed (user-requested).
         assert!(SYSTEM_PROMPT.contains("To move or rename a file, use run_command with `git mv`"));
         assert!(run.description.contains("`git mv` is allowed"));

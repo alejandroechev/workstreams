@@ -399,17 +399,20 @@ test("an interruption retires queued parallel calls: they never run (f2)", async
   expect(await transcriptTexts(page, "agent")).not.toContain("Agent: Both files are written.");
 });
 
-test("AT-5 (offline): a command that writes files is refused, the file is typed, and files a command changed anyway are flagged", async ({ page }) => {
+test("AT-5 (offline): a command that writes files is refused, the file is typed, and files a command changed are steps", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 60 })] });
   await startPairing(page, "Create notes.txt with a shell command");
   await expect.poll(() => transcriptTexts(page, "agent"), { timeout: 30_000 }).toContain("Agent: Notes dot txt is created. The test run also updated a snapshot file.");
   const warnings = await page.getByTestId("pp-warning").allTextContents();
   expect(warnings[0]).toMatch(/^Refused: touch notes\.txt — it uses touch/);
-  expect(warnings[1]).toBe("The command changed files: fizzbuzz.test.js.snapshot");
+  expect(warnings).toHaveLength(1);
   const results = (await page.evaluate(() => (window as unknown as { __WS_PAIR_LOG__: Array<Record<string, unknown>> }).__WS_PAIR_LOG__)).filter((l) => l.kind === "tool_result");
   expect(String(results[0].result)).toMatch(/^REFUSED/);
   expect(results[1]).toMatchObject({ name: "type_code", args: { path: "notes.txt" } });
-  expect(String(results[2].result)).toMatch(/WARNING: this command changed files in the workspace: fizzbuzz\.test\.js\.snapshot \(added\)/);
+  expect(String(results[2].result)).toMatch(/Files it changed \(shown to the navigator as steps\): fizzbuzz\.test\.js\.snapshot \(added\)/);
+  expect(String(results[2].result)).not.toMatch(/WARNING/);
+  await openPane(page, "changes");
+  await expect(page.locator('[data-testid="pp-change"]').filter({ hasText: "Changed by `node --test --test-update-snapshots`" })).toHaveCount(1);
   // The terminal never ran the refused command.
   await openPane(page, "tools");
   await expect(page.getByTestId("pp-terminal")).not.toContainText("touch notes.txt");

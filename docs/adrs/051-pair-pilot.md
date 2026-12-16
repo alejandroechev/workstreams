@@ -167,7 +167,11 @@ copied and adapted (no shared package) into `src/domain/pair-pilot/`:
   a warning chip in the transcript. The workspace is snapshotted (path to
   hash, skipping `node_modules`, `.git` and build output) before and after
   every command; files it changed anyway (a test runner updating snapshots)
-  are named in a warning chip and in the tool result.
+  are named in a warning chip and in the tool result. *Amended 2026-12-16
+  (user-requested): project tooling (installs, builds, codegen, formatters)
+  is allowed and the prompt says so; the files a command changes are
+  "Changed by `cmd`" timeline steps (before: the content the timeline knew;
+  over 256 KB only named), and the result lists them, with no warning.*
 - **The router:** a navigator message answers `ask_navigator`, interrupts the
   running tool, is queued while the agent thinks, or starts a new turn when
   idle.
