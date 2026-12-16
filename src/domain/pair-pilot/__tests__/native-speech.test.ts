@@ -334,3 +334,28 @@ describe("native commands are serialized and a stop targets its utterances (revi
     expect(port.stops).toBe(0);
   });
 });
+
+describe("the native voice after a rewind (user-reported)", () => {
+  it("the replay channel speaks in the chosen voice though only the live channel listed the voices; the voice lab's choice stays its own", async () => {
+    const port = new FakePort();
+    const mk = (ch: string) => new WebSpeaker({ ...nativeSpeechDeps(ch, port), clock: new ManualClock(), gate: new PauseGate(), onCaption: () => {} });
+    const live = mk("t9");
+    const replay = mk("t9#replay");
+    const lab = mk("t9#lab");
+    await live.loadVoices();
+    for (const s of [live, replay]) s.setVoice("com.apple.voice.premium.en-US.Ava");
+    lab.setVoice("com.apple.voice.compact.en-US.Samantha");
+    void lab.speak("Lab sample.", new AbortController().signal);
+    await flush();
+    await flush();
+    port.emit({ utterance: port.spoken[0]!.utterance, kind: "finish" });
+    await flush();
+    void replay.speak("Replayed sentence.", new AbortController().signal);
+    await flush();
+    await flush();
+    expect(port.spoken.map((s) => [s.text, s.voiceId])).toEqual([
+      ["Lab sample.", "com.apple.voice.compact.en-US.Samantha"],
+      ["Replayed sentence.", "com.apple.voice.premium.en-US.Ava"],
+    ]);
+  });
+});

@@ -258,6 +258,19 @@ export class WebSpeaker {
     return this.voices;
   }
 
+  /**
+   * The chosen voice for an utterance: from this speaker's list, else the
+   * engine's own — a channel that never listed the voices itself (the replay
+   * and lab channels) still speaks in the chosen voice, not the system's
+   * default (user-reported: the wrong voice after a rewind).
+   */
+  private chosenVoice(): SpeechSynthesisVoice | undefined {
+    const id = this.voiceName;
+    if (!id) return undefined;
+    const find = (list: readonly SpeechSynthesisVoice[]) => list.find((v) => v.voiceURI === id) ?? list.find((v) => v.name === id);
+    return find(this.voices) ?? find(this.synth?.getVoices() ?? []);
+  }
+
   /** A voice by its id (voiceURI) or, as v1 stored it, its name. */
   setVoice(idOrName: string | null): void {
     this.voiceName = idOrName;
@@ -328,7 +341,7 @@ export class WebSpeaker {
     const u = this.deps.makeUtterance!(sentence);
     // The rate follows the player's speed, clamped to what the voice allows.
     u.rate = clampRate(this.rate * this.playSpeed);
-    const voice = this.voiceName ? this.voices.find((v) => v.voiceURI === this.voiceName) ?? this.voices.find((v) => v.name === this.voiceName) : undefined;
+    const voice = this.chosenVoice();
     if (voice) {
       u.voice = voice;
       u.lang = voice.lang;

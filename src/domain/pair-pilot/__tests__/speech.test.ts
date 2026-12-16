@@ -580,3 +580,22 @@ describe("crossing 1.5× silences what is already playing, queued or parked (rev
     expect(real.spoken.map((x) => x.text)).toEqual(["Parked sentence here."]);
   });
 });
+
+describe("the chosen voice on every channel (user-reported: wrong voice after rewind)", () => {
+  it("a speaker that never listed the voices itself (the replay channel) still speaks in the chosen one, by id or name", async () => {
+    const t = setup();
+    t.synth.voices = [
+      { name: "Samantha", lang: "en-US", voiceURI: "id.samantha" },
+      { name: "Daniel", lang: "en-GB", voiceURI: "id.daniel" },
+    ] as unknown as Voice[];
+    t.speaker.setVoice("id.daniel");
+    void t.speaker.speak("Replayed.", new AbortController().signal);
+    await flush();
+    expect(t.synth.spoken[0]).toMatchObject({ text: "Replayed.", voice: "Daniel" });
+    t.synth.finishCurrent();
+    t.speaker.setVoice("Samantha");
+    void t.speaker.speak("Again.", new AbortController().signal);
+    await flush();
+    expect(t.synth.spoken[1]).toMatchObject({ voice: "Samantha" });
+  });
+});
