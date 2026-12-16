@@ -23,6 +23,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import type { Project } from "./types";
+import type { PairDefaults } from "./pair-pilot/types";
 
 const LEGACY_STORAGE_KEY = "ws.app-settings.v1";
 
@@ -266,6 +267,7 @@ export async function hydrateAppSettings(): Promise<AppSettings> {
   if (hydrated) return cached;
   const legacy = consumeLegacyLocalStorage();
   const sql = await readSqlSettings();
+  await hydratePairDefaults();
   const merged = sanitize({ ...DEFAULT_SETTINGS, ...legacy, ...sql });
   cached = merged;
   hydrated = true;
@@ -358,11 +360,103 @@ export function subscribeAppSettings(listener: Listener): () => void {
   };
 }
 
+// ---- Pair Pilot settings, global for every tile (user-requested) ----
+
+/** One JSON row in the settings table; also cached in localStorage where there is no Tauri (dev, E2E). */
+const PAIR_KEY = "pair.defaults";
+const PAIR_LOCAL_KEY = "ws.pair-defaults";
+let pairDefaults: PairDefaults | null = null;
+const pairListeners = new Set<(d: PairDefaults) => void>();
+
+const PAIR_FIELDS: Record<keyof PairDefaults, (v: unknown) => boolean> = {
+  model: (v) => typeof v === "string" && v.trim().length > 0,
+  voice: (v) => v === null || (typeof v === "string" && v.length > 0),
+  rate: (v) => typeof v === "number" && Number.isFinite(v),
+  muted: (v) => typeof v === "boolean",
+  speed: (v) => typeof v === "number" && Number.isFinite(v),
+  playSpeed: (v) => typeof v === "number" && Number.isFinite(v),
+  pauseMs: (v) => typeof v === "number" && Number.isFinite(v),
+  narrateFirst: (v) => typeof v === "boolean",
+  followFile: (v) => typeof v === "boolean",
+  followScroll: (v) => typeof v === "boolean",
+  marks: (v) => v === "marks" || v === "inline" || v === "off",
+  baseline: (v) => v === "session" || v === "message" || v === "edit",
+  pane: (v) => v === null || v === "changes" || v === "chat" || v === "tools" || v === "settings",
+};
+
+/** Only the known Pair Pilot settings, each of the right type. */
+export function sanitizePairDefaults(raw: unknown): PairDefaults {
+  const out: Record<string, unknown> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [k, ok] of Object.entries(PAIR_FIELDS)) {
+    const v = (raw as Record<string, unknown>)[k];
+    if (v !== undefined && ok(v)) out[k] = v;
+  }
+  return out as PairDefaults;
+}
+
+/** The Pair Pilot settings every tile uses; null until any was saved. */
+export function getPairDefaults(): PairDefaults | null {
+  return pairDefaults;
+}
+
+/** Saves the given Pair Pilot settings for every tile; notifies (and writes) only when something changed. */
+export function setPairDefaults(next: Partial<PairDefaults>): void {
+  const merged = sanitizePairDefaults({ ...(pairDefaults ?? {}), ...next });
+  const json = JSON.stringify(merged);
+  if (pairDefaults !== null && json === JSON.stringify(pairDefaults)) return;
+  pairDefaults = merged;
+  try {
+    globalThis.localStorage?.setItem(PAIR_LOCAL_KEY, json);
+  } catch {
+    /* ignore */
+  }
+  void invoke("set_setting", { key: PAIR_KEY, value: json }).catch(() => {});
+  for (const l of pairListeners) {
+    try {
+      l(merged);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export function subscribePairDefaults(listener: (d: PairDefaults) => void): () => void {
+  pairListeners.add(listener);
+  return () => {
+    pairListeners.delete(listener);
+  };
+}
+
+async function hydratePairDefaults(): Promise<void> {
+  let raw: string | null = null;
+  try {
+    raw = await invoke<string | null>("get_setting", { key: PAIR_KEY });
+  } catch {
+    /* not on Tauri */
+  }
+  if (raw === null) {
+    try {
+      raw = globalThis.localStorage?.getItem(PAIR_LOCAL_KEY) ?? null;
+    } catch {
+      /* ignore */
+    }
+  }
+  if (raw === null) return;
+  try {
+    pairDefaults = sanitizePairDefaults(JSON.parse(raw));
+  } catch {
+    /* a broken row is ignored */
+  }
+}
+
 /** Test-only: clear cache + hydration so the next get reads fresh. */
 export function _resetAppSettingsCacheForTests(): void {
   cached = { ...DEFAULT_SETTINGS };
   hydrated = false;
   listeners.clear();
+  pairDefaults = null;
+  pairListeners.clear();
 }
 
 // Expose a tiny debug bridge so CDP/E2E probes can set settings directly

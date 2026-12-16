@@ -162,6 +162,27 @@ export interface PairSettings {
   followScroll?: boolean;
 }
 
+/**
+ * The Pair Pilot settings, global for every tile and session (user-requested):
+ * saved in the app's settings table, applied everywhere, live.
+ */
+export interface PairDefaults {
+  model?: string;
+  voice?: string | null;
+  rate?: number;
+  muted?: boolean;
+  /** Base typing speed (chars/s), and the player's speed. */
+  speed?: number;
+  playSpeed?: number;
+  pauseMs?: number;
+  narrateFirst?: boolean;
+  followFile?: boolean;
+  followScroll?: boolean;
+  marks?: "marks" | "inline" | "off";
+  baseline?: "session" | "message" | "edit";
+  pane?: "changes" | "chat" | "tools" | "settings" | null;
+}
+
 /** What the tile persists in its config_json under `pair`. */
 export interface PairTileConfig {
   model?: string;

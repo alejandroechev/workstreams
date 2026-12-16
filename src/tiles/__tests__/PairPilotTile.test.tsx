@@ -5,6 +5,7 @@ import { MemoryBackend } from "../../backend/memory-backend";
 import PairPilotTile, { readPairConfig, writePairConfig } from "../PairPilotTile";
 import { FAKE_FIZZBUZZ } from "../../domain/pair-pilot/fake-agent";
 import { fakeMonaco } from "../pair-pilot/__tests__/fake-monaco";
+import { _resetAppSettingsCacheForTests, getPairDefaults } from "../../domain/app-settings";
 
 vi.mock("@monaco-editor/react", async () => ({ default: (await import("../pair-pilot/__tests__/fake-monaco")).FakeMonacoEditor }));
 vi.mock("../RepoExplorerTile", () => ({
@@ -68,6 +69,8 @@ async function openWithSwitcher(name: string) {
 }
 
 beforeEach(() => {
+  // The Pair Pilot settings are global: each test starts without any.
+  _resetAppSettingsCacheForTests();
   (window as unknown as Record<string, unknown>).__WS_PAIR_FAKE_THINK_MS__ = 0;
   installSpeech();
 });
@@ -633,4 +636,54 @@ describe("take the wheel: review fixes (ADR 055)", () => {
     await waitFor(() => expect(screen.queryByTestId("pp-driving-banner")).toBeNull());
     expect(ask.value).toBe("");
   }, 15_000);
+});
+
+describe("Pair Pilot settings are global (user-requested)", () => {
+  const started = { transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] };
+  beforeEach(() => _resetAppSettingsCacheForTests());
+
+  function two() {
+    const backend = new MemoryBackend();
+    const tile = (id: string, config: Record<string, unknown>) => (
+      <div data-testid={`wrap-${id}`}>
+        <PairPilotTile tileId={id} workstreamDir={W} isFocused={false} configJson={JSON.stringify({ pair: config })} onConfigChange={() => {}} />
+      </div>
+    );
+    return { backend, tile };
+  }
+
+  it("a setting changed in one tile is used by the others, live, and by a new tile", async () => {
+    const { backend, tile } = two();
+    const { rerender } = render(
+      <BackendProvider backend={backend}>
+        {tile("a", started)}
+        {tile("b", started)}
+      </BackendProvider>,
+    );
+    const within = (id: string) => screen.getByTestId(`wrap-${id}`);
+    await waitFor(() => expect(within("a").querySelector('[data-testid="pp-tile"]')).not.toBeNull());
+    fireEvent.click(within("a").querySelector('[data-testid="pp-rail-settings"]')!);
+    fireEvent.click(within("a").querySelector('[data-testid="pp-mute"]')!);
+    fireEvent.click(within("a").querySelector('[data-testid="pp-marks-inline"]')!);
+    expect(getPairDefaults()).toMatchObject({ muted: true, marks: "inline", pane: "settings" });
+    // Tile b follows at once: muted, inline marks, the Settings pane open.
+    await waitFor(() => expect(within("b").querySelector('[data-testid="pp-mute"]')?.getAttribute("aria-pressed")).toBe("true"));
+    expect(within("b").querySelector('[data-testid="pp-marks-inline"]')!.getAttribute("aria-pressed")).toBe("true");
+    // A new tile starts with them.
+    rerender(
+      <BackendProvider backend={backend}>
+        {tile("a", started)}
+        {tile("b", started)}
+        {tile("c", started)}
+      </BackendProvider>,
+    );
+    await waitFor(() => expect(within("c").querySelector('[data-testid="pp-mute"]')?.getAttribute("aria-pressed")).toBe("true"));
+    expect(within("c").querySelector('[data-testid="pp-marks-inline"]')!.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("with no global settings yet, they are seeded from the tile's own saved ones", async () => {
+    setup(JSON.stringify({ pair: { ...started, speed: 41, narrateFirst: false, marks: "off", voice: "Daniel" } }));
+    await screen.findByTestId("pp-tile");
+    await waitFor(() => expect(getPairDefaults()).toMatchObject({ speed: 41, narrateFirst: false, marks: "off", voice: "Daniel" }));
+  });
 });

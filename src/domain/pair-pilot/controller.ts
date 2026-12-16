@@ -13,6 +13,7 @@ import {
   DEFAULT_PAIR_MODEL,
   type PairAgentEvent,
   type PairCliRequest,
+  type PairDefaults,
   type PairPilotPort,
   type PairSettings,
   type PairStatus,
@@ -1110,6 +1111,44 @@ export class PairController {
     if (this.settings.followScroll === on) return;
     this.settings.followScroll = on;
     this.persistAndChange();
+  }
+
+  /**
+   * The global Pair Pilot settings, changed in another tile (user-requested):
+   * applies what differs, persisting once. The voice, rate and the tile's own
+   * view settings are the tile's to apply.
+   */
+  applySettings(d: PairDefaults): void {
+    let changed = false;
+    if (d.model !== undefined && d.model !== this.model) {
+      this.model = d.model;
+      changed = true;
+    }
+    if (d.speed !== undefined && d.speed !== this.settings.speed) {
+      this.settings.speed = Math.max(0, d.speed);
+      changed = true;
+    }
+    if (d.muted !== undefined && d.muted !== this.settings.muted) {
+      this.settings.muted = d.muted;
+      this.deps.voice.setMuted(d.muted);
+      this.deps.replayVoice?.setMuted(d.muted);
+      changed = true;
+    }
+    if (d.pauseMs !== undefined && clampPause(d.pauseMs) !== this.settings.pauseMs) {
+      this.settings.pauseMs = clampPause(d.pauseMs);
+      changed = true;
+    }
+    for (const key of ["narrateFirst", "followFile", "followScroll"] as const) {
+      if (d[key] !== undefined && d[key] !== this.settings[key]) {
+        this.settings[key] = d[key];
+        changed = true;
+      }
+    }
+    if (d.playSpeed !== undefined && d.playSpeed !== this.playback.speed && this.playback.setSpeed(d.playSpeed)) {
+      this.applyVoiceSpeed();
+      changed = true;
+    }
+    if (changed) this.persistAndChange();
   }
 
   cliStatus(): PairCliStatus {

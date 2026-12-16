@@ -86,7 +86,7 @@ for (const kind of ["folder", "worktree"] as const) {
   });
 }
 
-test("AT-3: the model picker lists the backend's models, defaults to claude-opus-5.5, and remembers the choice per tile", async ({ page }) => {
+test("AT-3: the model picker lists the backend's models, defaults to claude-opus-5.5, and remembers the choice for every tile (ADR 056)", async ({ page }) => {
   await start(page, { tiles: [pairTile({}, "Pair A")] });
   const picker = page.getByTestId("pp-model");
   await expect.poll(() => picker.locator("option").allTextContents()).toEqual(MODELS);
@@ -97,8 +97,10 @@ test("AT-3: the model picker lists the backend's models, defaults to claude-opus
   await page.getByTestId("add-tile-button").click();
   await page.getByTestId("add-tile-item-pair-pilot").click();
   await expect(page.getByTestId("pp-model")).toHaveCount(2);
-  await expect(page.getByTestId("pp-model").nth(1)).toHaveValue("claude-opus-5.5");
-  await expect(page.getByTestId("pp-model").nth(0)).toHaveValue("gpt-6.2-sol");
+  // The settings are global: a new tile starts with the chosen model, and a change in one is everyone's.
+  await expect(page.getByTestId("pp-model").nth(1)).toHaveValue("gpt-6.2-sol");
+  await page.getByTestId("pp-model").nth(1).selectOption("claude-sonnet-5.5");
+  await expect(page.getByTestId("pp-model").nth(0)).toHaveValue("claude-sonnet-5.5");
 });
 
 test("AT-4: code appears gradually, explained and spoken, and is saved when the edit completes", async ({ page }) => {

@@ -22,7 +22,7 @@ import { normalizeRel } from "../domain/pair-pilot/paths";
 import { BaselineMemo, type ChangeBaseline } from "../domain/pair-pilot/timeline";
 import { ConfigPersister } from "../domain/pair-pilot/persist";
 import { chipLabel, type SelectionChip } from "../domain/pair-pilot/context";
-import { getAppSettings } from "../domain/app-settings";
+import { getAppSettings, getPairDefaults, sanitizePairDefaults, setPairDefaults, subscribePairDefaults } from "../domain/app-settings";
 import { pairActivity } from "../domain/session-switch";
 import { AskBox, type EditorSelection, Pane, PairEditor, Rail, SettingsPane, StartScreen, ToolsPane, Transcript, type VoiceOption } from "./pair-pilot/PairPanels";
 import { PlayerBar, Subtitles } from "./pair-pilot/Player";
@@ -85,7 +85,8 @@ export default function PairPilotTile({ tileId, workstreamDir, isFocused, workst
 function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, configJson, onConfigChange }: Omit<Props, "workstreamDir"> & { workspace: string }) {
   const backend = useBackend();
   const port = useMemo(() => backend.pairPilot(), [backend]);
-  const initial = useRef(readPairConfig(configJson));
+  // The Pair Pilot settings are global (user-requested): they win over the tile's own saved ones.
+  const initial = useRef<PairTileConfig>({ ...readPairConfig(configJson), ...(getPairDefaults() ?? {}) });
   const latestConfig = useRef(configJson);
   latestConfig.current = configJson;
   const onConfigChangeRef = useRef(onConfigChange);
@@ -94,8 +95,11 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const [rate, setRate] = useState<number>(clampRate(initial.current.rate ?? DEFAULT_RATE));
   const [marks, setMarks] = useState<MarkMode>(readMarkMode(initial.current.marks));
   const [baseline, setBaseline] = useState<ChangeBaseline>(readBaseline(initial.current.baseline));
+  const [pane, setPane] = useState<PaneId | null>(readPane(initial.current.pane));
   const extras = useRef<{ voice: string | null; rate: number; pane: PaneId | null; marks: MarkMode; baseline: ChangeBaseline }>({ voice, rate, pane: readPane(initial.current.pane), marks, baseline });
 
+  /** Saves this tile's settings as everyone's (a no-op when nothing changed). */
+  const publish = useCallback((cfg: PairTileConfig) => setPairDefaults(sanitizePairDefaults({ ...cfg, ...extras.current })), []);
   const persister = useMemo(
     () =>
       new ConfigPersister((cfg) => {
@@ -132,7 +136,10 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       initial: initial.current,
       cliCommand: getAppSettings().copilotCommand,
       onChange: setSnapshot,
-      onPersist: (cfg, urgent) => persister.save(cfg, urgent),
+      onPersist: (cfg, urgent) => {
+        persister.save(cfg, urgent);
+        publish(cfg);
+      },
       trace: tracer(tileId),
     });
     return { controller, speaker, replaySpeaker, labSpeaker };
@@ -149,7 +156,35 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       const w = window as unknown as { __WS_PAIR_CONTROLLERS__?: Record<string, PairController> };
       (w.__WS_PAIR_CONTROLLERS__ ??= {})[tileId] = controller;
     }
+    // No global settings yet: this tile's saved ones become them (migration from per-tile settings).
+    if (getPairDefaults() === null) {
+      const seed = sanitizePairDefaults(readPairConfig(latestConfig.current));
+      if (Object.keys(seed).length > 0) setPairDefaults(seed);
+    }
+    // Another tile changed a setting: this one follows, live.
+    const offDefaults = subscribePairDefaults((d) => {
+      // The tile's own first (so the controller's persist below publishes them, not stale ones).
+      const next = { ...extras.current };
+      if (d.voice !== undefined && d.voice !== next.voice) {
+        next.voice = d.voice;
+        setVoice(d.voice);
+        speaker.setVoice(d.voice);
+        replaySpeaker.setVoice(d.voice);
+      }
+      if (d.rate !== undefined && clampRate(d.rate) !== next.rate) {
+        next.rate = clampRate(d.rate);
+        setRate(next.rate);
+        speaker.setRate(next.rate);
+        replaySpeaker.setRate(next.rate);
+      }
+      if (d.marks !== undefined && d.marks !== next.marks) setMarks((next.marks = d.marks));
+      if (d.baseline !== undefined && d.baseline !== next.baseline) setBaseline((next.baseline = d.baseline));
+      if (d.pane !== undefined && d.pane !== next.pane) setPane((next.pane = d.pane));
+      extras.current = next;
+      controller.applySettings(d);
+    });
     return () => {
+      offDefaults();
       offActivity();
       persister.flush();
       controller.dispose();
@@ -346,7 +381,6 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     return () => ro.disconnect();
   }, [snapshot?.started]);
   const narrow = isNarrow(width);
-  const [pane, setPane] = useState<PaneId | null>(readPane(initial.current.pane));
   extras.current = { voice, rate, pane, marks, baseline };
   const [explorerPath, setExplorerPath] = useState<string | null>(null);
   // The subtitles' height: the editor keeps the agent's caret above it.
@@ -480,7 +514,11 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     );
   }
 
-  const savePrefs = () => persister.save({ ...readPairConfig(latestConfig.current), ...controllerConfig(snapshot) });
+  const savePrefs = () => {
+    const cfg = { ...readPairConfig(latestConfig.current), ...controllerConfig(snapshot) };
+    persister.save(cfg);
+    publish(cfg);
+  };
   const openPane = (next: PaneId | null) => {
     setPane(next);
     extras.current = { ...extras.current, pane: next };

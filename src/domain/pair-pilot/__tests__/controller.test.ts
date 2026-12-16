@@ -2094,3 +2094,25 @@ describe("PairController: the reasoning, read aloud as 'Thinking' subtitles (use
     expect(v.spoken).toEqual([]);
   });
 });
+
+describe("PairController.applySettings: the global Pair Pilot settings (user-requested)", () => {
+  it("applies every setting another tile changed, persisting once, and only when something changed", () => {
+    const { c, v, persisted } = setup();
+    const speeds: number[] = [];
+    v.setPlaybackSpeed = (s) => speeds.push(s);
+    const before = persisted.length;
+    c.applySettings({ model: "gpt-6.2-sol", speed: 33, muted: true, pauseMs: 500, narrateFirst: false, followFile: false, followScroll: false, playSpeed: 2 });
+    const s = c.snapshot();
+    expect(s.model).toBe("gpt-6.2-sol");
+    expect(s.settings).toMatchObject({ speed: 33, muted: true, pauseMs: 500, narrateFirst: false, followFile: false, followScroll: false });
+    expect(s.playback.speed).toBe(2);
+    expect(v.muted).toBe(true);
+    expect(speeds.slice(-1)).toEqual([2]);
+    expect(persisted.length).toBe(before + 1);
+    c.applySettings({ speed: 33, playSpeed: 2, voice: "ignored here" });
+    expect(persisted.length).toBe(before + 1);
+    // An unknown speed is ignored.
+    c.applySettings({ playSpeed: 5 });
+    expect(c.snapshot().playback.speed).toBe(2);
+  });
+});
