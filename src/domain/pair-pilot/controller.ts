@@ -12,6 +12,8 @@ import { restoreEol } from "./eol";
 import {
   DEFAULT_PAIR_MODEL,
   type PairAgentEvent,
+  type BuiltinRequest,
+  type GateAnswer,
   type PairCliRequest,
   type PairDefaults,
   type PairPilotPort,
@@ -24,7 +26,7 @@ import {
 } from "./types";
 import { DEFAULT_SPEED } from "./pacing";
 import { chipLabel, lineCount, sliceLines, withContext, type SelectionChip, type ViewingContext } from "./context";
-import { PLAY_SPEEDS, Playback, Timeline, applyEditor, type Chapter, type EditorInput, type CommandState, type EditStage, type FileVersion, type PlaySpeed, type Subtitle, type TimelineMarker } from "./timeline";
+import { PLAY_SPEEDS, Playback, Timeline, applyEditor, type ToolStep, type Chapter, type EditorInput, type CommandState, type EditStage, type FileVersion, type PlaySpeed, type Subtitle, type TimelineMarker } from "./timeline";
 import { lastActionLabel, latestReasoningLine, waitLabel } from "./view";
 import { voiceAt } from "./speech";
 import { ReasoningNarrator } from "./reasoning";
@@ -111,6 +113,8 @@ export interface PairView {
   command: CommandState | null;
   /** The edit's card or narration at the playhead (ADR 054). */
   stage: EditStage | null;
+  /** One of the agent's other tools at the playhead: what it was asked, and its result (ADR 057). */
+  tool: ToolStep | null;
 }
 
 /**
@@ -295,6 +299,11 @@ export interface PairCliStatus {
   settings: { pause_ms: number; narrate_first: boolean; follow_file: boolean; follow_scroll: boolean };
   chapters: Array<{ index: number; file: string; title: string; at_ms: number; added: number; removed: number; author: "agent" | "navigator" }>;
   wheel: WheelState;
+  /** The latest tool steps and commands (ADR 057): web, MCP, sub-agents, shell and run_command. */
+  steps: Array<
+    | { kind: "tool"; tool: string; text: string; at_ms: number; done: boolean; success: boolean | null; result: string | null }
+    | { kind: "command"; text: string; at_ms: number; done: boolean; success: boolean | null; code: number | null }
+  >;
 }
 
 export interface PairControllerDeps {
@@ -392,6 +401,8 @@ export class PairController {
   /** The command running, and the built-in reads in flight (for the thinking card's state). */
   private commandRun: { command: string; since: number } | null = null;
   private readonly readsShown = new Map<string, { label: string; since: number }>();
+  /** Tool steps started and not yet ended (ADR 057). */
+  private readonly toolSteps = new Map<string, { tool: string; text: string }>();
   /** When "start of this edit" was last pressed (clock ms). */
   private lastRestart = -Infinity;
   /** Take the wheel (ADR 055): who drives, and the navigator's drive. */
@@ -459,6 +470,17 @@ export class PairController {
     });
   }
 
+  /**
+   * A built-in tool's permission (ADR 057): reads, URLs and MCP tools wait for
+   * a live moment; a shell command also mirrors into the terminal and records
+   * what it changed; a write is applied in the shared editor, typed.
+   */
+  private gateBuiltin(r: BuiltinRequest | undefined): Promise<GateAnswer> {
+    if (r?.kind === "shell") return this.tools.shellGate(r);
+    if (r?.kind === "write") return this.tools.builtinWrite(r);
+    return this.tools.readGate(r?.toolCallId);
+  }
+
   /** Subscribes to the port when the tile mounts (again after a dispose, as React's StrictMode does). */
   connect(): void {
     this.disposed = false;
@@ -466,7 +488,7 @@ export class PairController {
     this.disposers.push(
       this.deps.port.connect(this.deps.tileId, {
         onToolCall: (call) => this.onToolCall(call),
-        onGate: (req) => (this.stopped || this.stopping || this.isStale(req.generation, req.mountId) ? Promise.resolve("denied") : this.tools.readGate()),
+        onGate: (req) => (this.stopped || this.stopping || this.isStale(req.generation, req.mountId) ? Promise.resolve("denied") : this.gateBuiltin(req.request)),
         onEvent: (event) => this.onAgentEvent(event),
       }),
       this.deps.port.onCliRequest(this.deps.tileId, (req) => this.handleCli(req)),
@@ -601,6 +623,7 @@ export class PairController {
       subtitle: this.timeline.subtitleAt(at),
       command: this.timeline.commandAt(at),
       stage: this.timeline.editStageAt(at),
+      tool: this.timeline.toolAt(at),
     };
   }
 
@@ -1056,8 +1079,9 @@ export class PairController {
       .finally(() => {
         timer.abort();
         this.stopping = null;
-        // The stopped turn's reads are over.
+        // The stopped turn's reads and commands are over.
         this.tools.clearReads();
+        this.tools.endShells();
         const queued = this.afterStop.splice(0);
         this.changed();
         if (queued.length > 0 && !this.disposed) {
@@ -1165,7 +1189,32 @@ export class PairController {
       },
       chapters: this.chapterList().map((c) => ({ index: c.index, file: c.file, title: c.title, at_ms: Math.round(c.t), added: c.added, removed: c.removed, author: c.author ?? "agent" })),
       wheel: this.wheel,
+      steps: this.cliSteps(),
     };
+  }
+
+  /** The latest tool steps and commands on the timeline, for pair.status (ADR 057). */
+  private cliSteps(): PairCliStatus["steps"] {
+    const out: PairCliStatus["steps"] = [];
+    const byId = new Map<string, PairCliStatus["steps"][number]>();
+    for (const e of this.timeline.events) {
+      if (e.kind === "tool") {
+        const step = { kind: "tool" as const, tool: e.tool, text: e.text, at_ms: Math.round(e.t), done: false, success: null, result: null };
+        out.push(step);
+        byId.set(`t:${e.id}`, step);
+      } else if (e.kind === "tool_end") {
+        const s = byId.get(`t:${e.id}`);
+        if (s && s.kind === "tool") Object.assign(s, { done: true, success: e.success, result: truncate(e.result, 200) });
+      } else if (e.kind === "command") {
+        const step = { kind: "command" as const, text: e.command, at_ms: Math.round(e.t), done: false, success: null, code: null };
+        out.push(step);
+        byId.set(`c:${e.id}`, step);
+      } else if (e.kind === "exit") {
+        const s = byId.get(`c:${e.id}`);
+        if (s && s.kind === "command") Object.assign(s, { done: true, success: e.code === 0, code: e.code });
+      }
+    }
+    return out.slice(-20);
   }
 
   /** A pair.* command from the agent CLI, handled exactly like the UI action. */
@@ -1728,6 +1777,11 @@ export class PairController {
         if (event.readId) {
           this.tools.readStarted(event.readId);
           this.readsShown.set(event.readId, { label: waitLabel(event.text), since: (this.deps.clock ?? realClock).now() });
+          // Web, MCP and sub-agent tools are steps on the timeline, with what they were asked (ADR 057).
+          if (event.tool && STEP_TOOLS(event.tool)) {
+            this.toolSteps.set(event.readId, { tool: event.tool, text: event.text });
+            this.timeline.record({ kind: "tool", id: event.readId, tool: event.tool, text: event.text, args: event.args ?? "" });
+          }
         }
         this.addTranscript("tool", event.text);
         this.addToolCall({ tool: "note", result: event.text });
@@ -1745,12 +1799,26 @@ export class PairController {
         if (this.status === "thinking") this.changed();
         return;
       }
-      case "tool_end":
+      case "tool_end": {
         this.tools.readEnded(event.callId);
-        if (this.readsShown.delete(event.callId)) this.changed();
+        this.tools.shellEnded(event.callId, event.success !== false);
+        const step = this.toolSteps.get(event.callId);
+        if (step) {
+          this.toolSteps.delete(event.callId);
+          const result = truncate(event.result ?? "", TOOL_RESULT_LIMIT);
+          this.timeline.record({ kind: "tool_end", id: event.callId, success: event.success !== false, result });
+          this.addToolCall({ tool: step.tool, target: step.text, result });
+        }
+        this.readsShown.delete(event.callId);
+        this.changed();
+        return;
+      }
+      case "tool_output":
+        this.tools.shellOutput(event.callId, event.text);
         return;
       case "idle":
         this.tools.clearReads();
+        this.tools.endShells();
         this.readsShown.clear();
         if (this.turnActive) this.endTurn();
         return;
@@ -1807,6 +1875,10 @@ export class PairController {
       }
       case "edit_phase":
         return tl.record(msg.ms === undefined ? { kind: "phase", phase: msg.phase } : { kind: "phase", phase: msg.phase, ms: msg.ms });
+      case "file_changed":
+        tl.recordFileChange(msg.path, msg.before, msg.after, msg.title);
+        if (this.liveDoc?.path === msg.path) this.liveDoc = { ...this.liveDoc, content: msg.after, caret: null, highlight: null };
+        return tl.now();
     }
     return undefined;
   }
@@ -1917,6 +1989,18 @@ export class PairController {
   private changed(): void {
     if (!this.disposed) this.deps.onChange?.(this.snapshot());
   }
+}
+
+/** The tools shown as their own steps (ADR 057): web, MCP and sub-agents (reads and the shell show otherwise). */
+function STEP_TOOLS(tool: string): boolean {
+  return tool === "web_fetch" || tool === "web_search" || tool === "mcp" || tool.startsWith("mcp:") || tool === "task" || tool.endsWith("_agent") || tool === "list_agents";
+}
+
+/** How much of a tool's result the timeline keeps. */
+export const TOOL_RESULT_LIMIT = 2_000;
+
+function truncate(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
 /** The player's and the ask box's commands, refused while the navigator has the wheel (ADR 055). */

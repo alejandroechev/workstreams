@@ -2116,3 +2116,52 @@ describe("PairController.applySettings: the global Pair Pilot settings (user-req
     expect(speeds).toEqual([]);
   });
 });
+
+describe("PairController: the opened tool set (ADR 057)", () => {
+  it("a web tool: approved at live, a step with its args and result on the timeline and in pair.status", async () => {
+    const { c, port, clock } = setup();
+    c.start("build it");
+    port.handlers!.onEvent({ kind: "tool_note", text: "web_fetch https://example.com", readId: "w1", tool: "web_fetch", args: '{"url":"https://example.com"}' });
+    expect(await port.handlers!.onGate!({ callId: "g1", request: { kind: "url", url: "https://example.com", toolCallId: "w1" } })).toBe("approved");
+    expect(c.tools.readsInFlight).toBe(1);
+    await clock.advance(WAIT_CARD_DELAY_MS + 10);
+    expect(c.snapshot().thinking!.label).toBe("Fetching https://example.com…");
+    expect(c.snapshot().view.tool).toMatchObject({ tool: "web_fetch", done: false });
+    port.handlers!.onEvent({ kind: "tool_end", callId: "w1", success: true, result: "Example Domain" });
+    expect(c.tools.readsInFlight).toBe(0);
+    expect(c.snapshot().view.tool).toMatchObject({ tool: "web_fetch", args: '{"url":"https://example.com"}', result: "Example Domain", done: true, success: true });
+    expect(last(c.snapshot().toolCalls)).toMatchObject({ tool: "web_fetch", target: "web_fetch https://example.com", result: "Example Domain" });
+    expect(last(c.cliStatus().steps)).toEqual({ kind: "tool", tool: "web_fetch", text: "web_fetch https://example.com", at_ms: expect.any(Number), done: true, success: true, result: "Example Domain" });
+    expect(c.snapshot().playback.markers.some((m) => m.kind === "tool")).toBe(true);
+  });
+
+  it("a built-in edit is typed in the shared editor and answered applied; a write outside is refused", async () => {
+    const { c, port, clock } = setup();
+    port.files.set("/ws/a.js", "one\n");
+    c.start("build it");
+    let answer: string | undefined;
+    void port.handlers!.onGate!({ callId: "g2", request: { kind: "write", path: "/ws/a.js", content: "one\ntwo\n", intention: "Add two." } }).then((a) => (answer = a));
+    await runUntil(clock, () => answer !== undefined);
+    expect(answer).toBe("applied");
+    expect(port.files.get("/ws/a.js")).toBe("one\ntwo\n");
+    expect(last(c.snapshot().playback.chapters)).toMatchObject({ file: "a.js", title: "Add two." });
+    expect(await port.handlers!.onGate!({ callId: "g3", request: { kind: "write", path: "/tmp/x", content: "x", intention: "" } })).toMatch(/^refused:.*outside the workspace/);
+  });
+
+  it("a built-in shell command: its output in the terminal, a file it changed as a marked step, reported in pair.status", async () => {
+    const { c, port, clock } = setup();
+    port.files.set("/ws/a.txt", "old\n");
+    c.start("build it");
+    port.handlers!.onEvent({ kind: "tool_note", text: "bash echo new > a.txt", readId: "b1", tool: "bash", args: '{"command":"echo new > a.txt"}' });
+    expect(await port.handlers!.onGate!({ callId: "g4", request: { kind: "shell", toolCallId: "b1", command: "echo new > a.txt", possiblePaths: ["a.txt"] } })).toBe("approved");
+    port.handlers!.onEvent({ kind: "tool_output", callId: "b1", text: "wrote it\n" });
+    expect(last(c.snapshot().terminal)).toMatchObject({ id: "b1", command: "echo new > a.txt", output: "wrote it\n", done: false });
+    port.files.set("/ws/a.txt", "new\n");
+    port.handlers!.onEvent({ kind: "tool_end", callId: "b1", success: true, result: "wrote it" });
+    await runUntil(clock, () => c.snapshot().playback.chapters.length > 0);
+    expect(last(c.snapshot().terminal)).toMatchObject({ done: true, code: 0 });
+    expect(last(c.snapshot().playback.chapters)).toMatchObject({ file: "a.txt", title: "Changed by `echo new > a.txt`", before: "old\n", after: "new\n", added: 1, removed: 1 });
+    expect(last(c.cliStatus().steps)).toMatchObject({ kind: "command", text: "echo new > a.txt", done: true, success: true });
+    expect(c.gate.inFlight()).toEqual([]);
+  });
+});

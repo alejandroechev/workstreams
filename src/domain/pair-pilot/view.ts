@@ -146,6 +146,12 @@ export function waitLabel(note: string): string {
   if (tool === "view") return target ? `Reading ${target}…` : "Reading a file…";
   if (tool === "grep") return target ? `Searching for \`${target}\`…` : "Searching…";
   if (tool === "glob") return target ? `Finding \`${target}\`…` : "Finding files…";
+  // The opened tool set (ADR 057).
+  if (tool === "web_search") return "Searching the web…";
+  if (tool === "web_fetch") return target ? `Fetching ${target}…` : "Fetching a page…";
+  if (tool === "mcp") return target ? `Calling ${target}…` : "Calling a tool…";
+  if (tool === "task" || tool.endsWith("_agent") || tool === "list_agents") return "Running a sub-agent…";
+  if (tool === "bash" || tool === "powershell") return target ? `Running \`${target}\`…` : "Running a command…";
   return "Waiting for a tool…";
 }
 

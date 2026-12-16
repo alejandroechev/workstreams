@@ -24,10 +24,16 @@ export type PairAgentEvent = (
   /** The engine opened (or resumed) the tile's session. */
   | { kind: "session"; sessionId: string }
   | { kind: "message"; text: string }
-  /** `readId`: a built-in read started in the engine, counted until its `tool_end` (ADR 055 review #2). */
-  | { kind: "tool_note"; text: string; readId?: string }
-  /** A tool call ended in the engine. */
-  | { kind: "tool_end"; callId: string }
+  /**
+   * `readId`: a built-in tool started in the engine, counted until its
+   * `tool_end` (ADR 055 review #2); `tool` and `args` (ADR 057): which, and
+   * what it was asked (JSON, truncated).
+   */
+  | { kind: "tool_note"; text: string; readId?: string; tool?: string; args?: string }
+  /** A tool call ended in the engine: whether it worked, and its (truncated) result. */
+  | { kind: "tool_end"; callId: string; success?: boolean; result?: string }
+  /** A built-in shell command's output, as it streams (ADR 057). */
+  | { kind: "tool_output"; callId: string; text: string }
   | { kind: "idle"; aborted: boolean }
   | { kind: "error"; message: string }
   /** The model's reasoning summary (ADR 054), when the SDK streams one: a delta extends block `id`. */
@@ -38,6 +44,26 @@ export type PairAgentEvent = (
   mountId?: string;
 };
 
+/**
+ * A built-in tool's permission request (ADR 057), as the engine relays it to
+ * the tile's gate: a read, a URL, an MCP tool, a shell command (with the
+ * paths it may touch) or a file write (with the file's new content).
+ */
+export type BuiltinRequest = (
+  | { kind: "read"; path?: string }
+  | { kind: "url"; url: string }
+  | { kind: "mcp"; server: string; tool: string }
+  | { kind: "shell"; command: string; possiblePaths: string[] }
+  | { kind: "write"; path: string; content: string | null; intention: string; deleted?: boolean; moved?: boolean }
+  | { kind: "other"; name: string }
+) & {
+  /** The tool call it is for, when the engine says. */
+  toolCallId?: string;
+};
+
+/** The gate's answer: approved or denied; for a write, applied (in the shared editor) or refused with why. */
+export type GateAnswer = "approved" | "denied" | "applied" | `refused:${string}`;
+
 export interface PairAgentHandlers {
   /** Runs one custom tool call; resolves with the text result for the agent. */
   onToolCall(call: PairToolCall): Promise<string>;
@@ -45,7 +71,7 @@ export interface PairAgentHandlers {
    * May a built-in read (view, glob, grep) run now? Answered only at live
    * (ADR 052); "denied" after a Stop or for another mount. Without it, reads are denied.
    */
-  onGate?(req: { callId: string; generation?: number; mountId?: string }): Promise<"approved" | "denied">;
+  onGate?(req: { callId: string; generation?: number; mountId?: string; request?: BuiltinRequest }): Promise<GateAnswer>;
   onEvent(event: PairAgentEvent): void;
 }
 

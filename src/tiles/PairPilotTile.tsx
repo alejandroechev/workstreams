@@ -691,7 +691,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
           )}
           {stage && !driving && <EditCard stage={stage} position={snapshot.playback.position} total={snapshot.playback.chapters.length} />}
           {snapshot.thinking && !stage && <ThinkingCard thinking={snapshot.thinking} />}
-          {!driving && <Subtitles ref={subtitlesRef} subtitle={snapshot.view.subtitle} command={snapshot.view.command} onCommand={() => openPane("tools")} />}
+          {!driving && <Subtitles ref={subtitlesRef} subtitle={snapshot.view.subtitle} command={snapshot.view.command} tool={snapshot.view.tool} toolDetail={snapshot.playback.behind} onCommand={() => openPane("tools")} />}
         </div>
         {pane && paneBody && (
           <Pane id={pane} overlay={narrow}>

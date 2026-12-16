@@ -1503,3 +1503,82 @@ describe("ToolHost: reads and the wheel (ADR 055 review #2)", () => {
     expect(t.host.readsInFlight).toBe(0);
   });
 });
+
+describe("ToolHost: the built-in tools, made visible (ADR 057)", () => {
+  it("a built-in edit is typed like type_code (only what differs), saved, and answered applied", async () => {
+    const t = setup({ files: { "a.js": "one\ntwo\n" } });
+    expect(await t.run(t.host.builtinWrite({ kind: "write", path: at("a.js"), content: "one\nTWO\n", intention: "Uppercase two." }))).toBe("applied");
+    expect(t.io.files.get(at("a.js"))).toBe("one\nTWO\n");
+    expect(t.ui.of("edit_chapter")[0]).toMatchObject({ file: "a.js", title: "Uppercase two." });
+    expect(t.ui.of("editor_insert").map((m) => m.text).join("")).toBe("TWO");
+    // A new file, by its workspace-relative path.
+    expect(await t.run(t.host.builtinWrite({ kind: "write", path: "b.js", content: "b\n", intention: "" }))).toBe("applied");
+    expect(t.io.files.get(at("b.js"))).toBe("b\n");
+  });
+
+  it("refuses writes outside the workspace, deletes and moves, saying why", async () => {
+    const t = setup({ files: { "a.js": "x" } });
+    expect(await t.run(t.host.builtinWrite({ kind: "write", path: "/elsewhere/x.js", content: "y", intention: "" }))).toMatch(/^refused:.*outside the workspace/);
+    expect(await t.run(t.host.builtinWrite({ kind: "write", path: "../x.js", content: "y", intention: "" }))).toMatch(/^refused:.*outside the workspace/);
+    expect(await t.run(t.host.builtinWrite({ kind: "write", path: at("a.js"), content: null, intention: "", deleted: true }))).toMatch(/^refused:.*delete/i);
+    expect(await t.run(t.host.builtinWrite({ kind: "write", path: at("a.js"), content: "y", intention: "", moved: true }))).toMatch(/^refused:.*move/i);
+    expect(t.io.files.get(at("a.js"))).toBe("x");
+  });
+
+  it("a shell command is approved at live, its output mirrored in the terminal, and each file it changed recorded as its own step", async () => {
+    const t = setup({ files: { "a.txt": "old\n" } });
+    t.gate.pause();
+    let answer: string | undefined;
+    void t.host.shellGate({ kind: "shell", toolCallId: "s1", command: "printf hi > hello.txt && echo new > a.txt", possiblePaths: [at("hello.txt"), "a.txt", "/etc/passwd"] }).then((a) => (answer = a));
+    for (let i = 0; i < 5; i++) {
+      await settle();
+      await t.clock.advance(100);
+    }
+    // Held while rewound: not approved, nothing shown.
+    expect(answer).toBeUndefined();
+    expect(t.ui.of("term_start")).toHaveLength(0);
+    t.gate.resume();
+    await t.run(Promise.resolve());
+    await settle();
+    expect(answer).toBe("approved");
+    expect(t.ui.of("term_start")).toEqual([{ type: "term_start", id: "s1", command: "printf hi > hello.txt && echo new > a.txt" }]);
+    // It holds the player (a rewind waits) until it ends.
+    expect(t.gate.inFlight()).toContain("command");
+    t.host.shellOutput("s1", "done\n");
+    t.host.shellOutput("other", "ignored\n");
+    expect(t.ui.of("term_data")).toEqual([{ type: "term_data", id: "s1", data: "done\n" }]);
+    t.io.files.set(at("hello.txt"), "hi");
+    t.io.files.set(at("a.txt"), "new\n");
+    t.host.shellEnded("s1", true);
+    await t.run(Promise.resolve());
+    await settle();
+    expect(t.ui.of("term_exit")).toEqual([{ type: "term_exit", id: "s1", code: 0, timedOut: false, killed: false }]);
+    expect(t.ui.of("file_changed").map((m) => [m.path, m.before, m.after])).toEqual([
+      ["a.txt", "old\n", "new\n"],
+      ["hello.txt", null, "hi"],
+    ]);
+    expect(t.ui.of("file_changed")[0]!.title).toBe("Changed by `printf hi > hello.txt && echo new > a.txt`");
+    expect(t.gate.inFlight()).toEqual([]);
+  });
+
+  it("a shell command is not approved while the navigator has the wheel; a turn's end releases one never ended", async () => {
+    const t = setup();
+    t.host.holdWheel();
+    let answer: string | undefined;
+    void t.host.shellGate({ kind: "shell", toolCallId: "s2", command: "ls", possiblePaths: [] }).then((a) => (answer = a));
+    for (let i = 0; i < 5; i++) {
+      await settle();
+      await t.clock.advance(100);
+    }
+    expect(answer).toBeUndefined();
+    t.host.releaseWheel(null);
+    await t.run(Promise.resolve());
+    await settle();
+    expect(answer).toBe("approved");
+    expect(t.gate.inFlight()).toContain("command");
+    t.host.endShells();
+    await t.run(Promise.resolve());
+    await settle();
+    expect(t.gate.inFlight()).toEqual([]);
+  });
+});

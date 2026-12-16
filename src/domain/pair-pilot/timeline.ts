@@ -26,7 +26,10 @@ export type TimelineInput =
   /** An edit begins (ADR 054): its chapter card. `previous`: the file of the edit before it. */
   | ({ kind: "chapter" } & ChapterInfo)
   /** The edit's beat: its card (the pause), its narration, then its typing. `ms`: the beat's expected length. */
-  | { kind: "phase"; phase: EditPhase; ms?: number };
+  | { kind: "phase"; phase: EditPhase; ms?: number }
+  /** One of the agent's other tools (ADR 057): web, MCP, a sub-agent — what it was asked, then its (truncated) result. */
+  | { kind: "tool"; id: string; tool: string; text: string; args: string }
+  | { kind: "tool_end"; id: string; success: boolean; result: string };
 
 /** "end": the edit stopped before typing (an interruption, a Stop, an error). */
 export type EditPhase = "card" | "narrate" | "type" | "end";
@@ -107,7 +110,18 @@ export interface CommandState {
   killed: boolean;
 }
 
-export type MarkerKind = "edit" | "command" | "question";
+export type MarkerKind = "edit" | "command" | "question" | "tool";
+
+/** One of the agent's other tools at a moment (ADR 057). */
+export interface ToolStep {
+  id: string;
+  tool: string;
+  text: string;
+  args: string;
+  result: string | null;
+  done: boolean;
+  success: boolean | null;
+}
 export interface TimelineMarker {
   t: number;
   kind: MarkerKind;
@@ -265,6 +279,7 @@ export class Timeline {
     for (const e of this.all) {
       if (e.kind === "open") out.push({ t: e.t, kind: "edit", label: e.path });
       else if (e.kind === "navigator") out.push({ t: e.t, kind: "question", label: e.text });
+      else if (e.kind === "tool") out.push({ t: e.t, kind: "tool", label: e.text });
       else if (e.kind === "command") commands.set(e.id, e.command);
       else if (e.kind === "exit") out.push({ t: e.t, kind: "command", label: `${commands.get(e.id) ?? ""} → exit ${e.code ?? "?"}` });
     }
@@ -469,6 +484,34 @@ export class Timeline {
       else if (e.kind === "exit" && e.id === cmd.id) Object.assign(cmd, { code: e.code, done: true, timedOut: e.timedOut, killed: e.killed });
     }
     return cmd;
+  }
+
+  /** The latest tool step at `t` (ADR 057), until the agent edits or runs a command again. */
+  toolAt(t: number): ToolStep | null {
+    const end = upTo(this.all, t);
+    for (let i = end - 1; i >= 0; i--) {
+      const e = this.all[i]!;
+      if (e.kind === "open" || e.kind === "command") return null;
+      if (e.kind !== "tool") continue;
+      const step: ToolStep = { id: e.id, tool: e.tool, text: e.text, args: e.args, result: null, done: false, success: null };
+      for (let k = i + 1; k < end; k++) {
+        const x = this.all[k]!;
+        if (x.kind === "tool_end" && x.id === e.id) Object.assign(step, { result: x.result, done: true, success: x.success });
+      }
+      return step;
+    }
+    return null;
+  }
+
+  /**
+   * A file the agent changed outside the shared editor (a shell command,
+   * ADR 057): its own step — a chapter with the file before (null: it did
+   * not exist) and after, no typing — so it is marked and replays.
+   */
+  recordFileChange(path: string, before: string | null, after: string, title: string): void {
+    this.record({ kind: "chapter", file: path, title, mode: before === null ? "new" : "overwrite", ...changedLines(before ?? "", after), switched: false, previous: null, explanation: "" });
+    this.record(before === null ? { kind: "open", path, content: "", original: null } : { kind: "open", path, content: before });
+    this.record({ kind: "saved", path, content: after });
   }
 
   /** Sentences that start after `from` and at or before `to`. */

@@ -610,3 +610,35 @@ describe("Timeline: reasoning sentences (user-reported)", () => {
     expect(tl.sentencesIn(0, 600).map((e) => e.text)).toEqual(["Deciding."]);
   });
 });
+
+describe("Timeline: the agent's other tools (ADR 057)", () => {
+  it("records a tool step with its args and (later) result, shown at its moment until the next edit; and marks it", async () => {
+    const { tl, at } = setup();
+    await at(100);
+    tl.record({ kind: "tool", id: "t1", tool: "web_search", text: "web_search fizzbuzz", args: '{"query":"fizzbuzz"}' });
+    await at(300);
+    tl.record({ kind: "tool_end", id: "t1", success: true, result: "Results: FizzBuzz is a game." });
+    expect(tl.toolAt(200)).toEqual({ id: "t1", tool: "web_search", text: "web_search fizzbuzz", args: '{"query":"fizzbuzz"}', result: null, done: false, success: null });
+    expect(tl.toolAt(400)).toMatchObject({ result: "Results: FizzBuzz is a game.", done: true, success: true });
+    expect(tl.markers()).toContainEqual({ t: 100, kind: "tool", label: "web_search fizzbuzz" });
+    await at(500);
+    tl.record({ kind: "open", path: "a.js", content: "" });
+    expect(tl.toolAt(600)).toBeNull();
+  });
+
+  it("records a file a command changed as its own step: a chapter with the file before and after (no typing)", async () => {
+    const { tl, at } = setup();
+    await at(100);
+    tl.recordFileChange("hello.txt", null, "hi\n", "Changed by `echo hi > hello.txt`");
+    await at(200);
+    tl.recordFileChange("a.js", "one\n", "uno\n", "Changed by `sed`");
+    const chapters = tl.chapters();
+    expect(chapters.map((c) => [c.file, c.mode, c.title, c.before, c.after, c.added, c.removed])).toEqual([
+      ["hello.txt", "new", "Changed by `echo hi > hello.txt`", "", "hi\n", 1, 0],
+      ["a.js", "overwrite", "Changed by `sed`", "one\n", "uno\n", 1, 1],
+    ]);
+    expect(tl.versionAt("a.js", 250)).toEqual({ state: "known", content: "uno\n" });
+    expect(tl.versionAt("hello.txt", 50)).toEqual({ state: "absent" });
+    expect(tl.editStageAt(250)).toBeNull();
+  });
+});

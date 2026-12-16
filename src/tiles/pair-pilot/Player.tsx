@@ -5,9 +5,9 @@
  */
 import { forwardRef, useState } from "react";
 import { PlayIcon } from "@heroicons/react/24/solid";
-import { ArrowUturnLeftIcon, ArrowUturnRightIcon, ForwardIcon, MinusIcon, PauseIcon, PlayIcon as PlayOutlineIcon, PlusIcon } from "@heroicons/react/24/outline";
+import { ArrowUturnLeftIcon, ArrowUturnRightIcon, ForwardIcon, GlobeAltIcon, MinusIcon, PauseIcon, PlayIcon as PlayOutlineIcon, PlusIcon } from "@heroicons/react/24/outline";
 import type { PairPlayback } from "../../domain/pair-pilot/controller";
-import { PLAY_SPEEDS, formatClock, type Chapter, type CommandState, type MarkerKind, type Subtitle } from "../../domain/pair-pilot/timeline";
+import { PLAY_SPEEDS, formatClock, type Chapter, type CommandState, type MarkerKind, type Subtitle, type ToolStep } from "../../domain/pair-pilot/timeline";
 import { chapterPreview, chapterSegments, speedLabel } from "../../domain/pair-pilot/view";
 
 const SUBTITLE_COLORS: Record<Subtitle["role"], string> = { agent: "#f5f5f5", navigator: "#89b4fa", question: "#f9e2af", reasoning: "#a6adc8" };
@@ -23,7 +23,17 @@ export function commandChipText(c: CommandState): string {
  * my last message (blue) or the agent's open question (highlighted), at most
  * two lines, and tool chips beneath. Clicks pass through, except on chips.
  */
-export const Subtitles = forwardRef<HTMLDivElement, { subtitle: Subtitle | null; command: CommandState | null; onCommand(): void }>(function Subtitles(p, ref) {
+export const Subtitles = forwardRef<
+  HTMLDivElement,
+  {
+    subtitle: Subtitle | null;
+    command: CommandState | null;
+    /** One of the agent's other tools at the playhead (ADR 057), and whether to show what it was asked and returned. */
+    tool?: ToolStep | null;
+    toolDetail?: boolean;
+    onCommand(): void;
+  }
+>(function Subtitles(p, ref) {
   return (
     <div ref={ref} data-testid="pp-subtitles" style={{ position: "absolute", left: "8%", right: "8%", bottom: 10, textAlign: "center", pointerEvents: "none", zIndex: 3 }}>
       {p.subtitle && (
@@ -51,6 +61,30 @@ export const Subtitles = forwardRef<HTMLDivElement, { subtitle: Subtitle | null;
           }}
         >
           {p.subtitle.role === "reasoning" ? `Thinking: ${p.subtitle.text}` : p.subtitle.text}
+        </div>
+      )}
+      {p.tool && !p.command && (
+        <div style={{ marginTop: 4 }}>
+          <button
+            data-testid="pp-chip-tool"
+            onClick={p.onCommand}
+            title="Show in Tools"
+            style={{ pointerEvents: "auto", display: "inline-flex", alignItems: "center", gap: 4, background: "#313244", border: "none", borderRadius: 9, padding: "1px 8px", color: p.tool.success === false ? "#f38ba8" : "#89dceb", font: "11px ui-monospace, monospace", cursor: "pointer" }}
+          >
+            <GlobeAltIcon style={{ width: 10, height: 10 }} />
+            {p.tool.text}
+            {!p.tool.done ? " …" : p.tool.success === false ? " → failed" : " → done"}
+          </button>
+          {p.toolDetail && (
+            <div data-testid="pp-tool-step" style={{ pointerEvents: "auto", margin: "4px auto 0", maxWidth: "100%", maxHeight: "30cqh", overflowY: "auto", textAlign: "left", background: "rgba(17,17,27,0.92)", border: "1px solid #45475a", borderRadius: 6, padding: "4px 8px", font: "11px ui-monospace, monospace", color: "#bac2de", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+              <div data-testid="pp-tool-step-args">{p.tool.args}</div>
+              {p.tool.result !== null && (
+                <div data-testid="pp-tool-step-result" style={{ marginTop: 4, color: "#a6adc8" }}>
+                  {p.tool.result}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
       {p.command && (
@@ -82,7 +116,7 @@ export const Subtitles = forwardRef<HTMLDivElement, { subtitle: Subtitle | null;
   );
 });
 
-export const MARKER_COLORS: Record<MarkerKind, string> = { edit: "#cba6f7", command: "#a6e3a1", question: "#f9e2af" };
+export const MARKER_COLORS: Record<MarkerKind, string> = { edit: "#cba6f7", command: "#a6e3a1", question: "#f9e2af", tool: "#89dceb" };
 
 export interface PlayerBarProps {
   playback: PairPlayback;

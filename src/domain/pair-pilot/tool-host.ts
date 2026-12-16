@@ -7,13 +7,13 @@
 import { fileWritingReason, refusedCommand } from "./command-guard";
 import { backspaceOut, gatedSleep, typeOut, type Clock, type EffectKind, type PauseGate, type Rng } from "./pacing";
 import { LiveEdit, findExactlyOnce, uniqueSpan } from "./edits";
-import { PathError, normalizeRel, resolveInWorkspace } from "./paths";
+import { PathError, normalizeRel, relativeTo, resolveInWorkspace } from "./paths";
 import { readingTimeMs, splitSentences } from "./sentences";
 import { diffStat, editSteps, splitLines, type EditStep } from "./diff";
 import type { ChapterInfo, EditPhase } from "./timeline";
 import { NOT_RUN_AGAIN } from "./wheel";
 import type { InterruptRouter, Interruptible } from "./router";
-import type { CommitOutcome, PairCommandResult, PairFile, PairSettings, PairStatus, TranscriptRole } from "./types";
+import type { BuiltinRequest, CommitOutcome, PairCommandResult, PairFile, PairSettings, PairStatus, TranscriptRole } from "./types";
 
 /** What the tool host shows: editor, files mid-work, terminal and results. */
 export type PairUiEvent =
@@ -37,7 +37,9 @@ export type PairUiEvent =
   /** An edit's chapter card (ADR 054). */
   | ({ type: "edit_chapter" } & ChapterInfo)
   /** An edit's beat: its card (the pause), its narration, then its typing. */
-  | { type: "edit_phase"; phase: EditPhase; ms?: number };
+  | { type: "edit_phase"; phase: EditPhase; ms?: number }
+  /** A file a shell command changed (ADR 057): its own step, before (null: new) and after. */
+  | { type: "file_changed"; path: string; before: string | null; after: string; title: string };
 
 export interface UiPort {
   broadcast(msg: PairUiEvent): void;
@@ -241,6 +243,9 @@ export class ToolHost {
   private reads = 0;
   private readonly readIds = new Set<string>();
   private readWaiters: Array<() => void> = [];
+  /** Built-in shell commands running (ADR 057), by tool call id: resolved when the engine says they ended. */
+  private readonly shells = new Map<string, { end: (success: boolean) => void; turn: number }>();
+  private shellSeq = 0;
   private settleWaiters: Array<() => void> = [];
 
   constructor(private readonly deps: ToolHostDeps) {}
@@ -319,6 +324,112 @@ export class ToolHost {
     });
   }
 
+  /**
+   * A built-in file write (`edit`, `create`, `apply_patch`; ADR 057): applied
+   * in the shared editor exactly as type_code (typed, only what differs,
+   * marked, on the timeline, the same path safety and conditional save),
+   * then "applied" — or "refused:" and why (outside the workspace, a delete
+   * or move, an interruption or error).
+   */
+  async builtinWrite(r: Extract<BuiltinRequest, { kind: "write" }>): Promise<"applied" | `refused:${string}`> {
+    if (r.deleted || r.content === null) return "refused:Deleting files is not allowed in Pair Pilot; ask the navigator to delete it.";
+    if (r.moved) return "refused:Moving files is not allowed in Pair Pilot; ask the navigator to move it.";
+    const absolute = r.path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(r.path);
+    const rel = absolute ? relativeTo(this.deps.workspace, r.path) : r.path;
+    if (rel === null) return `refused:${r.path} is outside the workspace; nothing was written.`;
+    const result = await this.typeCode({ path: rel, code: r.content, explanation: r.intention, mode: "overwrite" });
+    return /^typed \d+ chars into /.test(result) ? "applied" : `refused:${result}`;
+  }
+
+  /** A workspace-relative path for `p` (absolute or relative), or null outside it. */
+  private relPath(p: string): string | null {
+    const absolute = p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p);
+    try {
+      const abs = absolute ? p : resolveInWorkspace(this.deps.workspace, p);
+      return relativeTo(this.deps.workspace, abs);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * A built-in shell command (ADR 057): the files it may touch are read
+   * first, then it is approved at a live moment (held while rewound or while
+   * the navigator drives) and shows in the terminal; it holds the player — a
+   * rewind waits — until the engine says it ended. Then each file it changed
+   * is recorded as its own step (no typing). "denied" after a Stop or an
+   * interruption while it waited.
+   */
+  async shellGate(r: Extract<BuiltinRequest, { kind: "shell" }>): Promise<"approved" | "denied"> {
+    const epoch = this.epoch;
+    const turn = this.turn;
+    const turnEnded = this.turnEnded;
+    const id = r.toolCallId ?? `sh${++this.shellSeq}`;
+    const paths = [...new Set(r.possiblePaths.map((p) => this.relPath(p)).filter((p): p is string => p !== null))].sort();
+    const before = new Map<string, string | null>();
+    for (const rel of paths) {
+      try {
+        before.set(rel, (await this.deps.io.readFile(resolveInWorkspace(this.deps.workspace, rel)))?.content ?? null);
+      } catch {
+        /* a directory, or unreadable: not followed */
+      }
+    }
+    const hashes = await this.snapshot();
+    for (;;) {
+      const answer = await this.atLive("command", undefined, (): Promise<void> | "denied" | typeof HELD => {
+        if (this.epoch !== epoch || this.turn !== turn) return "denied";
+        if (this.wheel) return HELD;
+        this.deps.ui.broadcast({ type: "term_start", id, command: r.command });
+        const ended = new Promise<boolean>((end) => this.shells.set(id, { end, turn }));
+        return ended.then((success) => this.afterShell(id, r.command, before, hashes, success, turn));
+      });
+      if (answer!.value === HELD) {
+        await Promise.race([this.wheelReleased, turnEnded]);
+        continue;
+      }
+      return answer!.value === "denied" ? "denied" : "approved";
+    }
+  }
+
+  /** The command's output as it streams, into its terminal. */
+  shellOutput(id: string, text: string): void {
+    const shell = this.shells.get(id);
+    if (shell && shell.turn === this.turn) this.deps.ui.broadcast({ type: "term_data", id, data: text });
+  }
+
+  /** The engine says the command ended. */
+  shellEnded(id: string, success: boolean): void {
+    const shell = this.shells.get(id);
+    if (!shell) return;
+    this.shells.delete(id);
+    shell.end(success);
+  }
+
+  /** The turn ended (or was stopped): commands it never said ended are over. */
+  endShells(): void {
+    for (const id of [...this.shells.keys()]) this.shellEnded(id, false);
+  }
+
+  private async afterShell(id: string, command: string, before: Map<string, string | null>, hashes: Record<string, string> | null, success: boolean, turn: number): Promise<void> {
+    const { ui } = this.deps;
+    if (turn !== this.turn) return;
+    ui.broadcast({ type: "term_exit", id, code: success ? 0 : 1, timedOut: false, killed: false });
+    const title = `Changed by \`${command.length > 60 ? `${command.slice(0, 59)}…` : command}\``;
+    for (const [rel, was] of before) {
+      const now = await this.deps.io.readFile(resolveInWorkspace(this.deps.workspace, rel)).catch(() => null);
+      if (now === null) {
+        if (was !== null) ui.transcript("warning", `The command deleted ${rel}.`);
+        continue;
+      }
+      if (now.content !== was) ui.broadcast({ type: "file_changed", path: rel, before: was, after: now.content, title });
+    }
+    // Files it changed that it did not name: said so, as run_command does.
+    const after = hashes ? await this.snapshot() : null;
+    const others = hashes && after ? diffSnapshots(hashes, after).filter((c) => !before.has(c.path)) : [];
+    if (others.length > 0) ui.transcript("warning", `The command changed files: ${others.map((c) => c.path).join(", ")}`);
+    ui.filesChanged();
+  }
+
   /** Resolves once no step is running (its result returned). */
   whenStepsSettled(): Promise<void> {
     return this.running === 0 ? Promise.resolve() : new Promise((r) => this.settleWaiters.push(r));
@@ -379,7 +490,7 @@ export class ToolHost {
    * May a built-in read run now? Answered at live, in one step with the
    * check; "denied" if an interruption or a Stop came while it waited (ADR 052).
    */
-  async readGate(): Promise<"approved" | "denied"> {
+  async readGate(toolCallId?: string): Promise<"approved" | "denied"> {
     const epoch = this.epoch;
     const turn = this.turn;
     const turnEnded = this.turnEnded;
@@ -390,6 +501,8 @@ export class ToolHost {
         if (this.epoch !== epoch || this.turn !== turn) return "denied";
         if (this.wheel) return HELD;
         this.reads++;
+        // Known by its tool call, it ends with that call's end (ADR 057).
+        if (toolCallId) this.readIds.add(toolCallId);
         return "approved";
       });
       if (answer!.value !== HELD) return answer!.value;

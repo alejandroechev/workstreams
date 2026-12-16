@@ -225,3 +225,15 @@ describe("waitLabel: what a built-in tool is doing (user-reported)", () => {
     expect(waitLabel("lsp x")).toBe("Waiting for a tool…");
   });
 });
+
+describe("waitLabel: the opened tool set (ADR 057)", () => {
+  it("names web, MCP, sub-agent and shell tools", () => {
+    expect(waitLabel("web_search fizzbuzz rules")).toBe("Searching the web…");
+    expect(waitLabel("web_fetch https://example.com/a")).toBe("Fetching https://example.com/a…");
+    expect(waitLabel("mcp github/list_issues")).toBe("Calling github/list_issues…");
+    expect(waitLabel("task explore the repo")).toBe("Running a sub-agent…");
+    expect(waitLabel("read_agent a1")).toBe("Running a sub-agent…");
+    expect(waitLabel("bash node --test")).toBe("Running `node --test`…");
+    expect(waitLabel("powershell dir")).toBe("Running `dir`…");
+  });
+});

@@ -262,3 +262,22 @@ describe("reasoning subtitles (user-reported)", () => {
     expect(sub.style.webkitLineClamp).toBe("2");
   });
 });
+
+describe("tool steps (ADR 057)", () => {
+  const step = { id: "w1", tool: "web_fetch", text: "web_fetch https://example.com", args: '{"url":"https://example.com"}', result: "Example Domain. This domain is for use in examples.", done: true, success: true };
+
+  it("shows the agent's web/MCP/sub-agent step as a chip; with its args and result when replayed", () => {
+    const onCommand = vi.fn();
+    const { rerender } = render(<Subtitles subtitle={null} command={null} tool={{ ...step, done: false, result: null, success: null }} onCommand={onCommand} />);
+    expect(screen.getByTestId("pp-chip-tool").textContent).toBe("web_fetch https://example.com …");
+    expect(screen.queryByTestId("pp-tool-step")).toBeNull();
+    rerender(<Subtitles subtitle={null} command={null} tool={step} toolDetail onCommand={onCommand} />);
+    expect(screen.getByTestId("pp-chip-tool").textContent).toBe("web_fetch https://example.com → done");
+    expect(screen.getByTestId("pp-tool-step-args").textContent).toBe('{"url":"https://example.com"}');
+    expect(screen.getByTestId("pp-tool-step-result").textContent).toBe("Example Domain. This domain is for use in examples.");
+    fireEvent.click(screen.getByTestId("pp-chip-tool"));
+    expect(onCommand).toHaveBeenCalled();
+    rerender(<Subtitles subtitle={null} command={null} tool={{ ...step, success: false }} onCommand={onCommand} />);
+    expect(screen.getByTestId("pp-chip-tool").textContent).toBe("web_fetch https://example.com → failed");
+  });
+});
