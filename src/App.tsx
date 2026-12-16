@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, useMemo, useLayoutEffect } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo, useLayoutEffect, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   hydrateAppSettings,
@@ -62,6 +62,7 @@ import {
 } from "./domain/platform";
 import { createWorkstreamFlow } from "./domain/workstream-create";
 import { SwitchRefused, switchTile, type SwitchResult } from "./domain/session-switch";
+import { pairRunning, runningWorkstreams } from "./domain/pair-pilot/running";
 import {
   applyWorktreeEvent,
   initialCreatingState,
@@ -854,7 +855,7 @@ export default function App() {
    * and by `pair.switch`; refusals are SwitchRefused with a code.
    */
   const switchTileSide = useCallback(
-    async (tileId: string): Promise<SwitchResult> => {
+    async (tileId: string, force = false): Promise<SwitchResult> => {
       let found: { wsId: string; tile: Tile } | null = null;
       for (const [wsId, state] of wsStatesRef.current) {
         const tile = state.tiles.find((t) => t.id === tileId);
@@ -878,7 +879,7 @@ export default function App() {
           now: () => Date.now(),
         },
         tile,
-        { workspace },
+        { workspace, force },
       );
       upsertTileLocally({ ...tile, tile_type: result.tile_type, config_json: result.config_json });
       if (result.tile_type === "copilot_session") {
@@ -901,20 +902,27 @@ export default function App() {
   );
   const onSwitchTileClick = useCallback(
     (tileId: string) => {
+      const report = (e: unknown) => window.alert(e instanceof Error ? e.message : String(e));
       switchTileSide(tileId).catch((e: unknown) => {
-        window.alert(e instanceof Error ? e.message : String(e));
+        // A busy pairing: offer to stop it and switch anyway.
+        const fromPair = [...wsStatesRef.current.values()].some((st) => st.tiles.some((t) => t.id === tileId && t.tile_type === "pair_pilot"));
+        if (e instanceof SwitchRefused && e.code === "SWITCH_BUSY" && fromPair) {
+          if (window.confirm("Pair Pilot is mid-turn. Stop it and switch to the Copilot session?")) switchTileSide(tileId, true).catch(report);
+          return;
+        }
+        report(e);
       });
     },
     [switchTileSide],
   );
-  // `pair.switch` from the agent CLI does exactly what the Switch button does.
+  // `pair.switch` from the agent CLI does exactly what the Switch button does (force=true stops a busy pairing).
   useEffect(
     () =>
       backend.pairPilot().onSwitchRequest(async (req) => {
         const tile = [...wsStatesRef.current.values()].flatMap((st) => st.tiles).find((t) => t.id === req.tileId);
         const want = req.to === "pair" ? "copilot_session" : "pair_pilot";
         if (tile && tile.tile_type !== want) throw new SwitchRefused("BAD_TILE", `Tile ${req.tileId} is already a ${tile.tile_type} tile.`);
-        const result = await switchTileSide(req.tileId);
+        const result = await switchTileSide(req.tileId, req.force === true);
         return { tile_id: result.tile_id, tile_type: result.tile_type, session_id: result.session_id };
       }),
     [backend, switchTileSide],
@@ -2279,6 +2287,9 @@ export default function App() {
     }
     return counts as ReadonlyMap<string, number>;
   }, [companionSessionTiles]);
+  // Pair Pilot in the workstream list: which rows have a pairing, and which pair mid-turn (green dot).
+  const runningPairTiles = useSyncExternalStore(pairRunning.subscribe, pairRunning.ids);
+  const pairWorkstreams = useMemo(() => runningWorkstreams(companionSessionTiles, runningPairTiles), [companionSessionTiles, runningPairTiles]);
 
   // ── Feature runs (ADR 049) ──────────────────────────────────────────
   const [featureRuns, setFeatureRuns] = useState<FeatureRun[]>([]);
@@ -2830,6 +2841,8 @@ export default function App() {
         workstreams={workstreams}
         activeWsId={activeWsId}
         sessionInfoByWs={sessionInfoByWs}
+        pairingWsIds={pairWorkstreams.pairing}
+        pairRunningWsIds={pairWorkstreams.running}
         loopSummaries={loopSummaries}
         loadedWsIds={loadedWsIds}
         searchFocusToken={searchFocusToken}

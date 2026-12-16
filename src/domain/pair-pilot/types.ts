@@ -118,6 +118,8 @@ export interface PairSwitchRequest {
   requestId: string;
   tileId: string;
   to: "pair" | "copilot";
+  /** Pair Pilot → session: stop a busy pairing instead of refusing. */
+  force?: boolean;
 }
 
 export interface PairPilotPort {

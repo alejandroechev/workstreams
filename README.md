@@ -208,9 +208,12 @@ instead of buried behind tabs.
   on (`pair.wheel`, [ADR 055](docs/adrs/055-pair-pilot-take-the-wheel.md)).
   A Copilot session tile's **Switch** button turns it into a Pair Pilot tile
   that continues the **same** Copilot session, and back: plan in the CLI,
-  implement in Pair Pilot, keep the conversation. Refused mid-turn; one side
+  implement in Pair Pilot, keep the conversation. Refused mid-turn (a busy
+  Pair Pilot offers **Stop it and switch**); one side
   is stopped before the other resumes. Agents can use `pair.switch`
-  ([ADR 053](docs/adrs/053-pair-pilot-session-switch.md)).
+  ([ADR 053](docs/adrs/053-pair-pilot-session-switch.md)). In the workstream
+  list a pairing workstream shows a green Pair icon, and its working dot is
+  green while it pairs.
 - **Live plan graph** — the Plan tile's Graph tab draws a plan's todos as an
   interactive graph (pan, zoom, fit) that updates as a run's agent works
   through them, with a one-minute refresh for interactive sessions. Click a

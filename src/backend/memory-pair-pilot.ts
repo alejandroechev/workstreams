@@ -395,7 +395,8 @@ export class MemoryPairPilot implements PairPilotPort {
       if (!tileId) throw new Error("No tile to switch in this workstream.");
       if (!this.switcher) throw new Error("The app is not open.");
       const to = params.to === "pair" || params.to === "copilot" ? params.to : named ? "pair" : "copilot";
-      return this.switcher({ requestId: `cli-${++this.seq}`, tileId, to });
+      const force = params.force === true || params.force === "true";
+      return this.switcher({ requestId: `cli-${++this.seq}`, tileId, to, ...(force ? { force } : {}) });
     }
     const tileId = this.deps.findPairTile(workstreamId);
     if (!tileId) throw new Error("No Pair Pilot tile in this workstream.");

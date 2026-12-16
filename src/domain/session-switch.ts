@@ -81,16 +81,21 @@ function parse(configJson: string): Json {
  * shown yet (still opening) is still a turn. Registered by the tile.
  */
 export const pairActivity = (() => {
-  const probes = new Map<string, () => boolean>();
+  const probes = new Map<string, { busy: () => boolean; stop?: () => Promise<void> }>();
   return {
-    register(tileId: string, busy: () => boolean): () => void {
-      probes.set(tileId, busy);
+    register(tileId: string, busy: () => boolean, stop?: () => Promise<void>): () => void {
+      const entry = { busy, stop };
+      probes.set(tileId, entry);
       return () => {
-        if (probes.get(tileId) === busy) probes.delete(tileId);
+        if (probes.get(tileId) === entry) probes.delete(tileId);
       };
     },
     busy(tileId: string): boolean {
-      return probes.get(tileId)?.() ?? false;
+      return probes.get(tileId)?.busy() ?? false;
+    },
+    /** Stops the tile's turn (as its Stop), resolving once the engine acknowledged. */
+    async stop(tileId: string): Promise<void> {
+      await probes.get(tileId)?.stop?.();
     },
   };
 })();
@@ -156,8 +161,11 @@ async function waitFree(deps: SwitchDeps, sessionId: string): Promise<HandoffSta
 
 const BUSY = (who: string) => new SwitchRefused("SWITCH_BUSY", `${who} is mid-turn. Wait for it to finish (or stop it), then switch.`);
 
-/** Switches a session tile to Pair Pilot or back, handing the session over safely. */
-export async function switchTile(deps: SwitchDeps, tile: SwitchableTile, opts: { workspace: string }): Promise<SwitchResult> {
+/**
+ * Switches a session tile to Pair Pilot or back, handing the session over safely.
+ * `force` (Pair Pilot → session only): a busy pairing is stopped first instead of refused.
+ */
+export async function switchTile(deps: SwitchDeps, tile: SwitchableTile, opts: { workspace: string; force?: boolean }): Promise<SwitchResult> {
   if (tile.tile_type === "copilot_session") {
     // Built first: a tile with no session is refused before anything stops.
     const probe = toPairConfig(tile.config_json, { model: null, now: deps.now() });
@@ -174,7 +182,10 @@ export async function switchTile(deps: SwitchDeps, tile: SwitchableTile, opts: {
     const opts2 = { cwd: opts.workspace, commandTemplate: deps.commandTemplate, now: nowIso };
     const probe = toCopilotConfig(tile.config_json, opts2);
     const sessionId = JSON.parse(probe).copilot_session_id as string;
-    if (pairActivity.busy(tile.id) || (await deps.handoffState(sessionId)).open) throw BUSY("Pair Pilot");
+    if (opts.force) {
+      // Stopped, the turn's process ends with the release; the session tile resumes it.
+      if (pairActivity.busy(tile.id)) await pairActivity.stop(tile.id);
+    } else if (pairActivity.busy(tile.id) || (await deps.handoffState(sessionId)).open) throw BUSY("Pair Pilot");
     await deps.releasePair(tile.id);
     await waitFree(deps, sessionId);
     await deps.switchTileType(tile.id, "copilot_session", probe);

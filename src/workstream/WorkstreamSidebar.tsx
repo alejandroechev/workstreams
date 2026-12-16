@@ -75,6 +75,10 @@ interface Props {
   activeWsId: string | null;
   /** Optional: map of wsId → linked-session summary (from pinned tile config). */
   sessionInfoByWs?: Record<string, string | undefined>;
+  /** Workstreams with a Pair Pilot tile (marked in the row). */
+  pairingWsIds?: ReadonlySet<string>;
+  /** Workstreams whose pairing is mid-turn (a green working dot). */
+  pairRunningWsIds?: ReadonlySet<string>;
   /** Persisted loop state, surfaced even when the Loop Control tile is closed. */
   loopSummaries?: LoopSummary[];
   /** Optional: set of workstream ids that have been loaded into the app's
@@ -197,7 +201,7 @@ const addButtonStyle: React.CSSProperties = {
   transition: "background 0.1s, color 0.1s",
 };
 
-function ActivityIndicator({ bell, active, stopped }: { bell: boolean; active: boolean; stopped: boolean }) {
+function ActivityIndicator({ bell, active, stopped, pairing = false }: { bell: boolean; active: boolean; stopped: boolean; pairing?: boolean }) {
   // Fixed 14×14 slot so rows don't reflow as state changes.
   const slot: React.CSSProperties = { width: 14, height: 14, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 };
   if (bell) {
@@ -207,17 +211,19 @@ function ActivityIndicator({ bell, active, stopped }: { bell: boolean; active: b
       </span>
     );
   }
-  if (active) {
+  if (pairing || active) {
+    // A pairing mid-turn: the working dot, green instead of blue.
+    const color = pairing ? "#a6e3a1" : "#89b4fa";
     return (
-      <span style={slot} title="Working" data-testid="ws-indicator-working">
+      <span style={slot} title={pairing ? "Pairing" : "Working"} data-testid={pairing ? "ws-indicator-pairing" : "ws-indicator-working"}>
         <span
           style={{
             width: 8,
             height: 8,
             borderRadius: "50%",
-            background: "#89b4fa",
+            background: color,
             animation: "pulse-dot 1.5s ease-in-out infinite",
-            boxShadow: "0 0 6px #89b4fa",
+            boxShadow: `0 0 6px ${color}`,
           }}
         />
       </span>
@@ -238,6 +244,8 @@ export default function WorkstreamSidebar({
   workstreams,
   activeWsId,
   sessionInfoByWs,
+  pairingWsIds,
+  pairRunningWsIds,
   loopSummaries = [],
   loadedWsIds,
   searchFocusToken,
@@ -593,7 +601,13 @@ export default function WorkstreamSidebar({
                     bell={wsBell.has(ws.id)}
                     active={ACTIVE_ACTIVITIES.has(wsActivity[ws.id] ?? "")}
                     stopped={!!loadedWsIds && !loadedWsIds.has(ws.id)}
+                    pairing={pairRunningWsIds?.has(ws.id) ?? false}
                   />
+                  {pairingWsIds?.has(ws.id) && (
+                    <span data-testid={`ws-pairing-${ws.id}`} title="Has a Pair Pilot session" style={{ display: "flex", flexShrink: 0 }}>
+                      <UserGroupIcon style={{ width: 12, height: 12, color: "#a6e3a1" }} />
+                    </span>
+                  )}
                   {renamingWsId === ws.id ? (
                     <input
                       ref={renameInputRef}

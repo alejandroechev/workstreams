@@ -954,8 +954,8 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "pair.switch",
-        log_params: &["tile", "to"],
-        summary: "Switch a Copilot session tile to a Pair Pilot tile continuing the same conversation, or a Pair Pilot tile back to a Copilot session tile, in place, like the tile's Switch button (params: tile = tile id, optional when the workstream has one such tile besides yours; to = pair|copilot, optional). Refused while that session is mid-turn; never your own tile",
+        log_params: &["tile", "to", "force"],
+        summary: "Switch a Copilot session tile to a Pair Pilot tile continuing the same conversation, or a Pair Pilot tile back to a Copilot session tile, in place, like the tile's Switch button (params: tile = tile id, optional when the workstream has one such tile besides yours; to = pair|copilot, optional; force = true stops a mid-turn Pair Pilot first instead of refusing, Pair Pilot → session only). Refused while that session is mid-turn (unless forced); never your own tile",
         requires_identity: true,
         destructive: false,
         handler: pair_switch,
@@ -3903,8 +3903,14 @@ fn pair_switch(
     } else {
         "pair"
     };
+    let force = matches!(params.get("force"), Some(serde_json::Value::Bool(true)))
+        || text("force") == Some("true");
+    let mut relay_params = serde_json::json!({"to": to});
+    if force {
+        relay_params["force"] = serde_json::Value::Bool(true);
+    }
     Ok(CommandOutcome::read(serde_json::json!({
-        "relay": {"tile_id": tile_id, "cmd": "pair.switch", "params": {"to": to}}
+        "relay": {"tile_id": tile_id, "cmd": "pair.switch", "params": relay_params}
     })))
 }
 
@@ -8496,6 +8502,10 @@ mod tests {
             relay(serde_json::json!({"tile": "p1"})).unwrap()["params"]["to"],
             "copilot"
         );
+        // force=true travels to the app (it stops a busy pairing instead of refusing).
+        let forced = relay(serde_json::json!({"to": "copilot", "force": "true"})).unwrap();
+        assert_eq!(forced["params"]["force"], true);
+        assert!(back["params"].get("force").is_none());
         // The caller's own session is mid-turn running this very command.
         assert_eq!(code(serde_json::json!({"tile": "tile-1"})), "SWITCH_SELF");
         // Not a switchable tile, not in this workstream, a wrong direction, or ambiguous.

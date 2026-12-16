@@ -24,6 +24,7 @@ import { ConfigPersister } from "../domain/pair-pilot/persist";
 import { chipLabel, type SelectionChip } from "../domain/pair-pilot/context";
 import { getAppSettings, getPairDefaults, sanitizePairDefaults, setPairDefaults, subscribePairDefaults } from "../domain/app-settings";
 import { pairActivity } from "../domain/session-switch";
+import { pairRunning } from "../domain/pair-pilot/running";
 import { AskBox, type EditorSelection, Pane, PairEditor, Rail, SettingsPane, StartScreen, ToolsPane, Transcript, type VoiceOption } from "./pair-pilot/PairPanels";
 import { PlayerBar, Subtitles } from "./pair-pilot/Player";
 import { FileHeader, FileSwitcher, NAVIGATOR_COLOR, readBaseline, readMarkMode, type MarkMode } from "./pair-pilot/FileHeader";
@@ -151,8 +152,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   useEffect(() => {
     controller.connect();
     setSnapshot(controller.snapshot());
-    // A switch back to a session tile is refused mid-turn (ADR 053).
-    const offActivity = pairActivity.register(tileId, () => controller.snapshot().turnActive);
+    // A switch back to a session tile is refused mid-turn (ADR 053), unless forced: then this stops the turn.
+    const offActivity = pairActivity.register(tileId, () => controller.snapshot().turnActive, () => controller.stop());
     if (typeof window !== "undefined" && import.meta.env.VITE_E2E === "1") {
       const w = window as unknown as { __WS_PAIR_CONTROLLERS__?: Record<string, PairController> };
       (w.__WS_PAIR_CONTROLLERS__ ??= {})[tileId] = controller;
@@ -268,6 +269,13 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       live = false;
     };
   }, [port, workspace, snapshot?.filesVersion]);
+
+  // Mid-turn, the workstream list shows this workstream's dot green.
+  const turnActive = snapshot?.turnActive === true;
+  useEffect(() => {
+    pairRunning.set(tileId, turnActive);
+  }, [tileId, turnActive]);
+  useEffect(() => () => pairRunning.set(tileId, false), [tileId]);
 
   // Follow file and Follow scroll live in the controller (persisted, and set from the CLI too).
   const follow = snapshot?.settings.followFile !== false;
@@ -421,12 +429,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const paused = snapshot?.paused ?? false;
   const autoScroll = followScroll && !paused;
   const jumpToAgent = useRef<(() => void) | null>(null);
-  // Scrolling by hand while playing turns Follow scroll off, as opening a file turns Follow file off.
-  const onUserScroll = useCallback(() => {
-    if (!controller.snapshot().paused) controller.setFollowScroll(false);
-  }, [controller]);
+  // Scrolling by hand never turns Follow scroll off — only its toggle does; the agent's next move re-syncs the view.
   const goToChange = (dir: 1 | -1) => {
-    onUserScroll();
     changeNav.current?.(dir);
   };
 
@@ -680,7 +684,6 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
             outline={outline}
             changeNavRef={changeNav}
             autoScroll={autoScroll}
-            onUserScroll={onUserScroll}
             jumpRef={jumpToAgent}
             agentLines={viewPath === null && chapter && chapter.file === shownPath ? { startLine: chapter.startLine, endLine: Math.max(chapter.startLine, chapter.endLine) } : null}
           />

@@ -490,7 +490,7 @@ test("Follow scroll: paused, a scroll by hand survives ↺, ⌥←/→, timeline
   await expect(page.getByTestId("pp-follow-scroll")).toHaveAttribute("aria-pressed", "true");
 });
 
-test("Follow scroll: a scroll by hand while playing turns it off; replay then never moves the view; the toggle jumps back", async ({ page }) => {
+test("Follow scroll: a scroll by hand keeps it on; only the toggle turns it off; replay then never moves the view; the toggle jumps back", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 640 });
   await start(page, { tiles: [pairTile({ speed: 0 })] });
   await startPairing(page, "Write a long file");
@@ -498,7 +498,10 @@ test("Follow scroll: a scroll by hand while playing turns it off; replay then ne
   await page.getByTestId("pp-restart").click();
   await expect(status(page)).toHaveText(/Replaying/);
   await wheelEditor(page, -600, 30);
+  await expect(page.getByTestId("pp-follow-scroll")).toHaveAttribute("aria-pressed", "true");
+  await page.getByTestId("pp-follow-scroll").click();
   await expect(page.getByTestId("pp-follow-scroll")).toHaveAttribute("aria-pressed", "false");
+  await wheelEditor(page, -600, 30);
   const mine = await scrollTop(page);
   // The replayed edit (line 110) plays out; the view stays where I put it.
   await expect(behindChip(page)).toHaveCount(0, { timeout: 15_000 });

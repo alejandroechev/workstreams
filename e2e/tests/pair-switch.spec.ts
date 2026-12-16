@@ -6,7 +6,7 @@
  * (scripts/pair-switch.smoke.ts).
  */
 import { test, expect, type Page } from "@playwright/test";
-import { ROOT, openPane, pairLog, spoken, start, tile, trackPageErrors, transcriptTexts } from "./pair-pilot-harness";
+import { ROOT, openPane, pairLog, pairTile, question, spoken, start, startPairing, tile, trackPageErrors, transcriptTexts } from "./pair-pilot-harness";
 
 trackPageErrors();
 
@@ -103,6 +103,40 @@ test("a session tile switches to Pair Pilot on the same session and back, refusi
   expect(await transcriptTexts(page, "system")).toEqual(["Continued from a Copilot session", "Continued from a Copilot session"]);
   await ask(page, "what was the codeword?");
   await expect.poll(async () => (await spoken(page)).map((s) => s.text).join(" ")).toContain("The codeword was HERON.");
+});
+
+test("switching a mid-turn Pair Pilot to a session tile offers to stop it; the workstream list shows the pairing and a green dot", async ({ page }) => {
+  await start(page, { tiles: [pairTile({ speed: 0 })] });
+  const id = await tileId(page);
+  const [ws] = (await backend(page, "listWorkstreams")) as Array<{ id: string }>;
+  await expect(page.getByTestId(`ws-pairing-${ws!.id}`)).toBeVisible();
+  await expect(page.getByTestId("ws-indicator-pairing")).toHaveCount(0);
+  await startPairing(page);
+  // Waiting on its question, the turn is still open: the dot is green.
+  await expect(question(page)).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId("ws-indicator-pairing")).toBeVisible();
+  await expect(page.getByTestId("ws-indicator-pairing")).toHaveAttribute("title", "Pairing");
+
+  // Declined: nothing changes.
+  let offered = "";
+  page.once("dialog", (d) => {
+    offered = d.message();
+    void d.dismiss();
+  });
+  await switchButton(page, id).click();
+  await expect.poll(() => offered).toMatch(/mid-turn\. Stop it and switch/);
+  await expect(tile(page)).toBeVisible();
+  expect((await tileRow(page, id))!.type).toBe("pair_pilot");
+
+  // Accepted: the turn stops and the tile becomes a session tile on the same session.
+  page.once("dialog", (d) => void d.accept());
+  await switchButton(page, id).click();
+  await expect(tile(page)).toHaveCount(0, { timeout: 15_000 });
+  const back = (await tileRow(page, id))!;
+  expect(back.type).toBe("copilot_session");
+  await expect.poll(async () => (await invokeLog(page)).some((c) => c.cmd === "spawn_copilot_session" && c.args.tileId === id)).toBe(true);
+  await expect(page.getByTestId(`ws-pairing-${ws!.id}`)).toHaveCount(0);
+  await expect(page.getByTestId("ws-indicator-pairing")).toHaveCount(0);
 });
 
 test("pair.switch from the agent CLI switches a tile both ways, with the same refusals", async ({ page }) => {

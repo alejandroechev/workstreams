@@ -169,7 +169,10 @@ describe("MemoryPairPilot", () => {
     expect(await port.cliCall("w1", "pair.switch", { tile: "s1", to: "pair" })).toEqual({ tile_id: "s1" });
     // Without a tile, the workstream's Pair Pilot tile goes back.
     expect(await port.cliCall("w1", "pair.switch", {})).toEqual({ tile_id: "t1" });
-    expect(seen).toMatchObject([{ tileId: "s1", to: "pair" }, { tileId: "t1", to: "copilot" }]);
+    // force=true (the CLI passes it as text) asks the app to stop a busy pairing first.
+    await port.cliCall("w1", "pair.switch", { force: "true" });
+    expect(seen).toMatchObject([{ tileId: "s1", to: "pair" }, { tileId: "t1", to: "copilot" }, { tileId: "t1", to: "copilot", force: true }]);
+    expect(seen[0]).not.toHaveProperty("force");
     await expect(port.cliCall("w2", "pair.switch", {})).rejects.toThrow(/No tile to switch/);
     off();
 

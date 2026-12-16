@@ -28,6 +28,7 @@ function renderWith(
   loadedWsIds?: Set<string>,
   activeWsId: string | null = "a",
   loopSummaries: LoopSummary[] = [],
+  pair: { pairingWsIds?: ReadonlySet<string>; pairRunningWsIds?: ReadonlySet<string> } = {},
 ) {
   return render(
     <WorkstreamSidebar
@@ -36,6 +37,7 @@ function renderWith(
       activeWsId={activeWsId}
       loadedWsIds={loadedWsIds}
       loopSummaries={loopSummaries}
+      {...pair}
       onSelectWorkstream={vi.fn()}
       onCreateProject={vi.fn()}
       onImportProject={vi.fn()}
@@ -82,6 +84,29 @@ describe("WorkstreamSidebar activity indicator", () => {
       expect(queryByTestId).toBeDefined();
       cleanup();
     });
+  });
+
+  it("marks a workstream that has a Pair Pilot session, and shows a green working dot while it pairs", () => {
+    const { getByTestId, queryByTestId, getAllByTestId } = renderWith(new Set(["a", "b"]), "a", [], {
+      pairingWsIds: new Set(["a", "b"]),
+      pairRunningWsIds: new Set(["b"]),
+    });
+    expect(getByTestId("ws-pairing-a")).toBeTruthy();
+    expect(getByTestId("ws-pairing-b")).toBeTruthy();
+    const dot = getByTestId("ws-indicator-pairing");
+    expect(dot.getAttribute("title")).toBe("Pairing");
+    expect((dot.firstElementChild as HTMLElement).style.background).toBe("rgb(166, 227, 161)");
+    // 'a' has a pairing but it isn't mid-turn: no dot.
+    expect(getAllByTestId("ws-indicator-pairing")).toHaveLength(1);
+    expect(queryByTestId("ws-indicator-working")).toBeNull();
+    cleanup();
+  });
+
+  it("shows no pairing marker without a Pair Pilot session", () => {
+    const { queryByTestId } = renderWith(new Set(["a", "b"]));
+    expect(queryByTestId("ws-pairing-a")).toBeNull();
+    expect(queryByTestId("ws-indicator-pairing")).toBeNull();
+    cleanup();
   });
 
   it("surfaces per-workstream loop state and the running total", () => {

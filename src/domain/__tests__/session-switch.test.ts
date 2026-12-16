@@ -154,6 +154,26 @@ describe("switchTile", () => {
     expect(d.calls).toEqual([]);
   });
 
+  it("forced, a busy Pair Pilot tile stops its turn, then releases and switches to a session tile", async () => {
+    const d = deps({ handoffState: vi.fn(async () => ({ open: true, owners: [], model: null })) });
+    let busy = true;
+    const off = pairActivity.register("t1", () => busy, async () => {
+      d.calls.push("stop t1");
+      busy = false;
+    });
+    const pairCfg = toPairConfig(copilotCfg, { model: "m", now: 1 });
+    const out = await switchTile(d, { id: "t1", tile_type: "pair_pilot", config_json: pairCfg }, { workspace: "/ws", force: true });
+    off();
+    expect(d.calls).toEqual(["stop t1", "release t1", "switch t1 copilot_session"]);
+    expect(out.tile_type).toBe("copilot_session");
+  });
+
+  it("force only applies to Pair Pilot → session: a busy session tile is still refused", async () => {
+    const d = deps({ handoffState: vi.fn(async () => ({ open: true, owners: [1], model: null })) });
+    await expect(switchTile(d, { id: "t1", tile_type: "copilot_session", config_json: copilotCfg }, { workspace: "/ws", force: true })).rejects.toMatchObject({ code: "SWITCH_BUSY" });
+    expect(d.calls).toEqual([]);
+  });
+
   it("gives up with SESSION_IN_USE when another process keeps the session", async () => {
     const d = deps({ handoffState: vi.fn(async () => ({ open: false, owners: [77], model: null })) });
     await expect(switchTile(d, { id: "t1", tile_type: "copilot_session", config_json: copilotCfg }, { workspace: "/ws" })).rejects.toMatchObject({ code: "SESSION_IN_USE" });

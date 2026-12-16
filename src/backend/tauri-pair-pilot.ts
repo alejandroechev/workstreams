@@ -155,7 +155,8 @@ export class TauriPairPilot implements PairPilotPort {
     return subscribe<Tagged<PairCliRequest>>(PAIR_CLI_EVENT, (p) => {
       if (p.cmd !== SWITCH_CMD) return;
       const to = p.params?.to === "copilot" ? "copilot" : "pair";
-      reply(p.requestId, handler({ requestId: p.requestId, tileId: p.tileId, to }));
+      const force = p.params?.force === true || p.params?.force === "true";
+      reply(p.requestId, handler({ requestId: p.requestId, tileId: p.tileId, to, ...(force ? { force } : {}) }));
     });
   }
 }

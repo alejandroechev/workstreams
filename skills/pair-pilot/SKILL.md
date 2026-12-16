@@ -142,6 +142,7 @@ retry later.
 workstreams agent call pair.switch to=pair            # the other Copilot session tile → Pair Pilot
 workstreams agent call pair.switch to=copilot         # the Pair Pilot tile → Copilot session tile
 workstreams agent call pair.switch tile=<tile id>     # a named tile; the direction follows its type
+workstreams agent call pair.switch to=copilot force=true  # stop a mid-turn Pair Pilot, then switch it back
 ```
 
 Like a tile's **Switch** button (ADR 053). The tile is switched in place, and
@@ -156,6 +157,7 @@ conversation:
 The app stops one side's process before it starts the other, so only one
 process ever writes the session. The switch is refused (`SWITCH_BUSY`) while
 that session is mid-turn: wait for its turn to end, or stop it, then retry.
+For a Pair Pilot tile only, `force=true` stops its turn first and switches.
 
 Your own tile never switches, because you are mid-turn running the command
 (`SWITCH_SELF`): ask the human to use its Switch button. Without `tile`, the

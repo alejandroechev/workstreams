@@ -70,6 +70,14 @@ Pilot engine (copilot-sdk 2.0.11 over the installed CLI):
 2. **Refuse mid-turn** (`SWITCH_BUSY`). This uses the session's turn cursor
    (`session_handoff_state`), and for Pair Pilot also the tile's own "turn
    active". A turn still opening its session isn't in the events file yet.
+   - **Forced (Pair Pilot → session tile only, amended 2026-12-16).** Clicking
+     Switch on a mid-turn Pair Pilot tile asks "Pair Pilot is mid-turn. Stop
+     it and switch to the Copilot session?". Accepted (or `pair.switch
+     force=true`), the tile's turn is stopped as by its Stop (the in-flight
+     edit rolls back, the engine acknowledges), and the switch carries on
+     from step 3 without the turn-cursor check: the release ends the turn's
+     process and the session tile resumes the session. A busy session tile is
+     still refused — it is the user's own CLI conversation.
 3. **Stop this side.**
    - A session tile: `close_terminal`, which returns once the CLI has exited.
    - Pair Pilot: the new `pair_release`. `PairEngine::release` fences the tile,
@@ -109,8 +117,8 @@ tile for one.
 
 ### CLI parity: `pair.switch`
 
-`workstreams agent call pair.switch [tile=<id>] [to=pair|copilot]` does what
-the button does.
+`workstreams agent call pair.switch [tile=<id>] [to=pair|copilot] [force=true]` does what
+the button does (`force=true` is its "Stop it and switch" answer).
 
 - **The registry resolves the target under the DB lock.** It is a named tile,
   or else the workstream's only matching tile other than the caller's own.

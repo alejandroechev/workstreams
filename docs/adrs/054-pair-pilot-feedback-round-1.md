@@ -231,10 +231,10 @@ wrapping in a narrow tile.
 - **Follow file** (the old Follow): the editor shows the agent's file; opening
   another file turns it off.
 - **Follow scroll** (on by default): the editor scrolls with the agent — its
-  caret, an edit's target, the subtitles' clearance. Scrolling by hand (the
-  wheel or trackpad, the scrollbar, the navigation keys; never the editor's
-  own reveals) while playing turns it off; clicking it turns it on and jumps
-  to the agent (its caret, or its edit's lines).
+  caret, an edit's target, the subtitles' clearance. Scrolling by hand
+  never turns it off (amended 2026-12-16, at the user's request: only the
+  toggle does; the agent's next move scrolls the view back); clicking it on
+  jumps to the agent (its caret, or its edit's lines).
 - **Nothing auto-scrolls while paused** (at live or behind) **or with Follow
   scroll off**: not seeks, not replayed frames. A seek still changes the
   text, and a shorter text clamps the view; the editor keeps your position

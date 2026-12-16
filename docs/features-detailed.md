@@ -793,7 +793,8 @@ tile; it works in the workstream's folder or worktree.
   then the toggles and actions. **Follow file** makes the editor follow
   whatever file the agent works on (opening another file turns it off).
   **Follow scroll** (on by default) scrolls with the agent; scrolling by hand
-  while it plays turns it off, and clicking it jumps back to the agent. While
+  never turns it off (the agent's next move scrolls the view back) — only its
+  toggle does, and clicking it on jumps back to the agent. While
   paused, or with Follow scroll off, nothing moves your scroll position — not
   seeks, not replayed edits; each file keeps where you left it.
 - **Changes.** The rail's first pane, open by default, is the pairing's
@@ -874,12 +875,18 @@ tile; it works in the workstream's folder or worktree.
     Pilot". It keeps its earlier name and folder, and Pair Pilot's voice,
     rate and model are remembered for the next switch.
   - The switch is refused while the session is mid-turn. Wait or stop it.
+    A mid-turn Pair Pilot tile's Switch offers **Stop it and switch**: the
+    turn stops and the tile goes back to the session tile.
+  - In the workstream list, a workstream with a Pair Pilot tile shows the
+    Pair icon (green) next to its name, and while its pairing is mid-turn the
+    working dot is green instead of blue.
   - The app stops one side's process and waits until nothing holds the
     session before the other side resumes it.
   - A session tile that has no linked session yet can't switch.
   - Each switch's first turn costs a prompt-cache rebuild. Right after
     switching back, the CLI model may try a Pair Pilot tool once and recover.
-  - Agents use `pair.switch tile=<id> to=pair|copilot`.
+  - Agents use `pair.switch tile=<id> to=pair|copilot` (`force=true` stops a
+    mid-turn Pair Pilot first).
 - **More tools, all visible (ADR 057).** Besides its paced tools the agent
   may use the web (`web_search`, `web_fetch`), your MCP servers' tools and
   sub-agents: each is a step on the timeline (a tick and a chip; replayed,

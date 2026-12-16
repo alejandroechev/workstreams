@@ -171,6 +171,7 @@ describe("TauriPairPilot switching (ADR 053)", () => {
     const tileSaw: string[] = [];
     port.onCliRequest("t1", async (req) => (tileSaw.push(req.cmd), {}));
     const off = port.onSwitchRequest(async (req) => {
+      if (req.force) return { tile_id: req.tileId, tile_type: "copilot_session", forced: true };
       if (req.to === "copilot") throw Object.assign(new Error("mid-turn"), { code: "SWITCH_BUSY" });
       return { tile_id: req.tileId, tile_type: "pair_pilot" };
     });
@@ -178,14 +179,16 @@ describe("TauriPairPilot switching (ADR 053)", () => {
     emit("pair-pilot-cli", { requestId: "q1", tileId: "s9", cmd: "pair.switch", params: { to: "pair" } });
     emit("pair-pilot-cli", { requestId: "q2", tileId: "t1", cmd: "pair.switch", params: { to: "copilot" } });
     emit("pair-pilot-cli", { requestId: "q3", tileId: "t1", cmd: "pair.status", params: {} });
+    emit("pair-pilot-cli", { requestId: "q5", tileId: "t1", cmd: "pair.switch", params: { to: "copilot", force: true } });
     await flush();
+    expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q5", ok: true, data: { tile_id: "t1", tile_type: "copilot_session", forced: true }, error: null, code: null });
     expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q1", ok: true, data: { tile_id: "s9", tile_type: "pair_pilot" }, error: null, code: null });
     expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "q2", ok: false, data: null, error: "mid-turn", code: "SWITCH_BUSY" });
     expect(tileSaw).toEqual(["pair.status"]);
     off();
     emit("pair-pilot-cli", { requestId: "q4", tileId: "s9", cmd: "pair.switch", params: {} });
     await flush();
-    expect(invoke.mock.calls.filter((c) => c[0] === "pair_cli_reply")).toHaveLength(3);
+    expect(invoke.mock.calls.filter((c) => c[0] === "pair_cli_reply")).toHaveLength(4);
   });
 });
 

@@ -537,10 +537,12 @@ describe("Follow file and Follow scroll", () => {
     expect(fakeMonaco.editor!.scrollTop).toBe(777);
   });
 
-  it("scrolling by hand while playing turns Follow scroll off; the toggle turns it on and jumps to the agent; both are kept", async () => {
+  it("scrolling by hand while playing keeps Follow scroll on; only the toggle turns it off, and on again jumps to the agent; both are kept", async () => {
     const { changes } = await untilQuestionWith();
     expect(screen.getByTestId("pp-follow-scroll").getAttribute("aria-pressed")).toBe("true");
     fireEvent.wheel(screen.getByTestId("pp-editor"), { deltaY: 200 });
+    expect(screen.getByTestId("pp-follow-scroll").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByTestId("pp-follow-scroll"));
     expect(screen.getByTestId("pp-follow-scroll").getAttribute("aria-pressed")).toBe("false");
     await waitFor(() => expect(readPairConfig(changes.slice(-1)[0])).toMatchObject({ followScroll: false }));
     const before = moves();
