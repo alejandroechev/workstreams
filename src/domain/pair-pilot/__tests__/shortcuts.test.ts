@@ -124,6 +124,13 @@ describe("comboFromEvent / labels", () => {
     expect(comboFromEvent(ev("MetaRight", { metaKey: true }))).toBeNull();
   });
 
+  it("needs Option, ⌘ or Ctrl (Shift alone isn't enough), so a binding never steals typing; F1–F12 may stand alone", () => {
+    expect(comboFromEvent(ev("KeyQ"))).toBeNull();
+    expect(comboFromEvent(ev("KeyQ", { shiftKey: true }))).toBeNull();
+    expect(comboFromEvent(ev("KeyQ", { ctrlKey: true }))).toEqual({ code: "KeyQ", ctrl: true });
+    expect(comboFromEvent(ev("F5"))).toEqual({ code: "F5" });
+  });
+
   it("labels like the menus: ⌥F, ⌘P, ⌥Space, ⌥↓; Alt+F off-mac", () => {
     expect(comboLabel({ code: "KeyF", alt: true }, true)).toBe("⌥F");
     expect(comboLabel({ code: "KeyP", meta: true }, true)).toBe("⌘P");

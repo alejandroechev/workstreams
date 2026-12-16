@@ -41,7 +41,8 @@ focus between the ask box and the editor — needed the mouse.
 - **The Shortcuts pane** (a fifth rail pane) lists every action with its key,
   grouped; *Change* then a key press rebinds (Esc cancels; a lone modifier
   waits for the key), and the action that had that key loses it; *Reset all*
-  restores the defaults. While a row records, the tile's own keys stand back.
+  restores the defaults. A new key needs Option, ⌘ or Ctrl (F1–F12 may stand
+  alone), so a binding never steals typing. While a row records, the tile's own keys stand back.
 - **Global.** Only the overrides (what differs from the defaults) are saved,
   as `shortcuts` in the ADR 056 `pair.defaults` record, sanitized (known
   actions, valid combos or null = unbound), and applied live in every tile.

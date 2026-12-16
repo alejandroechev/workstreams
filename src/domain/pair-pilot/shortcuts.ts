@@ -192,9 +192,10 @@ export function matchShortcut(e: KeyEventLike, map: Keymap): ShortcutId | "none"
   return null;
 }
 
-/** A press as a combo to bind; null for a lone modifier. */
+/** A press as a combo to bind; null for a lone modifier, or a key without Option/⌘/Ctrl (it would steal typing) other than F1–F12. */
 export function comboFromEvent(e: KeyEventLike): KeyCombo | null {
   if (/^(Alt|Shift|Meta|Control|OS)(Left|Right)?$/.test(e.code) || e.code === "") return null;
+  if (!e.altKey && !e.metaKey && !e.ctrlKey && !/^F([1-9]|1[0-2])$/.test(e.code)) return null;
   return cleanCombo({ code: e.code, alt: e.altKey, shift: e.shiftKey, meta: e.metaKey, ctrl: e.ctrlKey });
 }
 
