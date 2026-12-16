@@ -480,31 +480,33 @@ describe("SharedSpeech cancel and watchdogs (round 3 f8)", () => {
 });
 
 describe("WebSpeaker and the player's speed (ADR 054)", () => {
-  it("scales the rate up to 1.5×, clamped to the voice's range", async () => {
+  it("speaks only at exactly 1×, at the voice's own rate", async () => {
     const t = setup();
-    t.speaker.setRate(1);
-    t.speaker.setPlaybackSpeed(1.25);
+    t.speaker.setRate(1.2);
+    t.speaker.setPlaybackSpeed(1);
     void t.speaker.speak("One.", new AbortController().signal);
     await flush();
-    expect(t.synth.spoken[0]!.rate).toBe(1.25);
-    t.synth.finishCurrent();
-    t.speaker.setPlaybackSpeed(0.5);
-    void t.speaker.speak("Two.", new AbortController().signal);
-    await flush();
-    expect(t.synth.spoken[1]!.rate).toBe(MIN_RATE);
+    expect(t.synth.spoken[0]!.rate).toBe(1.2);
+    expect(MIN_RATE).toBe(0.7);
   });
 
-  it("above 1.5× it is silent, reading each sentence in a scaled delay", async () => {
-    const t = setup();
-    t.speaker.setPlaybackSpeed(2);
-    let done = false;
-    // Five words: 1.5 s of reading at 1×, 0.75 s at 2×.
-    void t.speaker.speak("A short sentence to read.", new AbortController().signal).then(() => (done = true));
-    await t.clock.advance(600);
-    expect(t.synth.spoken).toEqual([]);
-    expect(done).toBe(false);
-    await t.clock.advance(300);
-    expect(done).toBe(true);
+  it("at any other speed (slower too) it is silent, reading each sentence in a scaled delay", async () => {
+    for (const [speed, ms] of [
+      [2, 750],
+      [1.25, 1200],
+      [0.5, 3000],
+    ] as const) {
+      const t = setup();
+      t.speaker.setPlaybackSpeed(speed);
+      let done = false;
+      // Five words: 1.5 s of reading at 1×.
+      void t.speaker.speak("A short sentence to read.", new AbortController().signal).then(() => (done = true));
+      await t.clock.advance(ms - 150);
+      expect(t.synth.spoken).toEqual([]);
+      expect(done).toBe(false);
+      await t.clock.advance(300);
+      expect(done).toBe(true);
+    }
   });
 
   it("picks a voice by its id, Premium voices listed first", async () => {
@@ -521,7 +523,7 @@ describe("WebSpeaker and the player's speed (ADR 054)", () => {
   });
 });
 
-describe("crossing 1.5× silences what is already playing, queued or parked (review #6)", () => {
+describe("leaving 1× silences what is already playing, queued or parked (review #6; voice only at 1×)", () => {
   async function two() {
     const { SharedSpeech } = await import("../speech");
     const real = new FakeSynth();
@@ -532,19 +534,19 @@ describe("crossing 1.5× silences what is already playing, queued or parked (rev
     return { real, clock, mk };
   }
 
-  it("a sentence playing when the speed crosses 1.5× stops, and its time is kept silently", async () => {
+  it("a sentence playing when the speed leaves 1× (even for 1.25×) stops, and its time is kept silently", async () => {
     const { real, clock, mk } = await two();
     const s = mk("a");
     let done = false;
-    // Five words: 1.5 s of reading, 0.75 s at 2×.
+    // Five words: 1.5 s of reading, 1.2 s at 1.25×.
     void s.speak("A short sentence to read.", new AbortController().signal).then(() => (done = true));
     await flush();
     expect(real.spoken.map((x) => x.text)).toEqual(["A short sentence to read."]);
-    s.setPlaybackSpeed(2);
+    s.setPlaybackSpeed(1.25);
     await flush();
     expect(real.cancels).toBeGreaterThan(0);
     expect(done).toBe(false);
-    await clock.advance(800);
+    await clock.advance(1300);
     expect(done).toBe(true);
     expect(real.spoken).toHaveLength(1);
   });
@@ -557,7 +559,7 @@ describe("crossing 1.5× silences what is already playing, queued or parked (rev
     await flush();
     void b.speak("Tile b waits.", new AbortController().signal);
     await flush();
-    b.setPlaybackSpeed(3);
+    b.setPlaybackSpeed(0.75);
     await flush();
     real.finishCurrent();
     await flush();

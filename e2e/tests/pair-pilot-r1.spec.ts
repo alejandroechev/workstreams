@@ -295,10 +295,10 @@ test("7: a taller ask box that grows, with the chips on their own row above it; 
   // The chips sit above the text box, not beside it, and it keeps the full width.
   expect(chipBox.y + chipBox.height).toBeLessThanOrEqual(askBox.y + 1);
   expect(await ask.evaluate((e) => e.tagName)).toBe("TEXTAREA");
+  // Send on the right; no in-app dictation (an external dictation tool types into the box).
   const send = (await page.getByTestId("pp-send").boundingBox())!;
-  const mic = (await page.getByTestId("pp-mic").boundingBox())!;
-  expect(mic.y).toBeLessThan(send.y);
-  expect(Math.abs(mic.x - send.x)).toBeLessThan(2);
+  expect(send.x).toBeGreaterThan(askBox.x + askBox.width - 1);
+  await expect(page.getByTestId("pp-mic")).toHaveCount(0);
   // It grows with Shift+Enter lines, from 3 up to 8.
   const h3 = askBox.height;
   await ask.click();
@@ -351,19 +351,39 @@ test("8: macOS voices — Premium first and labelled, the agent speaks natively,
   await expect(page.getByTestId("pp-voice")).toHaveValue("com.apple.voice.premium.en-GB.Jamie");
 });
 
-test("8: the voice follows the speed up to 1.5×; faster is subtitles only", async ({ page }) => {
-  await start(page, { tiles: [pairTile({ speed: 20, playSpeed: 1.5 })], nativeSpeech: true });
+test("8: the voice speaks only at 1×; any other speed is subtitles only", async ({ page }) => {
+  await start(page, { tiles: [pairTile({ speed: 20 })], nativeSpeech: true });
   await startPairing(page);
   await expect.poll(async () => (await nativeSpoken(page)).length, { timeout: 20_000 }).toBeGreaterThan(0);
-  expect((await nativeSpoken(page))[0]!.rate).toBe(1.5);
+  expect((await nativeSpoken(page))[0]!.rate).toBe(1);
   await page.getByTestId("pp-faster").click();
-  await expect(page.getByTestId("pp-speed-value")).toHaveText("2×");
+  await expect(page.getByTestId("pp-speed-value")).toHaveText("1.25×");
   const before = (await nativeSpoken(page)).length;
   await expect(page.getByTestId("pp-subtitle")).toBeVisible({ timeout: 20_000 });
   await expect.poll(async () => (await events(page)).filter((e) => e.type === "sentence_start").length, { timeout: 20_000 }).toBeGreaterThan(3);
   // Sentences after the change were shown, not spoken.
   const after = (await nativeSpoken(page)).slice(before);
   expect(after.length).toBeLessThanOrEqual(1);
+});
+
+test("8: after a rewind the replayed speech is in the chosen voice, not the default; the voice lab does not change it", async ({ page }) => {
+  await start(page, { tiles: [pairTile({ speed: 30, voice: "com.apple.voice.premium.en-GB.Jamie" })], nativeSpeech: true });
+  await startPairing(page);
+  await expect.poll(async () => (await nativeSpoken(page)).map((s) => s.text), { timeout: 20_000 }).toContainEqual("I'm writing the fizzbuzz function.");
+  // Compare another voice in the lab: the agent's stays Jamie.
+  await openPane(page, "settings");
+  await page.getByTestId("pp-lab-text").fill("A Zoe sample.");
+  await page.getByTestId("pp-voice-lab").locator('[data-testid="pp-lab-voice"][data-voice="com.apple.voice.enhanced.en-US.Zoe"] [data-testid="pp-lab-play"]').click();
+  await expect.poll(async () => (await nativeSpoken(page)).some((s) => s.text === "A Zoe sample.")).toBe(true);
+  await expect(page.getByTestId("pp-voice")).toHaveValue("com.apple.voice.premium.en-GB.Jamie");
+  // Rewind to the start: the replayed greeting is spoken again, in Jamie's voice.
+  const before = (await nativeSpoken(page)).length;
+  await page.getByTestId("pp-timeline").click({ position: { x: 1, y: 5 } });
+  await expect(page.getByTestId("pp-behind")).toBeVisible();
+  await expect.poll(async () => (await nativeSpoken(page)).slice(before).some((s) => /^Hi! I'll drive\./.test(s.text)), { timeout: 15_000 }).toBe(true);
+  const replayed = (await nativeSpoken(page)).slice(before).filter((s) => s.text !== "A Zoe sample.");
+  expect(replayed.length).toBeGreaterThan(0);
+  expect(replayed.every((s) => s.voiceId === "com.apple.voice.premium.en-GB.Jamie")).toBe(true);
 });
 
 test("review #3: Enter during a file-switch card clears the overlay; the beat still replays", async ({ page }) => {

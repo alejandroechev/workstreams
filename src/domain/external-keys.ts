@@ -108,7 +108,7 @@ export const EXTERNAL_KEY_BINDINGS: readonly ExternalKeyBinding[] = [
     id: "pair-speed",
     combo: "Alt+- / Alt+=",
     macCombo: "Option+- / Option+=",
-    description: "Make the Pair Pilot player slower or faster, from 0.5× to 16×; the voice follows up to 1.5×",
+    description: "Make the Pair Pilot player slower or faster, from 0.5× to 16×; the voice speaks only at 1× (other speeds: subtitles only)",
     surface: "Pair Pilot",
   },
   {

@@ -25,7 +25,7 @@ import { DEFAULT_SPEED } from "./pacing";
 import { chipLabel, lineCount, sliceLines, withContext, type SelectionChip, type ViewingContext } from "./context";
 import { PLAY_SPEEDS, Playback, Timeline, applyEditor, type Chapter, type EditorInput, type CommandState, type EditStage, type FileVersion, type PlaySpeed, type Subtitle, type TimelineMarker } from "./timeline";
 import { lastActionLabel, latestReasoningLine } from "./view";
-import { VOICE_MAX_SPEED } from "./speech";
+import { voiceAt } from "./speech";
 import { SWITCH_PROMPT_NOTE } from "../session-switch";
 
 export const TRANSCRIPT_LIMIT = 200;
@@ -67,7 +67,7 @@ export interface PairVoice {
   resume(): void;
   cancel(): void;
   setMuted(muted: boolean): void;
-  /** The player's speed (ADR 054): the rate follows up to 1.5×; above it, subtitles only. */
+  /** The player's speed (ADR 054): the voice speaks only at 1×; any other speed is subtitles only. */
   setPlaybackSpeed?(speed: number): void;
 }
 
@@ -951,8 +951,8 @@ export class PairController {
       const live = this.timeline.now();
       const { from, to, reachedLive } = this.playback.tick(now - last, live);
       last = now;
-      // Voice up to 1.5× (its rate follows); faster is subtitles only (ADR 054).
-      if (this.playback.speed <= VOICE_MAX_SPEED && to > from) this.replaySentences(from, to);
+      // The voice only at 1×; any other speed is subtitles only.
+      if (voiceAt(this.playback.speed) && to > from) this.replaySentences(from, to);
       this.replayInclusive = false;
       if (reachedLive) {
         if (this.ticker === ac) this.ticker = null;

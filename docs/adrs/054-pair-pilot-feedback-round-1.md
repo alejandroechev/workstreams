@@ -114,9 +114,11 @@ live marks keep their frame budget);
 edit** (after the last one: live); the chapter timeline; the **live** chip or
 "N behind · Back to live". Reverse playback and the fast rewind/forward and
 step buttons are removed. The speed now applies **live as well**: the typing
-speed is the base speed × the player's speed and the card's pause shrinks; the
-voice's rate follows up to 1.5× (clamped to the voice's range), and above that
-the live and replay voices are silent and only subtitles show. Keys (matched
+speed is the base speed × the player's speed and the card's pause shrinks. The
+voice speaks only at exactly 1× (amended 2026-12-16; it first followed the
+speed up to 1.5×): at every other speed, slower or faster, the live and replay
+voices are silent and only subtitles show, each sentence keeping its scaled
+reading time. Keys (matched
 on `KeyboardEvent.code` in the tile's capture phase, winning over the ask box
 and tile navigation): Option+Space, Option+−/=, Option+←, Option+→, Option+L,
 Option+↓/↑. Every move — a click on the timeline, an edit in Changes, ↺,
@@ -137,11 +139,12 @@ edge.
 ### 7 · The ask box
 
 A text box that grows from 3 to 8 lines; the selection chips on their own
-wrapping row above it; the mic and Send stacked on its right. Enter sends,
-Shift+Enter is a new line; the first keystroke still pauses, clearing still
-resumes, and the player's Option keys still win. The mic uses the WebView's
-speech recognition where it exists; otherwise it says to use the system's
-dictation (Fn twice on macOS), which types into the box.
+wrapping row above it; Send on its right. Enter sends, Shift+Enter is a new
+line; the first keystroke still pauses, clearing still resumes, and the
+player's Option keys still win. There is no in-app speech input (amended
+2026-12-16: the mic button and the WebView speech recognition were removed);
+an external dictation tool types into the box like a keyboard, with the same
+pause and resume.
 
 ### 8 · Native voices on macOS
 
@@ -162,7 +165,7 @@ dictation (Fn twice on macOS), which types into the box.
   `speech_resume`. Elsewhere they fail.
 - **In the tile** `NativeSynth` is a `SynthLike`, so the existing coordinator
   (`SharedSpeech`: one sentence at a time, per-tile channels, parking on
-  pause, mute, captions, replay, the 1.5× rule) is unchanged. A cancel settles
+  pause, mute, captions, replay, voice only at 1×) is unchanged. A cancel settles
   what was playing at once. If the voice list or a speak fails, it falls back
   to the WebView's voice for good. The backend offers the native port on
   macOS only.
@@ -244,8 +247,13 @@ A cross-model review tightened the design:
   resume one at a time; a cancelled sentence that was not sent never is; a
   stop names its utterances and the engine ignores it unless one is still
   pending, so a late stop never cuts a newer sentence.
-- **Crossing 1.5×** stops what the channel is playing, has queued or parked,
-  and keeps that sentence's time silently.
+- **Leaving 1×** (any other speed; first: crossing 1.5×) stops what the
+  channel is playing, has queued or parked, and keeps that sentence's time
+  silently.
+- **The chosen voice on every channel** (fixed 2026-12-16): the replay and
+  voice-lab speakers never listed the voices themselves, so after a rewind
+  the replayed sentences went out with no voice and the engine's default
+  spoke. A speaker now finds the chosen voice in the engine's own list.
 - **Baselines** are looked up at the exact playhead and cached by the event
   they resolve to; live and replay share one editor-event reducer (a delete
   clears the target highlight in both).
@@ -254,7 +262,7 @@ A cross-model review tightened the design:
 
 - Each edit takes a few seconds longer (card plus narration); the pause is
   tunable to 0, narration can be turned off, and faster speeds shrink both.
-- Live speed above 1× makes the agent type faster and fall silent above 1.5×;
+- Live speed other than 1× makes the agent type faster or slower, silently;
   the recording keeps real time, so a 1× replay of a fast stretch is fast.
 - The marks run an LCS per settle; files are small in practice, and a huge
   middle falls back to one hunk.

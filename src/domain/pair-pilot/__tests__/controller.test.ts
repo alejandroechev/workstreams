@@ -793,7 +793,7 @@ describe("PairController playback (ADR 052)", () => {
     expect(t.c.snapshot().playback.behind).toBe(false);
   });
 
-  it("speaks replayed sentences up to 1.5× (the rate follows); faster is subtitles only (ADR 054)", async () => {
+  it("speaks replayed sentences only at 1×; any other speed is subtitles only", async () => {
     const t = timed();
     await sayAndType(t);
     // A click on the timeline plays on from there.
@@ -801,20 +801,18 @@ describe("PairController playback (ADR 052)", () => {
     expect(t.c.snapshot().paused).toBe(false);
     await runUntil(t.clock, () => t.replayed.length >= 2, 60);
     expect(t.replayed).toEqual(["Alpha one.", "Beta two."]);
-    t.c.setPlaySpeed(1.5);
-    t.c.seek(0);
-    await runUntil(t.clock, () => t.replayed.length >= 4, 60);
-    expect(t.replayed.slice(2)).toEqual(["Alpha one.", "Beta two."]);
-    expect(t.speeds.slice(-1)).toEqual([1.5]);
-    t.c.setPlaySpeed(2);
-    t.c.seek(0);
-    const subtitles = new Set<string>();
-    for (let i = 0; i < 400 && t.c.snapshot().playback.behind; i++) {
-      await t.clock.advance(50);
-      subtitles.add(t.c.snapshot().view.subtitle?.text ?? "");
+    for (const speed of [1.25, 0.75, 2]) {
+      t.c.setPlaySpeed(speed);
+      t.c.seek(0);
+      const subtitles = new Set<string>();
+      for (let i = 0; i < 400 && t.c.snapshot().playback.behind; i++) {
+        await t.clock.advance(50);
+        subtitles.add(t.c.snapshot().view.subtitle?.text ?? "");
+      }
+      expect(subtitles.has("Beta two.")).toBe(true);
+      expect(t.replayed).toHaveLength(2);
     }
-    expect(subtitles.has("Beta two.")).toBe(true);
-    expect(t.replayed).toHaveLength(4);
+    expect(t.speeds.slice(-1)).toEqual([2]);
     // Live keeps the chosen speed.
     expect(t.c.snapshot().playback).toMatchObject({ behind: false, speed: 2 });
   });

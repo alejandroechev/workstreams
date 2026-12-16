@@ -931,7 +931,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pair.speed",
         log_params: &["value", "direction"],
-        summary: "Set the Pair Pilot player's speed, like its −/+ stepper: it paces the live agent and replays alike; the voice follows up to 1.5×, above that only subtitles (params: value = 0.5|0.75|1|1.25|1.5|2|3|4|6|8|12|16). Reverse playback was removed",
+        summary: "Set the Pair Pilot player's speed, like its −/+ stepper: it paces the live agent and replays alike; the voice speaks only at 1×, every other speed is subtitles only (params: value = 0.5|0.75|1|1.25|1.5|2|3|4|6|8|12|16). Reverse playback was removed",
         requires_identity: true,
         destructive: false,
         handler: pair_speed,

@@ -318,7 +318,7 @@ test("AT-8: the agent waits while I'm rewound", async ({ page }) => {
   expect(await disk(page, "fizzbuzz.js")).toBe(FIZZBUZZ);
 });
 
-test("AT-9: speeds, the live edge, and speech only up to 1.5× (ADR 054: no reverse)", async ({ page }) => {
+test("AT-9: speeds, the live edge, and speech only at 1× (ADR 054: no reverse)", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 20 })], msPerChar: 15 });
   await startPairing(page);
   await expect(question(page)).toBeVisible({ timeout: 60_000 });
@@ -351,15 +351,22 @@ test("AT-9: speeds, the live edge, and speech only up to 1.5× (ADR 054: no reve
   await expect(status(page)).toHaveText(/^16× · /);
   expect(await atLiveEdge(page)).toBe(true);
   expect(subs.size).toBeGreaterThanOrEqual(2);
-  // Above 1.5× nothing was spoken.
+  // Away from 1× nothing was spoken.
   expect((await spoken(page)).length).toBe(spokenBefore);
-  // At 1.5× past sentences are spoken again, the voice's rate following.
-  for (let i = 0; i < 7; i++) await page.getByTestId("pp-slower").click();
-  await expect(page.getByTestId("pp-speed-value")).toHaveText("1.5×");
+  // 1.25× is subtitles only too.
+  for (let i = 0; i < 8; i++) await page.getByTestId("pp-slower").click();
+  await expect(page.getByTestId("pp-speed-value")).toHaveText("1.25×");
   await markers(page).first().click();
-  await expect(status(page)).toHaveText("1.5× · Replaying");
+  await expect(status(page)).toHaveText("1.25× · Replaying");
+  await page.waitForTimeout(1500);
+  expect((await spoken(page)).length).toBe(spokenBefore);
+  // At 1× past sentences are spoken again, at the voice's own rate.
+  await page.getByTestId("pp-slower").click();
+  await expect(page.getByTestId("pp-speed-value")).toHaveText("1×");
+  await markers(page).first().click();
+  await expect(status(page)).toHaveText("1× · Replaying");
   await expect.poll(async () => (await spoken(page)).slice(spokenBefore).map((u) => u.text), { timeout: 15_000 }).toContainEqual(expect.stringMatching(/^Hi! I'll drive\./));
-  expect((await spoken(page)).slice(spokenBefore)[0]!.rate).toBe(1.5);
+  expect((await spoken(page)).slice(spokenBefore)[0]!.rate).toBe(1);
 });
 
 test("AT-10: timeline markers jump to a moment; the timeline resets on reload", async ({ page }) => {

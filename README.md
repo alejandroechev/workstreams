@@ -175,7 +175,7 @@ instead of buried behind tabs.
   a shared editor at human pace and explains each step aloud (macOS's
   Premium voices natively, else the WebView's), while you *navigate*. Add
   tile → Pair Pilot, or **New pairing workstream** for a workstream that
-  starts with one. Typing (or dictating) into the ask box pauses it; Enter
+  starts with one. Typing into the ask box (an external dictation tool works too) pauses it; Enter
   interrupts — what it typed so far is kept, it answers, then finishes from
   where it stopped, with no button to press. No Stop button. Each edit is a
   **chapter**: a card ("Edit 3 of 7 · fizzbuzz.js · lines 4–5 · title"), the
@@ -184,7 +184,7 @@ instead of buried behind tabs.
   bars, deletions with their text, an inline diff) since the session, your
   last message or this edit. A **Changes** pane lists the edits by file; the
   player's timeline is the chapters (hover for a preview); play/pause, a −/+
-  speed stepper (0.5×–16×, the voice up to 1.5×), ↺ start of this edit (twice:
+  speed stepper (0.5×–16×, the voice only at 1×), ↺ start of this edit (twice:
   the previous one), next edit and back to live, with Option keys; moving back
   is view-only and the agent waits until you catch up. A thinking card shows
   while it thinks. Select code to attach it to your next message; a question

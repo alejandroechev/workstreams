@@ -772,7 +772,7 @@ tile; it works in the workstream's folder or worktree.
 - **Interrupting.** The ask box keeps focus while the tile is focused, so a
   dictation tool types straight into it. It grows from 3 to 8 lines as you
   type (Shift+Enter for a new line), with the selection chips on their own row
-  above it and the mic and Send on its right. The first keystroke pauses typing and
+  above it and Send on its right (no in-app speech input). The first keystroke pauses typing and
   speech; clearing the box resumes. **Enter** interrupts the current step:
   what it typed so far is kept and saved, the file is marked *unfinished*, the
   agent answers your words, then finishes the file from where it stopped. When
@@ -802,7 +802,7 @@ tile; it works in the workstream's folder or worktree.
   (hover one for its time, title, file, +/− and a code preview; click anywhere
   to jump), with marks for commands and your messages; at its end **● live**,
   or "0:12 behind · Back to live". The speed paces the live agent too; the
-  voice follows up to 1.5×, and above that only subtitles show. There is no
+  voice speaks only at 1×; at any other speed only subtitles show. There is no
   reverse playback. Keys while the tile is focused (they win over the ask
   box): **Option+Space** play/pause, **Option+−/=** slower/faster,
   **Option+←** start of this edit (twice: the previous one), **Option+→**

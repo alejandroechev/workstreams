@@ -95,8 +95,8 @@ player's state (playing plays on, paused stays paused); a seek by beats pauses
 where it lands. Moving back is **view-only** — the files on disk always
 stay at "now" — and while the player is behind live **the agent holds**: its
 current step does not finish and no new one starts until playback reaches live
-again. The speed paces the live agent and replays alike; the voice follows up
-to 1.5×, and above that only subtitles show. There is no reverse playback. A
+again. The speed paces the live agent and replays alike; the voice speaks only
+at 1×, and at any other speed only subtitles show. There is no reverse playback. A
 move back waits for a running command or save to finish first; if that takes
 more than 10 s, `pair.seek` fails with `PAIR_BUSY` (nothing happens later) —
 retry when it has finished.

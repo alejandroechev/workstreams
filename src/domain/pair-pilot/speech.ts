@@ -10,8 +10,13 @@ import { readingTimeMs, splitSentences } from "./sentences";
 export const MIN_RATE = 0.7;
 export const MAX_RATE = 1.6;
 export const DEFAULT_RATE = 1;
-/** The voice follows the player's speed up to this; faster is subtitles only (ADR 054). */
-export const VOICE_MAX_SPEED = 1.5;
+/** The voice speaks only at this player speed; every other speed is subtitles only (ADR 054, amended). */
+export const VOICE_SPEED = 1;
+
+/** Whether the voice speaks at the player's `speed`. */
+export function voiceAt(speed: number): boolean {
+  return speed === VOICE_SPEED;
+}
 
 const NOVELTY = /^(Albert|Bad News|Bahh|Bells|Boing|Bubbles|Cellos|Wobble|Good News|Jester|Organ|Superstar|Trinoids|Whisper|Zarvox)$/i;
 
@@ -212,9 +217,9 @@ export function browserSpeechDeps(tile = "default"): Pick<WebSpeakerDeps, "synth
 
 export class WebSpeaker {
   private rate = DEFAULT_RATE;
-  /** The player's speed (ADR 054): it scales the rate up to {@link VOICE_MAX_SPEED}; above, the voice is silent. */
+  /** The player's speed (ADR 054): the voice speaks only at {@link VOICE_SPEED}; at any other speed it is silent. */
   private playSpeed = 1;
-  /** Bumped when the speed crosses above 1.5×: a sentence cut by it is read silently. */
+  /** Bumped when the speed leaves 1×: a sentence cut by it is read silently. */
   private silencedEpoch = 0;
   private muted = false;
   private voiceName: string | null = null;
@@ -276,11 +281,11 @@ export class WebSpeaker {
     this.voiceName = idOrName;
   }
 
-  /** The player's speed (ADR 054): the rate follows it up to 1.5×; faster reads silently, scaled. */
+  /** The player's speed (ADR 054): only 1× speaks; any other speed reads silently, scaled. */
   setPlaybackSpeed(speed: number): void {
     const wasSilent = this.silentForSpeed;
     this.playSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1;
-    // Crossing above 1.5×: what is playing, queued or parked stops; its time is kept silently (review #6).
+    // Leaving 1×: what is playing, queued or parked stops; its time is kept silently (review #6).
     if (!wasSilent && this.silentForSpeed) {
       this.silencedEpoch++;
       this.synth?.cancel();
@@ -288,7 +293,7 @@ export class WebSpeaker {
   }
 
   private get silentForSpeed(): boolean {
-    return this.playSpeed > VOICE_MAX_SPEED;
+    return !voiceAt(this.playSpeed);
   }
 
   setRate(rate: number): void {
@@ -339,8 +344,8 @@ export class WebSpeaker {
   private speakSentence(sentence: string, signal: AbortSignal): Promise<void> {
     const synth = this.synth!;
     const u = this.deps.makeUtterance!(sentence);
-    // The rate follows the player's speed, clamped to what the voice allows.
-    u.rate = clampRate(this.rate * this.playSpeed);
+    // Spoken only at 1×: the voice's own rate.
+    u.rate = clampRate(this.rate);
     const voice = this.chosenVoice();
     if (voice) {
       u.voice = voice;
