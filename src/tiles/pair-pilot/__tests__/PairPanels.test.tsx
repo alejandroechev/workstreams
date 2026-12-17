@@ -74,6 +74,7 @@ describe("Rail and panes", () => {
     onModel: vi.fn(),
     onPauseMs: vi.fn(),
     onChangePauseMs: vi.fn(),
+    onCommandTimeoutMs: vi.fn(),
     onNarrateFirst: vi.fn(),
     onLabPlay: vi.fn(),
     onLabStop: vi.fn(),
@@ -123,6 +124,12 @@ describe("Rail and panes", () => {
     expect([change.min, change.max]).toEqual(["0", "10000"]);
     fireEvent.change(change, { target: { value: "3000" } });
     expect(p.onChangePauseMs).toHaveBeenCalledWith(3000);
+    // The command time limit, in seconds (user-requested): 2 min by default.
+    expect(screen.getByTestId("pp-command-timeout-value").textContent).toBe("2:00");
+    const limit = screen.getByTestId("pp-command-timeout") as HTMLInputElement;
+    expect([limit.min, limit.max, limit.value]).toEqual(["10", "1800", "120"]);
+    fireEvent.change(limit, { target: { value: "600" } });
+    expect(p.onCommandTimeoutMs).toHaveBeenCalledWith(600_000);
     const narrate = screen.getByTestId("pp-narrate-first") as HTMLInputElement;
     expect(narrate.checked).toBe(true);
     fireEvent.click(narrate);

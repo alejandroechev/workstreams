@@ -187,6 +187,8 @@ export interface PairSettings {
   pauseMs?: number;
   /** The linger on each finished change of an edit before moving to its next one; unset: none. */
   changePauseMs?: number;
+  /** run_command's time limit (user-requested); unset: 2 min. */
+  commandTimeoutMs?: number;
   /** The player's speed the live agent runs at (the controller sets it; unset: 1×). */
   playSpeed?: number;
   /** Speak an edit's explanation in full before typing it (ADR 054); unset: while typing. */
@@ -212,6 +214,8 @@ export interface PairDefaults {
   pauseMs?: number;
   /** The linger on each finished change before the next one in the same edit. */
   changePauseMs?: number;
+  /** run_command's time limit, in ms. */
+  commandTimeoutMs?: number;
   narrateFirst?: boolean;
   /** The Shortcuts pane's overrides of the default keys (only what differs). */
   shortcuts?: import("./shortcuts").ShortcutOverrides;
@@ -233,6 +237,8 @@ export interface PairTileConfig {
   pauseMs?: number;
   /** The linger between the changes of one edit, in ms. */
   changePauseMs?: number;
+  /** run_command's time limit, in ms. */
+  commandTimeoutMs?: number;
   /** Speak each edit's explanation before typing it (ADR 054). */
   narrateFirst?: boolean;
   /** The player's speed (ADR 054). */

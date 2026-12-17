@@ -18,8 +18,21 @@ describe("ChangesPane (ADR 054)", () => {
     ]);
   });
 
-  it("lists each file's edits with title, time and +/−, highlighting the current one with a small diff", () => {
+  it("lists the edits in time order by default (user-requested), each naming its file", () => {
     render(<ChangesPane chapters={chapters} current={4} onChapter={vi.fn()} />);
+    expect(screen.getByTestId("pp-changes-group").getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryAllByTestId("pp-changes-file")).toEqual([]);
+    const rows = screen.getAllByTestId("pp-change");
+    expect(rows.map((r) => r.getAttribute("data-index"))).toEqual(["1", "2", "3", "4"]);
+    expect(rows[2]!.querySelector('[data-testid="pp-change-file"]')!.textContent).toBe("test/fizzbuzz.test.js");
+    expect(rows[3]!.textContent).toContain("4. Handle 15 first");
+    expect(rows[3]!.getAttribute("data-current")).toBe("true");
+  });
+
+  it("Group by file lists each file's edits with title, time and +/−, highlighting the current one with a small diff", () => {
+    render(<ChangesPane chapters={chapters} current={4} onChapter={vi.fn()} />);
+    fireEvent.click(screen.getByTestId("pp-changes-group"));
+    expect(screen.getByTestId("pp-changes-group").getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByTestId("pp-changes-summary").textContent).toBe("4 edits · 2 files");
     const rows = screen.getAllByTestId("pp-change");
     expect(rows.map((r) => [r.getAttribute("data-index"), r.getAttribute("data-current")])).toEqual([
@@ -34,11 +47,12 @@ describe("ChangesPane (ADR 054)", () => {
     expect(screen.getAllByTestId("pp-changes-file")[0]!.textContent).toContain("+13−1");
   });
 
-  it("plays from an edit on click, and collapses a file", () => {
+  it("plays from an edit on click, and (grouped) collapses a file", () => {
     const onChapter = vi.fn();
     render(<ChangesPane chapters={chapters} current={null} onChapter={onChapter} />);
     fireEvent.click(screen.getAllByTestId("pp-change")[1]!);
     expect(onChapter).toHaveBeenCalledWith(2);
+    fireEvent.click(screen.getByTestId("pp-changes-group"));
     fireEvent.click(screen.getAllByTestId("pp-changes-file-toggle")[0]!);
     expect(screen.getAllByTestId("pp-change").map((r) => r.getAttribute("data-index"))).toEqual(["3"]);
     expect(screen.getAllByTestId("pp-changes-file-toggle")[0]!.getAttribute("aria-expanded")).toBe("false");
@@ -51,7 +65,7 @@ describe("ChangesPane (ADR 054)", () => {
 
   it("says where edits will show before there are any", () => {
     render(<ChangesPane chapters={[]} current={null} onChapter={vi.fn()} />);
-    expect(screen.getByTestId("pp-changes").textContent).toContain("grouped by file");
+    expect(screen.getByTestId("pp-changes").textContent).toContain("The agent's edits show here");
     expect(screen.getByTestId("pp-changes-summary").textContent).toBe("0 edits · 0 files");
   });
 });

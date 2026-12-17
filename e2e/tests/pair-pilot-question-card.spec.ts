@@ -30,4 +30,8 @@ test("the question is a centred Needs-your-input card; Copy copies it; Settings 
   for (const id of ["pp-pause", "pp-change-pause"]) {
     await expect(page.getByTestId(id)).toHaveAttribute("max", "10000");
   }
+  // The command time limit (user-requested): 2 min by default, 10 s – 30 min.
+  await expect(page.getByTestId("pp-command-timeout-value")).toHaveText("2:00");
+  await page.getByTestId("pp-command-timeout").fill("600");
+  await expect(page.getByTestId("pp-command-timeout-value")).toHaveText("10:00");
 });

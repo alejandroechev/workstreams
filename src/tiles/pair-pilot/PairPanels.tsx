@@ -24,6 +24,7 @@ import {
 } from "@heroicons/react/24/outline";
 import type { LiveDoc, PairSnapshot, TermRun, ToolCallEntry } from "../../domain/pair-pilot/controller";
 import { baseSpeed, type PaneId } from "../../domain/pair-pilot/view";
+import { formatClock } from "../../domain/pair-pilot/timeline";
 import { MAX_RATE, MIN_RATE, voiceQuality } from "../../domain/pair-pilot/speech";
 import { MAX_PAUSE_MS } from "../../domain/pair-pilot/controller";
 import type { LineChange } from "../../domain/pair-pilot/diff";
@@ -184,6 +185,7 @@ export interface SettingsPaneProps {
   onModel(model: string): void;
   onPauseMs(ms: number): void;
   onChangePauseMs(ms: number): void;
+  onCommandTimeoutMs(ms: number): void;
   onNarrateFirst(on: boolean): void;
   /** The voice lab: play `text` in a voice at a rate, or stop. `labPlaying`: the voice playing now. */
   onLabPlay(voiceId: string, text: string, rate: number): void;
@@ -246,6 +248,7 @@ export function SettingsPane(p: SettingsPaneProps) {
   const row: React.CSSProperties = { display: "flex", flexDirection: "column", gap: 3, fontSize: 11, color: "#a6adc8" };
   const pauseMs = s.settings.pauseMs ?? 1200;
   const changePauseMs = s.settings.changePauseMs ?? 800;
+  const timeoutS = Math.round((s.settings.commandTimeoutMs ?? 120_000) / 1000);
   return (
     <div data-testid="pp-settings" style={{ display: "flex", flexDirection: "column", gap: 12, padding: 8, overflowY: "auto" }}>
       <label style={row}>
@@ -283,6 +286,12 @@ export function SettingsPane(p: SettingsPaneProps) {
           Pause between changes: <span data-testid="pp-change-pause-value">{(changePauseMs / 1000).toFixed(1)}</span> s
         </span>
         <input data-testid="pp-change-pause" aria-label="Pause between changes" title="Within one edit: how long to stay on each change before moving to the next" type="range" min={0} max={MAX_PAUSE_MS} step={100} value={changePauseMs} onChange={(e) => p.onChangePauseMs(Number(e.target.value))} />
+      </label>
+      <label style={row}>
+        <span>
+          Command time limit: <span data-testid="pp-command-timeout-value">{formatClock(timeoutS * 1000)}</span>
+        </span>
+        <input data-testid="pp-command-timeout" aria-label="Command time limit" title="How long a command the agent runs may take before it is stopped (10 s – 30 min)" type="range" min={10} max={1800} step={10} value={timeoutS} onChange={(e) => p.onCommandTimeoutMs(Number(e.target.value) * 1000)} />
       </label>
       <label style={{ ...row, flexDirection: "row", alignItems: "center", gap: 6 }}>
         <input data-testid="pp-narrate-first" type="checkbox" checked={s.settings.narrateFirst !== false} onChange={(e) => p.onNarrateFirst(e.target.checked)} />

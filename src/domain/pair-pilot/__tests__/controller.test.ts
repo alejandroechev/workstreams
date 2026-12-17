@@ -766,7 +766,7 @@ describe("PairController playback (ADR 052)", () => {
     let s = t.c.snapshot();
     expect(s.playback.behind).toBe(true);
     expect(s.paused).toBe(true);
-    expect(s.view.doc).toEqual({ path: "a.js", content: "", caret: 0, highlight: null });
+    expect(s.view.doc).toEqual({ path: "a.js", content: "", caret: null, highlight: null });
     t.c.step(-1);
     s = t.c.snapshot();
     expect(s.view.doc).toBeNull();
@@ -1406,13 +1406,18 @@ describe("PairController feedback round 1 (ADR 054)", () => {
     expect(st.settings).toMatchObject({ pause_ms: 9500, change_pause_ms: 2500 });
     await expect(cli("pair.settings", { pause_ms: "10001" })).rejects.toThrow(/pause_ms must be from 0 to 10000/);
     await expect(cli("pair.settings", { change_pause_ms: "-1" })).rejects.toThrow(/change_pause_ms must be from 0 to 10000/);
+    // The command time limit, in seconds (user-requested).
+    expect(st.settings.command_timeout_s).toBe(120);
+    st = await cli("pair.settings", { command_timeout_s: "600" });
+    expect(st.settings.command_timeout_s).toBe(600);
+    await expect(cli("pair.settings", { command_timeout_s: "5" })).rejects.toThrow(/command_timeout_s must be from 10 to 1800/);
     await expect(cli("pair.settings", { narrate_first: "maybe" })).rejects.toThrow(/narrate_first/);
   });
 
   it("restores the pause, narration and speed from the tile config", () => {
     const port = new StubPort();
-    const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: voice(), clock: new ManualClock(), initial: { pauseMs: 99_000, changePauseMs: 99_000, narrateFirst: false, playSpeed: 0.75 } });
-    expect(c.cliStatus().settings).toMatchObject({ pause_ms: 10_000, change_pause_ms: 10_000, narrate_first: false });
+    const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: voice(), clock: new ManualClock(), initial: { pauseMs: 99_000, changePauseMs: 99_000, commandTimeoutMs: 99_000_000, narrateFirst: false, playSpeed: 0.75 } });
+    expect(c.cliStatus().settings).toMatchObject({ pause_ms: 10_000, change_pause_ms: 10_000, command_timeout_s: 1800, narrate_first: false });
     expect(c.snapshot().playback.speed).toBe(0.75);
   });
 });

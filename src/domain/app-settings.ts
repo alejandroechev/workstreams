@@ -377,6 +377,7 @@ const PAIR_FIELDS: Record<keyof PairDefaults, (v: unknown) => boolean> = {
   speed: (v) => typeof v === "number" && Number.isFinite(v),
   pauseMs: (v) => typeof v === "number" && Number.isFinite(v),
   changePauseMs: (v) => typeof v === "number" && Number.isFinite(v),
+  commandTimeoutMs: (v) => typeof v === "number" && Number.isFinite(v),
   narrateFirst: (v) => typeof v === "boolean",
   shortcuts: (v) => !!v && typeof v === "object",
 };

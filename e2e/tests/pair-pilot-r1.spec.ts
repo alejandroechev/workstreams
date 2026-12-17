@@ -183,7 +183,9 @@ test("3: edits are chapters on the timeline and in Changes, open by default; a h
   await expect(page.getByTestId("pp-file-edit")).toHaveText("· edit 1 of 2 · Create the fizzbuzz function");
   await expect(rows.nth(0)).toHaveAttribute("data-current", "true");
   await page.getByTestId("pp-behind").click();
-  // Files collapse.
+  // In time order by default; grouped by file on request, and files collapse.
+  await expect(page.getByTestId("pp-changes-group")).toHaveAttribute("aria-pressed", "false");
+  await page.getByTestId("pp-changes-group").click();
   await page.getByTestId("pp-changes-file-toggle").click();
   await expect(rows).toHaveCount(0);
   // Open file…: Cmd+P (Ctrl+P off macOS), filter, Enter.

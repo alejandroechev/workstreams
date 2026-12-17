@@ -581,8 +581,9 @@ function changedLines(before: string, after: string): { startLine: number; endLi
 export function applyEditor(doc: TimelineDoc, e: EditorInput): TimelineDoc {
   const c = doc.content;
   switch (e.kind) {
+    // No caret until the agent types: one at the end made Follow scroll jump there first.
     case "open":
-      return { path: e.path, content: e.content, caret: e.content.length, highlight: null };
+      return { path: e.path, content: e.content, caret: null, highlight: null };
     case "saved":
     case "rollback":
       return { path: e.path, content: e.content, caret: null, highlight: null };

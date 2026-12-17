@@ -33,6 +33,9 @@ import { SWITCH_PROMPT_NOTE } from "../session-switch";
 
 export const TRANSCRIPT_LIMIT = 200;
 export const COMMAND_TIMEOUT_MS = 120_000;
+/** The command time limit's range (user-requested): 10 s to 30 min. */
+export const MIN_COMMAND_TIMEOUT_MS = 10_000;
+export const MAX_COMMAND_TIMEOUT_MS = 1_800_000;
 /**
  * How long a Stop waits for the engine (whose own bound is 5 s). Past it the
  * tile gives up on that mount: it takes a fresh mount id, so the old
@@ -300,7 +303,7 @@ export interface PairCliStatus {
   waiting_question: string | null;
   transcript: Array<{ role: TranscriptRole; text: string }>;
   playhead: { behind_ms: number; speed: PlaySpeed; chapter: number | null };
-  settings: { pause_ms: number; change_pause_ms: number; narrate_first: boolean; follow_file: boolean; follow_scroll: boolean };
+  settings: { pause_ms: number; change_pause_ms: number; command_timeout_s: number; narrate_first: boolean; follow_file: boolean; follow_scroll: boolean };
   chapters: Array<{ index: number; file: string; title: string; at_ms: number; added: number; removed: number; author: "agent" | "navigator" }>;
   wheel: WheelState;
   /** The latest tool steps and commands (ADR 057): web, MCP, sub-agents, shell and run_command. */
@@ -437,6 +440,7 @@ export class PairController {
       muted: init.muted ?? false,
       pauseMs: clampPause(init.pauseMs ?? DEFAULT_PAUSE_MS),
       changePauseMs: clampPause(init.changePauseMs ?? DEFAULT_CHANGE_PAUSE_MS),
+      commandTimeoutMs: clampTimeout(init.commandTimeoutMs ?? COMMAND_TIMEOUT_MS),
       narrateFirst: init.narrateFirst ?? true,
       followFile: init.followFile ?? true,
       followScroll: init.followScroll ?? true,
@@ -1124,6 +1128,12 @@ export class PairController {
     this.persistAndChange();
   }
 
+  /** run_command's time limit, 10 s – 30 min (user-requested). */
+  setCommandTimeoutMs(ms: number): void {
+    this.settings.commandTimeoutMs = clampTimeout(ms);
+    this.persistAndChange();
+  }
+
   /** The linger on each finished change before the next one in the same edit, 0–10 s. */
   setChangePauseMs(ms: number): void {
     this.settings.changePauseMs = clampPause(ms);
@@ -1180,6 +1190,10 @@ export class PairController {
       this.settings.changePauseMs = clampPause(d.changePauseMs);
       changed = true;
     }
+    if (d.commandTimeoutMs !== undefined && clampTimeout(d.commandTimeoutMs) !== this.settings.commandTimeoutMs) {
+      this.settings.commandTimeoutMs = clampTimeout(d.commandTimeoutMs);
+      changed = true;
+    }
     if (d.narrateFirst !== undefined && d.narrateFirst !== this.settings.narrateFirst) {
       this.settings.narrateFirst = d.narrateFirst;
       changed = true;
@@ -1201,6 +1215,7 @@ export class PairController {
       settings: {
         pause_ms: this.settings.pauseMs ?? DEFAULT_PAUSE_MS,
         change_pause_ms: this.settings.changePauseMs ?? DEFAULT_CHANGE_PAUSE_MS,
+        command_timeout_s: Math.round((this.settings.commandTimeoutMs ?? COMMAND_TIMEOUT_MS) / 1000),
         narrate_first: this.settings.narrateFirst !== false,
         follow_file: this.settings.followFile !== false,
         follow_scroll: this.settings.followScroll !== false,
@@ -1314,6 +1329,12 @@ export class PairController {
           const ms = Number(p[key]);
           if (!Number.isFinite(ms) || ms < 0 || ms > MAX_PAUSE_MS) throw new PairCliError("BAD_PARAMS", `${key} must be from 0 to ${MAX_PAUSE_MS}.`);
           set(ms);
+        }
+        if (p.command_timeout_s !== undefined) {
+          const sec = Number(p.command_timeout_s);
+          const [lo, hi] = [MIN_COMMAND_TIMEOUT_MS / 1000, MAX_COMMAND_TIMEOUT_MS / 1000];
+          if (!Number.isFinite(sec) || sec < lo || sec > hi) throw new PairCliError("BAD_PARAMS", `command_timeout_s must be from ${lo} to ${hi}.`);
+          this.setCommandTimeoutMs(sec * 1000);
         }
         for (const [key, set] of [
           ["narrate_first", (on: boolean) => this.setNarrateFirst(on)],
@@ -1961,6 +1982,7 @@ export class PairController {
       switchedIn: this.switchedIn,
       pauseMs: this.settings.pauseMs,
       changePauseMs: this.settings.changePauseMs,
+      commandTimeoutMs: this.settings.commandTimeoutMs,
       narrateFirst: this.settings.narrateFirst,
       followFile: this.settings.followFile,
       followScroll: this.settings.followScroll,
@@ -1989,6 +2011,10 @@ function truncate(text: string, max: number): string {
 
 /** The player's and the ask box's commands, refused while the navigator has the wheel (ADR 055). */
 const PLAYER_CMDS = new Set(["pair.say", "pair.pause", "pair.resume", "pair.seek", "pair.live", "pair.speed"]);
+
+function clampTimeout(ms: number): number {
+  return Number.isFinite(ms) ? Math.min(MAX_COMMAND_TIMEOUT_MS, Math.max(MIN_COMMAND_TIMEOUT_MS, Math.round(ms))) : COMMAND_TIMEOUT_MS;
+}
 
 function clampPause(ms: number): number {
   return Number.isFinite(ms) ? Math.min(MAX_PAUSE_MS, Math.max(0, Math.round(ms))) : DEFAULT_PAUSE_MS;

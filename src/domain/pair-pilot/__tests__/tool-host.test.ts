@@ -69,7 +69,7 @@ class MemIo implements WorkspaceIo {
     for (const [abs, content] of this.files) out[abs.slice(ws.length + 1)] = hashOf(content);
     return out;
   }
-  runCommand(command: string, signal: AbortSignal, onData: (d: string) => void): Promise<PairCommandResult> {
+  runCommand(command: string, signal: AbortSignal, onData: (d: string) => void, _timeoutMs = 0): Promise<PairCommandResult> {
     this.ran.push(command);
     // A test runner that writes a snapshot file as a side effect.
     if (command === "npm run gen") {
@@ -454,6 +454,16 @@ describe("ToolHost edge cases", () => {
     const r = await t.run(t.host.runCommand({ command: "slow", explanation: "" }));
     expect(r).toMatch(/TIMED OUT after 120 s/);
     expect(t.ui.transcriptLog.slice(-1)[0]!.text).toBe("■ exit ? (timed out)");
+  });
+
+  it("the command time limit comes from the settings (user-requested)", async () => {
+    const t = setup({ speed: 0 });
+    t.settings.commandTimeoutMs = 300_000;
+    let given = 0;
+    t.io.runCommand = async (_c: string, _s: AbortSignal, _d: (d: string) => void, timeoutMs = 0) => ((given = timeoutMs), { code: null, output: "", timedOut: true, killed: false });
+    const r = await t.run(t.host.runCommand({ command: "slow", explanation: "" }));
+    expect(given).toBe(300_000);
+    expect(r).toMatch(/TIMED OUT after 300 s/);
   });
 
   it("a replacement whose file changed on disk during the edit is refused", async () => {

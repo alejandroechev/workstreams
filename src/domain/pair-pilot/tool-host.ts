@@ -1174,7 +1174,7 @@ export class ToolHost {
           ui.transcript("tool", `▶ ${command}`);
           ui.broadcast({ type: "term_start", id, command });
           ui.setStatus("running");
-          const timeoutMs = this.deps.commandTimeoutMs ?? 120_000;
+          const timeoutMs = this.deps.settings().commandTimeoutMs ?? this.deps.commandTimeoutMs ?? 120_000;
           return this.deps.io.runCommand(command, run.signal, (data) => this.current(run) && ui.broadcast({ type: "term_data", id, data }), timeoutMs).then(async (res) => {
             if (!this.current(run)) return ABORTED_RESULT;
             ui.broadcast({ type: "term_exit", id, code: res.code, timedOut: res.timedOut, killed: res.killed });

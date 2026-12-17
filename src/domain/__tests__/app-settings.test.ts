@@ -421,8 +421,8 @@ describe("Pair Pilot settings, global for every tile (user-requested)", () => {
   });
 
   it("holds only the Settings tab's settings: never Follow file/scroll, the open pane, the marks or the player's speed", () => {
-    const all = { model: "m", voice: "v", rate: 1.1, muted: true, speed: 30, pauseMs: 0, changePauseMs: 2500, narrateFirst: false, followFile: false, followScroll: false, pane: "chat", marks: "off", baseline: "edit", playSpeed: 2 };
-    expect(sanitizePairDefaults(all)).toEqual({ model: "m", voice: "v", rate: 1.1, muted: true, speed: 30, pauseMs: 0, changePauseMs: 2500, narrateFirst: false });
+    const all = { model: "m", voice: "v", rate: 1.1, muted: true, speed: 30, pauseMs: 0, changePauseMs: 2500, commandTimeoutMs: 300_000, narrateFirst: false, followFile: false, followScroll: false, pane: "chat", marks: "off", baseline: "edit", playSpeed: 2 };
+    expect(sanitizePairDefaults(all)).toEqual({ model: "m", voice: "v", rate: 1.1, muted: true, speed: 30, pauseMs: 0, changePauseMs: 2500, commandTimeoutMs: 300_000, narrateFirst: false });
   });
 
   it("keeps the Shortcuts pane's overrides too, only known actions with valid keys", () => {

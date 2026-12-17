@@ -871,13 +871,16 @@ tile; it works in the workstream's folder or worktree.
   change course, say so.
 - **Layout.** The file header, a read-only Monaco editor with the agent's
   caret, the subtitles and the change marks, the player bar and the ask box.
-  A right rail opens one pane at a time — **Changes** (open by default),
+  A right rail opens one pane at a time — **Changes** (open by default; the
+  edits in the order they happened, each with its file, or grouped by file
+  with **Group by file**),
   **Chat** (the full transcript), **Tools** (the terminal output and the list
   of tool calls with their results) and **Settings** (voice and voice lab,
-  speech rate, mute, pause between edits, narrate before typing, base typing
-  speed, model) — narrowing the editor, or over it when the tile is under
+  speech rate, mute, pause between edits, command time limit, narrate before
+  typing, base typing speed, model) — narrowing the editor, or over it when the tile is under
   about 760 px. The Settings tab is **global** — model, voice, rate, mute,
-  base typing speed, pause between edits, narrate first: change one in a Pair
+  base typing speed, pause between edits, command time limit, narrate first:
+  change one in a Pair
   Pilot tile and every other tile (and every new one) uses it, live
   ([ADR 056](adrs/056-pair-pilot-global-settings.md)). Follow file, Follow
   scroll, the open pane, the marks and the player's speed stay each tile's
@@ -923,7 +926,7 @@ tile; it works in the workstream's folder or worktree.
   `selections`), `pair.pause`, `pair.resume`, `pair.status` (with the
   `playhead`, the edit `settings` and the `chapters`), the player's `pair.seek
   edit=±n | to=edit-start | chapter=n | beats=±n`, `pair.live` and `pair.speed
-  value=0.5…16`, `pair.settings pause_ms=… narrate_first=…`, `pair.wheel
+  value=0.5…16`, `pair.settings pause_ms=… command_timeout_s=… narrate_first=…`, `pair.wheel
   action=take|now|handback note=…`, and `pair.switch`
   (the `pair-pilot` skill).
 

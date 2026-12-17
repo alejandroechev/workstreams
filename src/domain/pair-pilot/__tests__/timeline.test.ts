@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { BaselineMemo, PLAY_SPEEDS, Playback, Timeline, formatClock } from "../timeline";
+import { BaselineMemo, PLAY_SPEEDS, Playback, Timeline, applyEditor, formatClock } from "../timeline";
 import { ManualClock } from "./fake-clock";
 
 function setup() {
@@ -89,7 +89,7 @@ describe("Timeline files", () => {
   it("rebuilds the agent's file at any time from the edit snapshots", async () => {
     const { tl } = await scripted();
     expect(tl.docAt(50)).toBeNull();
-    expect(tl.docAt(1000)).toEqual({ path: "a.js", content: "", caret: 0, highlight: null });
+    expect(tl.docAt(1000)).toEqual({ path: "a.js", content: "", caret: null, highlight: null });
     expect(tl.docAt(1300)).toEqual({ path: "a.js", content: "const a", caret: 7, highlight: null });
     expect(tl.docAt(1450)?.content).toBe("const a = 1;\n");
     expect(tl.docAt(1500)).toEqual({ path: "a.js", content: "const a = 1;\n", caret: null, highlight: null });
@@ -107,7 +107,7 @@ describe("Timeline files", () => {
     tl.record({ kind: "open", path: "c.js", content: "c" });
     await at(40);
     tl.record({ kind: "rollback", path: "b.js", content: "abcdef" });
-    expect(tl.docAt(10)).toEqual({ path: "b.js", content: "abcdef", caret: 6, highlight: { from: 1, to: 3 } });
+    expect(tl.docAt(10)).toEqual({ path: "b.js", content: "abcdef", caret: null, highlight: { from: 1, to: 3 } });
     // A delete clears the highlight, live and replayed alike (review #8).
     expect(tl.docAt(20)).toEqual({ path: "b.js", content: "abdef", caret: 2, highlight: null });
     expect(tl.docAt(30)?.path).toBe("c.js");
@@ -245,6 +245,15 @@ describe("Playback", () => {
     p.setSpeed(0.5);
     p.live();
     expect([p.behind, p.speed]).toEqual([false, 0.5]);
+  });
+});
+
+describe("applyEditor", () => {
+  it("opening a file sets no caret, so the view does not jump to its end before the edit starts", () => {
+    const doc = { path: "a.ts", content: "one\ntwo\n", caret: 4, highlight: null };
+    const opened = applyEditor(doc, { kind: "open", path: "a.ts", content: "one\ntwo\n" });
+    expect(opened.caret).toBeNull();
+    expect(applyEditor(opened, { kind: "insert", path: "a.ts", at: 4, text: "x" }).caret).toBe(5);
   });
 });
 

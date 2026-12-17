@@ -907,7 +907,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pair.status",
         log_params: &[],
-        summary: "Read the Pair Pilot tile's state (running, paused, idle), active file, model, session, latest transcript lines, playhead {behind_ms, speed, chapter}, settings {pause_ms, change_pause_ms, narrate_first, follow_file, follow_scroll}, the edits as chapters [{index, file, title, at_ms, added, removed, author}], who drives (wheel: agent, handing or driving) and the latest steps [{kind: tool (web, MCP, sub-agent: tool, text, done, success, result) or command (shell or run_command: text, done, success, code), at_ms}] (ADR 057)",
+        summary: "Read the Pair Pilot tile's state (running, paused, idle), active file, model, session, latest transcript lines, playhead {behind_ms, speed, chapter}, settings {pause_ms, change_pause_ms, command_timeout_s, narrate_first, follow_file, follow_scroll}, the edits as chapters [{index, file, title, at_ms, added, removed, author}], who drives (wheel: agent, handing or driving) and the latest steps [{kind: tool (web, MCP, sub-agent: tool, text, done, success, result) or command (shell or run_command: text, done, success, code), at_ms}] (ADR 057)",
         requires_identity: true,
         destructive: false,
         handler: pair_status,
@@ -938,8 +938,8 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "pair.settings",
-        log_params: &["pause_ms", "change_pause_ms", "narrate_first", "follow_file", "follow_scroll"],
-        summary: "Set how the Pair Pilot tile introduces each edit and follows the agent, like its Settings pane and file header (params: pause_ms = 0–10000, the pause between edits (half lingers on the last edit, half on the new chapter card); change_pause_ms = 0–10000, the linger on each finished change before the next one in the same edit; narrate_first = true|false, speak the explanation in full before typing; follow_file = true|false, show the agent's file; follow_scroll = true|false, scroll with the agent)",
+        log_params: &["pause_ms", "change_pause_ms", "command_timeout_s", "narrate_first", "follow_file", "follow_scroll"],
+        summary: "Set how the Pair Pilot tile introduces each edit and follows the agent, like its Settings pane and file header (params: pause_ms = 0–10000, the pause between edits (half lingers on the last edit, half on the new chapter card); change_pause_ms = 0–10000, the linger on each finished change before the next one in the same edit; command_timeout_s = 10–1800, run_command's time limit (2 min by default); narrate_first = true|false, speak the explanation in full before typing; follow_file = true|false, show the agent's file; follow_scroll = true|false, scroll with the agent)",
         requires_identity: true,
         destructive: false,
         handler: pair_settings,
@@ -3641,6 +3641,15 @@ fn pair_relay(
                     format!("Pass {key}={example}."),
                 ));
             }
+        }
+        if params.get("command_timeout_s").is_some()
+            && !matches!(whole_number(params.get("command_timeout_s")), Some(n) if (10..=1800).contains(&n))
+        {
+            return Err(AgentError::new(
+                "BAD_PARAMS",
+                "pair.settings's command_timeout_s is a whole number from 10 to 1800",
+                "Pass command_timeout_s=300.",
+            ));
         }
         for key in ["narrate_first", "follow_file", "follow_scroll"] {
             if !matches!(text(key), None | Some("true" | "false"))
@@ -8609,6 +8618,18 @@ mod tests {
         bad(
             "pair.settings",
             serde_json::json!({"change_pause_ms": "-1"}),
+        );
+        ok(
+            "pair.settings",
+            serde_json::json!({"command_timeout_s": "600"}),
+        );
+        bad(
+            "pair.settings",
+            serde_json::json!({"command_timeout_s": "5"}),
+        );
+        bad(
+            "pair.settings",
+            serde_json::json!({"command_timeout_s": "1801"}),
         );
         bad(
             "pair.settings",

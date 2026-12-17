@@ -146,6 +146,7 @@ copied and adapted (no shared package) into `src/domain/pair-pilot/`:
   mid-operation, can never lead outside.
 - **`run_command`:** `sh -c` in its own process group through
   `pair_run_command`, output streamed to the tile's terminal, a 120 s timeout
+  (amended 2026-12-17: a setting, *Command time limit*, 10 s – 30 min, ADR 054)
   that keeps running while output drains (background children holding the
   pipes are killed with the group), killed by PID (never by name). A command
   reserves its slot before it is queued to spawn, so an early Stop is kept;

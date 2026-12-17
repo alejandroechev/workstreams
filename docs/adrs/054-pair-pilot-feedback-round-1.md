@@ -289,6 +289,19 @@ A cross-model review tightened the design:
   they resolve to; live and replay share one editor-event reducer (a delete
   clears the target highlight in both).
 
+## Amendment 2026-12-17 (user-requested)
+
+- **Command time limit.** `run_command`'s limit is a global setting (Settings
+  pane, `pair.settings command_timeout_s=`), 10 s – 30 min, default 2 min; the
+  tool reads it per call, so a change applies to the next command.
+- **Changes in time order.** The Changes pane lists the edits in the order they
+  happened, each with its file; **Group by file** brings back the file groups.
+- **No jump on open.** Opening a file sets no agent caret (it used to sit at the
+  end of the file), so Follow scroll goes straight to the edit's outlined
+  target instead of to the end first; the caret shows once the agent types.
+- **One target box.** The target outline is one dashed box around its lines,
+  not a box per line.
+
 ## Consequences
 
 - Each edit takes a few seconds longer (card plus narration); the pause is

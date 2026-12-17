@@ -642,6 +642,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         onModel={(m) => controller.setModel(m)}
         onPauseMs={(ms) => controller.setPauseMs(ms)}
         onChangePauseMs={(ms) => controller.setChangePauseMs(ms)}
+        onCommandTimeoutMs={(ms) => controller.setCommandTimeoutMs(ms)}
         onNarrateFirst={(on) => controller.setNarrateFirst(on)}
         onLabPlay={playLab}
         onLabStop={stopLab}
@@ -863,6 +864,7 @@ function controllerConfig(s: PairSnapshot): PairTileConfig {
     switchedIn: s.switchedIn,
     pauseMs: s.settings.pauseMs,
     changePauseMs: s.settings.changePauseMs,
+    commandTimeoutMs: s.settings.commandTimeoutMs,
     narrateFirst: s.settings.narrateFirst,
     playSpeed: s.playback.speed,
   };
