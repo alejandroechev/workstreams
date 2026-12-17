@@ -452,10 +452,10 @@ test("Follow scroll: paused, a scroll by hand survives ↺, ⌥←/→, timeline
   await startPairing(page, "Write a long file");
   await expect(status(page)).toHaveText(/ · Idle$/, { timeout: 30_000 });
   await expect(page.getByTestId("pp-file-path")).toHaveText("long.js");
-  // Paused at live: scroll to the top by hand.
+  // Paused at live: scroll by hand, whichever way has room (the view may already be at either end).
   await page.getByTestId("pp-play").click();
   await expect(status(page)).toHaveText("Paused");
-  await wheelEditor(page, 900);
+  await wheelEditor(page, (await scrollTop(page)) > 0 ? -900 : 900);
   const mine = await scrollTop(page);
   let step = 0;
   const hold = async () => {
