@@ -76,6 +76,9 @@ export function createFakeEditor() {
     scrollTop: 0,
     focused: 0,
     focus: () => void editor.focused++,
+    /** Editor actions run (e.g. "actions.find"). */
+    actionsRun: [] as string[],
+    getAction: (id: string) => ({ run: () => (editor.actionsRun.push(id), Promise.resolve()) }),
     visible: null as null | { top: number; height: number },
     options: {} as Record<string, unknown>,
     getModel: () => model,

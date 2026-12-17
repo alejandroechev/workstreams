@@ -5,7 +5,7 @@
  * baseline, next/previous change, "Open file…" — Cmd+P on macOS, Ctrl+P
  * elsewhere — a filterable list of the workspace's files). Presentational only.
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowTopRightOnSquareIcon,
   ArrowUturnRightIcon,
@@ -24,7 +24,7 @@ import {
 } from "@heroicons/react/24/outline";
 import type { WheelState } from "../../domain/pair-pilot/wheel";
 import type { ChangeBaseline, Chapter } from "../../domain/pair-pilot/timeline";
-import type { FileMarker } from "../../domain/pair-pilot/view";
+import { recentFirst, type FileMarker } from "../../domain/pair-pilot/view";
 import type { ShortcutId } from "../../domain/pair-pilot/shortcuts";
 
 /** How the agent's changes show in the editor (ADR 054). */
@@ -225,11 +225,26 @@ export function filterFiles(files: ReadonlyArray<{ path: string; marker: FileMar
 }
 
 /** "Open file…": a filterable list of the workspace's files; ↑/↓ and Enter pick, Escape closes. */
-export function FileSwitcher({ files, onOpen, onClose, onCreate }: { files: ReadonlyArray<{ path: string; marker: FileMarker }>; onOpen(path: string): void; onClose(): void; /** While driving (ADR 055): offer to create a file no path matches exactly. */ onCreate?(path: string): void }) {
+export function FileSwitcher({
+  files,
+  recent = [],
+  onOpen,
+  onClose,
+  onCreate,
+}: {
+  files: ReadonlyArray<{ path: string; marker: FileMarker }>;
+  /** Files opened by you or worked on by the agent, newest first: listed first. */
+  recent?: readonly string[];
+  onOpen(path: string): void;
+  onClose(): void;
+  /** While driving (ADR 055): offer to create a file no path matches exactly. */ onCreate?(path: string): void;
+}) {
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const input = useRef<HTMLInputElement | null>(null);
-  const shown = useMemo(() => filterFiles(files, query).slice(0, 200), [files, query]);
+  const groups = useMemo(() => recentFirst(filterFiles(files, query), recent), [files, query, recent]);
+  const shown = useMemo(() => [...groups.recent, ...groups.rest].slice(0, 200), [groups]);
+  const recentCount = Math.min(groups.recent.length, shown.length);
   useEffect(() => input.current?.focus(), []);
   useEffect(() => setActive(0), [query]);
   const typed = query.trim();
@@ -288,8 +303,13 @@ export function FileSwitcher({ files, onOpen, onClose, onCreate }: { files: Read
           </button>
         )}
         {shown.map((f, i) => (
+          <Fragment key={f.path}>
+          {recentCount > 0 && (i === 0 || i === recentCount) && (
+            <div data-testid="pp-switcher-group" style={{ color: "#6c7086", fontSize: 10, letterSpacing: "0.08em", textTransform: "uppercase", padding: i === 0 ? "2px 6px 2px" : "6px 6px 2px" }}>
+              {i === 0 ? "Recent" : "All files"}
+            </div>
+          )}
           <button
-            key={f.path}
             data-testid="pp-switcher-item"
             data-path={f.path}
             data-active={i === active ? "true" : "false"}
@@ -302,6 +322,7 @@ export function FileSwitcher({ files, onOpen, onClose, onCreate }: { files: Read
             {f.marker === "typing" && <PencilIcon aria-label="typing" style={{ width: 11, height: 11, color: "#89b4fa" }} />}
             {f.marker === "unfinished" && <ExclamationTriangleIcon aria-label="unfinished" style={{ width: 11, height: 11, color: "#f9e2af" }} />}
           </button>
+          </Fragment>
         ))}
       </div>
     </div>

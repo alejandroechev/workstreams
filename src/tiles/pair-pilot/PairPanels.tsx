@@ -381,6 +381,7 @@ export function PairEditor({
   live,
   scope = "pair-pilot",
   obscuredBottom = 0,
+  obscuredBand = null,
   onSelect,
   visibleLinesRef,
   selectionContext,
@@ -394,6 +395,7 @@ export function PairEditor({
   onUserScroll,
   jumpRef,
   focusRef,
+  findRef,
   agentLines = null,
   editable = false,
   onEdit,
@@ -403,6 +405,8 @@ export function PairEditor({
   live: LiveDoc | null;
   scope?: string;
   obscuredBottom?: number;
+  /** The card in the middle (px from the editor's top): the agent's caret is kept clear of it. */
+  obscuredBand?: { top: number; bottom: number } | null;
   onSelect?(selection: EditorSelection): void;
   /** Set to a reader of the visible line range, while mounted. */
   visibleLinesRef?: { current: (() => { start: number; end: number } | null) | null };
@@ -428,6 +432,8 @@ export function PairEditor({
   jumpRef?: { current: (() => void) | null };
   /** Set to "focus the editor", while mounted (a keyboard shortcut). */
   focusRef?: { current: (() => void) | null };
+  /** Set to "open the find bar in this file", while mounted (Cmd/Ctrl+F). */
+  findRef?: { current: (() => void) | null };
   /** Where the agent last worked in this file, when it is not typing (its edit's lines). */
   agentLines?: { startLine: number; endLine: number } | null;
   /** The navigator drives (ADR 055): the editor is theirs to edit. */
@@ -446,6 +452,8 @@ export function PairEditor({
   onSelectRef.current = onSelect;
   const obscuredRef = useRef(obscuredBottom);
   obscuredRef.current = obscuredBottom;
+  const bandRef = useRef(obscuredBand);
+  bandRef.current = obscuredBand;
   const autoScrollRef = useRef(autoScroll);
   autoScrollRef.current = autoScroll;
   const pathRef = useRef(path);
@@ -510,6 +518,14 @@ export function PairEditor({
         const seen = m.editor.getScrolledVisiblePosition(pos);
         const clear = m.editor.getLayoutInfo().height - obscuredRef.current;
         if (seen && seen.top + seen.height > clear) m.editor.setScrollTop(m.editor.getScrollTop() + seen.top + seen.height - clear + 4);
+        // And clear of the card in the middle: just above it, or below when there is no room above.
+        const band = bandRef.current;
+        const at = m.editor.getScrolledVisiblePosition(pos);
+        if (band && at && at.top + at.height > band.top - 4 && at.top < band.bottom + 4) {
+          const above = band.top - at.height - 8;
+          const target = above >= 0 ? above : band.bottom + 8;
+          m.editor.setScrollTop(m.editor.getScrollTop() + at.top - target);
+        }
       }
     }
     if (live?.highlight) {
@@ -552,6 +568,18 @@ export function PairEditor({
     focusRef.current = () => editorRef.current?.editor.focus();
     return () => {
       focusRef.current = null;
+    };
+  });
+  useEffect(() => {
+    if (!findRef) return;
+    findRef.current = () => {
+      const editor = editorRef.current?.editor;
+      if (!editor) return;
+      editor.focus();
+      void editor.getAction("actions.find")?.run();
+    };
+    return () => {
+      findRef.current = null;
     };
   });
   const wasAuto = useRef(autoScroll);

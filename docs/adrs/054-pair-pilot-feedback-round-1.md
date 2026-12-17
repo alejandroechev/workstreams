@@ -148,6 +148,12 @@ Amended 2026-12-16 (user feedback):
   fizzbuzz.js…", "Searching for `fizzbuzz`…", "Finding `*.js`…") and, for
   anything else, "Waiting for a tool…". The question waiting for an answer
   keeps its own subtitle; nothing shows while rewound or driving.
+- *Amended 2026-12-17 (user-requested): what is said moves to the middle —
+  the agent's sentence (a speaker icon) or my message (You) in a card like the
+  Thinking one; one card at a time (question, sentence, my message, Thinking;
+  my message rides on the Thinking card when both would show); the editor
+  keeps the agent's caret clear of it. Open file… lists recent files first;
+  Cmd/Ctrl+F finds in the file (a rebindable "Find in file" shortcut).*
 - *Superseded 2026-12-16 (user-requested): the reasoning is no longer
   narrated — no "Thinking: …" subtitle, no voice; the thinking card shows it in
   full instead (no one-line cap). Away from 1× the player shows "Voice off · 1×

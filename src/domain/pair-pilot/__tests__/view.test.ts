@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fileListEntries, isNarrow, statusLabel, NARROW_WIDTH, togglePane, readPane, playerStatus, baseSpeed, speedLabel, lastActionLabel, reasoningText, chapterSegments, ringProgress, chapterPreview, miniDiff, waitLabel } from "../view";
+import { fileListEntries, recentFirst, touchRecent, isNarrow, statusLabel, NARROW_WIDTH, togglePane, readPane, playerStatus, baseSpeed, speedLabel, lastActionLabel, reasoningText, chapterSegments, ringProgress, chapterPreview, miniDiff, waitLabel } from "../view";
 import { DEFAULT_SPEED, MAX_SPEED, MIN_SPEED } from "../pacing";
 
 describe("fileListEntries", () => {
@@ -184,5 +184,23 @@ describe("waitLabel: the opened tool set (ADR 057)", () => {
     expect(waitLabel("read_agent a1")).toEqual({ label: "Running a sub-agent…" });
     expect(waitLabel("bash node --test")).toEqual({ label: "Running a command…", detail: "node --test" });
     expect(waitLabel("powershell dir")).toEqual({ label: "Running a command…", detail: "dir" });
+  });
+});
+
+describe("recent files in Open file… (user-requested)", () => {
+  it("touchRecent puts a file first, once, keeping at most 8", () => {
+    let r: string[] = [];
+    for (const f of ["a", "b", "c", "a"]) r = touchRecent(r, f);
+    expect(r).toEqual(["a", "c", "b"]);
+    for (let i = 0; i < 10; i++) r = touchRecent(r, `f${i}`);
+    expect(r).toHaveLength(8);
+    expect(r[0]).toBe("f9");
+  });
+
+  it("recentFirst splits the entries: recent ones that still exist, newest first, then the rest", () => {
+    const e = (path: string) => ({ path, marker: null });
+    const out = recentFirst([e("a.js"), e("b.js"), e("c.js")], ["c.js", "gone.js", "a.js"]);
+    expect(out.recent.map((f) => f.path)).toEqual(["c.js", "a.js"]);
+    expect(out.rest.map((f) => f.path)).toEqual(["b.js"]);
   });
 });

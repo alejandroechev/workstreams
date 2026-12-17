@@ -3,14 +3,14 @@
  * editor and the player bar with its chapter timeline. Presentational only;
  * the tile passes the playhead's view in.
  */
-import { forwardRef, useState } from "react";
+import { forwardRef, useLayoutEffect, useRef, useState } from "react";
 import { PlayIcon } from "@heroicons/react/24/solid";
-import { ArrowUturnLeftIcon, ArrowUturnRightIcon, CheckIcon, ClipboardDocumentIcon, ForwardIcon, GlobeAltIcon, HandRaisedIcon, MinusIcon, PauseIcon, PlayIcon as PlayOutlineIcon, PlusIcon, SpeakerXMarkIcon } from "@heroicons/react/24/outline";
+import { ArrowUturnLeftIcon, ArrowUturnRightIcon, CheckIcon, ClipboardDocumentIcon, ForwardIcon, GlobeAltIcon, HandRaisedIcon, ChatBubbleLeftEllipsisIcon, MinusIcon, PauseIcon, PlayIcon as PlayOutlineIcon, PlusIcon, SpeakerWaveIcon, SpeakerXMarkIcon } from "@heroicons/react/24/outline";
 import type { PairPlayback } from "../../domain/pair-pilot/controller";
 import { PLAY_SPEEDS, formatClock, type Chapter, type CommandState, type MarkerKind, type Subtitle, type ToolStep } from "../../domain/pair-pilot/timeline";
 import { chapterPreview, chapterSegments, speedLabel } from "../../domain/pair-pilot/view";
 
-const SUBTITLE_COLORS: Record<Subtitle["role"], string> = { agent: "#f5f5f5", navigator: "#89b4fa", question: "#f9e2af", reasoning: "#a6adc8" };
+const SUBTITLE_COLORS: Record<Subtitle["role"], string> = { agent: "#f5f5f5", navigator: "#89b4fa", question: "#f9e2af", reasoning: "#bac2de" };
 
 /** A command chip's text: "node f.js → exit 0" (running: "node f.js …"). */
 export function commandChipText(c: CommandState): string {
@@ -19,9 +19,10 @@ export function commandChipText(c: CommandState): string {
 }
 
 /**
- * Film-style subtitles at the bottom of the editor: the agent's sentence,
- * my last message (blue) or the agent's open question (highlighted), at most
- * two lines, and tool chips beneath. Clicks pass through, except on chips.
+ * What is said, in the middle of the editor (user-requested): the agent's
+ * sentence (a speaker icon) or my last message (You, blue) in a card like the
+ * Thinking one, or the agent's open question (Needs your input). Tool and
+ * command chips stay at the bottom. Clicks pass through, except on chips.
  */
 export const Subtitles = forwardRef<
   HTMLDivElement,
@@ -31,41 +32,21 @@ export const Subtitles = forwardRef<
     /** One of the agent's other tools at the playhead (ADR 057), and whether to show what it was asked and returned. */
     tool?: ToolStep | null;
     toolDetail?: boolean;
+    /** My message is on the Thinking card instead: nothing in the middle. */
+    hideCenter?: boolean;
+    /** Where the middle card sits (px from the top of the editor), or null: the editor keeps the typed line clear of it. */
+    onCenter?(band: { top: number; bottom: number } | null): void;
     onCommand(): void;
   }
 >(function Subtitles(p, ref) {
   const question = p.subtitle?.role === "question" ? p.subtitle.text : null;
+  const spoken = p.subtitle && question === null && !p.hideCenter ? p.subtitle : null;
   return (
     <>
     {question !== null && <QuestionCard text={question} />}
+    {spoken && <SpeechCard subtitle={spoken} onCenter={p.onCenter} />}
+    {!spoken && <CenterGone onCenter={p.onCenter} />}
     <div ref={ref} data-testid="pp-subtitles" style={{ position: "absolute", left: "8%", right: "8%", bottom: 10, textAlign: "center", pointerEvents: "none", zIndex: 3 }}>
-      {p.subtitle && question === null && (
-        <div
-          data-testid="pp-subtitle"
-          data-role={p.subtitle.role}
-          style={{
-            // Sentences keep two lines (the agent's question is its own card).
-            display: "-webkit-box",
-            WebkitLineClamp: 2,
-            WebkitBoxOrient: "vertical" as const,
-            overflow: "hidden",
-            margin: "0 auto",
-            width: "fit-content",
-            maxWidth: "100%",
-            background: "rgba(0,0,0,0.78)",
-            color: SUBTITLE_COLORS[p.subtitle.role],
-            border: "1px solid transparent",
-            borderRadius: 4,
-            padding: "3px 10px",
-            font: "14px/20px -apple-system, system-ui, sans-serif",
-            fontWeight: 400,
-            // The agent's reasoning, read as narration: italic and dimmer.
-            fontStyle: p.subtitle.role === "reasoning" ? "italic" : "normal",
-          }}
-        >
-          {p.subtitle.role === "reasoning" ? `Thinking: ${p.subtitle.text}` : p.subtitle.text}
-        </div>
-      )}
       {p.tool && !p.command && (
         <div style={{ marginTop: 4 }}>
           <button
@@ -119,6 +100,66 @@ export const Subtitles = forwardRef<
     </>
   );
 });
+
+/** Nothing in the middle: tells the editor once. */
+function CenterGone({ onCenter }: { onCenter?(band: null): void }) {
+  useLayoutEffect(() => onCenter?.(null), [onCenter]);
+  return null;
+}
+
+/**
+ * The agent's sentence or my message, centred like the Thinking card (its font,
+ * a little translucent so the code shows through): a speaker icon for the
+ * agent, You in blue for me.
+ */
+function SpeechCard({ subtitle, onCenter }: { subtitle: Subtitle; onCenter?(band: { top: number; bottom: number } | null): void }) {
+  const card = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const el = card.current;
+    if (!el || !onCenter) return;
+    const report = () => onCenter({ top: el.offsetTop, bottom: el.offsetTop + el.offsetHeight });
+    report();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(report);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [onCenter, subtitle.text]);
+  const you = subtitle.role === "navigator";
+  const Icon = you ? ChatBubbleLeftEllipsisIcon : SpeakerWaveIcon;
+  return (
+    <div style={{ position: "absolute", inset: 0, zIndex: 4, display: "flex", alignItems: "center", justifyContent: "center", pointerEvents: "none" }}>
+      <div
+        ref={card}
+        data-testid="pp-speech-card"
+        data-role={subtitle.role}
+        style={{ background: "rgba(30,30,46,0.88)", border: "1px solid #45475a", borderRadius: 10, padding: "10px 18px 12px", boxShadow: "0 8px 24px #0008", maxWidth: "70%", display: "flex", flexDirection: "column", gap: 4 }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 6, color: you ? "#89b4fa" : "#a6adc8", fontSize: 11, letterSpacing: "0.06em", textTransform: "uppercase" }}>
+          <Icon data-testid="pp-speech-icon" data-icon={you ? "you" : "speaking"} aria-hidden style={{ width: 15, height: 15 }} />
+          <span>{you ? "You" : subtitle.role === "reasoning" ? "Thinking" : "Speaking"}</span>
+        </div>
+        <div
+          data-testid="pp-subtitle"
+          data-role={subtitle.role}
+          style={{
+            display: "-webkit-box",
+            WebkitLineClamp: 3,
+            WebkitBoxOrient: "vertical" as const,
+            overflow: "hidden",
+            color: SUBTITLE_COLORS[subtitle.role],
+            fontSize: 16,
+            fontWeight: 600,
+            lineHeight: 1.35,
+            fontStyle: subtitle.role === "reasoning" ? "italic" : "normal",
+            textAlign: "left",
+          }}
+        >
+          {subtitle.role === "reasoning" ? `Thinking: ${subtitle.text}` : subtitle.text}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 /**
  * The agent's open question (ask_navigator): centred like the Thinking card, in

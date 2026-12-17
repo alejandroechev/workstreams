@@ -194,6 +194,25 @@ describe("PairEditor (v2)", () => {
     expect(ed().scrollTop).toBe(62);
   });
 
+  it("scrolls the agent's caret clear of the card in the middle: above it, or below when there's no room above", () => {
+    const live = (content: string) => ({ path: "a.js", content, caret: content.length, highlight: null });
+    const { rerender } = render(<PairEditor path="a.js" content="ab" live={live("ab")} obscuredBand={{ top: 120, bottom: 180 }} />);
+    ed().scrollTop = 0;
+    ed().visible = { top: 140, height: 18 };
+    rerender(<PairEditor path="a.js" content="abc" live={live("abc")} obscuredBand={{ top: 120, bottom: 180 }} />);
+    // Moved up so its line ends 8 px above the card: 140 − (120 − 18 − 8).
+    expect(ed().scrollTop).toBe(46);
+    // Clear of it already: nothing moves.
+    ed().visible = { top: 40, height: 18 };
+    rerender(<PairEditor path="a.js" content="abcd" live={live("abcd")} obscuredBand={{ top: 120, bottom: 180 }} />);
+    expect(ed().scrollTop).toBe(46);
+    // A card at the very top: below it instead.
+    ed().scrollTop = 100;
+    ed().visible = { top: 10, height: 18 };
+    rerender(<PairEditor path="a.js" content="abcde" live={live("abcde")} obscuredBand={{ top: 0, bottom: 60 }} />);
+    expect(ed().scrollTop).toBe(100 + 10 - 68);
+  });
+
   it("reports a settled, non-empty selection with its lines and text; not the agent's typing", () => {
     vi.useFakeTimers();
     try {

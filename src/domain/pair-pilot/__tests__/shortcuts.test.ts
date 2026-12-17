@@ -40,6 +40,8 @@ describe("defaultKeymap", () => {
     expect(matchShortcut(ev("KeyP", { metaKey: true }), map)).toBe("openFile");
     expect(matchShortcut(ev("KeyP", { ctrlKey: true }), map)).toBeNull();
     expect(matchShortcut(ev("KeyP", { ctrlKey: true }), defaultKeymap(false))).toBe("openFile");
+    expect(matchShortcut(ev("KeyF", { metaKey: true }), map)).toBe("find");
+    expect(matchShortcut(ev("KeyF", { ctrlKey: true }), defaultKeymap(false))).toBe("find");
   });
 
   it("gives the rest of the main view a Shift+Option key (the app's Option+letters stay free), avoiding the accent, ¡ and ¿ keys", () => {

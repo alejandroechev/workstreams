@@ -766,12 +766,14 @@ tile; it works in the workstream's folder or worktree.
 - **The voice and subtitles.** On macOS a native voice (AVSpeechSynthesizer),
   which offers the **Premium** and **Enhanced** voices the WebView hides;
   elsewhere, or if it fails, the WebView's own voice. Sentence by sentence.
-  What it says shows as **subtitles** centred over the bottom of the editor
-  (at most two lines, also when muted); your last message shows in blue until
-  the agent answers, and its question to you stays highlighted until you
-  answer. Commands show as a chip under the subtitle ("node fizzbuzz.js → exit
-  0"); clicking it opens Tools. The editor scrolls so the agent's caret is
-  never under the subtitles. In **Settings** pick an English voice (Premium
+  What it says shows in a **card in the middle** of the editor, like the
+  Thinking card, with a speaker icon (up to three lines, also when muted);
+  your last message shows there as **You**, in blue, until the agent answers
+  (on the Thinking card while it thinks), and its question to you is the
+  Needs-your-input card. One card at a time: the question, the agent's
+  sentence, your message, then Thinking. Commands show as a chip at the
+  bottom ("node fizzbuzz.js → exit 0"); clicking it opens Tools. The editor
+  scrolls so the agent's caret is never under the card or the chips. In **Settings** pick an English voice (Premium
   and Enhanced first, labelled; novelty voices such as Zarvox are hidden; kept
   by its id), set the rate (0.7–1.6), or **Mute**: each step then waits a
   reading-time delay instead. The **voice lab** plays the same sentence in each
@@ -798,7 +800,9 @@ tile; it works in the workstream's folder or worktree.
   which edit it is in ("edit 4 of 7 · Handle 15 first"), and marks the file
   being typed (even before it exists on disk) or left unfinished by an
   interruption. **Open file…** (**Cmd+P**, Ctrl+P elsewhere) lists the
-  workspace's files to filter and open; the header also has **Open in Repo
+  workspace's files to filter and open, the **recent** ones first (files you
+  opened and files the agent worked on, newest first); **Cmd+F** (Ctrl+F)
+  finds text in the shown file, and Esc gives the ask box its focus back; the header also has **Open in Repo
   Explorer**. The header is two rows: the file, its edit and title first,
   then the toggles and actions. **Follow file** makes the editor follow
   whatever file the agent works on (opening another file turns it off).

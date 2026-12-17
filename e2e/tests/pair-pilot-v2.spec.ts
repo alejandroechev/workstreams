@@ -197,7 +197,7 @@ test("AT-5: subtitles — the agent's sentence, my message, the agent's question
   await page.setViewportSize({ width: 1280, height: 480 });
   await start(page, { tiles: [pairTile({ speed: 25, muted: true })] });
   await startPairing(page);
-  // The agent's sentence, while muted, in at most two lines.
+  // The agent's sentence, while muted, in the middle card (one or two lines here).
   await expect(subtitle(page)).toHaveAttribute("data-role", "agent", { timeout: 20_000 });
   const said = (await subtitle(page).textContent()) ?? "";
   // Any sentence of the greeting or the first edit.
@@ -220,12 +220,12 @@ test("AT-5: subtitles — the agent's sentence, my message, the agent's question
     100,
   );
   expect(overlaps.filter(Boolean)).toEqual([]);
-  // My message, in blue, until the agent answers.
+  // My message, in blue, in the middle until the agent answers — on the Thinking card while it thinks.
   await page.getByTestId("pp-ask").fill("why fifteen first?");
   await page.getByTestId("pp-ask").press("Enter");
-  await expect(subtitle(page)).toHaveAttribute("data-role", "navigator");
-  await expect(subtitle(page)).toHaveText("why fifteen first?");
-  expect(await subtitle(page).evaluate((e) => getComputedStyle(e).color)).toBe("rgb(137, 180, 250)");
+  const mine = page.locator('[data-testid="pp-subtitle"][data-role="navigator"], [data-testid="pp-thinking-you"]').first();
+  await expect(mine).toContainText("why fifteen first?");
+  expect(await mine.evaluate((e) => getComputedStyle(e).color)).toBe("rgb(137, 180, 250)");
   await expect(subtitle(page)).toHaveAttribute("data-role", "agent", { timeout: 20_000 });
   await expect(subtitle(page)).toContainText("why fifteen first?");
   // The agent's question stays up until answered.

@@ -9,12 +9,41 @@ afterEach(cleanup);
 const cmd = { id: "t1", command: "node f.js", output: "", code: 0, done: true, timedOut: false, killed: false };
 
 describe("Subtitles", () => {
-  it("shows the subtitle with its role, at most two lines", () => {
+  it("shows the agent's sentence in a centred card like the Thinking one, with a speaker icon (user-requested)", () => {
     render(<Subtitles subtitle={{ role: "agent", text: "I'm writing it." }} command={null} onCommand={vi.fn()} />);
+    const card = screen.getByTestId("pp-speech-card");
+    expect(card.getAttribute("data-role")).toBe("agent");
+    expect(card.parentElement!.style.alignItems).toBe("center");
+    expect(card.parentElement!.style.justifyContent).toBe("center");
+    expect(card.querySelector('[data-testid="pp-speech-icon"]')!.getAttribute("data-icon")).toBe("speaking");
     const sub = screen.getByTestId("pp-subtitle");
     expect([sub.getAttribute("data-role"), sub.textContent]).toEqual(["agent", "I'm writing it."]);
-    expect(sub.style.webkitLineClamp).toBe("2");
+    expect(sub.style.color).toBe("rgb(245, 245, 245)");
+    expect(sub.style.webkitLineClamp).toBe("3");
     expect(screen.queryByTestId("pp-chip-command")).toBeNull();
+  });
+
+  it("my message shows there too, as You, in blue", () => {
+    render(<Subtitles subtitle={{ role: "navigator", text: "why fifteen first?" }} command={null} onCommand={vi.fn()} />);
+    const card = screen.getByTestId("pp-speech-card");
+    expect(card.getAttribute("data-role")).toBe("navigator");
+    expect(card.querySelector('[data-testid="pp-speech-icon"]')!.getAttribute("data-icon")).toBe("you");
+    expect(card.textContent).toContain("You");
+    expect(screen.getByTestId("pp-subtitle").style.color).toBe("rgb(137, 180, 250)");
+  });
+
+  it("hidden: nothing in the middle (my message goes on the Thinking card instead); chips still show", () => {
+    render(<Subtitles subtitle={{ role: "navigator", text: "why?" }} hideCenter command={cmd} onCommand={vi.fn()} />);
+    expect(screen.queryByTestId("pp-speech-card")).toBeNull();
+    expect(screen.getByTestId("pp-chip-command")).toBeTruthy();
+  });
+
+  it("reports where the card sits, so the editor keeps the typed line clear of it", () => {
+    const onCenter = vi.fn();
+    const { rerender } = render(<Subtitles subtitle={{ role: "agent", text: "Hi." }} command={null} onCommand={vi.fn()} onCenter={onCenter} />);
+    expect(onCenter).toHaveBeenLastCalledWith(expect.objectContaining({ top: expect.any(Number), bottom: expect.any(Number) }));
+    rerender(<Subtitles subtitle={null} command={null} onCommand={vi.fn()} onCenter={onCenter} />);
+    expect(onCenter).toHaveBeenLastCalledWith(null);
   });
 
   it("highlights the agent's question and colours my message blue", () => {
@@ -292,10 +321,11 @@ describe("the agent's question: a centred Needs-your-input card (user-reported)"
     await screen.findByText("Copied");
   });
 
-  it("other subtitles stay at the bottom, two lines", () => {
+  it("the agent's sentences use the speech card, up to three lines", () => {
     render(<Subtitles subtitle={{ role: "agent", text: long }} command={null} onCommand={vi.fn()} />);
     expect(screen.queryByTestId("pp-question-card")).toBeNull();
-    expect(screen.getByTestId("pp-subtitle").style.webkitLineClamp).toBe("2");
+    expect(screen.getByTestId("pp-speech-card")).toBeTruthy();
+    expect(screen.getByTestId("pp-subtitle").style.webkitLineClamp).toBe("3");
   });
 });
 
@@ -306,7 +336,7 @@ describe("reasoning subtitles (user-reported)", () => {
     expect(sub.getAttribute("data-role")).toBe("reasoning");
     expect(sub.textContent).toBe("Thinking: Deciding how to test it.");
     expect(sub.style.fontStyle).toBe("italic");
-    expect(sub.style.webkitLineClamp).toBe("2");
+    expect(sub.style.webkitLineClamp).toBe("3");
   });
 });
 

@@ -15,7 +15,7 @@ import { PauseGate, realClock } from "../domain/pair-pilot/pacing";
 import { WebSpeaker, browserSpeechDeps, clampRate, DEFAULT_RATE } from "../domain/pair-pilot/speech";
 import { nativeSpeechDeps } from "../domain/pair-pilot/native-speech";
 import { DEFAULT_PAIR_MODEL, type PairTileConfig } from "../domain/pair-pilot/types";
-import { baseSpeed, fileListEntries, isNarrow, playerStatus, readPane, togglePane, type PaneId } from "../domain/pair-pilot/view";
+import { baseSpeed, fileListEntries, isNarrow, playerStatus, readPane, togglePane, touchRecent, type PaneId } from "../domain/pair-pilot/view";
 import { comboLabel, matchShortcut, overridesOf, resolveKeymap, shortcutDef, shortcutHint, type Keymap, type ShortcutId } from "../domain/pair-pilot/shortcuts";
 import { ShortcutsPane } from "./pair-pilot/ShortcutsPane";
 import { statOf } from "../domain/pair-pilot/diff";
@@ -285,6 +285,13 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const followScroll = snapshot?.settings.followScroll !== false;
   const setFollow = useCallback((on: boolean) => controller.setFollowFile(on), [controller]);
   const [opened, setOpened] = useState<string[]>([]);
+  // Recent files for Open file…: opened by you, or worked on by the agent (newest first).
+  const [recent, setRecent] = useState<string[]>([]);
+  const chapterCount = snapshot?.playback.chapters.length ?? 0;
+  const lastChapterFile = snapshot?.playback.chapters[chapterCount - 1]?.file ?? null;
+  useEffect(() => {
+    if (lastChapterFile) setRecent((r) => touchRecent(r, lastChapterFile));
+  }, [chapterCount, lastChapterFile]);
   const [viewPath, setViewPath] = useState<string | null>(null);
   const [switcher, setSwitcher] = useState(false);
   // A tab's disk read, keyed by workspace and path: a slower, superseded read never lands under another tab.
@@ -338,6 +345,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const openFile = useCallback(
     (rel: string) => {
       setOpened((o) => (o.includes(rel) ? o : [...o, rel]));
+      setRecent((r) => touchRecent(r, rel));
       if (rel === agentDoc?.path) {
         setViewPath(null);
         return;
@@ -395,6 +403,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   // The subtitles' height: the editor keeps the agent's caret above it.
   const subtitlesRef = useRef<HTMLDivElement | null>(null);
   const [subtitleHeight, setSubtitleHeight] = useState(0);
+  // Where the card in the middle sits: the editor keeps the agent's caret clear of it.
+  const [centerBand, setCenterBand] = useState<{ top: number; bottom: number } | null>(null);
   useEffect(() => {
     const el = subtitlesRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
@@ -476,6 +486,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   };
   const hint = (id: ShortcutId, text: string) => shortcutHint(text, id, keymap, IS_MAC);
   const focusEditor = useRef<(() => void) | null>(null);
+  const findInEditor = useRef<(() => void) | null>(null);
 
   // Selections that go with the next message (ADR 052).
   const [chips, setChips] = useState<SelectionChip[]>([]);
@@ -561,12 +572,18 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       case "removeChip": return setChips((c) => c.slice(0, -1));
       case "focusAsk": return askRef.current?.focus();
       case "focusEditor": return focusEditor.current?.();
+      case "find": return findInEditor.current?.();
     }
   };
   // Every action's key (the Shortcuts pane); they win over the ask box's word jumps and the app's tile navigation.
   const onKey = (e: React.KeyboardEvent) => {
     // The Shortcuts pane is recording a new key.
     if ((e.target as HTMLElement).closest?.("[data-pp-recording]")) return;
+    // Esc in the editor (closing its find bar): the ask box gets its focus back, unless you drive.
+    if (e.key === "Escape" && !driving && (e.target as HTMLElement).closest?.('[data-testid="pp-editor"]')) {
+      setTimeout(() => askRef.current?.focus(), 0);
+      return;
+    }
     const hit = matchShortcut(e, keymap);
     if (hit === null) return;
     // Not the agent's turn at the wheel: the player's keys stay the editor's (word jumps).
@@ -581,6 +598,11 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const shownMarker = switcherFiles.find((f) => f.path === shownPath)?.marker ?? null;
   const chapter = snapshot.playback.chapter;
   const stage = snapshot.view.stage;
+  // One card in the middle (user-requested): the question, the agent's sentence, my message, then Thinking —
+  // my message rides on the Thinking card when both would show.
+  const subtitle = snapshot.view.subtitle;
+  const thinkingShown = !!snapshot.thinking && !stage && !(subtitle && subtitle.role !== "navigator");
+  const youOnThinking = thinkingShown && subtitle?.role === "navigator";
   // The target's outline (and the camera) while an edit's card or narration shows, in the agent's file.
   const outline = stage && viewPath === null && stage.chapter.file === shownPath ? { startLine: stage.chapter.startLine, endLine: stage.chapter.endLine } : null;
   const paneBody =
@@ -658,6 +680,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       {switcher && (
         <FileSwitcher
           files={switcherFiles}
+          recent={recent}
           onOpen={openFile}
           onCreate={
             driving
@@ -713,6 +736,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
             live={viewPath === null ? agentDoc : null}
             scope={`pair-pilot/${tileId}`}
             obscuredBottom={subtitleHeight}
+            obscuredBand={driving ? null : centerBand}
             visibleLinesRef={visibleLines}
             selectionContext={() =>
               // Read as the selection is made: this file, and how far behind live (today's version: "now").
@@ -733,6 +757,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
             autoScroll={autoScroll}
             jumpRef={jumpToAgent}
             focusRef={focusEditor}
+            findRef={findInEditor}
             agentLines={viewPath === null && chapter && chapter.file === shownPath ? { startLine: chapter.startLine, endLine: Math.max(chapter.startLine, chapter.endLine) } : null}
           />
           {historyNote && !driving && (
@@ -741,8 +766,19 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
             </div>
           )}
           {stage && !driving && <EditCard stage={stage} position={snapshot.playback.position} total={snapshot.playback.chapters.length} />}
-          {snapshot.thinking && !stage && <ThinkingCard thinking={snapshot.thinking} />}
-          {!driving && <Subtitles ref={subtitlesRef} subtitle={snapshot.view.subtitle} command={snapshot.view.command} tool={snapshot.view.tool} toolDetail={snapshot.playback.behind} onCommand={() => openPane("tools")} />}
+          {thinkingShown && <ThinkingCard thinking={snapshot.thinking!} you={youOnThinking ? subtitle!.text : null} />}
+          {!driving && (
+            <Subtitles
+              ref={subtitlesRef}
+              subtitle={subtitle}
+              hideCenter={youOnThinking}
+              onCenter={setCenterBand}
+              command={snapshot.view.command}
+              tool={snapshot.view.tool}
+              toolDetail={snapshot.playback.behind}
+              onCommand={() => openPane("tools")}
+            />
+          )}
         </div>
         {pane && paneBody && (
           <Pane id={pane} overlay={narrow}>

@@ -183,6 +183,31 @@ describe("FileHeader: take the wheel (ADR 055)", () => {
   });
 });
 
+describe("FileSwitcher: recent files first (user-requested)", () => {
+  const files = ["a.js", "b.js", "c.js", "d.js"].map((path) => ({ path, marker: null }));
+  const items = () => screen.getAllByTestId("pp-switcher-item").map((b) => b.getAttribute("data-path"));
+
+  it("lists the recent files (that still exist) under Recent, newest first, then all the others; Enter opens the newest", () => {
+    const onOpen = vi.fn();
+    render(<FileSwitcher files={files} recent={["c.js", "gone.js", "a.js"]} onOpen={onOpen} onClose={vi.fn()} />);
+    expect(screen.getAllByTestId("pp-switcher-group").map((g) => g.textContent)).toEqual(["Recent", "All files"]);
+    expect(items()).toEqual(["c.js", "a.js", "b.js", "d.js"]);
+    fireEvent.keyDown(screen.getByTestId("pp-switcher-input"), { key: "Enter" });
+    expect(onOpen).toHaveBeenCalledWith("c.js");
+  });
+
+  it("while filtering, recent matches still come first", () => {
+    render(<FileSwitcher files={files} recent={["d.js"]} onOpen={vi.fn()} onClose={vi.fn()} />);
+    fireEvent.change(screen.getByTestId("pp-switcher-input"), { target: { value: ".js" } });
+    expect(items()[0]).toBe("d.js");
+  });
+
+  it("with no recent files, no groups", () => {
+    render(<FileSwitcher files={files} onOpen={vi.fn()} onClose={vi.fn()} />);
+    expect(screen.queryAllByTestId("pp-switcher-group")).toEqual([]);
+  });
+});
+
 describe("FileSwitcher: creating a file while driving (ADR 055)", () => {
   it("offers Create <path> for a path no file has, and creates it with Enter or a click", () => {
     const onCreate = vi.fn();

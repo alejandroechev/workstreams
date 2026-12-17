@@ -19,6 +19,22 @@ export function fileListEntries(files: readonly string[], editing: string | null
   }));
 }
 
+/** How many recent files "Open file…" lists first. */
+export const RECENT_MAX = 8;
+
+/** `path` moved to the front of the recent files (opened by you, or worked on by the agent). */
+export function touchRecent(recent: readonly string[], path: string): string[] {
+  return [path, ...recent.filter((p) => p !== path)].slice(0, RECENT_MAX);
+}
+
+/** The entries split for "Open file…": the recent ones that still exist (newest first), then the rest. */
+export function recentFirst<T extends { path: string }>(entries: readonly T[], recent: readonly string[]): { recent: T[]; rest: T[] } {
+  const byPath = new Map(entries.map((e) => [e.path, e]));
+  const first = recent.map((p) => byPath.get(p)).filter((e): e is T => e !== undefined);
+  const taken = new Set(first.map((e) => e.path));
+  return { recent: first, rest: entries.filter((e) => !taken.has(e.path)) };
+}
+
 const LABELS: Record<PairStatus, string> = {
   idle: "Idle",
   thinking: "Thinking",

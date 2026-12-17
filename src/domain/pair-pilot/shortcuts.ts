@@ -20,6 +20,7 @@ export type ShortcutId =
   | "nextChange"
   | "wheel"
   | "openFile"
+  | "find"
   | "followFile"
   | "followScroll"
   | "marks"
@@ -67,6 +68,7 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
   { id: "mute", label: "Mute / unmute the voice", group: "Player" },
   { id: "wheel", label: "Take the wheel / take it now / hand back", group: "Editor" },
   { id: "openFile", label: "Open a file…", group: "Editor" },
+  { id: "find", label: "Find in file", group: "Editor" },
   { id: "followFile", label: "Follow file", group: "Editor" },
   { id: "followScroll", label: "Follow scroll", group: "Editor" },
   { id: "marks", label: "Change marks: next view", group: "Editor" },
@@ -104,6 +106,7 @@ export function defaultKeymap(mac: boolean): Keymap {
     nextChange: opt("ArrowDown"),
     wheel: opt("KeyH"),
     openFile: mac ? { code: "KeyP", meta: true } : { code: "KeyP", ctrl: true },
+    find: mac ? { code: "KeyF", meta: true } : { code: "KeyF", ctrl: true },
     followFile: sopt("KeyF"),
     followScroll: sopt("KeyS"),
     marks: sopt("KeyM"),

@@ -64,6 +64,13 @@ describe("ThinkingCard (ADR 054)", () => {
   });
 });
 
+describe("ThinkingCard: my message on it (user-requested)", () => {
+  it("shows my last message as a quoted You line above its label", () => {
+    render(<ThinkingCard thinking={{ elapsedMs: 2_000, lastAction: null, reasoning: null }} you="why fifteen first?" />);
+    expect(screen.getByTestId("pp-thinking-you").textContent).toBe("You: why fifteen first?");
+  });
+});
+
 describe("ThinkingCard: the reasoning in full (user-requested)", () => {
   it("shows every line, wrapping, never clamped or cut, with its own scroll when very long", () => {
     const long = "Planning the tests\n" + "Deciding how to cover every edge case of the runner, one by one. ".repeat(12);

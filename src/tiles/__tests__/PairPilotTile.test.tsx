@@ -807,3 +807,33 @@ describe("keyboard shortcuts (every main-view action has a key)", () => {
     expect(screen.getByTestId("pp-follow").getAttribute("title")).toMatch(/\((⌥J|Alt\+J)\)$/);
   }, 20_000);
 });
+
+describe("recent files and find (user-requested)", () => {
+  async function started() {
+    const utils = setup(JSON.stringify({ pair: { speed: 0 } }), W, { "notes.md": "n\n", "z.js": "z\n" });
+    fireEvent.change(await screen.findByTestId("pp-task"), { target: { value: "Build FizzBuzz" } });
+    fireEvent.click(screen.getByTestId("pp-start"));
+    await waitFor(() => expect(screen.getByTestId("pp-subtitle").getAttribute("data-role")).toBe("question"), { timeout: 5000 });
+    return utils;
+  }
+
+  it("Open file… lists first the files the agent worked on and the ones I opened, newest first", async () => {
+    await started();
+    await openWithSwitcher("notes.md");
+    fireEvent.click(await screen.findByTestId("pp-open-switcher"));
+    const groups = screen.getAllByTestId("pp-switcher-group").map((g) => g.textContent);
+    expect(groups).toEqual(["Recent", "All files"]);
+    const items = screen.getAllByTestId("pp-switcher-item").map((b) => b.getAttribute("data-path"));
+    expect(items.slice(0, 2)).toEqual(["notes.md", "fizzbuzz.js"]);
+  });
+
+  it("Cmd/Ctrl+F opens the editor's find bar; Esc in the editor gives the ask box its focus back", async () => {
+    await started();
+    const ask = screen.getByTestId("pp-ask");
+    fireEvent.keyDown(ask, { code: "KeyF", metaKey: true });
+    fireEvent.keyDown(ask, { code: "KeyF", ctrlKey: true });
+    expect(fakeMonaco.editor!.actionsRun).toContain("actions.find");
+    fireEvent.keyDown(screen.getByTestId("pp-editor"), { key: "Escape", code: "Escape" });
+    await waitFor(() => expect(document.activeElement).toBe(ask));
+  });
+});
