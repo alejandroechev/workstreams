@@ -565,13 +565,23 @@ describe("PairEditor change marks (ADR 054)", () => {
     expect(ed().seq).toBeGreaterThanOrEqual(before);
   });
 
-  it("outlines an edit's target lines and moves the camera to them", () => {
-    const { rerender } = render(<PairEditor path="a.js" content={content} live={null} outline={{ startLine: 4, endLine: 5 }} />);
+  it("outlines an edit's target as one box (top on its first line, bottom on its last) and moves the camera to it", () => {
+    const { rerender } = render(<PairEditor path="a.js" content={content} live={null} outline={{ startLine: 4, endLine: 6 }} />);
     const all = () => [...ed().collections.values()].flat();
-    expect(all().some((d) => d.options?.className === "pp-target-outline" && d.range.startLineNumber === 4 && d.range.endLineNumber === 5)).toBe(true);
-    expect(ed().revealed).toContainEqual({ start: 4, end: 5 });
+    const box = () =>
+      all()
+        .filter((d) => String(d.options?.className ?? "").includes("pp-target-outline"))
+        .map((d) => [d.range.startLineNumber, d.options?.className]);
+    expect(box()).toEqual([
+      [4, "pp-target-outline pp-target-first"],
+      [5, "pp-target-outline"],
+      [6, "pp-target-outline pp-target-last"],
+    ]);
+    expect(ed().revealed).toContainEqual({ start: 4, end: 6 });
+    rerender(<PairEditor path="a.js" content={content} live={null} outline={{ startLine: 2, endLine: 2 }} />);
+    expect(box()).toEqual([[2, "pp-target-outline pp-target-first pp-target-last"]]);
     rerender(<PairEditor path="a.js" content={content} live={null} outline={null} />);
-    expect(all().some((d) => d.options?.className === "pp-target-outline")).toBe(false);
+    expect(box()).toEqual([]);
   });
 
   it("goes to the next and previous change", () => {

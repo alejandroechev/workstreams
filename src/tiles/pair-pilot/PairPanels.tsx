@@ -533,7 +533,13 @@ export function PairEditor({
       const b = model.getPositionAt(lfOffset(content, live.highlight.to));
       next.push({ range: new m.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column), options: { className: "pp-agent-highlight" } });
     }
-    if (outline) next.push({ range: new m.monaco.Range(outline.startLine, 1, outline.endLine, 1), options: { isWholeLine: true, className: "pp-target-outline" } });
+    // One dashed box around the target: sides on every line, its top on the first and its bottom on the last.
+    if (outline) {
+      for (let line = outline.startLine; line <= outline.endLine; line++) {
+        const cls = ["pp-target-outline", line === outline.startLine ? "pp-target-first" : "", line === outline.endLine ? "pp-target-last" : ""].filter(Boolean).join(" ");
+        next.push({ range: new m.monaco.Range(line, 1, line, 1), options: { isWholeLine: true, className: cls } });
+      }
+    }
     decorations.current = m.editor.deltaDecorations(decorations.current, next);
   }, [live, content, path, outline]);
   // The camera (ADR 054): a smooth scroll to an edit's target as its card shows.
@@ -838,7 +844,9 @@ export function PairEditor({
         {[
           ".pp-agent-caret{border-left:2px solid #f5c2e7;margin-left:-1px}",
           ".pp-agent-highlight{background:rgba(249,226,175,0.18)}",
-          ".pp-target-outline{outline:1px dashed #cba6f7;outline-offset:-1px;background:rgba(203,166,247,0.08)}",
+          ".pp-target-outline{box-sizing:border-box;border-left:1px dashed #cba6f7;border-right:1px dashed #cba6f7;background:rgba(203,166,247,0.08)}",
+          ".pp-target-first{border-top:1px dashed #cba6f7}",
+          ".pp-target-last{border-bottom:1px dashed #cba6f7}",
           ".pp-mark{margin-left:3px;width:3px!important}",
           ".pp-mark-added{background:#a6e3a1}",
           ".pp-mark-modified{background:#f9e2af}",
