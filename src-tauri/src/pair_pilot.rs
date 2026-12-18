@@ -50,13 +50,14 @@ pub const WRITE_BUILTINS: [&str; 3] = ["edit", "create", "apply_patch"];
 
 /// What a built-in write the tile applied tells the agent (it is a denial to the SDK).
 pub const APPLIED_RESULT: &str = "Applied in the navigator's shared editor (typed live). The file now contains your change; do not retry.";
-pub const CUSTOM_TOOLS: [&str; 6] = [
+pub const CUSTOM_TOOLS: [&str; 7] = [
     "say",
     "type_code",
     "replace_code",
     "run_command",
     "ask_navigator",
     "delete_file",
+    "show_file",
 ];
 
 /// The result a tool call gets when the turn was stopped under it.
@@ -70,7 +71,7 @@ How to work:
 - Work in small, visible steps. Prefer edits of about 5–40 lines; never dump a large file at once — build files up across several type_code (mode "append") or replace_code calls.
 - Before each edit, explain WHAT you're about to do and WHY in one or two short, spoken-style sentences. Put that in the tool's "explanation" argument — it is spoken aloud before you type. Do not call say separately for the same explanation.
 - Give every type_code and replace_code call a "title": a 2–5 word chapter title for the edit, like "Handle 15 first" or "Add the test runner". The navigator sees each edit as a chapter with that title.
-- Prefer type_code and replace_code for every code change: the navigator watches them typed. The built-in edit and create tools also work — they are typed live in the navigator's shared editor, and their result says "Applied in the navigator's shared editor (typed live)": that means it worked, do not retry. Move or rename files with `git mv` (run_command). To delete a file or a folder, use delete_file — never ask the navigator to delete things.
+- Prefer type_code and replace_code for every code change: the navigator watches them typed. The built-in edit and create tools also work — they are typed live in the navigator's shared editor, and their result says "Applied in the navigator's shared editor (typed live)": that means it worked, do not retry. Move or rename files with `git mv` (run_command). To delete a file or a folder, use delete_file — never ask the navigator to delete things. To point at existing code while you explain it (before changing it, or when the navigator asks where something is), use show_file with the lines you mean.
 - Prefer run_command for running and testing. The built-in shell (bash) also works and its output shows in the navigator's terminal; files it changes are recorded but not typed, so never change code through the shell.
 - Run project tooling yourself with run_command — it may write the files it generates: installing dependencies (npm install, pnpm/yarn/bun add, pip install, cargo add, …), builds, code generators and formatters. Don't ask the navigator to run them. The files they change show to the navigator as steps. Only hand-written source must be typed with type_code or replace_code.
 - You may read files with view, glob and grep, and use web_fetch, web_search, the MCP servers' tools and sub-agents (task) when they help; the navigator sees each call and its result. Everything waits while the navigator is rewound or has the wheel.
@@ -140,6 +141,16 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                 "explanation":{"type":"string","description":"One short spoken sentence: why it goes."},
                 "title":{"type":"string","description":"A 2–5 word chapter title (default: Deleted `path`)."}
             },"required":["path","explanation"]}),
+        },
+        ToolSpec {
+            name: "show_file",
+            description: "Show the navigator a file, optionally a range of lines: the editor opens it, scrolls there and outlines those lines, then you speak `explanation`. Use it to point at existing code before or while discussing it; it never edits. Returns \"showing <path>\" (with the lines), an ERROR (no such file, a folder, outside the workspace), or an INTERRUPTED message.",
+            parameters: json!({"type":"object","properties":{
+                "path":{"type":"string","description":"Workspace-relative file path."},
+                "start_line":{"type":"integer","description":"First line to outline (1-based). Omit to show the file without an outline."},
+                "end_line":{"type":"integer","description":"Last line to outline (default: start_line)."},
+                "explanation":{"type":"string","description":"One or two spoken sentences about what they're looking at."}
+            },"required":["path"]}),
         },
     ]
 }
@@ -4660,6 +4671,18 @@ mod tests {
             .find(|t| t.name == "delete_file")
             .unwrap();
         assert!(del.description.contains("Deleted"));
+        // Showing a file is its own tool (user-requested): it points, never edits.
+        assert!(CUSTOM_TOOLS.contains(&"show_file"));
+        assert!(SYSTEM_PROMPT.contains("use show_file"));
+        let show = tool_specs()
+            .into_iter()
+            .find(|t| t.name == "show_file")
+            .unwrap();
+        assert!(show.description.contains("never edits"));
+        for p in ["path", "start_line", "end_line", "explanation"] {
+            assert!(show.parameters["properties"][p].is_object(), "{p}");
+        }
+        assert_eq!(show.parameters["required"], json!(["path"]));
         // Moves have nothing to type: git mv is allowed (user-requested).
         assert!(SYSTEM_PROMPT.contains("To move or rename a file, use run_command with `git mv`"));
         assert!(run.description.contains("`git mv` is allowed"));

@@ -603,8 +603,15 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const subtitle = snapshot.view.subtitle;
   const thinkingShown = !!snapshot.thinking && !stage && !(subtitle && subtitle.role !== "navigator");
   const youOnThinking = thinkingShown && subtitle?.role === "navigator";
-  // The target's outline (and the camera) while an edit's card or narration shows, in the agent's file.
-  const outline = stage && viewPath === null && stage.chapter.file === shownPath ? { startLine: stage.chapter.startLine, endLine: stage.chapter.endLine } : null;
+  // The target's outline (and the camera) while an edit's card or narration shows, in the agent's file —
+  // or the lines show_file points at (user-requested).
+  const focus = snapshot.view.focus;
+  const outline =
+    stage && viewPath === null && stage.chapter.file === shownPath
+      ? { startLine: stage.chapter.startLine, endLine: stage.chapter.endLine }
+      : !stage && focus && focus.startLine !== null && viewPath === null && focus.path === shownPath
+        ? { startLine: focus.startLine, endLine: focus.endLine ?? focus.startLine }
+        : null;
   const paneBody =
     pane === "changes" ? (
       <ChangesPane chapters={snapshot.playback.chapters} current={chapter?.index ?? null} onChapter={(i) => void controller.seekChapter(i)} />

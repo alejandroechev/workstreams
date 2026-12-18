@@ -120,6 +120,8 @@ export interface PairView {
   stage: EditStage | null;
   /** One of the agent's other tools at the playhead: what it was asked, and its result (ADR 057). */
   tool: ToolStep | null;
+  /** What show_file points at, at the playhead (user-requested): the editor outlines and scrolls there. */
+  focus: { path: string; startLine: number | null; endLine: number | null } | null;
 }
 
 /**
@@ -635,6 +637,7 @@ export class PairController {
       command: this.timeline.commandAt(at),
       stage: this.timeline.editStageAt(at),
       tool: this.timeline.toolAt(at),
+      focus: this.timeline.focusAt(at),
     };
   }
 
@@ -1740,6 +1743,10 @@ export class PairController {
         return this.tools.askNavigator({ question: s("question") });
       case "delete_file":
         return this.tools.deleteFile({ path: s("path"), explanation: s("explanation"), title });
+      case "show_file": {
+        const n = (k: string) => (a[k] === undefined || a[k] === null || a[k] === "" ? undefined : Number(a[k]));
+        return this.tools.showFile({ path: s("path"), startLine: n("start_line"), endLine: n("end_line"), explanation: s("explanation") });
+      }
       default:
         return `ERROR: unknown tool ${call.name}.`;
     }
@@ -2043,6 +2050,8 @@ export function editorInput(msg: PairUiEvent): EditorInput | null {
       return { kind: "delete", path: msg.path, from: msg.from, to: msg.to };
     case "editor_highlight":
       return { kind: "highlight", path: msg.path, from: msg.from, to: msg.to };
+    case "editor_focus":
+      return { kind: "focus", path: msg.path, startLine: msg.startLine, endLine: msg.endLine };
     default:
       return null;
   }

@@ -248,6 +248,27 @@ describe("Playback", () => {
   });
 });
 
+describe("show_file's focus (user-requested)", () => {
+  it("outlines the shown lines until the agent's next editor step, command or edit; it is a marker, and the file replays", async () => {
+    const clock = new ManualClock();
+    const tl = new Timeline(clock);
+    await clock.advance(100);
+    tl.record({ kind: "open", path: "a.js", content: "1\n2\n3\n" });
+    tl.record({ kind: "focus", path: "a.js", startLine: 2, endLine: 3 });
+    await clock.advance(100);
+    tl.record({ kind: "sentence", text: "Here." });
+    tl.record({ kind: "sentence_end" });
+    expect(tl.focusAt(150)).toEqual({ path: "a.js", startLine: 2, endLine: 3 });
+    expect(tl.focusAt(250)).toEqual({ path: "a.js", startLine: 2, endLine: 3 });
+    expect(tl.docAt(250)?.content).toBe("1\n2\n3\n");
+    expect(tl.markers().filter((m) => m.kind === "tool").map((m) => m.label)).toEqual(["Showed a.js · lines 2–3"]);
+    await clock.advance(100);
+    tl.record({ kind: "command", id: "c1", command: "npm test" });
+    expect(tl.focusAt(350)).toBeNull();
+    expect(tl.focusAt(50)).toBeNull();
+  });
+});
+
 describe("applyEditor", () => {
   it("opening a file sets no caret, so the view does not jump to its end before the edit starts", () => {
     const doc = { path: "a.ts", content: "one\ntwo\n", caret: 4, highlight: null };

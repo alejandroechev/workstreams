@@ -10,7 +10,7 @@ import { LiveEdit, findExactlyOnce, uniqueSpan } from "./edits";
 import { PathError, normalizeRel, relativeTo, resolveInWorkspace } from "./paths";
 import { readingTimeMs, splitSentences } from "./sentences";
 import { diffStat, editSteps, splitLines, type EditStep } from "./diff";
-import type { ChapterInfo, EditPhase } from "./timeline";
+import { linesLabel, type ChapterInfo, type EditPhase } from "./timeline";
 import { NOT_RUN_AGAIN } from "./wheel";
 import type { InterruptRouter, Interruptible } from "./router";
 import type { BuiltinRequest, CommitOutcome, PairCommandResult, PairFile, PairSettings, PairStatus, TranscriptRole } from "./types";
@@ -22,6 +22,8 @@ export type PairUiEvent =
   | { type: "editor_insert"; path: string; at: number; text: string }
   | { type: "editor_delete"; path: string; from: number; to: number }
   | { type: "editor_highlight"; path: string; from: number; to: number }
+  /** show_file (user-requested): outline these lines of the open file (null: no outline). */
+  | { type: "editor_focus"; path: string; startLine: number | null; endLine: number | null }
   | { type: "editor_rollback"; path: string; content: string }
   | { type: "editor_saved"; path: string; content: string }
   | { type: "work_files"; editing: string | null; unfinished: string[] }
@@ -90,6 +92,14 @@ export interface ToolHostDeps {
   settings: () => PairSettings;
   rng?: Rng;
   commandTimeoutMs?: number;
+}
+
+export interface ShowFileArgs {
+  path: string;
+  /** 1-based; unset: show the file without an outline. */
+  startLine?: number;
+  endLine?: number;
+  explanation?: string;
 }
 
 export interface TypeCodeArgs {
@@ -546,6 +556,9 @@ export class ToolHost {
   }
   deleteFile(args: { path: string; explanation?: string; title?: string }): Promise<string> {
     return this.serialized("delete_file", () => this.deleteFileImpl(args), args.path);
+  }
+  showFile(args: ShowFileArgs): Promise<string> {
+    return this.serialized("show_file", () => this.showFileImpl(args), args.path);
   }
 
   /**
@@ -1052,6 +1065,57 @@ export class ToolHost {
    * why, at a live moment: each file it removed is a "Deleted" step with what
    * it held, so a rewind shows it again. Never the workspace itself or .git.
    */
+  /**
+   * show_file (user-requested): at a live moment the editor opens the file and
+   * outlines the lines (the camera moves there), then the explanation is
+   * spoken. Nothing is written and no chapter starts.
+   */
+  private async showFileImpl(args: ShowFileArgs): Promise<string> {
+    const path = String(args.path ?? "").trim().replace(/\/+$/, "");
+    if (!path) return "ERROR: path is empty.";
+    this.afterEdit = false;
+    let abs: string;
+    try {
+      abs = resolveInWorkspace(this.deps.workspace, path);
+    } catch (e) {
+      return `ERROR: ${(e as Error).message}`;
+    }
+    const rel = relativeTo(this.deps.workspace, abs);
+    if (rel === null) return `ERROR: ${path} is outside the workspace.`;
+    if (rel === "" || rel === ".") return "ERROR: that is the workspace itself; show a file inside it.";
+    const file = await this.deps.io.readFile(abs).catch((e: unknown) => (e instanceof Error ? e : new Error(String(e))));
+    if (file instanceof Error) return `ERROR: ${rel} cannot be shown: ${file.message}`;
+    if (!file) {
+      const snap = (await this.snapshot()) ?? {};
+      if (Object.keys(snap).some((p) => p.startsWith(`${rel}/`))) return `ERROR: ${rel} is a folder; show a file inside it.`;
+      return `ERROR: ${rel} does not exist.`;
+    }
+    const total = Math.max(1, file.content.split("\n").length - (file.content.endsWith("\n") ? 1 : 0));
+    const clamp = (n: number) => Math.min(total, Math.max(1, Math.round(n)));
+    let start: number | null = Number.isFinite(args.startLine) ? clamp(args.startLine!) : null;
+    let end: number | null = start === null ? null : Number.isFinite(args.endLine) ? clamp(args.endLine!) : start;
+    if (start !== null && end !== null && end < start) [start, end] = [end, start];
+    const explanation = args.explanation?.trim() ?? "";
+    return this.paced(
+      (u) => `INTERRUPTED while showing ${rel}: the navigator said: "${u}".`,
+      async (run) => {
+        const { ui } = this.deps;
+        const shown = await this.atLive("step", run.signal, () => {
+          ui.broadcast({ type: "editor_open", path: rel, content: file.content });
+          ui.broadcast({ type: "editor_focus", path: rel, startLine: start, endLine: end });
+        });
+        if (!shown) return "aborted";
+        if (explanation) {
+          ui.transcript("agent", explanation);
+          ui.setStatus("speaking");
+          await this.speak(explanation, run.signal);
+          if (run.signal.aborted) return "aborted";
+        }
+        return `showing ${rel}${linesLabel(start, end)}`;
+      },
+    );
+  }
+
   private async deleteFileImpl(args: { path: string; explanation?: string; title?: string }): Promise<string> {
     const path = String(args.path ?? "").trim().replace(/\/+$/, "");
     if (!path) return "ERROR: path is empty.";

@@ -520,6 +520,26 @@ test("Follow scroll: a scroll by hand keeps it on; only the toggle turns it off;
   await expect(page.getByTestId("pp-follow-scroll")).toHaveAttribute("aria-pressed", "true");
 });
 
+test("show_file: the agent opens a file, outlines the lines it means in one box and scrolls there; a marker replays it (user-requested)", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 640 });
+  await start(page, { tiles: [pairTile({ speed: 0 })] });
+  await startPairing(page, "show me the long file");
+  await expect(status(page)).toHaveText(/ · Idle$/, { timeout: 30_000 });
+  await expect(page.getByTestId("pp-file-path")).toHaveText("long.js");
+  const box = page.locator(".pp-target-outline");
+  await expect(box).toHaveCount(3);
+  await expect(page.locator(".pp-target-first")).toHaveCount(1);
+  await expect(page.locator(".pp-target-last")).toHaveCount(1);
+  // Lines 100–102 are on screen (Monaco renders only visible lines).
+  await expect(page.locator(".view-line", { hasText: "const line101 = 101" })).toBeVisible();
+  const marker = page.locator('[data-testid="pp-tl-marker"][data-kind="tool"]');
+  await expect(marker).toHaveCount(1);
+  await expect(marker).toHaveAttribute("title", /^tool: Showed long\.js · lines 100–102 /);
+  // Nothing was edited by it: one chapter, the long file's.
+  if ((await page.getByTestId("pp-pane").getAttribute("data-pane").catch(() => null)) !== "changes") await page.getByTestId("pp-rail-changes").click();
+  await expect(page.getByTestId("pp-change")).toHaveCount(1);
+});
+
 test("header: two rows, wrapping in a narrow tile", async ({ page }) => {
   await page.setViewportSize({ width: 820, height: 700 });
   await start(page, { tiles: [pairTile({ speed: 0, pane: null })] });

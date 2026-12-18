@@ -779,6 +779,40 @@ describe("ToolHost: Enter during the narration of a complete edit (round 3 f9)",
   });
 });
 
+describe("ToolHost.showFile (user-requested)", () => {
+  it("opens the file, outlines the lines, then speaks: no chapter, nothing written", async () => {
+    const t = setup({ speed: 0, files: { "src/a.js": "one\ntwo\nthree\nfour\n" } });
+    const r = await t.run(t.host.showFile({ path: "src/a.js", startLine: 2, endLine: 3, explanation: "This is where the score is kept." }));
+    expect(r).toBe("showing src/a.js lines 2–3");
+    expect(t.ui.of("editor_open")).toEqual([{ type: "editor_open", path: "src/a.js", content: "one\ntwo\nthree\nfour\n" }]);
+    expect(t.ui.of("editor_focus")).toEqual([{ type: "editor_focus", path: "src/a.js", startLine: 2, endLine: 3 }]);
+    // Shown before it is spoken about.
+    const order = t.ui.messages.filter((m) => m.type === "editor_focus" || m.type === "sentence_start").map((m) => m.type);
+    expect(order[0]).toBe("editor_focus");
+    expect(t.ui.transcriptLog.map((e) => e.text)).toContain("This is where the score is kept.");
+    expect(t.ui.of("edit_chapter")).toEqual([]);
+    expect(t.io.files.get(at("src/a.js"))).toBe("one\ntwo\nthree\nfour\n");
+  });
+
+  it("without lines it shows the file; lines are swapped when reversed and clamped to the file", async () => {
+    const t = setup({ speed: 0, files: { "a.js": "1\n2\n3\n" } });
+    expect(await t.run(t.host.showFile({ path: "a.js" }))).toBe("showing a.js");
+    expect(t.ui.of("editor_focus").slice(-1)[0]).toEqual({ type: "editor_focus", path: "a.js", startLine: null, endLine: null });
+    expect(await t.run(t.host.showFile({ path: "a.js", startLine: 9, endLine: 2 }))).toBe("showing a.js lines 2–3");
+    expect(t.ui.of("editor_focus").slice(-1)[0]).toEqual({ type: "editor_focus", path: "a.js", startLine: 2, endLine: 3 });
+    expect(await t.run(t.host.showFile({ path: "a.js", startLine: 2 }))).toBe("showing a.js line 2");
+  });
+
+  it("refuses what is missing, a folder, or outside the workspace", async () => {
+    const t = setup({ speed: 0, files: { "lib/a.js": "a" } });
+    expect(await t.run(t.host.showFile({ path: "nope.js" }))).toMatch(/^ERROR: nope\.js does not exist/);
+    expect(await t.run(t.host.showFile({ path: "lib" }))).toMatch(/^ERROR: lib is a folder/);
+    expect(await t.run(t.host.showFile({ path: "../etc/passwd" }))).toMatch(/^ERROR: .*outside/);
+    expect(await t.run(t.host.showFile({ path: "" }))).toMatch(/^ERROR: path is empty/);
+    expect(t.ui.of("editor_focus")).toEqual([]);
+  });
+});
+
 describe("ToolHost.deleteFile (user-requested)", () => {
   it("deletes a file like an edit: its card over the file for the pause, then it goes — a Deleted step with what it held", async () => {
     const t = setup({ speed: 0, files: { "old.js": "one\ntwo\n", "keep.js": "k" } });

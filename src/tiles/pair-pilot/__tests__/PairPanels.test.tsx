@@ -29,7 +29,7 @@ const snapshot = (over: Partial<PairSnapshot> = {}): PairSnapshot => ({
   filesVersion: 0,
   files: [],
   playback: { behind: false, behindMs: 0, position: 0, live: 0, speed: 1, markers: [], pending: null, chapters: [], chapter: null },
-  view: { doc: null, subtitle: null, command: null, stage: null, tool: null },
+  view: { doc: null, subtitle: null, command: null, stage: null, tool: null, focus: null },
   toolCalls: [],
   thinking: null,
   wheel: { state: "agent", files: {}, saving: false, savedAt: null, error: null, finishing: false, conflicts: [] },

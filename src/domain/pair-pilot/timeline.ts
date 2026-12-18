@@ -17,6 +17,8 @@ export type TimelineInput =
   | { kind: "highlight"; path: string; from: number; to: number }
   /** The file was deleted (the delete_file tool): absent from here on. */
   | { kind: "removed"; path: string }
+  /** show_file (user-requested): the agent points at these lines (null: the file, no outline). */
+  | { kind: "focus"; path: string; startLine: number | null; endLine: number | null }
   /** `reasoning`: the agent's reasoning summary, read as narration (shown "Thinking: …"). */
   | { kind: "sentence"; text: string; reasoning?: boolean }
   | { kind: "sentence_end" }
@@ -282,6 +284,12 @@ export class Timeline {
       if (e.kind === "open") out.push({ t: e.t, kind: "edit", label: e.path });
       else if (e.kind === "navigator") out.push({ t: e.t, kind: "question", label: e.text });
       else if (e.kind === "tool") out.push({ t: e.t, kind: "tool", label: e.text });
+      else if (e.kind === "focus") {
+        // show_file's open is not an edit: one "Showed" marker instead.
+        const last = out[out.length - 1];
+        if (last?.kind === "edit" && last.label === e.path && last.t === e.t) out.pop();
+        out.push({ t: e.t, kind: "tool", label: `Showed ${e.path}${linesLabel(e.startLine, e.endLine, " · ")}` });
+      }
       else if (e.kind === "command") commands.set(e.id, e.command);
       else if (e.kind === "exit") out.push({ t: e.t, kind: "command", label: `${commands.get(e.id) ?? ""} → exit ${e.code ?? "?"}` });
     }
@@ -491,6 +499,17 @@ export class Timeline {
     return cmd;
   }
 
+  /** What show_file points at, at `t`: until the agent's next editor step, edit, command, tool or question. */
+  focusAt(t: number): { path: string; startLine: number | null; endLine: number | null } | null {
+    const end = upTo(this.all, t);
+    for (let i = end - 1; i >= 0; i--) {
+      const e = this.all[i]!;
+      if (e.kind === "focus") return { path: e.path, startLine: e.startLine, endLine: e.endLine };
+      if (FOCUS_ENDS.has(e.kind)) return null;
+    }
+    return null;
+  }
+
   /** The latest tool step at `t` (ADR 057), until the agent edits or runs a command again. */
   toolAt(t: number): ToolStep | null {
     const end = upTo(this.all, t);
@@ -595,7 +614,17 @@ export function applyEditor(doc: TimelineDoc, e: EditorInput): TimelineDoc {
       return { ...doc, highlight: { from: e.from, to: e.to } };
     case "removed":
       return { path: e.path, content: "", caret: null, highlight: null };
+    case "focus":
+      return doc;
   }
+}
+
+const FOCUS_ENDS = new Set<TimelineEvent["kind"]>(["open", "saved", "rollback", "insert", "delete", "highlight", "removed", "chapter", "phase", "command", "tool", "question"]);
+
+/** " lines 2–3" / " line 2" / "" (no lines), after `sep`. */
+export function linesLabel(start: number | null, end: number | null, sep = " "): string {
+  if (start === null) return "";
+  return end === null || end === start ? `${sep}line ${start}` : `${sep}lines ${start}–${end}`;
 }
 
 /** The player's speeds (ADR 054): the −/+ stepper walks this list. */

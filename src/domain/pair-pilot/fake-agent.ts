@@ -121,6 +121,7 @@ export class FakePairAgent {
     if (task !== undefined) {
       if (/parallel/i.test(task)) return this.parallel(host);
       if (/shell command/i.test(task)) return this.shellWrites(host);
+      if (/show me the long file/i.test(task)) return this.showLong(host);
       if (/long file/i.test(task)) return this.longFile(host);
       if (/new tools/i.test(task)) return this.tools(host);
       if (/delete the old file/i.test(task)) return this.deleteOld(host);
@@ -204,6 +205,16 @@ export class FakePairAgent {
       { name: "type_code", args: { path: "long.js", code: FAKE_LONG, explanation: "A long file.", title: "Write the long file" } },
       { name: "replace_code", args: { path: "long.js", find: "const line110 = 110;\n", replace: "const line110 = 1100;\n", explanation: "A change near the end.", title: "Change line 110" } },
       { name: "say", args: { text: "Done with the long file." } },
+    ];
+    for (const s of steps) if ((await this.step(host, s)) === false) return;
+  }
+
+  /** show_file (user-requested): writes the long file, then points at lines near its end. */
+  private async showLong(host: FakeAgentHost): Promise<void> {
+    const steps: Call[] = [
+      { name: "type_code", args: { path: "long.js", code: FAKE_LONG, explanation: "A long file.", title: "Write the long file" } },
+      { name: "show_file", args: { path: "long.js", start_line: 100, end_line: 102, explanation: "Lines one hundred to one hundred and two set the last values." } },
+      { name: "say", args: { text: "That's where they are." } },
     ];
     for (const s of steps) if ((await this.step(host, s)) === false) return;
   }

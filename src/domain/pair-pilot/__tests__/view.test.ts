@@ -91,6 +91,7 @@ describe("speedLabel", () => {
 describe("lastActionLabel (ADR 054)", () => {
   it("summarises the step before the agent's thinking", () => {
     expect(lastActionLabel("run_command", "node --test", "Command `node --test` finished: exit code 0.\nOutput")).toBe("node --test → exit 0");
+    expect(lastActionLabel("show_file", "src/a.js", "showing src/a.js lines 2–3")).toBe("showed src/a.js");
     expect(lastActionLabel("run_command", "sleep 9", "Command `sleep 9` finished: TIMED OUT after 120 s and was killed.")).toBe("sleep 9 → timed out");
     expect(lastActionLabel("type_code", "a.js", "typed 3 chars into a.js")).toBe("typed a.js");
     expect(lastActionLabel("replace_code", "a.js", "replaced 1 chars with 2 chars in a.js")).toBe("edited a.js");

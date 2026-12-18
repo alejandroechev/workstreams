@@ -218,7 +218,9 @@ instead of buried behind tabs.
   list a pairing workstream shows a green Pair icon, and its working dot is
   green while it pairs and its player plays (off while paused). The agent runs project tooling itself and deletes
   files with its own `delete_file` tool, each a visible, rewindable step
-  ([ADR 059](docs/adrs/059-pair-pilot-delete-file.md)).
+  ([ADR 059](docs/adrs/059-pair-pilot-delete-file.md)), and points at
+  existing code with `show_file`, which opens a file and outlines the lines
+  it is talking about ([ADR 060](docs/adrs/060-pair-pilot-show-file.md)).
 - **Live plan graph** — the Plan tile's Graph tab draws a plan's todos as an
   interactive graph (pan, zoom, fit) that updates as a run's agent works
   through them, with a one-minute refresh for interactive sessions. Click a

@@ -202,6 +202,21 @@ describe("PairPilotTile", () => {
   });
 });
 
+describe("show_file (user-requested)", () => {
+  it("the agent shows lines of a file: the editor opens it, outlines them and moves the camera there", async () => {
+    setup(JSON.stringify({ pair: { speed: 0, muted: true, pauseMs: 0, narrateFirst: false } }));
+    fireEvent.change(await screen.findByTestId("pp-task"), { target: { value: "show me the long file" } });
+    fireEvent.click(screen.getByTestId("pp-start"));
+    await waitFor(() => expect(fakeMonaco.editor?.revealed ?? []).toContainEqual({ start: 100, end: 102 }), { timeout: 10_000 });
+    expect(screen.getByTestId("pp-file-path").textContent).toBe("long.js");
+    const outlined = [...fakeMonaco.editor!.collections.values()]
+      .flat()
+      .filter((d) => String(d.options?.className ?? "").includes("pp-target-outline"))
+      .map((d) => d.range.startLineNumber);
+    expect(outlined).toEqual([100, 101, 102]);
+  });
+});
+
 describe("the workstream list's green dot (user-requested)", () => {
   it("is on mid-turn only while the player plays: pausing turns it off, playing turns it back on", async () => {
     setup(JSON.stringify({ pair: { speed: 1, muted: true, pauseMs: 0, narrateFirst: false } }));

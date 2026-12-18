@@ -124,6 +124,8 @@ export function lastActionLabel(tool: string, target: string | undefined, result
       return "spoke";
     case "ask_navigator":
       return "your answer";
+    case "show_file":
+      return `showed ${target ?? "a file"}`;
     default:
       return target ? `${tool} ${target}` : result.split("\n")[0]!;
   }
