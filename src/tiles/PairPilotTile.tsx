@@ -273,11 +273,11 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     };
   }, [port, workspace, snapshot?.filesVersion]);
 
-  // Mid-turn, the workstream list shows this workstream's dot green.
-  const turnActive = snapshot?.turnActive === true;
+  // Mid-turn and playing, the workstream list shows this workstream's dot green (paused or driving: off).
+  const playing = snapshot?.turnActive === true && !snapshot.paused;
   useEffect(() => {
-    pairRunning.set(tileId, turnActive);
-  }, [tileId, turnActive]);
+    pairRunning.set(tileId, playing);
+  }, [tileId, playing]);
   useEffect(() => () => pairRunning.set(tileId, false), [tileId]);
 
   // Follow file and Follow scroll live in the controller (persisted, and set from the CLI too).

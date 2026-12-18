@@ -903,8 +903,9 @@ tile; it works in the workstream's folder or worktree.
     A mid-turn Pair Pilot tile's Switch offers **Stop it and switch**: the
     turn stops and the tile goes back to the session tile.
   - In the workstream list, a workstream with a Pair Pilot tile shows the
-    Pair icon (green) next to its name, and while its pairing is mid-turn the
-    working dot is green instead of blue.
+    Pair icon (green) next to its name, and while its pairing is mid-turn and
+    its player is playing the working dot is green instead of blue (paused, or
+    while you hold the wheel, it is off).
   - The app stops one side's process and waits until nothing holds the
     session before the other side resumes it.
   - A session tile that has no linked session yet can't switch.

@@ -6,6 +6,7 @@ import PairPilotTile, { readPairConfig, writePairConfig } from "../PairPilotTile
 import { FAKE_FIZZBUZZ } from "../../domain/pair-pilot/fake-agent";
 import { fakeMonaco } from "../pair-pilot/__tests__/fake-monaco";
 import { _resetAppSettingsCacheForTests, getPairDefaults, setPairDefaults } from "../../domain/app-settings";
+import { pairRunning } from "../../domain/pair-pilot/running";
 
 vi.mock("@monaco-editor/react", async () => ({ default: (await import("../pair-pilot/__tests__/fake-monaco")).FakeMonacoEditor }));
 vi.mock("../RepoExplorerTile", () => ({
@@ -198,6 +199,20 @@ describe("PairPilotTile", () => {
     expect(screen.getByTestId("pp-status").textContent).not.toBe("Paused");
     expect(screen.queryByTestId("pp-pause")).toBeNull();
     expect(screen.queryByTestId("pp-stop")).toBeNull();
+  });
+});
+
+describe("the workstream list's green dot (user-requested)", () => {
+  it("is on mid-turn only while the player plays: pausing turns it off, playing turns it back on", async () => {
+    setup(JSON.stringify({ pair: { speed: 1, muted: true, pauseMs: 0, narrateFirst: false } }));
+    fireEvent.change(await screen.findByTestId("pp-task"), { target: { value: "Build FizzBuzz" } });
+    fireEvent.click(screen.getByTestId("pp-start"));
+    await waitFor(() => expect(pairRunning.ids().has("t1")).toBe(true), { timeout: 5000 });
+    fireEvent.click(screen.getByTestId("pp-play"));
+    expect(screen.getByTestId("pp-status").textContent).toBe("Paused");
+    await waitFor(() => expect(pairRunning.ids().has("t1")).toBe(false));
+    fireEvent.click(screen.getByTestId("pp-play"));
+    await waitFor(() => expect(pairRunning.ids().has("t1")).toBe(true));
   });
 });
 

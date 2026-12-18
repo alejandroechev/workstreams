@@ -116,6 +116,11 @@ test("switching a mid-turn Pair Pilot to a session tile offers to stop it; the w
   await expect(question(page)).toBeVisible({ timeout: 20_000 });
   await expect(page.getByTestId("ws-indicator-pairing")).toBeVisible();
   await expect(page.getByTestId("ws-indicator-pairing")).toHaveAttribute("title", "Pairing");
+  // Paused, the dot is off; playing again, it is back (user-requested).
+  await page.getByTestId("pp-play").click();
+  await expect(page.getByTestId("ws-indicator-pairing")).toHaveCount(0);
+  await page.getByTestId("pp-play").click();
+  await expect(page.getByTestId("ws-indicator-pairing")).toBeVisible();
 
   // Declined: nothing changes.
   let offered = "";
