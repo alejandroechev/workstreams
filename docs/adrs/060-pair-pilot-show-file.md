@@ -10,7 +10,7 @@ date: 2026-12-18
 
 Accepted (2026-12-18), at the user's request ("a tool for the agent to
 navigate to a particular file"), in both Workstreams and the standalone
-Pairspective. Amends ADR 051's tool set and ADR 054's target outline.
+Kaksin (formerly Pairspective). Amends ADR 051's tool set and ADR 054's target outline.
 
 ## Context
 
