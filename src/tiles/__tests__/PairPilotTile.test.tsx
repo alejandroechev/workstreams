@@ -9,6 +9,8 @@ import { _resetAppSettingsCacheForTests, getPairDefaults, setPairDefaults } from
 import { pairRunning } from "../../domain/pair-pilot/running";
 
 vi.mock("@monaco-editor/react", async () => ({ default: (await import("../pair-pilot/__tests__/fake-monaco")).FakeMonacoEditor }));
+// Excalidraw itself never loads in jsdom: a Sketch board shows its loading state.
+vi.mock("../../diagram/excalidraw-loader", () => ({ loadExcalidraw: () => new Promise(() => {}), mermaidToScene: () => new Promise(() => {}) }));
 vi.mock("../RepoExplorerTile", () => ({
   default: ({ configJson }: { configJson: string }) => <div data-testid="explorer">{configJson}</div>,
 }));
@@ -885,5 +887,56 @@ describe("recent files and find (user-requested)", () => {
     expect(fakeMonaco.editor!.actionsRun).toContain("actions.find");
     fireEvent.keyDown(screen.getByTestId("pp-editor"), { key: "Escape", code: "Escape" });
     await waitFor(() => expect(document.activeElement).toBe(ask));
+  });
+});
+
+describe("PairPilotTile: design boards (ADR 062)", () => {
+  const started = JSON.stringify({ pair: { speed: 0, sessionId: "S1", transcript: [{ id: 1, role: "system", text: "Hi", ts: 1 }] } });
+  beforeEach(() => localStorage.removeItem("ws-memory-pair-boards"));
+
+  async function newBoard(name: string, type: "notes" | "sketch") {
+    if (!screen.queryByTestId("pp-boards")) fireEvent.click(await screen.findByTestId("pp-rail-boards"));
+    fireEvent.click(screen.getByTestId("pp-board-new"));
+    fireEvent.click(screen.getByTestId(`pp-board-type-${type}`));
+    fireEvent.change(screen.getByTestId("pp-board-name"), { target: { value: name } });
+    await act(async () => {
+      fireEvent.submit(screen.getByTestId("pp-board-form"));
+    });
+    await waitFor(() => expect(screen.getByTestId("pp-file-path").textContent).toBe(`board:${name}`));
+  }
+
+  it("a new Notes board opens as Markdown with its live preview and bar; I edit it (the agent idle) and it is saved in the board store, not the workspace", async () => {
+    const { backend } = setup(started);
+    await newBoard("plan", "notes");
+    expect(screen.getByTestId("pp-board-type").textContent).toBe("Notes board");
+    expect(screen.getByTestId("pp-board-preview")).toBeTruthy();
+    expect(screen.getByTestId("monaco").getAttribute("data-language")).toBe("markdown");
+    await waitFor(() => expect(screen.getByTestId("pp-editor").getAttribute("data-editable")).toBe("true"));
+    act(() => fakeMonaco.editor!.type("# Plan\n- login\n"));
+    await waitFor(async () => expect((await backend.pairBoards().getBoard(W, "plan"))?.content).toBe("# Plan\n- login\n"), { timeout: 3000 });
+    expect((await backend.pairPilot().listFiles(W)).some((k) => k.includes("plan"))).toBe(false);
+    // Boards are listed in the Boards pane, not in Files.
+    fireEvent.click(screen.getByTestId("pp-rail-files"));
+    expect(screen.queryByText("board:plan", { selector: '[data-testid="pp-files-row"] span' })).toBeNull();
+  });
+
+  it("a Sketch board shows its canvas (loaded lazily) instead of the editor; rename and delete come from the pane", async () => {
+    setup(started);
+    await newBoard("login", "sketch");
+    expect(screen.getByTestId("pp-board-type").textContent).toBe("Sketch board");
+    expect(screen.getByTestId("pp-sketch").getAttribute("data-path")).toBe("board:login");
+    expect(screen.queryByTestId("pp-editor")).toBeNull();
+    fireEvent.click(screen.getByTestId("pp-board-rename"));
+    fireEvent.change(screen.getByTestId("pp-board-rename-input"), { target: { value: "signin" } });
+    await act(async () => {
+      fireEvent.keyDown(screen.getByTestId("pp-board-rename-input"), { key: "Enter" });
+    });
+    await waitFor(() => expect(screen.getByTestId("pp-file-path").textContent).toBe("board:signin"));
+    fireEvent.click(screen.getByTestId("pp-board-delete"));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("pp-board-delete-confirm"));
+    });
+    await waitFor(() => expect(screen.getByTestId("pp-boards-empty")).toBeTruthy());
+    expect(screen.queryByTestId("pp-sketch")).toBeNull();
   });
 });

@@ -41,10 +41,11 @@ const snapshot = (over: Partial<PairSnapshot> = {}): PairSnapshot => ({
 });
 
 describe("Rail and panes", () => {
-  it("has Changes, Files, Chat, Tools, Settings and Shortcuts icons, in that order, and marks the open one", () => {
+  it("has Changes, Files, Boards, Chat, Tools, Settings and Shortcuts icons, in that order, and marks the open one", () => {
     const onToggle = vi.fn();
     render(<Rail open="tools" onToggle={onToggle} />);
-    expect(screen.getAllByRole("button").map((b) => b.getAttribute("data-testid"))).toEqual(["pp-rail-changes", "pp-rail-files", "pp-rail-chat", "pp-rail-tools", "pp-rail-settings", "pp-rail-shortcuts"]);
+    expect(screen.getAllByRole("button").map((b) => b.getAttribute("data-testid"))).toEqual(["pp-rail-changes", "pp-rail-files", "pp-rail-boards", "pp-rail-chat", "pp-rail-tools", "pp-rail-settings", "pp-rail-shortcuts"]);
+    expect(screen.getByTestId("pp-rail-boards").getAttribute("aria-label")).toBe("Boards");
     expect(["changes", "files", "chat", "tools", "settings"].map((id) => screen.getByTestId(`pp-rail-${id}`).getAttribute("aria-pressed"))).toEqual(["false", "false", "false", "true", "false"]);
     expect(screen.getByTestId("pp-rail-files").getAttribute("aria-label")).toBe("Files");
     expect(screen.getByTestId("pp-rail-chat").querySelector("svg")).not.toBeNull();

@@ -155,8 +155,8 @@ export function isNarrow(width: number): boolean {
 }
 
 /** The right rail's panes; at most one is open. Changes is open by default (ADR 054). */
-export type PaneId = "changes" | "files" | "chat" | "tools" | "settings" | "shortcuts";
-const PANES: readonly PaneId[] = ["changes", "files", "chat", "tools", "settings", "shortcuts"];
+export type PaneId = "changes" | "files" | "boards" | "chat" | "tools" | "settings" | "shortcuts";
+const PANES: readonly PaneId[] = ["changes", "files", "boards", "chat", "tools", "settings", "shortcuts"];
 
 /** Clicking a rail icon: opens its pane, replacing another, or closes it when already open. */
 export function togglePane(open: PaneId | null, clicked: PaneId): PaneId | null {

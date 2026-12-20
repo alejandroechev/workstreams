@@ -143,7 +143,7 @@ export type FakeEditor = ReturnType<typeof createFakeEditor>;
 
 export const fakeMonaco: { editor: FakeEditor | null } = { editor: null };
 
-export function FakeMonacoEditor({ defaultValue, path, onMount }: { defaultValue: string; path?: string; onMount?: (e: unknown, m: unknown) => void }) {
+export function FakeMonacoEditor({ defaultValue, path, language, onMount }: { defaultValue: string; path?: string; language?: string; onMount?: (e: unknown, m: unknown) => void }) {
   useEffect(() => {
     const editor = createFakeEditor();
     fakeMonaco.editor = editor;
@@ -151,7 +151,7 @@ export function FakeMonacoEditor({ defaultValue, path, onMount }: { defaultValue
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   return (
-    <div data-testid="monaco" data-path={path}>
+    <div data-testid="monaco" data-path={path} data-language={language}>
       {defaultValue}
     </div>
   );

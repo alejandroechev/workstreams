@@ -35,6 +35,13 @@ import { ChangesPane } from "./pair-pilot/ChangesPane";
 import { FilesPane } from "./pair-pilot/FilesPane";
 import { EditCard, ThinkingCard } from "./pair-pilot/Overlays";
 import RepoExplorerTile from "./RepoExplorerTile";
+import { BoardsPane } from "./pair-pilot/BoardsPane";
+import { BoardBar } from "./pair-pilot/BoardBar";
+import { NotesPreview } from "./pair-pilot/NotesPreview";
+import { SketchBoard, type SketchBoardHandle } from "./pair-pilot/SketchBoard";
+import { renderBoard } from "./pair-pilot/board-render";
+import { boardNameOf, boardPath, emptySceneJson, isBoardPath, sameBoardName } from "../domain/pair-pilot/boards";
+import type { KeyEdit } from "../domain/pair-pilot/board-edits";
 
 interface Props {
   tileId: string;
@@ -70,7 +77,7 @@ const bannerBtn: React.CSSProperties = { background: "transparent", border: "1px
 /** How often the player redraws while a chapter card counts down. */
 const CARD_TICK_MS = 100;
 const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent || "");
-const PANE_SHORTCUT: Record<PaneId, ShortcutId> = { changes: "paneChanges", files: "openFile", chat: "paneChat", tools: "paneTools", settings: "paneSettings", shortcuts: "paneShortcuts" };
+const PANE_SHORTCUT: Record<PaneId, ShortcutId> = { changes: "paneChanges", files: "openFile", boards: "paneBoards", chat: "paneChat", tools: "paneTools", settings: "paneSettings", shortcuts: "paneShortcuts" };
 
 export default function PairPilotTile({ tileId, workstreamDir, isFocused, workstreamVisible, configJson, onConfigChange }: Props) {
   if (!workstreamDir) {
@@ -91,6 +98,7 @@ export default function PairPilotTile({ tileId, workstreamDir, isFocused, workst
 function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, configJson, onConfigChange }: Omit<Props, "workstreamDir"> & { workspace: string }) {
   const backend = useBackend();
   const port = useMemo(() => backend.pairPilot(), [backend]);
+  const boardsPort = useMemo(() => backend.pairBoards?.() ?? null, [backend]);
   // The Settings tab's settings are global (ADR 056): they win over the tile's own saved ones.
   // Follow file/scroll, the open pane, the marks and the player's speed stay the tile's.
   const initial = useRef<PairTileConfig>({ ...readPairConfig(configJson), ...(getPairDefaults() ?? {}) });
@@ -143,6 +151,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       initial: initial.current,
       cliCommand: getAppSettings().copilotCommand,
       onChange: setSnapshot,
+      ...(boardsPort ? { boards: boardsPort } : {}),
+      render: renderBoard,
       onPersist: (cfg, urgent) => {
         persister.save(cfg, urgent);
         publish(cfg);
@@ -152,7 +162,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     return { controller, speaker, replaySpeaker, labSpeaker };
     // The controller lives as long as the tile; config echoes must not rebuild it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tileId, workspace, port, nativePort]);
+  }, [tileId, workspace, port, nativePort, boardsPort]);
 
   useEffect(() => {
     controller.connect();
@@ -324,6 +334,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const readSeq = useRef<Record<string, number>>({});
   const readDisk = useCallback(
     (rel: string) => {
+      // A design board's content comes from the board store (ADR 062), never the disk.
+      if (isBoardPath(rel)) return;
       const key = diskKey(rel);
       const seq = (readSeq.current[key] ?? 0) + 1;
       readSeq.current[key] = seq;
@@ -387,8 +399,29 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   // A tab's file at the playhead: never today's version passed off as the past (review #4).
   const behind = snapshot?.playback.behind ?? false;
   const version = viewPath === null ? null : controller.versionAtPlayhead(viewPath);
-  const diskContent = viewPath !== null ? disk[diskKey(viewPath)] ?? "" : "";
-  const shownContent = viewPath === null ? agentDoc?.content ?? "" : version?.state === "known" ? version.content : version?.state === "absent" ? "" : diskContent;
+  // A design board (ADR 062): its type at the playhead, the board listed under its name now, and its content.
+  const shownIsBoard = isBoardPath(shownPath);
+  const boardType = shownIsBoard ? controller.boardTypeAt(shownPath!) : undefined;
+  const listedBoard = shownIsBoard ? snapshot?.boards.find((b) => sameBoardName(b.name, boardNameOf(shownPath)!)) : undefined;
+  const boardLive = shownIsBoard && !behind ? controller.boardView(shownPath!) : null;
+  const boardDraft = shownIsBoard ? snapshot?.boardDrafts[shownPath!] : undefined;
+  const docBoard = snapshot?.docBoard ?? null;
+  // The agent's own document of this board — never one it replaced under the same name.
+  const agentOnBoard = shownIsBoard && !behind && viewPath === null && agentDoc?.path === shownPath && (docBoard?.path !== shownPath || docBoard.id === undefined || docBoard.id === listedBoard?.id) && !boardDraft && (snapshot?.turnActive === true || !boardLive);
+  const diskContent = viewPath !== null ? (isBoardPath(viewPath) ? controller.boardView(viewPath)?.content : disk[diskKey(viewPath)]) ?? "" : "";
+  const boardStale = shownIsBoard && !behind && !agentOnBoard && !boardLive;
+  const shownContent =
+    shownIsBoard && !behind
+      ? agentOnBoard
+        ? agentDoc?.content ?? ""
+        : boardLive?.content ?? ""
+      : viewPath === null
+        ? agentDoc?.content ?? ""
+        : version?.state === "known"
+          ? version.content
+          : version?.state === "absent"
+            ? ""
+            : diskContent;
   const historical = viewPath === null || version?.state === "known";
   // Driving, the shown file is opened for you (once per drive) and shows your text.
   const requested = useRef(new Set<string>());
@@ -449,7 +482,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const [, setMarksTick] = useState(0);
   const navEdits = shownPath === null ? [] : controller.timeline.navigatorEdits(shownPath, position);
   if (driveFile) navEdits.push({ before: driveFile.before ?? "", after: driveFile.content });
-  const changes = authorMemo.get(liveMarks.update({ key: `${shownPath}\u0000${baseline}`, baseText, content: editorContent, typing, enabled: marks !== "off" }), navEdits, editorContent);
+  const changes = authorMemo.get(liveMarks.update({ key: `${shownPath}\u0000${baseline}`, baseText, content: editorContent, typing, enabled: marks !== "off" && boardType !== "sketch" }), navEdits, editorContent);
   // The trailing edge: the last text typed is always marked, even if no frame follows it.
   useEffect(() => {
     const due = liveMarks.dueIn();
@@ -458,7 +491,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     return () => clearTimeout(t);
   });
   // The line under the agent's caret, marked as being typed until the edit saves.
-  const typingLine = typing && marks !== "off" && agentDoc?.caret != null ? lineAt(agentDoc.content, agentDoc.caret) : null;
+  const typingLine = typing && marks !== "off" && boardType !== "sketch" && agentDoc?.caret != null ? lineAt(agentDoc.content, agentDoc.caret) : null;
   const stat = useMemo(() => (changes === null ? null : statOf(changes)), [changes]);
   const changeNav = useRef<((dir: 1 | -1) => boolean) | null>(null);
   // Follow scroll: the editor scrolls with the agent only when on and playing; paused, nothing moves it.
@@ -517,6 +550,11 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const visibleLines = useRef<(() => { start: number; end: number } | null) | null>(null);
   const flushSelection = useRef<(() => EditorSelection | null) | null>(null);
   const toChip = (sel: EditorSelection): SelectionChip => ({ id: ++chipSeq.current, path: sel.path ?? "", startLine: sel.startLine, endLine: sel.endLine, text: sel.text, agoMs: sel.agoMs ?? 0, current: sel.current });
+  // The Sketch board's canvas: its pending changes are handed over before a message or an export (ADR 062).
+  const sketchHandle = useRef<SketchBoardHandle | null>(null);
+  // What the Notes board's editor showed before an edit: a draft's base.
+  const boardBase = useRef("");
+  boardBase.current = editorContent;
 
   const [task, setTask] = useState(initial.current.task ?? "");
   if (!snapshot) return null;
@@ -580,7 +618,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       .then(() => openFile(rel))
       .catch((e: unknown) => setDriveError(e instanceof Error ? e.message : String(e)));
   };
-  const openExplorer = () => shownPath && setExplorerPath(`${workspace.replace(/\/+$/, "")}/${shownPath}`);
+  const openExplorer = () => shownPath && !shownIsBoard && setExplorerPath(`${workspace.replace(/\/+$/, "")}/${shownPath}`);
   const nextOf = <T,>(list: ReadonlyArray<{ id: T }>, now: T): T => list[(list.findIndex((x) => x.id === now) + 1) % list.length]!.id;
   const runShortcut = (id: ShortcutId) => {
     switch (id) {
@@ -605,6 +643,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       case "paneTools": return openPane(togglePane(pane, "tools"));
       case "paneSettings": return openPane(togglePane(pane, "settings"));
       case "paneShortcuts": return openPane(togglePane(pane, "shortcuts"));
+      case "paneBoards": return openPane(togglePane(pane, "boards"));
       case "openExplorer": return void openExplorer();
       case "removeChip": return setChips((c) => c.slice(0, -1));
       case "focusAsk": return askRef.current?.focus();
@@ -631,7 +670,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     e.stopPropagation();
     if (hit !== "none") runShortcut(hit);
   };
-  const fileEntries = fileListEntries([...files, ...snapshot.files, ...opened], snapshot.editing, snapshot.unfinished);
+  // Boards are listed in the Boards pane, not as files (ADR 062).
+  const fileEntries = fileListEntries([...files, ...snapshot.files, ...opened].filter((f) => !isBoardPath(f)), isBoardPath(snapshot.editing) ? null : snapshot.editing, snapshot.unfinished.filter((f) => !isBoardPath(f)));
   const shownMarker = fileEntries.find((f) => f.path === shownPath)?.marker ?? null;
   const chapter = snapshot.playback.chapter;
   const stage = snapshot.view.stage;
@@ -665,6 +705,30 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         onEscape={() => askRef.current?.focus()}
         focusSignal={filesFocus}
         takeFocus={takeFilesFocus}
+      />
+    ) : pane === "boards" ? (
+      <BoardsPane
+        boards={snapshot.boards}
+        current={shownIsBoard ? shownPath : null}
+        onOpen={openFile}
+        onCreate={async (name, type) => {
+          const meta = await controller.createBoard(name, type);
+          openFile(boardPath(meta.name));
+        }}
+        onRename={async (path, to) => {
+          const meta = await controller.renameBoard(path, to);
+          const next = boardPath(meta.name);
+          setOpened((o) => o.map((x) => (x === path ? next : x)));
+          if (viewPath === path) setViewPath(next);
+        }}
+        onDelete={async (path) => {
+          await controller.deleteBoard(path);
+          setOpened((o) => o.filter((x) => x !== path));
+          if (viewPath === path) {
+            setViewPath(null);
+            setFollow(true);
+          }
+        }}
       />
     ) : pane === "chat" ? (
       <Transcript entries={snapshot.transcript} />
@@ -720,7 +784,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         follow={follow}
         followScroll={followScroll}
         onFollowScroll={onFollowScroll}
-        canOpenExplorer={shownPath !== null}
+        canOpenExplorer={shownPath !== null && !shownIsBoard}
         shortcut={keymap.openFile ? comboLabel(keymap.openFile, IS_MAC) : ""}
         hint={hint}
         onMarks={onMarks}
@@ -764,38 +828,84 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
               ))}
             </div>
           )}
-          <PairEditor
-            path={shownPath}
-            content={editorContent}
-            editable={driveFile !== null && !snapshot.wheel.finishing}
-            onEdit={(text) => shownPath && controller.driveEdit(shownPath, text)}
-            live={viewPath === null ? agentDoc : null}
-            scope={`pair-pilot/${tileId}`}
-            obscuredBottom={subtitleHeight}
-            obscuredBand={driving ? null : centerBand}
-            visibleLinesRef={visibleLines}
-            selectionContext={() =>
-              // Read as the selection is made: this file, and how far behind live (today's version: "now").
-              shownPath === null || version?.state === "absent"
-                ? null
-                : { path: shownPath, agoMs: behind && historical ? snapshot.playback.behindMs : 0, current: behind && !historical }
-            }
-            flushSelectionRef={flushSelection}
-            onSelect={(sel) => {
-              // Driving, a selection is for editing, not context for the agent.
-              if (!driving) setChips((c) => [...c, toChip(sel)]);
-            }}
-            changes={changes}
-            markMode={marks}
-            typingLine={typingLine}
-            outline={outline}
-            changeNavRef={changeNav}
-            autoScroll={autoScroll}
-            jumpRef={jumpToAgent}
-            focusRef={focusEditor}
-            findRef={findInEditor}
-            agentLines={viewPath === null && chapter && chapter.file === shownPath ? { startLine: chapter.startLine, endLine: Math.max(chapter.startLine, chapter.endLine) } : null}
-          />
+          {shownIsBoard && boardType && (
+            <BoardBar
+              type={boardType}
+              canExport={!behind && !driving && !!listedBoard}
+              notice={snapshot.boardNotice ?? (boardDraft?.error ? `Not saved: ${boardDraft.error}` : null)}
+              onExport={(format, folder) => {
+                sketchHandle.current?.flushNow();
+                return controller.exportBoard(shownPath!, format, folder);
+              }}
+            />
+          )}
+          {shownIsBoard && boardType === "sketch" ? (
+            <SketchBoard
+              path={shownPath!}
+              {...(listedBoard && !behind ? { boardId: listedBoard.id } : {})}
+              scene={editorContent || emptySceneJson()}
+              // At live I can draw: my own edit (the agent idle), at the wheel, or — the agent working — drawing takes the wheel.
+              editable={!behind && !boardStale && !!listedBoard && (driving ? driveFile !== null && !snapshot.wheel.finishing : true)}
+              // Follow scroll: the view follows what the agent draws; show_board: it glides to what it points at.
+              follow={!driving && snapshot.view.point?.path === shownPath ? (snapshot.view.point.ids ?? snapshot.view.point.region ?? null) : !driving && followScroll && agentDoc?.path === shownPath && agentDoc.focus?.length ? agentDoc.focus : null}
+              outline={!driving && snapshot.view.point?.path === shownPath ? (snapshot.view.point.ids ?? snapshot.view.point.region ?? null) : null}
+              fit={!driving && snapshot.view.point?.path === shownPath}
+              onLocalChange={(edit) => void controller.boardEdit({ path: edit.path, content: edit.scene, base: edit.base, ...(edit.boardId ? { boardId: edit.boardId } : {}) })}
+              onSelection={(path, elements) => {
+                // A board's element selection is one chip (selecting more updates it); not at the wheel.
+                if (driving || elements.length === 0) return;
+                setChips((c) => [...c.filter((x) => !(x.elements && x.path === path)), { id: ++chipSeq.current, path, startLine: 0, endLine: 0, text: "", agoMs: behind ? snapshot.playback.behindMs : 0, elements }]);
+              }}
+              ref={sketchHandle}
+            />
+          ) : (
+            <div data-testid={shownIsBoard ? "pp-notes" : undefined} {...(shownIsBoard ? { "data-pp-keep-focus": true } : {})} style={{ flex: 1, minHeight: 0, display: "flex" }}>
+              <PairEditor
+              path={shownPath}
+              content={editorContent}
+              // A Notes board is mine to edit with the agent idle (ADR 062); otherwise, as a file, at the wheel.
+              editable={driveFile !== null ? !snapshot.wheel.finishing : shownIsBoard && !behind && wheelState === "agent" && !snapshot.turnActive && !boardStale && !!listedBoard}
+              onEdit={(text) => {
+                if (!shownPath) return;
+                if (shownIsBoard) void controller.boardEdit({ path: shownPath, content: text, base: boardBase.current, ...(listedBoard ? { boardId: listedBoard.id } : {}) });
+                else controller.driveEdit(shownPath, text);
+              }}
+              live={viewPath === null ? agentDoc : null}
+              scope={`pair-pilot/${tileId}`}
+              obscuredBottom={subtitleHeight}
+              obscuredBand={driving ? null : centerBand}
+              visibleLinesRef={visibleLines}
+              selectionContext={() =>
+                // Read as the selection is made: this file, and how far behind live (today's version: "now").
+                shownPath === null || version?.state === "absent"
+                  ? null
+                  : { path: shownPath, agoMs: behind && historical ? snapshot.playback.behindMs : 0, current: behind && !historical }
+              }
+              flushSelectionRef={flushSelection}
+              onSelect={(sel) => {
+                // Driving, a selection is for editing, not context for the agent.
+                if (!driving) setChips((c) => [...c, toChip(sel)]);
+              }}
+              changes={changes}
+              markMode={marks}
+              typingLine={typingLine}
+              outline={outline}
+              changeNavRef={changeNav}
+              autoScroll={autoScroll}
+              jumpRef={jumpToAgent}
+              focusRef={focusEditor}
+              findRef={findInEditor}
+              agentLines={viewPath === null && chapter && chapter.file === shownPath ? { startLine: chapter.startLine, endLine: Math.max(chapter.startLine, chapter.endLine) } : null}
+              {...(shownIsBoard
+                  ? {
+                      language: "markdown",
+                      onReadOnlyEdit: !behind && wheelState !== "driving" && snapshot.turnActive ? (edit: KeyEdit, sel: { from: number; to: number }) => controller.boardKeyTakeover({ path: shownPath!, sel, edit }) : undefined,
+                    }
+                  : {})}
+              />
+              {shownIsBoard && boardType === "notes" && <NotesPreview markdown={editorContent} />}
+            </div>
+          )}
           {historyNote && !driving && (
             <div data-testid="pp-history-note" style={{ position: "absolute", top: 6, left: 10, zIndex: 4, background: "#45302b", color: "#fab387", borderRadius: 9, padding: "2px 8px", fontSize: 11 }}>
               {historyNote}
@@ -860,9 +970,13 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
           const viewing = shownPath && lines && version?.state !== "absent" ? { path: shownPath, content: shownContent, startLine: lines.start, endLine: lines.end, current: !historical } : undefined;
           // A selection still settling goes with this message, not the next.
           const settling = flushSelection.current?.();
-          controller.submit(v, { selections: settling ? [...chips, toChip(settling)] : chips, viewing });
+          const selections = settling ? [...chips, toChip(settling)] : chips;
           setChips([]);
           setAsk("");
+          // My board edits go first (ADR 062): what I just drew or typed is saved before the agent hears me.
+          sketchHandle.current?.flushNow();
+          if (controller.boardSavesPending()) void controller.flushBoardSaves().then(() => controller.submit(v, { selections, viewing }));
+          else controller.submit(v, { selections, viewing });
         }}
       />
       {explorerPath && (

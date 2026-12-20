@@ -22,6 +22,7 @@ import {
   ExclamationTriangleIcon,
   XMarkIcon,
   KeyIcon,
+  Squares2X2Icon,
 } from "@heroicons/react/24/outline";
 import type { LiveDoc, PairSnapshot, TermRun, ToolCallEntry } from "../../domain/pair-pilot/controller";
 import { baseSpeed, type PaneId } from "../../domain/pair-pilot/view";
@@ -33,6 +34,7 @@ import { MAX_SPEED, MIN_SPEED } from "../../domain/pair-pilot/pacing";
 import type { TranscriptEntry } from "../../domain/pair-pilot/types";
 import { detectLanguage } from "../../domain/tile-config";
 import { lfOffset, rawSlice, toLf } from "../../domain/pair-pilot/eol";
+import { keyEditFor, type KeyEdit } from "../../domain/pair-pilot/board-edits";
 
 const btn: React.CSSProperties = {
   background: "#313244",
@@ -112,13 +114,14 @@ export function StartScreen(props: {
 const RAIL: Array<{ id: PaneId; label: string; Icon: typeof ChatBubbleLeftRightIcon }> = [
   { id: "changes", label: "Changes", Icon: QueueListIcon },
   { id: "files", label: "Files", Icon: FolderIcon },
+  { id: "boards", label: "Boards", Icon: Squares2X2Icon },
   { id: "chat", label: "Chat", Icon: ChatBubbleLeftRightIcon },
   { id: "tools", label: "Tools", Icon: CommandLineIcon },
   { id: "settings", label: "Settings", Icon: Cog6ToothIcon },
   { id: "shortcuts", label: "Shortcuts", Icon: KeyIcon },
 ];
 
-/** The collapsed right rail: Changes, Files (ADR 061), Chat, Tools, Settings and Shortcuts; `hint` adds each pane's key to its tooltip. */
+/** The collapsed right rail: Changes, Files (ADR 061), Boards (ADR 062), Chat, Tools, Settings and Shortcuts; `hint` adds each pane's key to its tooltip. */
 export function Rail({ open, onToggle, hint }: { open: PaneId | null; onToggle(pane: PaneId): void; hint?(pane: PaneId, label: string): string }) {
   return (
     <div data-testid="pp-rail" style={{ width: 32, flexShrink: 0, borderLeft: "1px solid #313244", background: "#181825", display: "flex", flexDirection: "column", alignItems: "center", gap: 8, paddingTop: 8 }}>
@@ -410,6 +413,8 @@ export function PairEditor({
   agentLines = null,
   editable = false,
   onEdit,
+  language,
+  onReadOnlyEdit,
 }: {
   path: string | null;
   content: string;
@@ -451,6 +456,13 @@ export function PairEditor({
   editable?: boolean;
   /** Their edit: the whole text, in LF (never a text the editor was handed). */
   onEdit?(text: string): void;
+  /** The editor's language (default: from the path); a Notes board is markdown (ADR 062). */
+  language?: string;
+  /**
+   * A key or paste while the editor is read-only (a Notes board while the
+   * agent works, ADR 062): the edit and where (LF offsets). Not set: ignored.
+   */
+  onReadOnlyEdit?(edit: KeyEdit, sel: { from: number; to: number }): void;
 }) {
   const editorRef = useRef<{ editor: MonacoEditor; monaco: Monaco } | null>(null);
   const decorations = useRef<string[]>([]);
@@ -705,6 +717,15 @@ export function PairEditor({
   useEffect(() => {
     editorRef.current?.editor.updateOptions({ padding: { bottom: obscuredBottom } });
   }, [obscuredBottom]);
+  /** The editor's selection as LF offsets (its caret when empty; the end when there is none). */
+  const readSelection = (): { from: number; to: number } => {
+    const editor = editorRef.current?.editor;
+    const model = editor?.getModel();
+    const sel = editor?.getSelection?.();
+    const end = toLf(content).length;
+    if (!model || !sel) return { from: end, to: end };
+    return { from: model.getOffsetAt({ lineNumber: sel.startLineNumber, column: sel.startColumn }), to: model.getOffsetAt({ lineNumber: sel.endLineNumber, column: sel.endColumn }) };
+  };
   const onMount: OnMount = (editor, monaco) => {
     editorRef.current = { editor, monaco };
     setMounted((n) => n + 1);
@@ -846,6 +867,18 @@ export function PairEditor({
         // Dragging the scrollbar keeps scrolling by hand.
         if (e.buttons === 1 && Date.now() - userInputAt.current < USER_SCROLL_MS) userInputAt.current = Date.now();
       }}
+      onKeyDownCapture={(e) => {
+        if (editable || !onReadOnlyEdit) return;
+        const edit = e.altKey ? null : keyEditFor(e);
+        if (!edit) return;
+        e.preventDefault();
+        onReadOnlyEdit(edit, readSelection());
+      }}
+      onPasteCapture={(e) => {
+        if (editable || !onReadOnlyEdit) return;
+        e.preventDefault();
+        onReadOnlyEdit({ kind: "insert", text: e.clipboardData?.getData("text/plain") ?? "" }, readSelection());
+      }}
       style={{ flex: 1, minHeight: 0, position: "relative" }}
     >
       <pre data-testid="pp-editor-text" hidden>
@@ -878,7 +911,7 @@ export function PairEditor({
         <Editor
           height="100%"
           path={`${scope}/${path}`}
-          language={detectLanguage(path)}
+          language={language ?? detectLanguage(path)}
           defaultValue={content}
           theme="vs-dark"
           onMount={onMount}

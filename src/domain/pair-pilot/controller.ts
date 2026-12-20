@@ -1784,6 +1784,11 @@ export class PairController {
     });
   }
 
+  /** Some of my board edits are not saved yet (a message then waits for them). */
+  boardSavesPending(): boolean {
+    return [...this.ownDrafts.values()].some((d) => d.inflight !== null || d.retry !== null || (d.content !== d.base && d.error === null));
+  }
+
   /**
    * Hands over my board edits not saved yet and waits for their answers,
    * with one deadline for every round; a refusal ends the wait as such.

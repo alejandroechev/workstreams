@@ -177,12 +177,14 @@ describe("PairController: design boards (ADR 062)", () => {
     const mine = sceneWith(shapeElement("rectangle", "mine", 0, 0, 10, 10));
     await c.boardEdit({ path: "board:s", content: mine, base });
     expect(c.snapshot().boardDrafts["board:s"]).toMatchObject({ content: mine, saving: true });
+    expect(c.boardSavesPending()).toBe(true);
     // Meanwhile another tile saves its own element.
     await other.c.boardEdit({ path: "board:s", content: sceneWith(shapeElement("rectangle", "theirs", 50, 0, 10, 10)), base });
     expect(await other.c.flushBoardSaves(3000)).toEqual({ ok: true });
     await runUntil(clock, () => !c.snapshot().boardDrafts["board:s"]?.saving, 40);
     const ids = parseScene((await shared.getBoard("/ws", "s"))!.content).elements.map((e) => e.id).sort();
     expect(ids).toEqual(["mine", "theirs"]);
+    expect(c.boardSavesPending()).toBe(false);
     // The draft shows what was committed (both).
     expect(parseScene(c.snapshot().boardDrafts["board:s"]!.content).elements.length).toBe(2);
   });

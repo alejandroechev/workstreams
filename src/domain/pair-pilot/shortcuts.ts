@@ -31,6 +31,7 @@ export type ShortcutId =
   | "paneTools"
   | "paneSettings"
   | "paneShortcuts"
+  | "paneBoards"
   | "openExplorer"
   | "removeChip"
   | "focusAsk"
@@ -82,6 +83,7 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
   { id: "paneTools", label: "Tools pane", group: "Panes" },
   { id: "paneSettings", label: "Settings pane", group: "Panes" },
   { id: "paneShortcuts", label: "Shortcuts pane", group: "Panes" },
+  { id: "paneBoards", label: "Boards pane", group: "Panes" },
   { id: "focusAsk", label: "Focus the ask box", group: "Ask" },
   { id: "removeChip", label: "Remove the last selection chip", group: "Ask" },
 ];
@@ -117,6 +119,7 @@ export function defaultKeymap(mac: boolean): Keymap {
     paneTools: sopt("KeyR"),
     paneSettings: opt("Comma"),
     paneShortcuts: opt("Slash"),
+    paneBoards: sopt("KeyG"),
     openExplorer: sopt("KeyO"),
     removeChip: sopt("KeyK"),
     focusAsk: sopt("KeyA"),
