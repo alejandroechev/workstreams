@@ -85,6 +85,7 @@ tile's own handler, or the OS — so they never reach `parseKeyAction`.
 | `Alt+Shift+B (Pair Pilot)` | `Shift+Option+B` | Cycle what Pair Pilot's changes are measured from: session start, your last message, this edit | Pair Pilot |
 | `Alt+Shift+V (Pair Pilot)` | `Shift+Option+V` | Mute or unmute Pair Pilot's voice | Pair Pilot |
 | `Alt+Shift+D / Alt+Shift+T / Alt+Shift+R (Pair Pilot)` | `Shift+Option+D / T / R` | Open or close Pair Pilot's Changes, Chat or Tools pane | Pair Pilot |
+| `Alt+Shift+G (Pair Pilot)` | `Shift+Option+G` | Open or close Pair Pilot's Boards pane (design boards: Notes and Sketch) | Pair Pilot |
 | `Alt+, (Pair Pilot)` | `Option+,` | Open or close Pair Pilot's Settings pane | Pair Pilot |
 | `Alt+/ (Pair Pilot)` | `Option+/` | Open or close Pair Pilot's Shortcuts pane, where every Pair Pilot key above can be changed | Pair Pilot |
 | `Alt+Shift+O (Pair Pilot)` | `Shift+Option+O` | Open the file Pair Pilot shows in the Repo Explorer | Pair Pilot |

@@ -190,7 +190,16 @@ instead of buried behind tabs.
   while it thinks. Select code to attach it to your next message; a question
   asked while rewound carries that moment. A **Files** pane shows the
   workspace as a tree with recent files on top and a search (Cmd+P / Ctrl+P;
-  [ADR 061](docs/adrs/061-pair-pilot-files-pane.md)). Chat, Tools (terminal + tool calls)
+  [ADR 061](docs/adrs/061-pair-pilot-files-pane.md)). A **Boards** pane
+  (Shift+Option+G) holds design boards per workspace folder, kept in the app
+  database, not the repo: **Notes** (Markdown with a live preview, Mermaid
+  included) and **Sketch** (an Excalidraw canvas). The agent writes notes with
+  its code tools (`board:<name>`), draws sketches element by element (Mermaid,
+  shapes or a wireframe kit), reads them back (as text plus a PNG snapshot),
+  points at elements, and exports only when you ask (`.md`, `.excalidraw`,
+  `.svg`, `.png` into `design/`); board steps are chapters you can rewind,
+  editing one takes the wheel, and selected elements attach to your message
+  (`pair.boards`, `pair.board.*`, [ADR 062](docs/adrs/062-pair-pilot-design-boards.md)). Chat, Tools (terminal + tool calls)
   and Settings (voice and a voice lab, rate, mute, pause between edits,
   narrate first, base typing speed, model) open from a right rail; the
   Settings tab is global, shared live by every Pair Pilot tile

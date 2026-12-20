@@ -203,6 +203,13 @@ export const EXTERNAL_KEY_BINDINGS: readonly ExternalKeyBinding[] = [
     surface: "Pair Pilot",
   },
   {
+    id: "pair-boards-pane",
+    combo: "Alt+Shift+G (Pair Pilot)",
+    macCombo: "Shift+Option+G",
+    description: "Open or close Pair Pilot's Boards pane (design boards: Notes and Sketch)",
+    surface: "Pair Pilot",
+  },
+  {
     id: "pair-settings-pane",
     combo: "Alt+, (Pair Pilot)",
     macCombo: "Option+,",

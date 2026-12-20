@@ -59,6 +59,7 @@ describe("EXTERNAL_KEY_BINDINGS", () => {
       "Shift+Option+B",
       "Shift+Option+V",
       "Shift+Option+D / T / R",
+      "Shift+Option+G",
       "Option+,",
       "Option+/",
       "Shift+Option+O",

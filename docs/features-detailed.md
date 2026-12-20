@@ -860,6 +860,30 @@ tile; it works in the workstream's folder or worktree.
   read-only and turns Follow file off (at the wheel it opens it for editing,
   and the search offers **Create &lt;path&gt;**). Which pane is open is the
   tile's own.
+- **Design boards (ADR 062).** The **Boards** pane (the squares icon, or
+  Shift+Option+G) lists the workspace folder's boards — kept in the app
+  database (`pair_boards`), shared by every Pair Pilot tile on that folder,
+  never written into the repo unless exported. **New board** asks for Notes or
+  Sketch and a name; each board can be opened, renamed or deleted (only by
+  you). A **Notes** board is Markdown in the editor with a live preview beside
+  it (Mermaid blocks drawn); a **Sketch** board is an Excalidraw canvas,
+  loaded only when one is shown. Follow file follows the agent onto boards.
+  The agent writes notes with `type_code` / `replace_code` on `board:<name>`
+  (paced, marked, chapters like code), creates and lists boards, reads them
+  (`read_board`: the Markdown, or the sketch described element by element plus
+  a PNG snapshot), draws element by element (`draw_on_board`: Mermaid,
+  primitives or a wireframe kit — narration first, labels typed, arrows after
+  their ends, the camera following), changes or removes elements by id, points
+  at them (`show_board`, an outline, no change) and exports only when you ask.
+  Each board step is a chapter; a rewind shows the board as it was. With the
+  agent idle you edit a board directly (saved half a second after you stop;
+  another tile's changes to a sketch merge per element, a changed note is
+  reloaded with a notice); while it works, drawing or typing on a board takes
+  the wheel at once, keeping that edit, and handing back describes sketch
+  changes element by element. Select elements (or note text) to attach them to
+  your message. **Export…** writes `.md`, or `.excalidraw`, `.svg` or `.png`,
+  into `design/` (or a folder you name) as a normal file change; pending board
+  saves are flushed first, as before a message.
 - **Take the wheel (ADR 055).** **Take the wheel** in the file header (or
   **Option+H**) to edit the code yourself. The agent's step in progress
   finishes first ("Handing over after this step…"); **Take it now** cuts it
@@ -944,7 +968,9 @@ tile; it works in the workstream's folder or worktree.
 - **Agents** drive it with `pair.start`, `pair.say` (with optional
   `selections`), `pair.pause`, `pair.resume`, `pair.status` (with the
   `playhead`, the edit `settings` and the `chapters`), `pair.files query=…`
-  (the Files pane's paths and its tree as text), the player's `pair.seek
+  (the Files pane's paths and its tree as text), `pair.boards`, `pair.board
+  name=…` (a board as text), `pair.board.create type=notes|sketch name=…`,
+  `pair.board.export name=… format=md|excalidraw|svg|png [dir=…]`, the player's `pair.seek
   edit=±n | to=edit-start | chapter=n | beats=±n`, `pair.live` and `pair.speed
   value=0.5…16`, `pair.settings pause_ms=… command_timeout_s=… narrate_first=…`, `pair.wheel
   action=take|now|handback note=…`, and `pair.switch`

@@ -179,6 +179,24 @@ plus the agent's files mid-work) and the Files pane's tree as indented text,
 folders first and ending in `/` (ADR 061). The human opens files from that
 pane (⌘P / Ctrl+P); to point them at one, use your `show_file` tool.
 
+## Design boards
+
+```sh
+workstreams agent call pair.boards                              # the folder's boards
+workstreams agent call pair.board name=login                    # one board as text
+workstreams agent call pair.board.create type=sketch name=login # notes | sketch
+workstreams agent call pair.board.export name=login format=svg  # md | excalidraw | svg | png
+workstreams agent call pair.board.export name=plan format=md dir=docs/design
+```
+
+Boards live in the app database per workspace folder, shared by every Pair
+Pilot tile on it (ADR 062). `pair.boards` returns `{boards:[{name,type,updated_at,changed}]}`;
+`pair.board` returns `{name,type,text}` — a note's Markdown or a sketch
+described element by element; `pair.board.create` returns `{board}`,
+`pair.board.export` the written `{path}`; `pair.board.export` writes into `design/` unless `dir` names another
+folder inside the workspace (`md` for notes; `excalidraw`, `svg`, `png` for
+sketches). Only the human renames or deletes boards.
+
 ## Read its status
 
 ```sh
