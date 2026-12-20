@@ -6,7 +6,7 @@ import type { DiagramAddition, DiagramBoard, PromptImageQuality, PromptImageShap
 import type { WorkLane } from "../domain/work-lanes";
 import type { FeatureRun, FeatureRunDetail, FeatureRunWorkspace } from "../domain/feature-run-engine";
 import type { FeatureRunConfig } from "../domain/feature-runs";
-import type { PairPilotPort } from "../domain/pair-pilot/types";
+import type { PairBoardsPort, PairPilotPort } from "../domain/pair-pilot/types";
 import type { PrInboxMute, PrInboxSnapshot, PrWatchMode } from "../domain/pr-inbox";
 import type { BranchScope, PipelineMode, PipelineStatus } from "../domain/pipeline-inbox";
 import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem, SyncThresholds } from "../domain/sync-monitor";
@@ -383,6 +383,8 @@ export interface Backend {
   pairPilot(): PairPilotPort;
   /** Pair Pilot's native voice (ADR 054): macOS's AVSpeechSynthesizer; null where it does not exist. */
   nativeSpeech?(): NativeSpeechPort | null;
+  /** Pair Pilot's design boards (ADR 062): the app database per workspace folder, or the in-memory stub. */
+  pairBoards?(): PairBoardsPort;
   // Diagram tile boards (ADR 043)
   diagramListBoards(tileId: string): Promise<DiagramBoard[]>;
   diagramCreateBoard(tileId: string, name: string): Promise<DiagramBoard>;

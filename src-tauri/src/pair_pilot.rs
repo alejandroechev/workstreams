@@ -1267,7 +1267,7 @@ impl OpRegistry {
 }
 
 /// The workspace-relative components of `path`, refusing anything outside.
-fn components(root: &str, path: &str) -> Result<Vec<String>, String> {
+pub(crate) fn components(root: &str, path: &str) -> Result<Vec<String>, String> {
     let lexical = contained_path(root, path)?;
     let rel = lexical.strip_prefix(root).map_err(|_| outside(path))?;
     let parts: Vec<String> = rel

@@ -343,6 +343,21 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             updated_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS diagram_boards_tile_idx ON diagram_boards (tile_id);
+        -- Pair Pilot design boards (ADR 062): Notes (Markdown) and Sketch
+        -- (Excalidraw scene) boards per canonical workspace folder, never in
+        -- the folder itself. The id is immutable; names are unique per folder
+        -- regardless of case (name_key). Times are ms epoch.
+        CREATE TABLE IF NOT EXISTS pair_boards (
+            id TEXT PRIMARY KEY,
+            workspace TEXT NOT NULL,
+            name TEXT NOT NULL,
+            name_key TEXT NOT NULL,
+            type TEXT NOT NULL CHECK (type IN ('notes', 'sketch')),
+            content TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE (workspace, name_key)
+        );
         -- Mermaid an agent asked to add to a board, waiting for the open tile to
         -- convert it into shapes (only the browser can). Applied ones are
         -- deleted; failed ones keep the parse error for the agent.
@@ -1094,6 +1109,7 @@ mod tests {
             "diff_orders",
             "diagram_boards",
             "diagram_additions",
+            "pair_boards",
             "companion_sessions",
             "companion_messages",
             "periodic_schedules",

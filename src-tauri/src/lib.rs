@@ -36,6 +36,7 @@ mod loop_verifier;
 mod loops;
 pub mod native_speech;
 mod orphan_prs;
+pub mod pair_boards;
 pub mod pair_pilot;
 pub mod periodic_runner;
 pub mod periodic_runs;
@@ -988,6 +989,93 @@ fn feature_run_workspace(
     let mut value = serde_json::to_value(info).map_err(|e| e.to_string())?;
     value["dirty"] = serde_json::json!(dirty);
     Ok(value)
+}
+
+/// Pair Pilot design boards (ADR 062): the folder's boards, by name.
+#[tauri::command]
+fn pair_boards_list(
+    state: State<'_, AppState>,
+    root: String,
+) -> Result<Vec<pair_boards::BoardMeta>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    pair_boards::list(&db, &root)
+}
+
+#[tauri::command]
+fn pair_board_get(
+    state: State<'_, AppState>,
+    root: String,
+    name: String,
+) -> Result<Option<pair_boards::BoardRecord>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    pair_boards::get(&db, &root, &name)
+}
+
+#[tauri::command]
+fn pair_board_create(
+    state: State<'_, AppState>,
+    root: String,
+    name: String,
+    board_type: String,
+) -> Result<pair_boards::BoardMeta, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    pair_boards::create(
+        &db,
+        &root,
+        &uuid::Uuid::new_v4().to_string(),
+        &name,
+        &board_type,
+        now_ms(),
+    )
+}
+
+#[tauri::command]
+fn pair_board_rename(
+    state: State<'_, AppState>,
+    root: String,
+    id: String,
+    name: String,
+) -> Result<pair_boards::BoardMeta, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    pair_boards::rename(&db, &root, &id, &name, now_ms())
+}
+
+#[tauri::command]
+fn pair_board_delete(state: State<'_, AppState>, root: String, id: String) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    pair_boards::delete(&db, &root, &id)
+}
+
+/// A board save, conditional on its id, type and content hash (ADR 062).
+#[tauri::command]
+fn pair_board_save(
+    state: State<'_, AppState>,
+    root: String,
+    id: String,
+    board_type: String,
+    content: String,
+    expected_hash: String,
+) -> Result<pair_boards::SaveOutcome, String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    pair_boards::save(
+        &mut db,
+        &root,
+        &id,
+        &board_type,
+        &content,
+        &expected_hash,
+        now_ms(),
+    )
+}
+
+/// A board's PNG export into the workspace (confined), off the IPC thread.
+#[tauri::command]
+async fn pair_board_write_binary(root: String, path: String, base64: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        pair_boards::write_export_binary(&root, &path, &base64)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -7981,6 +8069,13 @@ pub fn run() {
             git_diff_files_with_status,
             git_diff_file_sides,
             get_diff_order,
+            pair_boards_list,
+            pair_board_get,
+            pair_board_create,
+            pair_board_rename,
+            pair_board_delete,
+            pair_board_save,
+            pair_board_write_binary,
             diagram_list_boards,
             diagram_create_board,
             diagram_rename_board,

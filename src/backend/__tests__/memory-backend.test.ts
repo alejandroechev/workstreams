@@ -734,5 +734,11 @@ describe("MemoryBackend loaded workstreams", () => {
     await backend.deleteTile(a.id);
     expect(JSON.parse((await backend.getLayout(ws.id)).tile_order_json)).toEqual([b.id]);
   });
-});
 
+  it("Pair Pilot's boards (ADR 062): one store per backend, and an export lands in its files", async () => {
+    const backend = new MemoryBackend();
+    expect(backend.pairBoards()).toBe(backend.pairBoards());
+    await backend.pairBoards().writeBinaryFile("/w", "/w/design/a.png", btoa("\x89PNG"));
+    expect(await backend.readFile("/w/design/a.png")).toBe("\x89PNG");
+  });
+});

@@ -131,6 +131,7 @@ import { parseTraceFile, type TraceFile } from "../domain/trace-format";
 import { rewriteTileCwd } from "../domain/worktree-change";
 import { MemoryFeatureRuns, type FakeCopilotRule, type FeatureRunSpawn } from "./memory-feature-runs";
 import { MemoryPairPilot } from "./memory-pair-pilot";
+import { MemoryPairBoards } from "./memory-pair-boards";
 import type { FeatureRun, FeatureRunDetail, FeatureRunWorkspace } from "../domain/feature-run-engine";
 import type { FeatureRunConfig } from "../domain/feature-runs";
 import { projectOwningPath } from "../domain/worktree-path";
@@ -3060,7 +3061,13 @@ export class MemoryBackend implements Backend {
   }
 
   private pair: MemoryPairPilot | null = null;
+  private boards: MemoryPairBoards | null = null;
   private speech: TauriNativeSpeech | null = null;
+
+  /** Pair Pilot's design boards in memory (ADR 062), kept across reloads in localStorage. */
+  pairBoards(): MemoryPairBoards {
+    return (this.boards ??= new MemoryPairBoards({ storage: typeof localStorage === "undefined" ? null : localStorage, writeFile: (p, c) => void this.files.set(p, c) }));
+  }
 
   /**
    * The native voice (ADR 054), when a harness provides its speech_* commands

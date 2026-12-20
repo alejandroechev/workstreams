@@ -978,4 +978,11 @@ describe("TauriBackend loaded workstreams", () => {
       loaded: false,
     });
   });
+
+  it("pairBoards (ADR 062): the native board store, made once", async () => {
+    invoke.mockResolvedValue([]);
+    expect(backend.pairBoards()).toBe(backend.pairBoards());
+    expect(await backend.pairBoards().listBoards("/w")).toEqual([]);
+    expect(invoke).toHaveBeenCalledWith("pair_boards_list", { root: "/w" });
+  });
 });

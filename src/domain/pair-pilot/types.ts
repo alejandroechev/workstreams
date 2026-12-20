@@ -5,6 +5,8 @@
  * shapes the controller publishes to the UI.
  */
 
+import type { BoardMeta, BoardType } from "./boards";
+
 export const DEFAULT_PAIR_MODEL = "claude-opus-5.5";
 
 /** One custom tool call the agent made, waiting for the tile's result. */
@@ -166,6 +168,38 @@ export interface PairPilotPort {
   release(tileId: string): Promise<string | null>;
   /** Subscribes the app to `pair.switch` CLI requests (for any tile); the handler's value is the reply. */
   onSwitchRequest(handler: (req: PairSwitchRequest) => Promise<unknown>): () => void;
+}
+
+/** A design board with its content and the version hash a save compares (ADR 062). */
+export interface PairBoardRecord extends BoardMeta {
+  content: string;
+  hash: string;
+}
+
+/** What a board save did: saved, the store moved on (its content now), the board is gone or replaced, or refused (too big). */
+export type PairBoardSaveOutcome =
+  | { status: "saved"; hash: string; updatedAt: number }
+  | { status: "conflict"; content: string; hash: string }
+  | { status: "missing" }
+  | { status: "refused"; message: string };
+
+/**
+ * Design boards (ADR 062), in the app's database per canonical workspace
+ * folder (the in-memory stub in E2E/dev). Nothing here writes into the
+ * workspace except {@link writeBinaryFile}, an explicit export.
+ */
+export interface PairBoardsPort {
+  listBoards(root: string): Promise<Array<BoardMeta>>;
+  /** By name, any case; null: none. */
+  getBoard(root: string, name: string): Promise<PairBoardRecord | null>;
+  /** Throws on a bad or taken name. */
+  createBoard(root: string, name: string, type: BoardType): Promise<BoardMeta>;
+  renameBoard(root: string, id: string, name: string): Promise<BoardMeta>;
+  deleteBoard(root: string, id: string): Promise<void>;
+  /** Commits only if board `id` (of `type`) still has `expectedHash` and fits the size limit. */
+  saveBoard(root: string, req: { id: string; type: BoardType; content: string; expectedHash: string }): Promise<PairBoardSaveOutcome>;
+  /** An export's binary bytes (base64) into a workspace file (`path` absolute, inside `root`). */
+  writeBinaryFile(root: string, path: string, base64: string): Promise<void>;
 }
 
 export type PairStatus = "idle" | "thinking" | "speaking" | "typing" | "running" | "waiting";
