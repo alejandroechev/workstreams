@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { PauseGate, gatedSleep } from "../pacing";
 import { InterruptRouter } from "../router";
-import { ToolHost, type PairUiEvent, type RenderReply, type RenderRequest, type SpeechPort, type UiPort, type WorkspaceIo } from "../tool-host";
+import { POP_MS, ToolHost, type PairUiEvent, type RenderReply, type RenderRequest, type SpeechPort, type UiPort, type WorkspaceIo } from "../tool-host";
 import { readingTimeMs } from "../sentences";
 import { BoardStore } from "../board-store";
 import { shapeElement } from "../sketch";
@@ -197,6 +197,19 @@ describe("draw_on_board", () => {
     const saved = (await t.boards.read("flow"))!.content;
     expect(els(saved).filter((e) => e.type === "text").map((e) => e.text).sort()).toEqual(["Home", "Login", "ok"]);
     expect(t.ui.last("editor_saved")!.content).toBe(saved);
+  });
+
+  it("the first element pops in a beat after the card, so a rewind to the step's start shows the board before it", async () => {
+    const t = setup();
+    await t.boards.create("s", "sketch");
+    const at: Record<string, number> = {};
+    const broadcast = t.ui.broadcast.bind(t.ui);
+    t.ui.broadcast = (m) => {
+      if (!(m.type in at)) at[m.type] = t.clock.now();
+      broadcast(m);
+    };
+    await t.run(t.host.drawOnBoard({ board: "s", explanation: "", elements: [{ type: "rectangle" }] }));
+    expect(at.editor_scene! - at.edit_chapter!).toBeGreaterThanOrEqual(POP_MS);
   });
 
   it("nothing new appears while held; it carries on when released", async () => {

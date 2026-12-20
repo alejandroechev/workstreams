@@ -1610,7 +1610,8 @@ export class ToolHost {
       if (run.signal.aborted) break;
       const s = this.deps.settings();
       const pop = s.speed <= 0 ? 0 : Math.round(POP_MS / Math.max(0.1, s.playSpeed ?? 1));
-      if (i > 0 && pop > 0) {
+      // Each element pops in a beat after the one before (the first, after the card): a rewind to the step's start shows the board before it.
+      if (pop > 0) {
         await gatedSleep(clock, gate, pop, run.signal);
         if (run.signal.aborted) break;
       }

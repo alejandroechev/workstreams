@@ -25,4 +25,11 @@ export default defineConfig({
       }
     : undefined,
   define: e2e ? { "import.meta.env.VITE_E2E": JSON.stringify("1") } : undefined,
+  optimizeDeps: {
+    // Pre-bundled UMD dependencies (Excalidraw's es6-promise-pool, which loads its fonts) must
+    // export as CommonJS: Monaco's AMD loader puts a global `define.amd` in the dev page, and a
+    // UMD wrapper seeing it registers there instead (font loading and exports then throw). The
+    // production build already drops those checks (ADR 062).
+    esbuildOptions: { define: { define: "undefined" } },
+  },
 });

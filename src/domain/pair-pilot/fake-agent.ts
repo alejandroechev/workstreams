@@ -81,6 +81,11 @@ export function interruptionWords(result: string): string | undefined {
 
 type Call = { name: string; args: Record<string, unknown> };
 
+/** The JSON of a `fake:script …` message, if it is one. */
+function scriptOf(text: string): string | undefined {
+  return /^fake:script ([\s\S]*)$/.exec(text.trim())?.[1];
+}
+
 /** How the fake acknowledges the navigator's drive (ADR 055): the files they changed and their note. */
 export function wheelAck(text: string): string {
   const files = [...text.matchAll(/^- (\S+) \((?:created|modified),/gm)].map((m) => m[1]);
@@ -117,7 +122,10 @@ export class FakePairAgent {
 
   /** Runs one turn for `prompt` (a task or a navigator message). */
   async runTurn(prompt: string, host: FakeAgentHost, sessionId: string): Promise<void> {
+    // The board list every prompt ends with (ADR 062) is not the navigator's words.
+    prompt = prompt.replace(/\n\n\[Boards\] [^\n]*$/, "");
     const task = /wants to build: "([\s\S]*)"\. The workspace/.exec(prompt)?.[1];
+    if (task !== undefined && scriptOf(task) !== undefined) return this.script(host, scriptOf(task)!);
     if (task !== undefined) {
       if (/parallel/i.test(task)) return this.parallel(host);
       if (/shell command/i.test(task)) return this.shellWrites(host);
@@ -136,7 +144,24 @@ export class FakePairAgent {
       return;
     }
     const words = /^The navigator says: "([\s\S]*)"$/.exec(prompt)?.[1] ?? prompt;
+    const script = scriptOf(stripContext(words));
+    if (script !== undefined) return this.script(host, script);
     await this.reply(host, stripContext(words), sessionId);
+  }
+
+  /** `fake:script [{name, args}, …]` (ADR 062): those tool calls, one at a time, for E2E to drive every tool. */
+  private async script(host: FakeAgentHost, json: string): Promise<void> {
+    let calls: unknown;
+    try {
+      calls = JSON.parse(json);
+    } catch {
+      calls = null;
+    }
+    if (!Array.isArray(calls)) {
+      await this.step(host, { name: "say", args: { text: "I couldn't read that script." } });
+      return;
+    }
+    for (const c of calls as Call[]) if ((await this.step(host, { name: String(c.name), args: c.args ?? {} })) === false) return;
   }
 
   /** Runs a tool; on interruption answers briefly and finishes the step. False when aborted. */

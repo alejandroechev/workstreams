@@ -246,3 +246,26 @@ describe("the delete scenario (delete_file)", () => {
     ]);
   });
 });
+
+describe("FakePairAgent scripts (ADR 062: every board tool in E2E)", () => {
+  const calls = [
+    { name: "create_board", args: { name: "flow", type: "sketch" } },
+    { name: "draw_on_board", args: { board: "flow", explanation: "The login flow.", mermaid: "flowchart TD\nA-->B" } },
+  ];
+  it("a task or a message 'fake:script <json>' runs those tool calls in order, one at a time", async () => {
+    const t = host(() => "ok");
+    await agent().runTurn(taskPrompt(`fake:script ${JSON.stringify(calls)}`), t.h, "s1");
+    expect(t.calls).toEqual(calls);
+    const m = host(() => "ok");
+    await agent().runTurn(navigatorPrompt(withContext(`fake:script ${JSON.stringify(calls.slice(0, 1))}`, { selections: [{ id: 1, path: "a.js", startLine: 1, endLine: 1, text: "x", agoMs: 0 }] })), m.h, "s1");
+    expect(m.calls).toEqual(calls.slice(0, 1));
+  });
+  it("a board list after the words doesn't spoil the script; an unreadable one is said", async () => {
+    const t = host(() => "ok");
+    await agent().runTurn(`${taskPrompt(`fake:script ${JSON.stringify(calls.slice(0, 1))}`)}\n\n[Boards] flow (sketch, changed just now). Address one as board:<name>.`, t.h, "s1");
+    expect(t.calls).toEqual(calls.slice(0, 1));
+    const bad = host(() => "ok");
+    await agent().runTurn(navigatorPrompt("fake:script [nope"), bad.h, "s1");
+    expect(bad.calls).toEqual([{ name: "say", args: { text: expect.stringMatching(/couldn't read that script/) } }]);
+  });
+});

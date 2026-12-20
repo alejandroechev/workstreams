@@ -879,7 +879,7 @@ export function PairEditor({
         e.preventDefault();
         onReadOnlyEdit({ kind: "insert", text: e.clipboardData?.getData("text/plain") ?? "" }, readSelection());
       }}
-      style={{ flex: 1, minHeight: 0, position: "relative" }}
+      style={{ flex: 1, minHeight: 0, minWidth: 0, position: "relative" }}
     >
       <pre data-testid="pp-editor-text" hidden>
         {content}

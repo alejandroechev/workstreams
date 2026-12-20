@@ -46,7 +46,7 @@ export interface SketchBoardProps {
 declare global {
   interface Window {
     /** The open Sketch boards' canvases by path, for CDP/E2E checks. */
-    __WS_PAIR_SKETCH__?: Record<string, { api: ExcalidrawImperativeAPI; outline(): DOMRect | null }>;
+    __WS_PAIR_SKETCH__?: Record<string, { api: ExcalidrawImperativeAPI; outline(): DOMRect | null; restore(elements: unknown[]): unknown[] }>;
   }
 }
 
@@ -178,15 +178,28 @@ export const SketchBoard = forwardRef<SketchBoardHandle, SketchBoardProps>(funct
     if (!api) return;
     const reg = (window.__WS_PAIR_SKETCH__ ??= {});
     const path = props.path;
-    reg[path] = { api, outline: () => (outlineRef.current && !outlineRef.current.hidden ? outlineRef.current.getBoundingClientRect() : null) };
+    reg[path] = { api, outline: () => (outlineRef.current && !outlineRef.current.hidden ? outlineRef.current.getBoundingClientRect() : null), restore: (els) => (mod ? restore(mod, els as SketchElement[]) : els) };
     return () => {
       if (reg[path]?.api === api) delete reg[path];
     };
   });
 
+  // Excalidraw loads its initial data after the API is ready: what arrives meanwhile waits for it.
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    if (!api || ready) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const check = () => {
+      if (!api.getAppState?.().isLoading) setReady(true);
+      else timer = setTimeout(check, 50);
+    };
+    check();
+    return () => clearTimeout(timer);
+  }, [api, ready]);
+
   // A new scene, or another board: my changes to the one shown go first, as that board's.
   useEffect(() => {
-    if (!api) return;
+    if (!api || !ready) return;
     const switched = state.current.path !== props.path || state.current.boardId !== props.boardId;
     if (switched) {
       if (state.current.dirty) flushNow();
@@ -198,7 +211,7 @@ export const SketchBoard = forwardRef<SketchBoardHandle, SketchBoardProps>(funct
     if (props.scene !== state.current.applied || switched) apply(props.scene, switched);
     drawOutline();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, props.scene, props.path, props.boardId]);
+  }, [api, ready, props.scene, props.path, props.boardId]);
 
   // The camera: the element being drawn, or what show_board points at (fitted).
   useEffect(() => {

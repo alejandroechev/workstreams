@@ -407,7 +407,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const boardDraft = shownIsBoard ? snapshot?.boardDrafts[shownPath!] : undefined;
   const docBoard = snapshot?.docBoard ?? null;
   // The agent's own document of this board — never one it replaced under the same name.
-  const agentOnBoard = shownIsBoard && !behind && viewPath === null && agentDoc?.path === shownPath && (docBoard?.path !== shownPath || docBoard.id === undefined || docBoard.id === listedBoard?.id) && !boardDraft && (snapshot?.turnActive === true || !boardLive);
+  const agentOnBoard = shownIsBoard && !behind && agentDoc?.path === shownPath && (docBoard?.path !== shownPath || docBoard.id === undefined || docBoard.id === listedBoard?.id) && !boardDraft && (snapshot?.turnActive === true || !boardLive);
   const diskContent = viewPath !== null ? (isBoardPath(viewPath) ? controller.boardView(viewPath)?.content : disk[diskKey(viewPath)]) ?? "" : "";
   const boardStale = shownIsBoard && !behind && !agentOnBoard && !boardLive;
   const shownContent =
@@ -839,7 +839,11 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
               }}
             />
           )}
-          {shownIsBoard && boardType === "sketch" ? (
+          {shownIsBoard && boardType === "sketch" && boardStale ? (
+            <div data-testid="pp-board-opening" style={{ flex: 1, padding: 16, color: "#6c7086", fontSize: 12 }}>
+              Opening {shownPath}…
+            </div>
+          ) : shownIsBoard && boardType === "sketch" ? (
             <SketchBoard
               path={shownPath!}
               {...(listedBoard && !behind ? { boardId: listedBoard.id } : {})}
@@ -859,7 +863,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
               ref={sketchHandle}
             />
           ) : (
-            <div data-testid={shownIsBoard ? "pp-notes" : undefined} {...(shownIsBoard ? { "data-pp-keep-focus": true } : {})} style={{ flex: 1, minHeight: 0, display: "flex" }}>
+            <div data-testid={shownIsBoard ? "pp-notes" : undefined} {...(shownIsBoard ? { "data-pp-keep-focus": true } : {})} style={{ flex: 1, minHeight: 0, minWidth: 0, display: "flex" }}>
               <PairEditor
               path={shownPath}
               content={editorContent}

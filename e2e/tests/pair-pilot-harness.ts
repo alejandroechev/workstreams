@@ -51,6 +51,8 @@ export interface StartOpts {
   projects?: boolean;
   /** A second loaded workstream to switch to. */
   other?: boolean;
+  /** The second workstream's tiles (at /work/other). */
+  otherTiles?: SeedTile[];
   /** The native macOS voice (ADR 054), mocked through its speech_* commands; off: the WebView's voice. */
   nativeSpeech?: boolean;
 }
@@ -61,7 +63,7 @@ export async function start(page: Page, opts: StartOpts = {}) {
     if (e.message !== "Canceled") pageErrors.push(e.message);
   });
   await page.addInitScript(
-    ({ root, tiles, files, msPerChar, thinkMs, models, projects, other, nativeSpeech }) => {
+    ({ root, tiles, files, msPerChar, thinkMs, models, projects, other, otherTiles, nativeSpeech }) => {
       // The native voice's double (ADR 054): its commands, and pair-speech events after msPerChar per character.
       const native = {
         spoken: [] as Array<{ utterance: string; text: string; voiceId: string | null; rate: number; at: number }>,
@@ -203,12 +205,12 @@ export async function start(page: Page, opts: StartOpts = {}) {
           ? JSON.parse(kept)
           : {
               projects: projects ? [{ name: "Demo", directory: root }] : [],
-              workstreams: [{ name: "Pair", directory: root, loaded: true, tiles }, ...(other ? [{ name: "Other", directory: "/work/other", loaded: true, tiles: [] }] : [])],
+              workstreams: [{ name: "Pair", directory: root, loaded: true, tiles }, ...(other ? [{ name: "Other", directory: "/work/other", loaded: true, tiles: otherTiles }] : [])],
               files: Object.entries(files).map(([path, content]) => ({ path: `${root}/${path}`, content })),
             },
       });
     },
-    { root: ROOT, tiles: opts.tiles ?? [pairTile()], files: opts.files ?? {}, msPerChar: opts.msPerChar ?? 4, thinkMs: opts.thinkMs ?? 80, models: MODELS, projects: opts.projects ?? false, other: opts.other ?? false, nativeSpeech: opts.nativeSpeech ?? false },
+    { root: ROOT, tiles: opts.tiles ?? [pairTile()], files: opts.files ?? {}, msPerChar: opts.msPerChar ?? 4, thinkMs: opts.thinkMs ?? 80, models: MODELS, projects: opts.projects ?? false, other: opts.other ?? false, otherTiles: opts.otherTiles ?? [], nativeSpeech: opts.nativeSpeech ?? false },
   );
   await page.goto("/");
   await page.getByTestId("workstream-item").filter({ hasText: "Pair" }).first().click();
@@ -261,7 +263,7 @@ export const spoken = (page: Page) => page.evaluate(() => (window as unknown as 
 export const pairLog = (page: Page) => page.evaluate(() => (window as unknown as { __WS_PAIR_LOG__?: Array<Record<string, unknown>> }).__WS_PAIR_LOG__ ?? []);
 export const events = (page: Page) => page.evaluate(() => (window as unknown as { __WS_PAIR_EVENTS__?: Array<Record<string, unknown>> }).__WS_PAIR_EVENTS__ ?? []);
 /** Opens a rail pane (Chat, Tools or Settings) unless it is open already. */
-export async function openPane(page: Page, id: "changes" | "files" | "chat" | "tools" | "settings") {
+export async function openPane(page: Page, id: "changes" | "files" | "boards" | "chat" | "tools" | "settings") {
   if ((await page.locator(`[data-testid="pp-pane"][data-pane="${id}"]`).count()) === 0) await page.getByTestId(`pp-rail-${id}`).click();
   await expect(page.locator(`[data-testid="pp-pane"][data-pane="${id}"]`)).toBeVisible();
 }
