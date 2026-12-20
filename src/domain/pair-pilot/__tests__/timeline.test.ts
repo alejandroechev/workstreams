@@ -690,3 +690,76 @@ describe("Timeline: the agent's other tools (ADR 057)", () => {
     expect(tl.versionAt("x.txt", 350)).toEqual({ state: "absent" });
   });
 });
+
+describe("Timeline: design boards (ADR 062)", () => {
+  const scene = (ids: string[]) => JSON.stringify({ type: "excalidraw", version: 2, source: "t", elements: ids.map((id) => ({ id, type: id.endsWith("-label") ? "text" : "rectangle", x: 0, y: 0, width: 10, height: 10, text: "", containerId: id.endsWith("-label") ? id.replace(/-label$/, "") : null })), appState: {}, files: {} });
+
+  it("a drawing replays: scene frames and a label typed, the view's focus; rewound to the first chapter's end it shows 3 elements, live 6", async () => {
+    const { tl, at } = setup();
+    await at(100);
+    tl.record({ kind: "chapter", file: "board:flow", title: "Draw A", mode: "draw", startLine: 1, endLine: 1, switched: false, previous: null, explanation: "" });
+    tl.record({ kind: "open", path: "board:flow", content: scene([]), boardType: "sketch" });
+    await at(200);
+    tl.record({ kind: "scene", path: "board:flow", content: scene(["a", "a-label"]), focus: ["a"] });
+    await at(250);
+    tl.record({ kind: "label", path: "board:flow", id: "a-label", text: "Lo" });
+    await at(300);
+    tl.record({ kind: "scene", path: "board:flow", content: scene(["a", "a-label", "b"]), focus: ["b"] });
+    tl.record({ kind: "saved", path: "board:flow", content: scene(["a", "a-label", "b"]) });
+    await at(1000);
+    tl.record({ kind: "chapter", file: "board:flow", title: "Draw B", mode: "draw", startLine: 1, endLine: 1, switched: false, previous: null, explanation: "" });
+    tl.record({ kind: "open", path: "board:flow", content: scene(["a", "a-label", "b"]), boardType: "sketch" });
+    await at(1100);
+    tl.record({ kind: "scene", path: "board:flow", content: scene(["a", "a-label", "b", "c", "d", "e"]), focus: ["e"] });
+    tl.record({ kind: "saved", path: "board:flow", content: scene(["a", "a-label", "b", "c", "d", "e"]) });
+    const count = (t: number) => JSON.parse(tl.docAt(t)!.content).elements.length;
+    expect(count(260)).toBe(2);
+    expect(JSON.parse(tl.docAt(260)!.content).elements[1].text).toBe("Lo");
+    expect(tl.docAt(260)!.focus).toEqual(["a"]);
+    expect(count(tl.chapters()[1]!.t)).toBe(3);
+    expect(count(2000)).toBe(6);
+    // Each step is a chapter counted in elements, not JSON lines.
+    expect(tl.chapters().map((c) => [c.title, c.added, c.removed])).toEqual([
+      ["Draw A", 2, 0],
+      ["Draw B", 3, 0],
+    ]);
+  });
+
+  it("a board's type at a moment: a name reused for another type replays as what it was then", async () => {
+    const { tl, at } = setup();
+    await at(100);
+    tl.record({ kind: "open", path: "board:x", content: "# a", boardType: "notes" });
+    await at(200);
+    tl.record({ kind: "open", path: "board:x", content: scene([]), boardType: "sketch" });
+    expect(tl.boardTypeAt("board:x", 150)).toBe("notes");
+    expect(tl.boardTypeAt("board:x", 250)).toBe("sketch");
+    expect(tl.boardTypeAt("board:x", 50)).toBeUndefined();
+    expect(tl.boardType("board:x")).toBe("sketch");
+    expect(tl.boardType("a.js")).toBeUndefined();
+  });
+
+  it("show_board's outline: until the next editor step, edit, command, tool step or question; a 'Showed' marker; it replays", async () => {
+    const { tl, at } = setup();
+    await at(100);
+    tl.record({ kind: "open", path: "board:s", content: scene(["a", "b"]), boardType: "sketch" });
+    tl.record({ kind: "point", path: "board:s", ids: ["a", "b"] });
+    await at(300);
+    tl.record({ kind: "sentence", text: "These two." });
+    expect(tl.pointAt(200)).toEqual({ path: "board:s", ids: ["a", "b"] });
+    expect(tl.pointAt(400)).toEqual({ path: "board:s", ids: ["a", "b"] });
+    expect(tl.focusAt(200)).toBeNull();
+    await at(500);
+    tl.record({ kind: "question", text: "ok?" });
+    expect(tl.pointAt(600)).toBeNull();
+    expect(tl.markers().map((m) => [m.kind, m.label])).toEqual([["tool", "Showed board:s · 2 elements"]]);
+    expect(tl.chapters()).toEqual([]);
+  });
+
+  it("the navigator's save of a sketch is a chapter counted in elements, typed as a sketch", async () => {
+    const { tl, at } = setup();
+    await at(100);
+    tl.recordNavigatorSave(1, "board:s", scene(["a"]), scene(["a", "b"]), "sketch");
+    expect(tl.chapters()[0]).toMatchObject({ file: "board:s", author: "navigator", added: 1, removed: 0 });
+    expect(tl.boardType("board:s")).toBe("sketch");
+  });
+});

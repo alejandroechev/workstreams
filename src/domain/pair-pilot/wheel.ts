@@ -5,6 +5,9 @@
  */
 import { lineHunks, splitLines } from "./diff";
 import { toLf } from "./eol";
+import { isBoardPath } from "./boards";
+import { parseScene } from "./sketch";
+import { sceneChanges, type SceneChanges } from "./sketch-draw";
 
 /** Who has the wheel: the agent, the agent finishing its step before handing over, or the navigator. */
 export type WheelState = "agent" | "handing" | "driving";
@@ -43,6 +46,15 @@ export function summarizeDrive(changes: readonly DriveChange[], maxLines = HANDB
   for (const c of changes) {
     // Raw bytes decide what changed (review #8): a change of newlines only is still a change.
     if (c.before !== null && c.before === c.after) continue;
+    // A Sketch board (ADR 062): what changed, element by element — never its JSON.
+    const sketch = sketchBoardChange(c);
+    if (sketch) {
+      if (sketch.added + sketch.removed + sketch.changed === 0) continue;
+      files.push({ path: c.path, change: c.before === null ? "created" : "modified", added: sketch.added, removed: sketch.removed });
+      push(`Board ${c.path}:`);
+      for (const line of sketch.lines.slice(0, 60)) push(`  ${line}`);
+      continue;
+    }
     const before = toLf(c.before ?? "");
     const after = toLf(c.after);
     if (c.before !== null && before === after) {
@@ -91,6 +103,14 @@ export function driveReport(changes: readonly DriveChange[], note: string, maxLi
   if (files.length === 0) return n ? `The navigator changed no files. ${quoted}` : "";
   const list = files.map((f) => `- ${f.path} (${f.change}, +${f.added} −${f.removed})`).join("\n");
   return `Files the navigator changed:\n${list}\nDiffs:\n${diff}${quoted ? `\n${quoted}` : ""}`;
+}
+
+/** A driven Sketch board's changes, by element (null: not a sketch). */
+function sketchBoardChange(c: DriveChange): SceneChanges | null {
+  if (!isBoardPath(c.path)) return null;
+  const isScene = (t: string | null) => t !== null && /^\s*\{/.test(t) && /"type"\s*:\s*"excalidraw"/.test(t);
+  if (!isScene(c.after) || (c.before !== null && !isScene(c.before))) return null;
+  return sceneChanges(parseScene(c.before ?? ""), parseScene(c.after));
 }
 
 /** The result of the call the agent was held on: it was not run. */

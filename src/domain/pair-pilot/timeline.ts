@@ -7,10 +7,13 @@
  */
 import type { Clock } from "./pacing";
 import { diffStat, lineChanges } from "./diff";
+import { parseScene, setLabelInScene } from "./sketch";
+import { sceneChanges } from "./sketch-draw";
+import type { BoardType } from "./boards";
 
 export type TimelineInput =
   /** An edit starts: `content` is what it types over; `original` the file before it (null: it did not exist), when that differs. */
-  | { kind: "open"; path: string; content: string; original?: string | null }
+  | { kind: "open"; path: string; content: string; original?: string | null; boardType?: BoardType }
   | { kind: "saved" | "rollback"; path: string; content: string }
   | { kind: "insert"; path: string; at: number; text: string }
   | { kind: "delete"; path: string; from: number; to: number }
@@ -19,6 +22,11 @@ export type TimelineInput =
   | { kind: "removed"; path: string }
   /** show_file (user-requested): the agent points at these lines (null: the file, no outline). */
   | { kind: "focus"; path: string; startLine: number | null; endLine: number | null }
+  /** A Sketch board's scene as it is drawn (ADR 062), and a label being typed in it. */
+  | { kind: "scene"; path: string; content: string; focus?: string[] }
+  | { kind: "label"; path: string; id: string; text: string }
+  /** show_board: elements (or a region) of a Sketch board pointed at; it ends like show_file's outline. */
+  | { kind: "point"; path: string; ids?: string[]; region?: { x: number; y: number; width: number; height: number } }
   /** `reasoning`: the agent's reasoning summary, read as narration (shown "Thinking: …"). */
   | { kind: "sentence"; text: string; reasoning?: boolean }
   | { kind: "sentence_end" }
@@ -39,7 +47,8 @@ export type TimelineInput =
 export type EditPhase = "card" | "narrate" | "type" | "end";
 /** What the change marks compare against (ADR 054). */
 export type ChangeBaseline = "session" | "message" | "edit";
-export type EditMode = "replace" | "new" | "overwrite" | "append" | "delete";
+/** `draw`, `change`, `erase`: a step on a Sketch board (ADR 062). */
+export type EditMode = "replace" | "new" | "overwrite" | "append" | "delete" | "draw" | "change" | "erase";
 
 /** What a chapter card says about an edit. */
 export interface ChapterInfo {
@@ -83,9 +92,9 @@ export interface EditStage {
 
 export type TimelineEvent = TimelineInput & { t: number };
 
-type EditorEvent = Extract<TimelineEvent, { path: string }>;
+type EditorEvent = Exclude<Extract<TimelineEvent, { path: string }>, { kind: "point" }>;
 /** An editor event, with or without its time. */
-export type EditorInput = Extract<TimelineInput, { path: string }>;
+export type EditorInput = Exclude<Extract<TimelineInput, { path: string }>, { kind: "point" }>;
 
 export interface TimelineDoc {
   path: string;
@@ -93,6 +102,8 @@ export interface TimelineDoc {
   /** The agent's caret, or null when it is not typing. */
   caret: number | null;
   highlight: { from: number; to: number } | null;
+  /** A Sketch board: the elements being drawn (the view follows them). */
+  focus?: string[];
 }
 
 /** A file at a moment: a known version, known not to exist yet, or no history for it (never edited this lifetime). */
@@ -132,8 +143,8 @@ export interface TimelineMarker {
   label: string;
 }
 
-const EDITOR_KINDS = new Set(["open", "saved", "rollback", "insert", "delete", "highlight", "removed"]);
-const SNAPSHOT_KINDS = new Set(["open", "saved", "rollback", "removed"]);
+const EDITOR_KINDS = new Set(["open", "saved", "rollback", "insert", "delete", "highlight", "removed", "scene", "label"]);
+const SNAPSHOT_KINDS = new Set(["open", "saved", "rollback", "removed", "scene"]);
 
 function isEditor(e: TimelineEvent): e is EditorEvent {
   return EDITOR_KINDS.has(e.kind);
@@ -176,6 +187,8 @@ export class Timeline {
   private active: ActiveChapter | null = null;
   /** The navigator's chapter of each file in each drive (ADR 055): drive and path → chapter index. */
   private readonly navChapters = new Map<string, number>();
+  /** Each board path's type as its frames last had it (ADR 062): a board renamed or deleted since replays as what it was. */
+  private readonly boardTypes = new Map<string, BoardType>();
 
   constructor(private readonly clock: Clock) {
     this.origin = clock.now();
@@ -219,6 +232,8 @@ export class Timeline {
       if (e.kind === "saved" || e.kind === "rollback" || e.kind === "removed") a.dirty = true;
     }
     if (isEditor(e)) {
+      if (e.kind === "open" && e.boardType) this.boardTypes.set(e.path, e.boardType);
+      else if (e.kind === "scene" || e.kind === "label") this.boardTypes.set(e.path, "sketch");
       this.editor.push(e);
       let list = this.byPath.get(e.path);
       if (!list) {
@@ -235,14 +250,15 @@ export class Timeline {
    * file in a drive starts its navigator chapter (`before` is the file as
    * the drive found it, null: created); later saves update that chapter.
    */
-  recordNavigatorSave(drive: number, path: string, before: string | null, content: string): void {
+  recordNavigatorSave(drive: number, path: string, before: string | null, content: string, boardType?: BoardType): void {
     const key = `${drive}\u0000${path}`;
-    const lines = changedLines(before ?? "", content);
+    const lines = boardType === "sketch" ? { startLine: 1, endLine: 1 } : changedLines(before ?? "", content);
     const index = this.navChapters.get(key);
     if (index === undefined) {
       this.record({ kind: "chapter", author: "navigator", file: path, title: "Your edit", mode: before === null ? "new" : "overwrite", ...lines, switched: false, previous: null, explanation: "" });
       this.navChapters.set(key, this.chapterAt_.length);
-      this.record(before === null ? { kind: "open", path, content: "", original: null } : { kind: "open", path, content: before });
+      const board = boardType ? { boardType } : {};
+      this.record(before === null ? { kind: "open", path, content: "", original: null, ...board } : { kind: "open", path, content: before, ...board });
       this.record({ kind: "saved", path, content });
       return;
     }
@@ -253,7 +269,7 @@ export class Timeline {
     }
     const ch = this.finished[index - 1];
     if (!ch) return;
-    const stat = diffStat(ch.before, content);
+    const stat = changeStat(ch.before, content);
     this.finished[index - 1] = { ...ch, ...lines, after: content, added: stat.added, removed: stat.removed };
   }
 
@@ -290,7 +306,13 @@ export class Timeline {
         if (last?.kind === "edit" && last.label === e.path && last.t === e.t) out.pop();
         out.push({ t: e.t, kind: "tool", label: `Showed ${e.path}${linesLabel(e.startLine, e.endLine, " · ")}` });
       }
-      else if (e.kind === "command") commands.set(e.id, e.command);
+      else if (e.kind === "point") {
+        // show_board's open is not an edit either.
+        const last = out[out.length - 1];
+        if (last?.kind === "edit" && last.label === e.path && last.t === e.t) out.pop();
+        const what = e.ids?.length ? `${e.ids.length} element${e.ids.length === 1 ? "" : "s"}` : "a region";
+        out.push({ t: e.t, kind: "tool", label: `Showed ${e.path} · ${what}` });
+      } else if (e.kind === "command") commands.set(e.id, e.command);
       else if (e.kind === "exit") out.push({ t: e.t, kind: "command", label: `${commands.get(e.id) ?? ""} → exit ${e.code ?? "?"}` });
     }
     return out;
@@ -317,7 +339,7 @@ export class Timeline {
     const after = a.doc?.content ?? before;
     const now = this.clock.now();
     if (final || a.dirty || a.stat === null || now - a.statAt >= STATS_THROTTLE_MS) {
-      const stat = diffStat(before, after);
+      const stat = changeStat(before, after);
       a.stat = { added: stat.added, removed: stat.removed };
       a.statAt = now;
       a.dirty = false;
@@ -510,6 +532,33 @@ export class Timeline {
     return null;
   }
 
+  /** show_board's outline at `t` (null: none): until the next editor step, edit, command, tool or question, like show_file's. */
+  pointAt(t: number): { path: string; ids?: string[]; region?: { x: number; y: number; width: number; height: number } } | null {
+    const end = upTo(this.all, t);
+    for (let i = end - 1; i >= 0; i--) {
+      const e = this.all[i]!;
+      if (e.kind === "point") return { path: e.path, ...(e.ids ? { ids: e.ids } : {}), ...(e.region ? { region: e.region } : {}) };
+      if (e.kind === "focus" || FOCUS_ENDS.has(e.kind)) return null;
+    }
+    return null;
+  }
+
+  /** A board path's type at `t`: from its latest frame at or before `t` that says (a name reused for another type replays right). */
+  boardTypeAt(path: string, t: number): BoardType | undefined {
+    const list = this.byPath.get(path) ?? [];
+    for (let i = upTo(list, t) - 1; i >= 0; i--) {
+      const e = list[i]!;
+      if (e.kind === "scene" || e.kind === "label") return "sketch";
+      if (e.kind === "open" && e.boardType) return e.boardType;
+    }
+    return undefined;
+  }
+
+  /** A board path's type as its frames last had it (undefined: none seen). */
+  boardType(path: string): BoardType | undefined {
+    return this.boardTypes.get(path);
+  }
+
   /** The latest tool step at `t` (ADR 057), until the agent edits or runs a command again. */
   toolAt(t: number): ToolStep | null {
     const end = upTo(this.all, t);
@@ -616,10 +665,29 @@ export function applyEditor(doc: TimelineDoc, e: EditorInput): TimelineDoc {
       return { path: e.path, content: "", caret: null, highlight: null };
     case "focus":
       return doc;
+    case "scene":
+      return { path: e.path, content: e.content, caret: null, highlight: null, ...(e.focus?.length ? { focus: e.focus } : {}) };
+    case "label":
+      return { ...doc, content: setLabelInScene(c, e.id, e.text) };
   }
 }
 
-const FOCUS_ENDS = new Set<TimelineEvent["kind"]>(["open", "saved", "rollback", "insert", "delete", "highlight", "removed", "chapter", "phase", "command", "tool", "question"]);
+/** An Excalidraw scene's text (a Sketch board's content). */
+function looksLikeScene(text: string): boolean {
+  return /^\s*\{/.test(text) && /"type"\s*:\s*"excalidraw"/.test(text);
+}
+
+/** A change's +/−: lines for text, elements (added and changed; removed) for a Sketch board (ADR 062). */
+function changeStat(before: string, after: string): { added: number; removed: number } {
+  if (looksLikeScene(after) && (before === "" || looksLikeScene(before))) {
+    const c = sceneChanges(parseScene(before), parseScene(after));
+    return { added: c.added + c.changed, removed: c.removed };
+  }
+  const s = diffStat(before, after);
+  return { added: s.added, removed: s.removed };
+}
+
+const FOCUS_ENDS = new Set<TimelineEvent["kind"]>(["open", "saved", "rollback", "insert", "delete", "highlight", "removed", "scene", "label", "point", "chapter", "phase", "command", "tool", "question"]);
 
 /** " lines 2–3" / " line 2" / "" (no lines), after `sep`. */
 export function linesLabel(start: number | null, end: number | null, sep = " "): string {

@@ -70,3 +70,22 @@ describe("lines by the editor's newline rules (review round 2 #9)", () => {
     expect(lineCount("a\r\nb")).toBe(2);
   });
 });
+
+describe("selections on boards (ADR 062)", () => {
+  const els = [
+    { id: "email", type: "rectangle", label: "Email" },
+    { id: "pw", type: "rectangle", label: "Pass\nword" },
+  ];
+  it("elements selected on a sketch make one chip naming the count and the board; the message lists their ids and labels", () => {
+    const chip = { id: 1, path: "board:login", startLine: 0, endLine: 0, text: "", agoMs: 0, elements: els };
+    expect(chipLabel(chip)).toBe("2 elements · login");
+    expect(chipLabel({ ...chip, elements: [els[0]!], agoMs: 65_000 })).toBe("1 element · login (1:05 ago)");
+    const msg = withContext("make these wider", { selections: [chip] });
+    expect(msg).toContain("They selected 2 elements on board:login:\n- email: rectangle \"Email\"\n- pw: rectangle \"Pass word\"");
+  });
+  it("text selected on a note is a chip like code's", () => {
+    const chip = { id: 2, path: "board:plan", startLine: 2, endLine: 3, text: "- b\n- c", agoMs: 0 };
+    expect(chipLabel(chip)).toBe("board:plan:2–3");
+    expect(withContext("shorten", { selections: [chip] })).toContain("<<<SELECTION board:plan:2–3\n- b\n- c\nSELECTION>>>");
+  });
+});

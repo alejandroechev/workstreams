@@ -66,3 +66,15 @@ describe("review r3 f3: live board content belongs to a board (its id), not a na
     expect(live.current("board:plan", [meta("b", "plan")])).toBe(false);
   });
 });
+
+describe("rich tool results (read_board's PNG for the Copilot SDK)", () => {
+  it("wraps a text and a picture in one marked string the engine unwraps; plain text stays plain", async () => {
+    const { RICH_RESULT_PREFIX, parseRichToolResult, richToolResult } = await import("../boards");
+    expect(richToolResult("hello")).toBe("hello");
+    const wrapped = richToolResult("A sketch.", { data: "iVBORw0KGgo=", mimeType: "image/png" });
+    expect(wrapped.startsWith(RICH_RESULT_PREFIX)).toBe(true);
+    expect(parseRichToolResult(wrapped)).toEqual({ text: "A sketch.", images: [{ data: "iVBORw0KGgo=", mimeType: "image/png" }] });
+    expect(parseRichToolResult("hello")).toBeNull();
+    expect(parseRichToolResult(`${RICH_RESULT_PREFIX}not json`)).toBeNull();
+  });
+});

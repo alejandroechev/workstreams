@@ -136,3 +136,26 @@ export class BoardLive {
     return out;
   }
 }
+
+/**
+ * A tool result carrying a picture (read_board's PNG, ADR 062): the tile
+ * answers with one string, marked, that the native engine unwraps into the
+ * Copilot SDK's text plus binary results; plain text when there is none.
+ */
+export const RICH_RESULT_PREFIX = "\u0000ws-rich-result\u0000";
+
+export function richToolResult(text: string, image?: { data: string; mimeType: string }): string {
+  return image ? `${RICH_RESULT_PREFIX}${JSON.stringify({ text, images: [image] })}` : text;
+}
+
+/** A marked result's text and pictures; null when it isn't one. */
+export function parseRichToolResult(result: string): { text: string; images: Array<{ data: string; mimeType: string }> } | null {
+  if (!result.startsWith(RICH_RESULT_PREFIX)) return null;
+  try {
+    const v = JSON.parse(result.slice(RICH_RESULT_PREFIX.length)) as { text?: unknown; images?: unknown };
+    if (typeof v.text !== "string" || !Array.isArray(v.images)) return null;
+    return { text: v.text, images: v.images as Array<{ data: string; mimeType: string }> };
+  } catch {
+    return null;
+  }
+}

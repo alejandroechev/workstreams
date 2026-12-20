@@ -16,6 +16,8 @@ export interface SelectionChip {
   agoMs: number;
   /** Selected while rewound in a file with no history: this is today's version. */
   current?: boolean;
+  /** Elements selected on a Sketch board (ADR 062), instead of lines of text. */
+  elements?: Array<{ id: string; type: string; label: string }>;
 }
 
 /** The file shown while rewound, as it was then. `path` null: no file was open at that moment. */
@@ -38,6 +40,7 @@ export function lineRange(start: number, end: number): string {
 }
 
 export function chipLabel(c: SelectionChip): string {
+  if (c.elements) return `${c.elements.length} element${c.elements.length === 1 ? "" : "s"} · ${c.path.replace(/^board:/, "")}${c.agoMs > 0 ? ` (${formatClock(c.agoMs)} ago)` : ""}`;
   return `${c.path}:${lineRange(c.startLine, c.endLine)}${c.current ? " (now)" : c.agoMs > 0 ? ` (${formatClock(c.agoMs)} ago)` : ""}`;
 }
 
@@ -78,6 +81,11 @@ export function withContext(words: string, ctx: { viewing?: ViewingContext; sele
     );
   }
   for (const s of ctx.selections ?? []) {
+    if (s.elements) {
+      const ago = s.agoMs > 0 ? `, as it was ${formatClock(s.agoMs)} ago` : "";
+      parts.push(`They selected ${s.elements.length} element${s.elements.length === 1 ? "" : "s"} on ${s.path}${ago}:\n${s.elements.map((e) => `- ${e.id}: ${e.type}${e.label ? ` "${e.label.replace(/\n/g, " ")}"` : ""}`).join("\n")}`);
+      continue;
+    }
     const lines = s.startLine === s.endLine ? `line ${s.startLine}` : `lines ${lineRange(s.startLine, s.endLine)}`;
     const ago = s.current ? ", as it is now (no earlier version is known)" : s.agoMs > 0 ? `, as it was ${formatClock(s.agoMs)} ago` : "";
     parts.push(`They selected ${s.path} ${lines}${ago}:\n<<<SELECTION ${s.path}:${lineRange(s.startLine, s.endLine)}\n${chomp(s.text)}\nSELECTION>>>`);

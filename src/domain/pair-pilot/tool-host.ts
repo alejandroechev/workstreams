@@ -14,11 +14,25 @@ import { linesLabel, type ChapterInfo, type EditPhase } from "./timeline";
 import { NOT_RUN_AGAIN } from "./wheel";
 import type { InterruptRouter, Interruptible } from "./router";
 import type { BuiltinRequest, CommitOutcome, PairCommandResult, PairFile, PairSettings, PairStatus, TranscriptRole } from "./types";
+import { ago, boardNameOf, boardNameProblem, exportFormats, exportPath, isBoardPath, type BoardType } from "./boards";
+import { parseScene, serializeScene, setLabelInScene } from "./sketch";
+import { applyStep, describeScene, planDraw, planElements, planErase, planUpdate, type ComponentSpec, type DrawPlan, type DrawStep, type ElementChange, type PrimitiveSpec } from "./sketch-draw";
+import type { BoardStore } from "./board-store";
+import type { EditMode } from "./timeline";
 
 /** What the tool host shows: editor, files mid-work, terminal and results. */
 export type PairUiEvent =
   /** `original`: the file before the edit when it is not `content` (null: it did not exist). */
-  | { type: "editor_open"; path: string; content: string; original?: string | null }
+  | { type: "editor_open"; path: string; content: string; original?: string | null; boardType?: BoardType; boardId?: string }
+  /** A Sketch board's scene as it is drawn (ADR 062); `focus`: the elements the view follows. */
+  | { type: "editor_scene"; path: string; content: string; focus?: string[] }
+  /** A label being typed on a Sketch board. */
+  | { type: "editor_label"; path: string; id: string; text: string }
+  /** show_board: elements (or a region) of a Sketch board pointed at. */
+  | { type: "board_show"; path: string; ids?: string[]; region?: BoardRegion }
+  /** A board tool that is a step on the timeline but not an edit (read_board, show_board). */
+  | { type: "tool_step"; id: string; phase: "start"; tool: string; label: string; args: string }
+  | { type: "tool_step"; id: string; phase: "end"; result: string }
   | { type: "editor_insert"; path: string; at: number; text: string }
   | { type: "editor_delete"; path: string; from: number; to: number }
   | { type: "editor_highlight"; path: string; from: number; to: number }
@@ -71,6 +85,19 @@ export interface WorkspaceIo {
   runCommand(command: string, signal: AbortSignal, onData: (data: string) => void, timeoutMs: number): Promise<PairCommandResult>;
   /** Deletes a file, or a folder with everything in it; what it removed (workspace-relative, text or null), or null when nothing was there. */
   deletePath?(abs: string): Promise<DeleteOutcome | null>;
+  /** Writes binary bytes (base64) into a workspace file, replacing it: a board's PNG export (ADR 062). */
+  writeBinary?(abs: string, base64: string): Promise<void>;
+}
+
+/** What only the tile can render (ADR 062): Mermaid as Excalidraw elements (JSON), a scene as PNG (base64) or SVG. */
+export type RenderRequest = { kind: "mermaid"; source: string } | { kind: "png" | "svg"; scene: string };
+export type RenderReply = { ok: true; data: string } | { ok: false; error: string };
+
+export interface BoardRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface DeleteOutcome {
@@ -92,6 +119,67 @@ export interface ToolHostDeps {
   settings: () => PairSettings;
   rng?: Rng;
   commandTimeoutMs?: number;
+  /** This workspace's design boards (ADR 062): the text tools on board:<name>, and the board tools. */
+  boards?: BoardStore;
+  /** The tile's renderer: Mermaid to elements, a scene to PNG or SVG (ADR 062). */
+  render?: (req: RenderRequest, timeoutMs: number) => Promise<RenderReply>;
+}
+
+export interface DrawOnBoardArgs {
+  board: string;
+  explanation?: string;
+  title?: string;
+  /** A Mermaid diagram (flowchart, sequence, class, state), converted in the tile. */
+  mermaid?: string;
+  elements?: PrimitiveSpec[];
+  components?: ComponentSpec[];
+}
+
+export type ExportFormat = "md" | "excalidraw" | "svg" | "png";
+
+export interface ExportBoardArgs {
+  board: string;
+  format: ExportFormat;
+  /** Workspace folder (default design/). */
+  folder?: string;
+  explanation?: string;
+}
+
+export interface ShowBoardArgs {
+  board: string;
+  ids?: string[];
+  region?: BoardRegion;
+  explanation?: string;
+}
+
+export interface UpdateBoardArgs {
+  board: string;
+  explanation?: string;
+  title?: string;
+  changes: ElementChange[];
+}
+
+export interface DeleteBoardElementsArgs {
+  board: string;
+  explanation?: string;
+  title?: string;
+  ids: string[];
+}
+
+/** How long an element's pop-in lingers before the next (at 1×). */
+export const POP_MS = 300;
+/** How long the tile may take to render read_board's snapshot, Mermaid, and an export's picture. */
+export const SNAPSHOT_TIMEOUT_MS = 8_000;
+export const MERMAID_TIMEOUT_MS = 15_000;
+export const EXPORT_TIMEOUT_MS = 15_000;
+
+/** Where a text tool reads and writes: a workspace file, or a Notes board (ADR 062). */
+interface TextTarget {
+  rel: string;
+  board: boolean;
+  read(): Promise<PairFile | null>;
+  /** `content`: what was committed when it differs (a Sketch board merged with changes made meanwhile). */
+  write(run: ToolRun, content: string, before: PairFile | null): Promise<{ outcome: CommitOutcome | "refused"; content?: string; message?: string }>;
 }
 
 export interface ShowFileArgs {
@@ -173,6 +261,8 @@ class ToolRun implements Interruptible {
   cancelReason: string | undefined;
   /** What this run wrote to disk, so a late Stop can say so. */
   committed: string | undefined;
+  /** Why its write was refused (a board replaced or gone, too big). */
+  refused: string | undefined;
   /**
    * Its write tokens: a Stop releases them once its op is cancelled (the write has then
    * happened or never will), so a stuck write never wedges the player. A command's token
@@ -272,7 +362,31 @@ export class ToolHost {
   private shellSeq = 0;
   private settleWaiters: Array<() => void> = [];
 
-  constructor(private readonly deps: ToolHostDeps) {}
+  private readonly deps: ToolHostDeps;
+  /** Each board path's type and board (immutable id), as last read: an editor_open for a board carries them (ADR 062). */
+  private readonly boardTypes = new Map<string, BoardType>();
+  private readonly boardIds = new Map<string, string>();
+  /** read_board's snapshots, by the scene they show. */
+  private readonly snapshots = new Map<string, string>();
+  private stepSeq = 0;
+
+  constructor(deps: ToolHostDeps) {
+    const ui = deps.ui;
+    this.deps = {
+      ...deps,
+      ui: {
+        broadcast: (m) =>
+          ui.broadcast(
+            m.type === "editor_open" && isBoardPath(m.path)
+              ? { ...m, ...(this.boardTypes.has(m.path) ? { boardType: this.boardTypes.get(m.path)! } : {}), ...(this.boardIds.has(m.path) ? { boardId: this.boardIds.get(m.path)! } : {}) }
+              : m,
+          ),
+        setStatus: (st) => ui.setStatus(st),
+        transcript: (role, text) => ui.transcript(role, text),
+        filesChanged: () => ui.filesChanged(),
+      },
+    };
+  }
 
   /** Tell the UI which files are mid-work: the one being typed and the partly edited ones. */
   private setWork(editing: string | null, file?: string, unfinished?: boolean): void {
@@ -560,6 +674,56 @@ export class ToolHost {
   showFile(args: ShowFileArgs): Promise<string> {
     return this.serialized("show_file", () => this.showFileImpl(args), args.path);
   }
+  drawOnBoard(args: DrawOnBoardArgs): Promise<string> {
+    return this.serialized("draw_on_board", () => this.drawOnBoardImpl(args), boardTarget(args.board));
+  }
+  exportBoard(args: ExportBoardArgs): Promise<string> {
+    return this.serialized("export_board", () => this.exportBoardImpl(args), boardTarget(args.board));
+  }
+  showBoard(args: ShowBoardArgs): Promise<string> {
+    return this.serialized("show_board", () => this.showBoardImpl(args), boardTarget(args.board));
+  }
+  createBoard(args: { name: string; type: BoardType; explanation?: string }): Promise<string> {
+    return this.serialized("create_board", () => this.createBoardImpl(args), boardTarget(args.name));
+  }
+  listBoards(): Promise<string> {
+    return this.serialized("list_boards", () => this.listBoardsImpl());
+  }
+  /** read_board, text only. */
+  readBoard(args: { board: string }): Promise<string> {
+    return this.serialized("read_board", () => this.readBoardImpl(args, null), boardTarget(args.board));
+  }
+  /** read_board with a PNG snapshot of a Sketch board, rendered by the tile (the Copilot SDK takes images). */
+  async readBoardRich(args: { board: string }): Promise<{ text: string; image?: { data: string; mimeType: "image/png" } }> {
+    const box: { image?: { data: string; mimeType: "image/png" } } = {};
+    const text = await this.serialized("read_board", () => this.readBoardImpl(args, box), boardTarget(args.board));
+    return box.image ? { text, image: box.image } : { text };
+  }
+  updateBoardElements(args: UpdateBoardArgs): Promise<string> {
+    return this.serialized("update_board_elements", () => this.changeBoardImpl(args, "change"), boardTarget(args.board));
+  }
+  deleteBoardElements(args: DeleteBoardElementsArgs): Promise<string> {
+    return this.serialized("delete_board_elements", () => this.changeBoardImpl(args, "erase"), boardTarget(args.board));
+  }
+
+  /**
+   * The navigator's Export (ADR 062): written now (at live), a step like the
+   * agent's. Bound to the board they asked for (`boardId`, not one that
+   * replaced it) as they saw it (`content`): anything else exports nothing.
+   */
+  async exportForNavigator(args: { board: string; format: ExportFormat; folder?: string; boardId?: string; content?: string }): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
+    const boards = this.deps.boards;
+    if (!boards) return { ok: false, error: "boards aren't available here." };
+    const now = await boards.read(args.board);
+    if (!now) return { ok: false, error: `there's no board named "${bareName(args.board)}".` };
+    if (args.boardId !== undefined && now.id !== args.boardId) return { ok: false, error: `board:${now.name} was replaced (deleted and made again) meanwhile; nothing was exported.` };
+    if (args.content !== undefined && now.content !== args.content) return { ok: false, error: `board:${now.name} changed since it was saved; nothing was exported.` };
+    const prepared = await this.exportData(now, args.format, args.folder);
+    if (typeof prepared === "string") return { ok: false, error: prepared.replace(/^ERROR: /, "") };
+    const done = await this.atLive("write", undefined, () => this.writeExport(prepared));
+    const out = done ? await done.value : "ERROR: not exported.";
+    return out.startsWith("ERROR") ? { ok: false, error: out.replace(/^ERROR: /, "") } : { ok: true, path: prepared.rel };
+  }
 
   /**
    * Models sometimes issue several tool calls in parallel. The navigator experiences the
@@ -837,13 +1001,9 @@ export class ToolHost {
   }
 
   private async typeCodeImpl(args: TypeCodeArgs): Promise<string> {
-    let abs: string;
-    try {
-      abs = resolveInWorkspace(this.deps.workspace, args.path);
-    } catch (e) {
-      return `ERROR: ${(e as Error).message}`;
-    }
-    const rel = normalizeRel(args.path);
+    const target = await this.textTarget(args.path, true);
+    if (typeof target === "string") return target;
+    const rel = target.rel;
     const mode = args.mode === "append" ? "append" : "overwrite";
     const code = String(args.code ?? "");
     const explanation = String(args.explanation ?? "");
@@ -852,11 +1012,11 @@ export class ToolHost {
       (u) => (progress ? interruptedPartialEdit(u, progress) : interruptedEdit(u, rel)),
       async (run) => {
         // Unreadable or non-text files throw: an ERROR, never "missing".
-        const before = await this.deps.io.readFile(abs);
+        const before = await target.read();
         const original = before?.content ?? "";
         // Overwriting an existing file animates only what differs (ADR 054).
         const diffMode = mode === "overwrite" && before !== null && original.length > 0;
-        if (diffMode) return this.diffEdit(run, abs, rel, before, 0, original, code, { explanation, title: args.title, mode: "overwrite", verb: "typing" }, (p) => (progress = p), () => `typed ${code.length} chars into ${rel}`);
+        if (diffMode) return this.diffEdit(run, target, before, 0, original, code, { explanation, title: args.title, mode: "overwrite", verb: "typing" }, (p) => (progress = p), () => `typed ${code.length} chars into ${rel}`);
         const base = mode === "append" ? original : "";
         const live = new LiveEdit(rel, original);
         live.setBase(base);
@@ -896,7 +1056,11 @@ export class ToolHost {
           this.setWork(null);
           return "rolled back";
         }
-        const outcome = await this.commit(run, abs, rel, live, before, () => this.setWork(null, rel, typed < code.length));
+        const outcome = await this.commit(run, target, live, before, () => this.setWork(null, rel, typed < code.length));
+        if (outcome === "refused") {
+          if (interrupted) progress = `The edit was NOT saved: ${run.refused}`;
+          return interrupted ? "not saved" : `ERROR: ${run.refused}`;
+        }
         if (outcome !== "committed") {
           if (outcome === "conflict" && interrupted) progress = `The edit was NOT saved: ${conflictOnDisk(rel)}`;
           return outcome === "conflict" && !interrupted ? `ERROR: ${conflictOnDisk(rel)}` : "not saved";
@@ -912,13 +1076,9 @@ export class ToolHost {
   }
 
   private async replaceCodeImpl(args: ReplaceCodeArgs): Promise<string> {
-    let abs: string;
-    try {
-      abs = resolveInWorkspace(this.deps.workspace, args.path);
-    } catch (e) {
-      return `ERROR: ${(e as Error).message}`;
-    }
-    const rel = normalizeRel(args.path);
+    const target = await this.textTarget(args.path, false);
+    if (typeof target === "string") return target;
+    const rel = target.rel;
     const find = String(args.find ?? "");
     const replace = String(args.replace ?? "");
     const explanation = String(args.explanation ?? "");
@@ -927,12 +1087,12 @@ export class ToolHost {
     return this.paced(
       (u) => (progress ? interruptedPartialEdit(u, progress) : interruptedEdit(u, rel)),
       async (run) => {
-        const before = await this.deps.io.readFile(abs);
+        const before = await target.read();
         if (run.signal.aborted) return "not started";
-        if (before === null) return `ERROR: ${rel} does not exist. Use type_code to create it.`;
+        if (before === null) return target.board ? `ERROR: ${rel} was replaced (deleted and made again) since it was read; nothing was written.` : `ERROR: ${rel} does not exist. Use type_code to create it.`;
         const found = findExactlyOnce(before.content, find);
         if (!found.ok) return `ERROR: ${found.error}`;
-        return this.diffEdit(run, abs, rel, before, found.index, find, replace, { explanation, title: args.title, mode: "replace", verb: "editing" }, (p) => (progress = p), () => `replaced ${find.length} chars with ${replace.length} chars in ${rel}`);
+        return this.diffEdit(run, target, before, found.index, find, replace, { explanation, title: args.title, mode: "replace", verb: "editing" }, (p) => (progress = p), () => `replaced ${find.length} chars with ${replace.length} chars in ${rel}`);
       },
     );
   }
@@ -944,8 +1104,7 @@ export class ToolHost {
    */
   private async diffEdit(
     run: ToolRun,
-    abs: string,
-    rel: string,
+    target: TextTarget,
     before: PairFile,
     from: number,
     oldText: string,
@@ -955,6 +1114,7 @@ export class ToolHost {
     done: () => string,
   ): Promise<string> {
     const { ui } = this.deps;
+    const rel = target.rel;
     const original = before.content;
     const finalText = original.slice(0, from) + newText + original.slice(from + oldText.length);
     const steps = editSteps(oldText, newText).map((s) => ({ ...s, at: s.at + from }));
@@ -1004,7 +1164,11 @@ export class ToolHost {
         return "rolled back";
       }
     }
-    const outcome = await this.commit(run, abs, rel, live, before, () => this.setWork(null, rel, !complete));
+    const outcome = await this.commit(run, target, live, before, () => this.setWork(null, rel, !complete));
+    if (outcome === "refused") {
+      if (interrupted) setProgress(`The edit was NOT saved: ${run.refused}`);
+      return interrupted ? "not saved" : `ERROR: ${run.refused}`;
+    }
     if (outcome !== "committed") {
       if (outcome === "conflict" && interrupted) setProgress(`The edit was NOT saved: ${conflictOnDisk(rel)}`);
       return outcome === "conflict" && !interrupted ? `ERROR: ${conflictOnDisk(rel)}` : "not saved";
@@ -1028,8 +1192,9 @@ export class ToolHost {
    * what the edit started from and the run was not stopped. The editor shows
    * what is on disk afterwards, whatever happened.
    */
-  private async commit(run: ToolRun, abs: string, rel: string, live: LiveEdit, before: PairFile | null, onCommitted: () => void): Promise<CommitOutcome> {
+  private async commit(run: ToolRun, target: TextTarget, live: LiveEdit, before: PairFile | null, onCommitted: () => void): Promise<CommitOutcome | "refused"> {
     const { ui } = this.deps;
+    const rel = target.rel;
     const rollback = (content: string) => {
       ui.broadcast({ type: "editor_rollback", path: rel, content });
       this.setWork(null);
@@ -1038,15 +1203,19 @@ export class ToolHost {
     // (a rewind waits) until it and its frames are done. An interruption waits for live; a Stop
     // never authorises the write.
     const writing = await this.atLive("write", run.stopAc.signal, () =>
-      this.deps.io.commit(abs, live.current, before?.hash ?? null, run.opId).then(async (outcome) => {
+      target.write(run, live.current, before).then(async (res) => {
+        const outcome = res.outcome;
+        if (outcome === "refused") run.refused = res.message;
         // A late completion of a stopped turn shows nothing in the new one.
         if (!this.current(run)) return outcome;
         if (outcome === "committed") {
+          // A board merged with changes made meanwhile: what was committed shows (ADR 062).
+          if (res.content !== undefined && res.content !== live.current) live.setBase(res.content);
           ui.broadcast({ type: "editor_saved", path: rel, content: live.current });
           onCommitted();
           ui.filesChanged();
-        } else if (outcome === "cancelled") rollback(live.rollback());
-        else rollback((await this.deps.io.readFile(abs).catch(() => null))?.content ?? "");
+        } else if (outcome === "cancelled" || outcome === "refused") rollback(live.rollback());
+        else rollback((await target.read().catch(() => null))?.content ?? "");
         return outcome;
       }),
       run,
@@ -1074,6 +1243,13 @@ export class ToolHost {
     const path = String(args.path ?? "").trim().replace(/\/+$/, "");
     if (!path) return "ERROR: path is empty.";
     this.afterEdit = false;
+    if (isBoardPath(path)) {
+      const target = await this.textTarget(path, false);
+      if (typeof target === "string") return target.replace("draw on it with draw_on_board and change it with update_board_elements (type_code and replace_code are for Notes boards)", "point at its elements with show_board");
+      const file = await target.read();
+      if (!file) return `ERROR: ${target.rel} was replaced (deleted and made again) since it was read.`;
+      return this.showText(target.rel, file.content, args);
+    }
     let abs: string;
     try {
       abs = resolveInWorkspace(this.deps.workspace, path);
@@ -1090,6 +1266,12 @@ export class ToolHost {
       if (Object.keys(snap).some((p) => p.startsWith(`${rel}/`))) return `ERROR: ${rel} is a folder; show a file inside it.`;
       return `ERROR: ${rel} does not exist.`;
     }
+    return this.showText(rel, file.content, args);
+  }
+
+  /** show_file's step: the file opened, lines outlined, while the explanation is spoken. */
+  private async showText(rel: string, content: string, args: ShowFileArgs): Promise<string> {
+    const file = { content };
     const total = Math.max(1, file.content.split("\n").length - (file.content.endsWith("\n") ? 1 : 0));
     const clamp = (n: number) => Math.min(total, Math.max(1, Math.round(n)));
     let start: number | null = Number.isFinite(args.startLine) ? clamp(args.startLine!) : null;
@@ -1121,6 +1303,7 @@ export class ToolHost {
     if (!path) return "ERROR: path is empty.";
     this.afterEdit = false;
     if (path === "." || path === "./") return "ERROR: that is the workspace itself; delete files or folders inside it.";
+    if (isBoardPath(path)) return "ERROR: boards aren't files: only the navigator renames or deletes a board (in the Boards pane).";
     let abs: string;
     try {
       abs = resolveInWorkspace(this.deps.workspace, path);
@@ -1305,6 +1488,510 @@ export class ToolHost {
     }
   }
 
+  // ---- design boards (ADR 062) ----
+
+  /**
+   * Where type_code / replace_code / show_file read and write: a workspace
+   * file, or a Notes board for `board:<name>` (type_code creates a missing
+   * one). Every write is bound to the board the edit started on (its id). An
+   * ERROR string when it can't be used.
+   */
+  private async textTarget(p: string, createNotes: boolean): Promise<TextTarget | string> {
+    if (isBoardPath(p)) {
+      const name = bareName(p);
+      const problem = boardNameProblem(name);
+      if (problem) return `ERROR: ${problem}`;
+      const boards = this.deps.boards;
+      if (!boards) return "ERROR: boards aren't available in this session.";
+      const board = await boards.read(name);
+      if (board?.type === "sketch") return `ERROR: board:${board.name} is a Sketch board: draw on it with draw_on_board and change it with update_board_elements (type_code and replace_code are for Notes boards).`;
+      if (!board && !createNotes) return `ERROR: there's no board named "${name}" (list_boards lists them; type_code creates a Notes board).`;
+      const rel = `board:${board?.name ?? name}`;
+      this.boardTypes.set(rel, "notes");
+      // The board this edit started on: a write never lands on one that replaced it.
+      let id = board?.id;
+      if (id) this.boardIds.set(rel, id);
+      return {
+        rel,
+        board: true,
+        read: async () => {
+          const now = await boards.read(name);
+          if (now) {
+            id ??= now.id;
+            if (now.type !== "notes" || now.id !== id) return null;
+            this.boardIds.set(rel, id);
+            return { content: now.content, hash: now.hash };
+          }
+          if (!createNotes || id) return null;
+          id = (await boards.create(name, "notes")).id;
+          this.boardIds.set(rel, id);
+          return null;
+        },
+        write: async (run, content, before) => {
+          if (run.cancelReason !== undefined) return { outcome: "cancelled" };
+          const out = await boards.write(name, content, before?.content ?? "", { type: "notes", ...(id ? { id } : {}) });
+          if (out.ok) return { outcome: "committed", content: out.content };
+          return out.reason === "conflict" ? { outcome: "conflict" } : { outcome: "refused", message: out.message };
+        },
+      };
+    }
+    let abs: string;
+    try {
+      abs = resolveInWorkspace(this.deps.workspace, p);
+    } catch (e) {
+      return `ERROR: ${(e as Error).message}`;
+    }
+    return {
+      rel: normalizeRel(p),
+      board: false,
+      read: () => this.deps.io.readFile(abs),
+      write: async (run, content, before) => ({ outcome: await this.deps.io.commit(abs, content, before?.hash ?? null, run.opId) }),
+    };
+  }
+
+  /** A Sketch board by name (`board:` optional); a missing one is made when `create`. An ERROR string otherwise. */
+  private async sketchBoard(board: string, create: boolean): Promise<{ name: string; rel: string } | string> {
+    const name = bareName(board);
+    const problem = boardNameProblem(name);
+    if (problem) return `ERROR: ${problem}`;
+    const boards = this.deps.boards;
+    if (!boards) return "ERROR: boards aren't available in this session.";
+    const b = await boards.read(name);
+    if (b?.type === "notes") return `ERROR: board:${b.name} is a Notes board: write on it with type_code or replace_code (the drawing tools are for Sketch boards).`;
+    if (!b && !create) return `ERROR: there's no board named "${name}" (list_boards lists them).`;
+    const rel = `board:${b?.name ?? name}`;
+    this.boardTypes.set(rel, "sketch");
+    if (b) this.boardIds.set(rel, b.id);
+    return { name: b?.name ?? name, rel };
+  }
+
+  /** A Sketch board (the one with `id`) as a write target: a save merges per element with changes made meanwhile. */
+  private sceneTarget(name: string, rel: string, id: string): TextTarget {
+    const boards = this.deps.boards!;
+    return {
+      rel,
+      board: true,
+      read: async () => {
+        const b = await boards.read(name);
+        return b && b.id === id ? { content: b.content, hash: b.hash } : null;
+      },
+      write: async (run, content, before) => {
+        if (run.cancelReason !== undefined) return { outcome: "cancelled" };
+        const out = await boards.write(name, content, before?.content ?? "", { id, type: "sketch" });
+        if (out.ok) return { outcome: "committed", content: out.content };
+        return out.reason === "conflict" ? { outcome: "conflict" } : { outcome: "refused", message: out.message };
+      },
+    };
+  }
+
+  /** The tile's renderer, within `timeoutMs`. */
+  private async render(req: RenderRequest, timeoutMs: number): Promise<RenderReply> {
+    const render = this.deps.render;
+    if (!render) return { ok: false, error: "the board canvas isn't available to render it" };
+    const timer = new AbortController();
+    const late = this.deps.clock.sleep(timeoutMs, timer.signal).then((): RenderReply => ({ ok: false, error: "rendering took too long" }));
+    try {
+      return await Promise.race([render(req, timeoutMs).catch((e: unknown): RenderReply => ({ ok: false, error: e instanceof Error ? e.message : String(e) })), late]);
+    } finally {
+      timer.abort();
+    }
+  }
+
+  /**
+   * Plays drawing steps on a Sketch board, at live: each step's elements pop
+   * in (a scene frame), a pause between them (shrunk by the player's speed),
+   * its label typed at the typing speed. Stops where an interruption lands; a
+   * label being typed is finished first. How many steps were drawn.
+   */
+  private async animateScene(run: ToolRun, rel: string, live: LiveEdit, steps: readonly DrawStep[], files?: Record<string, unknown>): Promise<number> {
+    const { ui, clock, gate } = this.deps;
+    let done = 0;
+    for (const [i, step] of steps.entries()) {
+      if (run.signal.aborted) break;
+      const s = this.deps.settings();
+      const pop = s.speed <= 0 ? 0 : Math.round(POP_MS / Math.max(0.1, s.playSpeed ?? 1));
+      if (i > 0 && pop > 0) {
+        await gatedSleep(clock, gate, pop, run.signal);
+        if (run.signal.aborted) break;
+      }
+      const shown = await this.atLive("step", run.signal, () => {
+        const scene = parseScene(live.current);
+        const next = serializeScene({ ...scene, elements: applyStep(scene.elements, step), files: i === 0 && files ? { ...scene.files, ...files } : scene.files });
+        live.setBase(next);
+        ui.broadcast({ type: "editor_scene", path: rel, content: next, focus: step.focus });
+      });
+      if (!shown) break;
+      done++;
+      const label = step.label;
+      if (!label) continue;
+      let text = "";
+      const typed = await typeOut(label.text, {
+        speed: () => this.deps.settings().speed,
+        clock,
+        gate,
+        signal: run.signal,
+        rng: this.deps.rng,
+        onChunk: (chunk) => {
+          text += chunk;
+          live.setBase(setLabelInScene(live.current, label.id, text));
+          ui.broadcast({ type: "editor_label", path: rel, id: label.id, text });
+        },
+      });
+      if (typed < label.text.length) {
+        // Never a half-typed label: it's finished at once (at live), then the drawing stops.
+        await this.atLive("step", undefined, () => {
+          live.setBase(setLabelInScene(live.current, label.id, label.text));
+          ui.broadcast({ type: "editor_label", path: rel, id: label.id, text: label.text });
+        });
+        break;
+      }
+    }
+    return done;
+  }
+
+  /**
+   * Draws on a Sketch board like an edit types: its chapter card, the
+   * narration, then each element popping in (labels typed), the view
+   * following; saved at the end. An interruption keeps what was drawn; a Stop
+   * rolls it back.
+   */
+  private async sceneEdit(
+    run: ToolRun,
+    e: { name: string; id: string; rel: string; before: string; created: boolean; mode: EditMode; title: string; explanation: string; note: string; plan: { added: number; removed: number; modified: number }; steps: readonly DrawStep[]; files?: Record<string, unknown> },
+    describe: (drawn: string, interrupted: boolean) => { result: string; progress: string },
+    progress: (text: string) => void,
+  ): Promise<string> {
+    const { ui } = this.deps;
+    const live = new LiveEdit(e.rel, e.before);
+    const opened = await this.openEdit(run, { file: e.rel, title: e.title, mode: e.mode, startLine: 1, endLine: 1, explanation: e.explanation, plan: e.plan }, () => {
+      ui.transcript("tool", e.note);
+      if (e.explanation.trim()) ui.transcript("agent", e.explanation.trim());
+      ui.broadcast({ type: "editor_open", path: e.rel, content: e.before, original: e.created ? null : e.before });
+      this.setWork(e.rel);
+      ui.setStatus("typing");
+    });
+    if (!opened) return "not started";
+    const done = await this.animateScene(run, e.rel, live, e.steps, e.files);
+    if (!run.signal.aborted) {
+      ui.setStatus("speaking");
+      await opened.speaking;
+    }
+    ui.broadcast({ type: "edit_phase", phase: "end" });
+    const interrupted = run.signal.aborted || done < e.steps.length;
+    if (interrupted && (run.cancelReason !== undefined || done === 0)) {
+      ui.broadcast({ type: "editor_rollback", path: e.rel, content: live.rollback() });
+      this.setWork(null);
+      return "rolled back";
+    }
+    const outcome = await this.commit(run, this.sceneTarget(e.name, e.rel, e.id), live, { content: e.before, hash: "" }, () => this.setWork(null));
+    if (outcome === "refused") {
+      if (interrupted) progress(`The change to ${e.rel} was NOT saved: ${run.refused}`);
+      return interrupted ? "not saved" : `ERROR: ${run.refused}`;
+    }
+    if (outcome !== "committed") return outcome === "conflict" ? `ERROR: ${e.rel} changed meanwhile in a way that can't be merged; read it again (read_board) and redo the change.` : "not saved";
+    const out = describe(live.current, interrupted);
+    progress(out.progress);
+    run.committed = out.progress;
+    return out.result;
+  }
+
+  private async drawOnBoardImpl(args: DrawOnBoardArgs): Promise<string> {
+    const target = await this.sketchBoard(args.board, true);
+    if (typeof target === "string") return target;
+    const { name, rel } = target;
+    const boards = this.deps.boards!;
+    let progress: string | undefined;
+    return this.paced(
+      (u) => (progress ? interruptedPartialEdit(u, progress) : interruptedEdit(u, rel)),
+      async (run) => {
+        let board = await boards.read(name);
+        const created = !board;
+        if (!board) {
+          await boards.create(name, "sketch");
+          board = await boards.read(name);
+        }
+        if (!board) return `ERROR: board:${name} could not be created.`;
+        this.boardIds.set(rel, board.id);
+        const before = board.content;
+        const scene = parseScene(before);
+        let plan: DrawPlan | string;
+        /** Image files the drawing brings (a Mermaid class diagram's, for one). */
+        let files: Record<string, unknown> | undefined;
+        if (typeof args.mermaid === "string" && args.mermaid.trim()) {
+          const out = await this.render({ kind: "mermaid", source: args.mermaid }, MERMAID_TIMEOUT_MS);
+          if (!out.ok) return `ERROR: couldn't convert the Mermaid diagram: ${out.error}`;
+          let elements: unknown;
+          try {
+            const data = JSON.parse(out.data) as { elements?: unknown; files?: unknown };
+            elements = data.elements;
+            if (data.files && typeof data.files === "object") files = data.files as Record<string, unknown>;
+          } catch {
+            return "ERROR: couldn't convert the Mermaid diagram: the canvas's answer wasn't readable.";
+          }
+          plan = planElements(scene, Array.isArray(elements) ? elements : []);
+        } else plan = planDraw(scene, { elements: args.elements, components: args.components });
+        if (typeof plan === "string") return plan;
+        if (run.signal.aborted) return "not started";
+        const items = plan.created;
+        const list = (xs: typeof items) => xs.map((c) => `${c.id} (${c.type}${c.label ? ` "${c.label}"` : ""})`).join(", ");
+        const explanation = String(args.explanation ?? "");
+        return this.sceneEdit(
+          run,
+          { name, id: board.id, rel, before, created, mode: "draw", title: boardTitle(args.title, explanation, "Draw on", rel), explanation, note: `✎ drawing on ${rel}`, plan: { added: items.length, removed: 0, modified: 0 }, steps: plan.steps, ...(files ? { files } : {}) },
+          (drawn, interrupted) => {
+            const there = new Set(parseScene(drawn).elements.map((x) => x.id));
+            const yes = items.filter((c) => there.has(c.id));
+            const no = items.filter((c) => !there.has(c.id));
+            const n = items.length;
+            return interrupted
+              ? { result: "partly drawn", progress: `The drawing on ${rel} was PARTLY done and saved: ${yes.length} of ${n} elements were drawn (${list(yes) || "none"}). NOT drawn yet: ${list(no)}. To finish, call draw_on_board again with just the rest.` }
+              : { result: `drew ${n} element${n === 1 ? "" : "s"} on ${rel}: ${list(items)}`, progress: `The drawing on ${rel} was fully done and saved.` };
+          },
+          (text) => (progress = text),
+        );
+      },
+    );
+  }
+
+  /** update_board_elements / delete_board_elements: by id, paced like a drawing (an unknown id changes nothing). */
+  private async changeBoardImpl(args: UpdateBoardArgs | DeleteBoardElementsArgs, op: "change" | "erase"): Promise<string> {
+    const target = await this.sketchBoard(args.board, false);
+    if (typeof target === "string") return target;
+    const { name, rel } = target;
+    const boards = this.deps.boards!;
+    let progress: string | undefined;
+    return this.paced(
+      (u) => (progress ? interruptedPartialEdit(u, progress) : interruptedEdit(u, rel)),
+      async (run) => {
+        const board = await boards.read(name);
+        if (!board) return `ERROR: there's no board named "${name}".`;
+        const before = board.content;
+        const scene = parseScene(before);
+        const plan = op === "change" ? planUpdate(scene, (args as UpdateBoardArgs).changes) : planErase(scene, (args as DeleteBoardElementsArgs).ids);
+        if (typeof plan === "string") return plan;
+        if (run.signal.aborted) return "not started";
+        const items = plan.created;
+        const n = items.length;
+        const what = (c: (typeof items)[number]) => (op === "change" ? `${c.id} (${c.label})` : `${c.id} (${c.type}${c.label ? ` "${c.label}"` : ""})`);
+        const explanation = String(args.explanation ?? "");
+        return this.sceneEdit(
+          run,
+          { name, id: board.id, rel, before, created: false, mode: op, title: boardTitle(args.title, explanation, op === "change" ? "Change" : "Erase from", rel), explanation, note: `✎ ${op === "change" ? "changing" : "erasing"} on ${rel}`, plan: { added: 0, removed: op === "erase" ? n : 0, modified: op === "change" ? n : 0 }, steps: plan.steps },
+          (_drawn, interrupted) =>
+            interrupted
+              ? { result: "partly done", progress: `The ${op === "change" ? "changes" : "erasing"} on ${rel} were PARTLY done and saved. Read the board again (read_board) to see what's there, then finish what's left.` }
+              : { result: op === "change" ? `changed ${n} element${n === 1 ? "" : "s"} on ${rel}: ${items.map(what).join(", ")}` : `erased ${n} element${n === 1 ? "" : "s"} from ${rel}: ${items.map(what).join(", ")}`, progress: `The ${op === "change" ? "changes" : "erasing"} on ${rel} were fully done and saved.` },
+          (text) => (progress = text),
+        );
+      },
+    );
+  }
+
+  /** An export's file: where it goes, its bytes (text, or base64 for a PNG), and its text (none for a PNG). */
+  private async exportData(board: { name: string; type: BoardType; content: string }, format: ExportFormat, folder?: string): Promise<{ rel: string; text: string | null; base64: string | null; title: string } | string> {
+    if (!exportFormats(board.type).includes(format as never)) return board.type === "notes" ? "ERROR: a Notes board exports as md." : "ERROR: a Sketch board exports as excalidraw, svg or png.";
+    const rel = exportPath(board.name, format, folder ?? "design");
+    if (!rel) return "ERROR: that folder isn't allowed (a workspace folder, not .git, nothing outside).";
+    const title = `Exported board:${board.name} → ${rel}`;
+    if (format === "md") return { rel, text: board.content, base64: null, title };
+    const scene = parseScene(board.content);
+    if (format === "excalidraw") {
+      const json = JSON.stringify({ type: "excalidraw", version: 2, source: "workstreams", elements: scene.elements.filter((e) => !e.isDeleted), appState: { viewBackgroundColor: "#ffffff", gridSize: null }, files: scene.files }, null, 2);
+      return { rel, text: `${json}\n`, base64: null, title };
+    }
+    const out = await this.render({ kind: format, scene: board.content }, EXPORT_TIMEOUT_MS);
+    if (!out.ok) return `ERROR: couldn't render the ${format.toUpperCase()}: ${out.error}`;
+    if (!out.data) return `ERROR: no ${format.toUpperCase()} to write.`;
+    if (format === "svg") return /^\s*<svg[\s>]/.test(out.data) ? { rel, text: out.data, base64: null, title } : "ERROR: that isn't an SVG.";
+    if (!pngHead(out.data)) return "ERROR: that isn't a PNG.";
+    return { rel, text: null, base64: out.data, title };
+  }
+
+  /** Writes an export into the workspace (replacing an earlier one), shown as a step; the result. */
+  private async writeExport(e: { rel: string; text: string | null; base64: string | null; title: string }): Promise<string> {
+    const { ui, io } = this.deps;
+    let abs: string;
+    try {
+      abs = resolveInWorkspace(this.deps.workspace, e.rel);
+    } catch (err) {
+      return `ERROR: ${(err as Error).message}`;
+    }
+    let before: string | null = null;
+    try {
+      if (e.base64 !== null) {
+        if (!io.writeBinary) return "ERROR: writing pictures is not available here.";
+        await io.writeBinary(abs, e.base64);
+      } else {
+        // Replacing an earlier export: conditional on what is there now.
+        const now = await io.readFile(abs).catch(() => null);
+        before = now?.content ?? null;
+        const outcome = await io.commit(abs, e.text ?? "", now?.hash ?? null, `export${++this.opSeq}`);
+        if (outcome !== "committed") return `ERROR: ${e.rel} changed while it was exported; try again.`;
+      }
+    } catch (err) {
+      return `ERROR: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    ui.broadcast({ type: "file_changed", path: e.rel, before, after: e.text ?? "", title: e.title });
+    ui.transcript("tool", e.title);
+    ui.filesChanged();
+    return `exported ${e.title.replace(/^Exported /, "").replace(" → ", " to ")}`;
+  }
+
+  /** export_board: the agent writes a board into the workspace (only when the navigator asks), spoken first; a step. */
+  private async exportBoardImpl(args: ExportBoardArgs): Promise<string> {
+    this.afterEdit = false;
+    const boards = this.deps.boards;
+    if (!boards) return "ERROR: boards aren't available in this session.";
+    const board = await boards.read(args.board);
+    if (!board) return `ERROR: there's no board named "${bareName(args.board)}" (list_boards lists them).`;
+    const prepared = await this.exportData(board, args.format, args.folder);
+    if (typeof prepared === "string") return prepared;
+    return this.paced(
+      (u) => `INTERRUPTED by the navigator. Their words: "${u}". The board was NOT exported. Answer them with say (briefly), then continue — export it again if still appropriate.`,
+      async (run) => {
+        const { ui } = this.deps;
+        const explanation = String(args.explanation ?? "").trim();
+        if (explanation) {
+          ui.transcript("agent", explanation);
+          ui.setStatus("speaking");
+          await this.speak(explanation, run.signal);
+          if (run.signal.aborted) return "aborted";
+        }
+        const done = await this.atLive("write", run.stopAc.signal, () => this.writeExport(prepared), run);
+        return done ? await done.value : "aborted";
+      },
+    );
+  }
+
+  /** A board tool's own step on the timeline (read_board, show_board): what it was asked, then its result. */
+  private toolStep(tool: string, label: string, args: unknown, result: string): void {
+    const id = `${tool}-${++this.stepSeq}`;
+    this.deps.ui.broadcast({ type: "tool_step", id, phase: "start", tool, label, args: JSON.stringify(args) });
+    this.deps.ui.broadcast({ type: "tool_step", id, phase: "end", result });
+  }
+
+  /**
+   * show_board: the Sketch board opened, the view gliding to elements (or a
+   * region) and outlining them while the explanation is spoken; a step,
+   * never a chapter or a change.
+   */
+  private async showBoardImpl(args: ShowBoardArgs): Promise<string> {
+    this.afterEdit = false;
+    const target = await this.sketchBoard(args.board, false);
+    if (typeof target === "string") return target;
+    const { name, rel } = target;
+    const board = await this.deps.boards!.read(name);
+    if (!board) return `ERROR: there's no board named "${name}".`;
+    const ids = Array.isArray(args.ids) ? args.ids.map(String).filter(Boolean) : [];
+    const r = args.region;
+    const region = r && [r.x, r.y, r.width, r.height].every((v) => typeof v === "number" && Number.isFinite(v)) ? { x: r.x, y: r.y, width: Math.max(1, r.width), height: Math.max(1, r.height) } : undefined;
+    if (!ids.length && !region) return "ERROR: give ids or a region to show.";
+    const there = new Set(parseScene(board.content).elements.filter((e) => !e.isDeleted).map((e) => e.id));
+    const missing = ids.find((id) => !there.has(id));
+    if (missing !== undefined) return `ERROR: no element with id "${missing}" on the board (read_board lists the ids).`;
+    const what = ids.length ? `${ids.length} element${ids.length === 1 ? "" : "s"}` : "a region";
+    const result = ids.length ? `showing ${what} on ${rel}` : `showing a region of ${rel}`;
+    const explanation = String(args.explanation ?? "").trim();
+    return this.paced(interruptedSay, async (run) => {
+      const { ui } = this.deps;
+      const shown = await this.atLive("step", run.signal, () => {
+        this.toolStep("show_board", `Showed \`${rel}\` · ${what}`, { board: name, ...(ids.length ? { ids } : {}), ...(region ? { region } : {}) }, result);
+        ui.broadcast({ type: "editor_open", path: rel, content: board.content });
+        ui.broadcast({ type: "board_show", path: rel, ...(ids.length ? { ids } : {}), ...(region ? { region } : {}) });
+      });
+      if (!shown) return "aborted";
+      if (explanation) {
+        ui.transcript("agent", explanation);
+        ui.setStatus("speaking");
+        await this.speak(explanation, run.signal);
+      }
+      return result;
+    });
+  }
+
+  /** create_board: a new Notes or Sketch board, opened (Follow file shows it); the explanation is spoken first. */
+  private async createBoardImpl(args: { name: string; type: BoardType; explanation?: string }): Promise<string> {
+    this.afterEdit = false;
+    const name = bareName(args.name);
+    const problem = boardNameProblem(name);
+    if (problem) return `ERROR: ${problem}`;
+    if (args.type !== "notes" && args.type !== "sketch") return "ERROR: type is notes or sketch.";
+    const boards = this.deps.boards;
+    if (!boards) return "ERROR: boards aren't available in this session.";
+    if (await boards.read(name)) return `ERROR: A board named "${name}" already exists (use it: board:${name}).`;
+    return this.paced(interruptedSay, async (run) => {
+      const { ui } = this.deps;
+      const explanation = String(args.explanation ?? "").trim();
+      if (explanation) {
+        ui.transcript("agent", explanation);
+        ui.setStatus("speaking");
+        await this.speak(explanation, run.signal);
+        if (run.signal.aborted) return "not created";
+      }
+      const made = await this.atLive("write", run.stopAc.signal, () => boards.create(name, args.type).catch((e: unknown) => (e instanceof Error ? e.message : String(e))), run);
+      if (!made) return "not created";
+      const meta = await made.value;
+      if (typeof meta === "string") return `ERROR: ${meta}`;
+      const rel = `board:${meta.name}`;
+      this.boardTypes.set(rel, meta.type);
+      this.boardIds.set(rel, meta.id);
+      const content = (await boards.read(meta.name))?.content ?? "";
+      const kind = meta.type === "notes" ? "Notes" : "Sketch";
+      await this.atLive("step", undefined, () => {
+        ui.broadcast({ type: "editor_open", path: rel, content, original: null });
+        ui.transcript("tool", `Created the ${kind} board ${rel}`);
+      });
+      return `created the ${kind} board ${rel} (${meta.type === "notes" ? "write on it with type_code" : "draw on it with draw_on_board"}).`;
+    });
+  }
+
+  /** list_boards: every board of the workspace, with its type and last change. */
+  private async listBoardsImpl(): Promise<string> {
+    const boards = this.deps.boards;
+    if (!boards) return "ERROR: boards aren't available in this session.";
+    const list = await boards.list();
+    if (!list.length) return "No boards yet (create_board makes one).";
+    const now = Date.now();
+    return `${list.length} board${list.length === 1 ? "" : "s"}:\n${list.map((b) => `- ${b.name} (${b.type}, changed ${ago(b.updatedAt, now)}, ${new Date(b.updatedAt).toISOString()})`).join("\n")}`;
+  }
+
+  /**
+   * read_board: a Notes board's Markdown, or a Sketch board as text (and,
+   * for `image`, a PNG the tile renders; none: a note says why). A step on
+   * the timeline; the board comes forward.
+   */
+  private async readBoardImpl(args: { board: string }, image: { image?: { data: string; mimeType: "image/png" } } | null): Promise<string> {
+    const name = bareName(args.board);
+    const problem = boardNameProblem(name);
+    if (problem) return `ERROR: ${problem}`;
+    const boards = this.deps.boards;
+    if (!boards) return "ERROR: boards aren't available in this session.";
+    const board = await boards.read(name);
+    if (!board) return `ERROR: there's no board named "${name}" (list_boards lists them).`;
+    const rel = `board:${board.name}`;
+    this.boardTypes.set(rel, board.type);
+    this.boardIds.set(rel, board.id);
+    const { ui } = this.deps;
+    const shown = await this.atLive("step", undefined, () => {
+      this.toolStep("read_board", `Read \`${rel}\``, { board: board.name }, board.type === "notes" ? `${board.content.length} characters of Markdown` : `${parseScene(board.content).elements.filter((e) => !e.isDeleted).length} elements`);
+      ui.broadcast({ type: "editor_open", path: rel, content: board.content });
+    });
+    if (!shown) return ABORTED_RESULT;
+    if (board.type === "notes") return board.content;
+    let text = describeScene(board.name, parseScene(board.content));
+    if (image) {
+      const cached = this.snapshots.get(board.content);
+      const out: RenderReply = cached ? { ok: true, data: cached } : await this.render({ kind: "png", scene: board.content }, SNAPSHOT_TIMEOUT_MS);
+      if (out.ok && out.data) {
+        if (this.snapshots.size > 20) this.snapshots.clear();
+        this.snapshots.set(board.content, out.data);
+        image.image = { data: out.data, mimeType: "image/png" };
+        text += "\nA snapshot of the board is attached (PNG).";
+      } else text += `\n(Snapshot unavailable: ${(out.ok ? "empty image" : out.error).replace(/[.]+$/, "")}.)`;
+    }
+    return text;
+  }
+
   private async askNavigatorImpl(args: { question: string }): Promise<string> {
     const question = String(args.question ?? "").trim();
     if (!question) return "ERROR: question is empty.";
@@ -1363,6 +2050,30 @@ export class ToolHost {
       if (this.current(run)) this.deps.ui.setStatus("thinking");
     }
   }
+}
+
+/** Base64 that starts with PNG's magic bytes. */
+function pngHead(base64: string): boolean {
+  try {
+    return atob(base64.slice(0, 8)).startsWith("\x89PNG");
+  } catch {
+    return false;
+  }
+}
+
+/** A board name from `board:<name>` or a bare name. */
+function bareName(board: string): string {
+  return (boardNameOf(String(board ?? "")) ?? String(board ?? "")).trim();
+}
+
+/** The target a board tool shows in the Tools pane. */
+function boardTarget(board: string): string {
+  return `board:${bareName(board)}`;
+}
+
+/** A board step's chapter title: the agent's, else the explanation's first sentence, else "<verb> board:<name>". */
+function boardTitle(title: string | undefined, explanation: string, verb: string, rel: string): string {
+  return (title ?? "").trim() || splitSentences(explanation)[0] ? chapterTitle(title, explanation, rel) : `${verb} ${rel}`;
 }
 
 function answered(text: string): string {

@@ -81,3 +81,27 @@ describe("summarizeDrive: raw bytes decide (ADR 055 review #8)", () => {
     expect(driveReport([{ path: "m.txt", before: "a\r\nb\n", after: "a\nb\n" }], "")).not.toBe("");
   });
 });
+
+describe("hand back with boards (ADR 062)", () => {
+  it("a Sketch board reports its changes element by element (never its JSON); a Notes board as a diff", async () => {
+    const { serializeScene, emptyScene, shapeElement, boundText } = await import("../sketch");
+    const header = shapeElement("rectangle", "header", 0, 0, 200, 40);
+    const headerLabel = boundText(header, "header-label", "Header");
+    const before = serializeScene({ ...emptyScene(), elements: [{ ...header, boundElements: [{ id: "header-label", type: "text" }] }, headerLabel] });
+    const search = shapeElement("rectangle", "search", 0, 100, 160, 40);
+    const searchLabel = boundText(search, "search-label", "Search");
+    const after = serializeScene({ ...emptyScene(), elements: [{ ...header, x: 50, boundElements: [{ id: "header-label", type: "text" }] }, { ...headerLabel, x: headerLabel.x + 50 }, { ...search, boundElements: [{ id: "search-label", type: "text" }] }, searchLabel] });
+    const report = driveReport([{ path: "board:login", before, after }, { path: "board:plan", before: "- a\n", after: "- a\n- b\n" }], "add search");
+    expect(report).toContain("- board:login (modified, +1 −0)");
+    expect(report).toContain('added rectangle "Search" (search)');
+    expect(report).toContain('rectangle "Header" (header): moved from (0, 0) to (50, 0)');
+    expect(report).not.toContain('"elements"');
+    expect(report).toContain("+- b");
+    expect(report).toContain('Their note: "add search"');
+    expect(wheelAckFiles(report)).toEqual(["board:login", "board:plan"]);
+  });
+});
+
+function wheelAckFiles(report: string): string[] {
+  return [...report.matchAll(/^- (\S+) \((?:created|modified),/gm)].map((m) => m[1]!);
+}
