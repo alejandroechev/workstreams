@@ -275,3 +275,221 @@ describe("PairController: design boards (ADR 062)", () => {
     expect(now === null || now.type === "sketch").toBe(true);
   });
 });
+
+describe("PairController: design boards — refusals, failures and parameters", () => {
+  it("without boards: the CLI says so, Export says so, and making one throws", async () => {
+    const port = new StubPort();
+    const c = new PairController({ tileId: "t1", workspace: "/ws", port, voice: voice(), clock: new ManualClock(), rng: () => 0.5, initial: { pauseMs: 0, changePauseMs: 0 } });
+    c.connect();
+    await expect(port.cli!({ requestId: "1", cmd: "pair.boards", params: {} })).rejects.toThrow("Design boards aren't available here.");
+    expect(await c.exportBoard("board:x", "md")).toEqual({ ok: false, error: "Design boards aren't available here." });
+    await expect(c.createBoard("x", "notes")).rejects.toThrow("Design boards aren't available here.");
+    expect(c.snapshot().boards).toEqual([]);
+  });
+
+  it("CLI parameters: name is required (board: optional), a bad name or format is refused, a sketch reads as text and exports only as a sketch", async () => {
+    const { port } = setup();
+    const cli = (cmd: string, params: Record<string, unknown>) => port.cli!({ requestId: "r", cmd, params });
+    await expect(cli("pair.board", {})).rejects.toThrow("pair.board needs name.");
+    await expect(cli("pair.board.export", { name: "  ", format: "md" })).rejects.toThrow("pair.board.export needs name.");
+    await expect(cli("pair.board.create", { type: "notes", name: "a/b" })).rejects.toThrow(/can't contain/);
+    expect(await cli("pair.board.create", { type: "sketch", name: "board:ui" })).toMatchObject({ board: { name: "ui", type: "sketch" } });
+    expect(await cli("pair.board", { name: "board:ui" })).toEqual({ name: "ui", type: "sketch", text: 'Sketch board "ui" is empty.' });
+    await expect(cli("pair.board.export", { name: "ui", format: "pdf" })).rejects.toThrow("format must be md, excalidraw, svg or png.");
+    await expect(cli("pair.board.export", { name: "ui", format: "md" })).rejects.toThrow("A Sketch board exports as excalidraw, svg or png.");
+    await expect(cli("pair.board.export", { name: "ghost", format: "md" })).rejects.toThrow(`There's no board named "ghost".`);
+    await expect(cli("pair.board.export", { name: "ui", format: "svg", dir: "../out" })).rejects.toThrow(/folder isn't allowed/);
+    expect(await cli("pair.board.export", { name: "ui", format: "png" })).toEqual({ path: "design/ui.png" });
+    expect(await cli("pair.boards", {})).toMatchObject({ boards: [{ name: "ui", type: "sketch", changed: "just now" }] });
+  });
+
+  it("an edit made rewound, on a board that was replaced, or a key on a sketch, is ignored", async () => {
+    const { c, boardsPort } = setup();
+    await c.createBoard("s", "sketch");
+    await c.boardEdit({ path: "board:s", content: sceneWith(shapeElement("rectangle", "x", 0, 0, 1, 1)), boardId: "an-older-board" });
+    await c.boardEdit({ path: "board:ghost", content: "x" });
+    c.boardKeyTakeover({ path: "board:s", sel: { from: 0, to: 0 }, edit: { kind: "insert", text: "x" } });
+    await flush();
+    expect(c.snapshot().boardDrafts).toEqual({});
+    expect(c.boardSavesPending()).toBe(false);
+    expect(parseScene((await boardsPort.getBoard("/ws", "s"))!.content).elements).toEqual([]);
+  });
+
+  it("a save the store refuses (too big) keeps my edit with a notice, until I edit again", async () => {
+    const { c } = setup({ boards: new MemoryPairBoards({ storage: null }) });
+    await c.createBoard("plan", "notes");
+    const huge = "x".repeat(5 * 1024 * 1024 + 1);
+    await c.boardEdit({ path: "board:plan", content: huge, base: "" });
+    expect(await c.flushBoardSaves(3000)).toMatchObject({ ok: false, reason: "refused" });
+    expect(c.snapshot().boardNotice).toMatch(/^board:plan wasn't saved: board:plan is too big to save \(over 5 MB\)\. Your edit is kept; edit again to retry\.$/);
+    expect(c.snapshot().boardDrafts["board:plan"]).toMatchObject({ error: expect.stringMatching(/too big/) });
+    // Nothing more is sent for it until I edit again; then the notice clears and it saves.
+    expect(c.boardSavesPending()).toBe(false);
+    await c.boardEdit({ path: "board:plan", content: "small" });
+    expect(c.snapshot().boardNotice).toBeNull();
+    expect(await c.flushBoardSaves(3000)).toEqual({ ok: true });
+  });
+
+  it("a board deleted before my save (the list not refreshed yet): the draft goes, with a notice", async () => {
+    const shared = new MemoryPairBoards({ storage: null });
+    const { c } = setup({ boards: shared });
+    const meta = await c.createBoard("plan", "notes");
+    await c.boardEdit({ path: "board:plan", content: "mine", base: "" });
+    // Straight through the port: no tile has heard of it yet.
+    await shared.deleteBoard("/ws", meta.id);
+    expect(await c.flushBoardSaves(3000)).toMatchObject({ ok: false, reason: "refused" });
+    expect(c.snapshot().boardNotice).toMatch(/^board:plan wasn't saved: There's no board named "plan"\.$/);
+    expect(c.snapshot().boardDrafts["board:plan"]).toBeUndefined();
+  });
+
+  it("a save that keeps racing ('busy') is tried again by itself, and lands", async () => {
+    class Racing extends MemoryPairBoards {
+      races = 4;
+      override async saveBoard(root: string, req: { id: string; type: "notes" | "sketch"; content: string; expectedHash: string }) {
+        if (this.races-- > 0) {
+          const now = (await this.getBoard(root, "s"))!;
+          return { status: "conflict" as const, content: now.content, hash: now.hash };
+        }
+        return super.saveBoard(root, req);
+      }
+    }
+    const boards = new Racing({ storage: null });
+    const { c, clock } = setup({ boards });
+    boards.races = 0;
+    await c.createBoard("s", "sketch");
+    boards.races = 4;
+    const base = (await boards.getBoard("/ws", "s"))!.content;
+    await c.boardEdit({ path: "board:s", content: sceneWith(shapeElement("rectangle", "mine", 0, 0, 10, 10)), base });
+    await runUntil(clock, () => c.snapshot().boardDrafts["board:s"]?.saving === false && !c.boardSavesPending(), 60);
+    expect(parseScene((await boards.getBoard("/ws", "s"))!.content).elements.map((e) => e.id)).toEqual(["mine"]);
+    expect(c.snapshot().boardNotice).toBeNull();
+  });
+
+  it("the navigator's Export waits for my unsaved edit and refuses when it couldn't be saved", async () => {
+    const shared = new MemoryPairBoards({ storage: null });
+    const { c } = setup({ boards: shared });
+    const other = setup({ boards: shared });
+    await c.createBoard("plan", "notes");
+    await c.boardEdit({ path: "board:plan", content: "mine", base: "" });
+    await other.c.boardEdit({ path: "board:plan", content: "theirs", base: "" });
+    expect(await other.c.flushBoardSaves(3000)).toEqual({ ok: true });
+    expect(await c.exportBoard("board:plan", "md")).toEqual({ ok: false, error: expect.stringMatching(/^Not exported: your latest change to board:plan isn't saved \(/) });
+  });
+});
+
+describe("PairController: the board tools' wire arguments", () => {
+  it("update, delete, show (ids or a region) and export (with a folder) take the engine's arguments; malformed ones are refused by the tool", async () => {
+    const { c, port, clock } = setup();
+    c.start("x");
+    const call = async (name: string, args: Record<string, unknown>) => {
+      let out: string | null = null;
+      void port.handlers!.onToolCall({ callId: `${name}-${Math.random()}`, name, args }).then((r) => (out = r));
+      await runUntil(clock, () => out !== null);
+      return out as unknown as string;
+    };
+    await c.createBoard("ui", "sketch");
+    expect(await call("draw_on_board", { board: "ui", explanation: "", components: [{ component: "button", id: "go", label: "Go" }], elements: "not a list" })).toMatch(/^drew 1 element on board:ui: go \(button "Go"\)/);
+    expect(await call("draw_on_board", { board: "ui", explanation: "", mermaid: "graph TD; A-->B" })).toBe("ERROR: couldn't convert the Mermaid diagram: no mermaid here");
+    expect(await call("draw_on_board", { board: "ui", explanation: "", mermaid: "   " })).toBe("ERROR: give mermaid, elements or components to draw.");
+    expect(await call("update_board_elements", { board: "ui", changes: [{ id: "go", x: 40, y: 0 }] })).toMatch(/^changed 1 element on board:ui: go \(moved to \(40, 0\)\)/);
+    expect(await call("update_board_elements", { board: "ui", changes: "go" })).toBe("ERROR: give the changes (each with an element id).");
+    expect(await call("show_board", { board: "ui", ids: ["go"] })).toBe("showing 1 element on board:ui");
+    expect(await call("show_board", { board: "ui", region: { x: "0", y: 0, width: 10, height: 10 } })).toBe("showing a region of board:ui");
+    expect(await call("show_board", { board: "ui", region: "everything" })).toBe("ERROR: give ids or a region to show.");
+    expect(await call("export_board", { board: "ui", format: "svg", folder: "docs/ui" })).toBe("exported board:ui to docs/ui/ui.svg");
+    expect(await call("export_board", { board: "ui", format: "excalidraw", folder: "  " })).toBe("exported board:ui to design/ui.excalidraw");
+    expect(await call("delete_board_elements", { board: "ui", ids: ["go"] })).toMatch(/^erased 1 element from board:ui: go \(rectangle "Go"\)/);
+    expect(await call("delete_board_elements", { board: "ui", ids: "go" })).toBe("ERROR: give the ids of the elements to erase.");
+    expect(port.files.get("/ws/docs/ui/ui.svg")).toBe("<svg></svg>");
+  });
+});
+
+describe("PairController: boards at the wheel", () => {
+  it("driving, a sketch edit and a key on an open note go to the wheel's drafts and are saved by the hand back", async () => {
+    const { c, clock, boardsPort } = setup();
+    await c.createBoard("s", "sketch");
+    await c.createBoard("plan", "notes");
+    const plan = (await boardsPort.getBoard("/ws", "plan"))!;
+    await boardsPort.saveBoard("/ws", { id: plan.id, type: "notes", content: "- a\n", expectedHash: plan.hash });
+    c.takeWheel();
+    await runUntil(clock, () => c.snapshot().wheel.state === "driving", 40);
+    expect(c.snapshot().wheel.state).toBe("driving");
+    const scene = sceneWith(shapeElement("rectangle", "mine", 0, 0, 10, 10));
+    await c.boardEdit({ path: "board:s", content: scene });
+    expect(c.snapshot().wheel.files["board:s"]!.content).toBe(scene);
+    // A key on a note not open at the wheel yet does nothing; once open, it's typed there.
+    c.boardKeyTakeover({ path: "board:plan", sel: { from: 4, to: 4 }, edit: { kind: "insert", text: "x" } });
+    expect(c.snapshot().wheel.files["board:plan"]).toBeUndefined();
+    await c.boardEdit({ path: "board:plan", content: "- a\n- b" });
+    c.boardKeyTakeover({ path: "board:plan", sel: { from: 7, to: 7 }, edit: { kind: "insert", text: "!" } });
+    expect(c.snapshot().wheel.files["board:plan"]!.content).toBe("- a\n- b!");
+    expect(await c.handBack("")).toBe(true);
+    expect((await boardsPort.getBoard("/ws", "plan"))!.content).toBe("- a\n- b!");
+    expect(parseScene((await boardsPort.getBoard("/ws", "s"))!.content).elements.map((e) => e.id)).toEqual(["mine"]);
+  });
+
+  it("while the agent works, typing into a note through the editor doesn't take the wheel (only a key does); rewound, nothing is taken", async () => {
+    const { c } = setup();
+    await c.createBoard("plan", "notes");
+    c.start("x");
+    await flush();
+    await c.boardEdit({ path: "board:plan", content: "typed" });
+    expect(c.snapshot().wheel.state).toBe("agent");
+    expect(c.snapshot().boardDrafts).toEqual({});
+  });
+
+  it("a board deleted while I drive on it: the hand back can't save it and I keep the wheel", async () => {
+    const shared = new MemoryPairBoards({ storage: null });
+    const { c, clock } = setup({ boards: shared });
+    const meta = await c.createBoard("plan", "notes");
+    c.takeWheel();
+    await runUntil(clock, () => c.snapshot().wheel.state === "driving", 40);
+    await c.boardEdit({ path: "board:plan", content: "mine" });
+    await shared.deleteBoard("/ws", meta.id);
+    expect(await c.handBack("")).toBe(false);
+    expect(c.snapshot().wheel.state).toBe("driving");
+    expect(c.snapshot().wheel.error).toBe(`Could not save board:plan: There's no board named "plan".`);
+  });
+});
+
+describe("PairController: Export at the wheel", () => {
+  it("exporting while I drive saves my edit at the wheel first, so the file has it", async () => {
+    const { c, port, clock } = setup();
+    await c.createBoard("plan", "notes");
+    c.takeWheel();
+    await runUntil(clock, () => c.snapshot().wheel.state === "driving", 40);
+    await c.boardEdit({ path: "board:plan", content: "# at the wheel" });
+    let out: unknown = null;
+    void c.exportBoard("board:plan", "md").then((r) => (out = r));
+    await runUntil(clock, () => out !== null, 200);
+    expect(out).toEqual({ ok: true, path: "design/plan.md" });
+    expect(port.files.get("/ws/design/plan.md")).toBe("# at the wheel");
+  });
+});
+
+describe("PairController: Export while rewound", () => {
+  it("is refused: the navigator goes back to live first", async () => {
+    const { c, port, clock } = setup();
+    await c.createBoard("plan", "notes");
+    c.start("x");
+    let r = "";
+    void port.handlers!.onToolCall({ callId: "1", name: "type_code", args: { path: "board:plan", code: "# Plan\n", explanation: "" } }).then((x) => (r = x));
+    await runUntil(clock, () => r !== "");
+    c.pause();
+    await c.seek(0);
+    expect(c.snapshot().playback.behind).toBe(true);
+    expect(await c.exportBoard("board:plan", "md")).toEqual({ ok: false, error: "Not exported: go back to live first." });
+    expect(port.files.has("/ws/design/plan.md")).toBe(false);
+  });
+});
+
+describe("PairController: CLI values that aren't strings", () => {
+  it("a numeric name is a name; a null one is missing", async () => {
+    const { port } = setup();
+    const cli = (cmd: string, params: Record<string, unknown>) => port.cli!({ requestId: "r", cmd, params });
+    expect(await cli("pair.board.create", { type: "notes", name: 2027 })).toMatchObject({ board: { name: "2027" } });
+    expect(await cli("pair.board", { name: 2027 })).toEqual({ name: "2027", type: "notes", text: "" });
+    await expect(cli("pair.board", { name: null })).rejects.toThrow("pair.board needs name.");
+    await expect(cli("pair.board.create", { type: null, name: "x" })).rejects.toThrow("type must be notes or sketch.");
+  });
+});

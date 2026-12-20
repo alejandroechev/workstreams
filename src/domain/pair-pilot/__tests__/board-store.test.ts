@@ -141,3 +141,40 @@ describe("BoardStore (ADR 062): one workspace's boards over the port", () => {
     expect(seen).toEqual([ws, ws]);
   });
 });
+
+describe("BoardStore: what the native store answers", () => {
+  /** A port whose saves answer `outcome` (or throw it). */
+  const answering = (outcome: Awaited<ReturnType<PairBoardsPort["saveBoard"]>> | Error) => {
+    const port = fresh();
+    port.saveBoard = async () => {
+      if (outcome instanceof Error) throw outcome;
+      return outcome;
+    };
+    return new BoardStore(port, ws);
+  };
+
+  it("a save that fails, a board gone at commit, and a save refused natively are each reported, never retried", async () => {
+    const failing = answering(new Error("disk I/O error"));
+    await failing.create("plan", "notes");
+    expect(await failing.write("plan", "x", "")).toEqual({ ok: false, reason: "io", message: "board:plan could not be saved: disk I/O error" });
+    const gone = answering({ status: "missing" });
+    await gone.create("plan", "notes");
+    expect(await gone.write("plan", "x", "")).toMatchObject({ ok: false, reason: "missing", message: "board:plan was deleted or replaced meanwhile; nothing was written." });
+    const refused = answering({ status: "refused", message: "The board is too big." });
+    await refused.create("plan", "notes");
+    expect(await refused.write("plan", "x", "")).toEqual({ ok: false, reason: "io", message: "The board is too big." });
+  });
+
+  it("refuses an unknown type, and a rename to a bad name", async () => {
+    const boards = new BoardStore(fresh(), ws);
+    await expect(boards.create("x", "canvas" as never)).rejects.toThrow("A board is either notes or sketch.");
+    await boards.create("plan", "notes");
+    await expect(boards.rename("plan", "a/b")).rejects.toThrow(/can't contain/);
+  });
+
+  it("the folder's key ignores a trailing slash; the root stays itself", async () => {
+    const { boardsKey } = await import("../board-store");
+    expect(boardsKey("/work/ws/")).toBe(boardsKey("/work/ws"));
+    expect(boardsKey("/")).toBe("/");
+  });
+});

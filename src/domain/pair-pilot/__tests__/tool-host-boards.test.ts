@@ -60,16 +60,16 @@ const settle = async () => {
   for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
 };
 
-function setup(opts: { speed?: number; playSpeed?: number; render?: (req: RenderRequest) => Promise<RenderReply>; boards?: BoardStore; io?: MemIo } = {}) {
+function setup(opts: { speed?: number; playSpeed?: number; render?: (req: RenderRequest) => Promise<RenderReply>; boards?: BoardStore; io?: WorkspaceIo & { files?: Map<string, string> }; withoutBoards?: boolean } = {}) {
   const clock = new ManualClock();
   const gate = new PauseGate();
   const ui = new RecordingUi();
-  const io = opts.io ?? new MemIo();
+  const io = (opts.io ?? new MemIo()) as MemIo;
   const router = new InterruptRouter({ sendPrompt: () => {} });
   const settings: PairSettings = { speed: (opts.speed ?? 10) * (opts.playSpeed ?? 1), muted: true, playSpeed: opts.playSpeed ?? 1 };
   const speech: SpeechPort = { speak: (text, signal) => (text.trim() ? gatedSleep(clock, gate, readingTimeMs(text), signal) : Promise.resolve()) };
   const boards = opts.boards ?? new BoardStore(new MemoryPairBoards({ storage: null }), ws);
-  const host = new ToolHost({ workspace: ws, clock, gate, router, speech, ui, io, settings: () => settings, rng: () => 0.5, boards, ...(opts.render ? { render: opts.render } : {}) });
+  const host = new ToolHost({ workspace: ws, clock, gate, router, speech, ui, io, settings: () => settings, rng: () => 0.5, ...(opts.withoutBoards ? {} : { boards }), ...(opts.render ? { render: opts.render } : {}) });
   router.turnStarted();
   async function run<T>(p: Promise<T>, stepMs = 50, max = 4000): Promise<T> {
     let done = false;
@@ -474,7 +474,219 @@ describe("export_board", () => {
     expect(await t.host.exportForNavigator({ board: "login", format: "excalidraw", boardId: meta.id, content })).toEqual({ ok: true, path: "design/login.excalidraw" });
     expect(await t.host.exportForNavigator({ board: "login", format: "excalidraw", boardId: meta.id, content })).toEqual({ ok: true, path: "design/login.excalidraw" });
     expect(t.ui.of("file_changed").length).toBe(3);
+    // Never held by the gate that holds the agent (the player paused, or the navigator at the wheel).
+    t.gate.pause();
+    expect(await t.host.exportForNavigator({ board: "login", format: "svg", boardId: meta.id, content })).toEqual({ ok: true, path: "design/login.svg" });
+    t.gate.resume();
     expect(await t.host.exportForNavigator({ board: "login", format: "svg", boardId: "someone-else", content })).toEqual({ ok: false, error: expect.stringMatching(/replaced/) });
     expect(await t.host.exportForNavigator({ board: "login", format: "svg", boardId: meta.id, content: `${content} ` })).toEqual({ ok: false, error: expect.stringMatching(/changed/) });
+  });
+});
+
+describe("board tools: refusals and failures", () => {
+  const sketch = async (t: ReturnType<typeof setup>, name = "s") => {
+    await t.boards.create(name, "sketch");
+    await t.run(t.host.drawOnBoard({ board: name, explanation: "", elements: [{ type: "rectangle", id: "a", label: "A", x: 0, y: 0, width: 100, height: 50 }, { type: "rectangle", id: "b", x: 300, y: 0, width: 100, height: 50 }] }));
+  };
+
+  it("every board tool says so when the session has no boards", async () => {
+    const t = setup({ speed: 0, withoutBoards: true });
+    const none = "ERROR: boards aren't available in this session.";
+    expect(await t.run(t.host.drawOnBoard({ board: "s", explanation: "", elements: [{ type: "rectangle" }] }))).toBe(none);
+    expect(await t.run(t.host.updateBoardElements({ board: "s", changes: [{ id: "a", x: 1 }] }))).toBe(none);
+    expect(await t.run(t.host.showBoard({ board: "s", ids: ["a"] }))).toBe(none);
+    expect(await t.run(t.host.createBoard({ name: "s", type: "notes" }))).toBe(none);
+    expect(await t.run(t.host.listBoards())).toBe(none);
+    expect(await t.run(t.host.readBoard({ board: "s" }))).toBe(none);
+    expect(await t.run(t.host.exportBoard({ board: "s", format: "md" }))).toBe(none);
+    expect(await t.host.exportForNavigator({ board: "s", format: "md" })).toEqual({ ok: false, error: "boards aren't available here." });
+  });
+
+  it("a bad board name is refused by every tool that takes one", async () => {
+    const t = setup({ speed: 0 });
+    for (const result of [
+      await t.run(t.host.drawOnBoard({ board: "a/b", explanation: "", elements: [{ type: "rectangle" }] })),
+      await t.run(t.host.deleteBoardElements({ board: "", ids: ["x"] })),
+      await t.run(t.host.createBoard({ name: "board:..", type: "notes" })),
+      await t.run(t.host.readBoard({ board: "x\u0001" })),
+    ])
+      expect(result).toMatch(/^ERROR: (A board name can't contain|A board needs a name|That name isn't allowed)/);
+  });
+
+  it("update, erase and show refuse a missing board and a Notes board", async () => {
+    const t = setup({ speed: 0 });
+    await t.boards.create("plan", "notes");
+    expect(await t.run(t.host.updateBoardElements({ board: "ghost", changes: [{ id: "a" }] }))).toBe(`ERROR: there's no board named "ghost" (list_boards lists them).`);
+    expect(await t.run(t.host.deleteBoardElements({ board: "plan", ids: ["a"] }))).toMatch(/^ERROR: board:plan is a Notes board/);
+    expect(await t.run(t.host.showBoard({ board: "board:plan", ids: ["a"] }))).toMatch(/^ERROR: board:plan is a Notes board/);
+    expect(await t.run(t.host.showBoard({ board: "ghost", ids: ["a"] }))).toMatch(/^ERROR: there's no board named "ghost"/);
+  });
+
+  it("update and erase report what they did, singular or plural", async () => {
+    const t = setup({ speed: 0 });
+    await sketch(t);
+    expect(await t.run(t.host.updateBoardElements({ board: "s", changes: [{ id: "a", x: 20 }], explanation: "" }))).toBe("changed 1 element on board:s: a (moved to (20, 0))");
+    expect(await t.run(t.host.deleteBoardElements({ board: "s", ids: ["a", "b"], explanation: "" }))).toBe('erased 2 elements from board:s: a (rectangle "A"), b (rectangle)');
+    expect(await t.run(t.host.deleteBoardElements({ board: "s", ids: [] }))).toBe("ERROR: give the ids of the elements to erase.");
+  });
+
+  it("a drawing that can't be planned changes nothing", async () => {
+    const t = setup({ speed: 0 });
+    await sketch(t);
+    const before = (await t.boards.read("s"))!.content;
+    expect(await t.run(t.host.drawOnBoard({ board: "s", explanation: "", components: [{ component: "slider" as never }] }))).toMatch(/^ERROR: unknown component "slider"/);
+    expect(await t.run(t.host.drawOnBoard({ board: "s", explanation: "", elements: [{ type: "rectangle", id: "a" }] }))).toBe('ERROR: the id "a" is already on the board.');
+    expect((await t.boards.read("s"))!.content).toBe(before);
+  });
+
+  it("Mermaid: no canvas, a canvas that throws, an unreadable answer, one that takes too long, or no elements are each an ERROR", async () => {
+    const draw = (t: ReturnType<typeof setup>) => t.run(t.host.drawOnBoard({ board: "m", explanation: "", mermaid: "graph TD; A-->B" }), 1000);
+    expect(await draw(setup({ speed: 0 }))).toBe("ERROR: couldn't convert the Mermaid diagram: the board canvas isn't available to render it");
+    expect(await draw(setup({ speed: 0, render: async () => Promise.reject(new Error("mermaid exploded")) }))).toBe("ERROR: couldn't convert the Mermaid diagram: mermaid exploded");
+    expect(await draw(setup({ speed: 0, render: async () => ({ ok: true, data: "{nope" }) }))).toBe("ERROR: couldn't convert the Mermaid diagram: the canvas's answer wasn't readable.");
+    expect(await draw(setup({ speed: 0, render: () => new Promise<RenderReply>(() => {}) }))).toBe("ERROR: couldn't convert the Mermaid diagram: rendering took too long");
+    expect(await draw(setup({ speed: 0, render: async () => ({ ok: true, data: JSON.stringify({ elements: "x" }) }) }))).toBe("ERROR: the diagram has no elements.");
+  });
+
+  it("show_board: a degenerate region still shows (at least 1×1); a region with a non-number isn't one", async () => {
+    const t = setup({ speed: 0 });
+    await sketch(t);
+    expect(await t.run(t.host.showBoard({ board: "s", region: { x: 0, y: 0, width: 0, height: -5 } }))).toBe("showing a region of board:s");
+    expect(t.ui.last("board_show")).toEqual({ type: "board_show", path: "board:s", region: { x: 0, y: 0, width: 1, height: 1 } });
+    expect(await t.run(t.host.showBoard({ board: "s", region: { x: 0, y: Number.NaN, width: 1, height: 1 } }))).toBe("ERROR: give ids or a region to show.");
+    expect(await t.run(t.host.showBoard({ board: "s", ids: ["a"] }))).toBe("showing 1 element on board:s");
+  });
+
+  it("create_board: a failing store is an ERROR; list_boards counts one board in the singular", async () => {
+    class Failing extends BoardStore {
+      override async create(): Promise<never> {
+        throw new Error("the disk is full");
+      }
+    }
+    const t = setup({ speed: 0, boards: new Failing(new MemoryPairBoards({ storage: null }), ws) });
+    expect(await t.run(t.host.createBoard({ name: "x", type: "notes", explanation: "Making one." }))).toBe("ERROR: the disk is full");
+    const u = setup({ speed: 0 });
+    await u.boards.create("only", "notes");
+    expect(await u.run(u.host.listBoards())).toMatch(/^1 board:\n- only \(notes, /);
+  });
+
+  it("read_board's snapshot: rendered once per content, 'empty image' when the canvas gives nothing, a note without a canvas", async () => {
+    let renders = 0;
+    const t = setup({ speed: 0, render: async () => (renders++, { ok: true, data: "iVBORw0KGgo=" }) });
+    await sketch(t);
+    await t.run(t.host.readBoardRich({ board: "s" }));
+    expect((await t.run(t.host.readBoardRich({ board: "s" }))).image).toBeDefined();
+    expect(renders).toBe(1);
+    const empty = setup({ speed: 0, boards: t.boards, render: async () => ({ ok: true, data: "" }) });
+    expect((await empty.run(empty.host.readBoardRich({ board: "s" }))).text).toContain("(Snapshot unavailable: empty image.)");
+    const none = setup({ speed: 0, boards: t.boards });
+    expect((await none.run(none.host.readBoardRich({ board: "s" }))).text).toContain("(Snapshot unavailable: the board canvas isn't available to render it.)");
+  });
+});
+
+describe("export_board: refusals and failures", () => {
+  const png = btoa(String.fromCharCode(0x89, 0x50, 0x4e, 0x47, 1, 2));
+  const withSketch = async (render?: (req: RenderRequest) => Promise<RenderReply>, io?: WorkspaceIo) => {
+    const t = setup({ speed: 0, ...(render ? { render } : {}), ...(io ? { io } : {}) });
+    await t.boards.create("login", "sketch");
+    return t;
+  };
+
+  it("a missing board, or a format its type doesn't have", async () => {
+    const t = await withSketch();
+    expect(await t.run(t.host.exportBoard({ board: "ghost", format: "md" }))).toBe(`ERROR: there's no board named "ghost" (list_boards lists them).`);
+    expect(await t.run(t.host.exportBoard({ board: "login", format: "md" }))).toBe("ERROR: a Sketch board exports as excalidraw, svg or png.");
+    expect(await t.host.exportForNavigator({ board: "ghost", format: "md" })).toEqual({ ok: false, error: `there's no board named "ghost".` });
+    expect(await t.host.exportForNavigator({ board: "login", format: "md" })).toEqual({ ok: false, error: "a Sketch board exports as excalidraw, svg or png." });
+  });
+
+  it("a render that fails, gives nothing, or gives the wrong kind of file writes nothing", async () => {
+    expect(await (async (t) => t.run(t.host.exportBoard({ board: "login", format: "svg" })))(await withSketch(async () => ({ ok: false, error: "no canvas" })))).toBe("ERROR: couldn't render the SVG: no canvas");
+    expect(await (async (t) => t.run(t.host.exportBoard({ board: "login", format: "png" })))(await withSketch(async () => ({ ok: true, data: "" })))).toBe("ERROR: no PNG to write.");
+    expect(await (async (t) => t.run(t.host.exportBoard({ board: "login", format: "svg" })))(await withSketch(async () => ({ ok: true, data: "<html></html>" })))).toBe("ERROR: that isn't an SVG.");
+    const t = await withSketch(async () => ({ ok: true, data: btoa("GIF89a") }));
+    expect(await t.run(t.host.exportBoard({ board: "login", format: "png" }))).toBe("ERROR: that isn't a PNG.");
+    expect(t.io.files.size).toBe(0);
+  });
+
+  it("a workspace that can't write pictures, an export changed meanwhile, and a failing write", async () => {
+    // A workspace with no binary writes (writeBinary is optional on WorkspaceIo).
+    const noBinary = Object.defineProperty(new MemIo(), "writeBinary", { value: undefined });
+    const t = await withSketch(async () => ({ ok: true, data: png }), noBinary);
+    expect(await t.run(t.host.exportBoard({ board: "login", format: "png" }))).toBe("ERROR: writing pictures is not available here.");
+
+    class Racing extends MemIo {
+      override async commit(): Promise<CommitOutcome> {
+        return "conflict";
+      }
+    }
+    const r = await withSketch(undefined, new Racing());
+    expect(await r.run(r.host.exportBoard({ board: "login", format: "excalidraw" }))).toBe("ERROR: design/login.excalidraw changed while it was exported; try again.");
+    expect(await r.host.exportForNavigator({ board: "login", format: "excalidraw" })).toEqual({ ok: false, error: "design/login.excalidraw changed while it was exported; try again." });
+
+    class Broken extends MemIo {
+      override async commit(): Promise<CommitOutcome> {
+        throw new Error("read-only file system");
+      }
+    }
+    const b = await withSketch(undefined, new Broken());
+    expect(await b.run(b.host.exportBoard({ board: "login", format: "excalidraw" }))).toBe("ERROR: read-only file system");
+  });
+
+  it("the agent's explanation is spoken before it exports", async () => {
+    const t = await withSketch();
+    expect(await t.run(t.host.exportBoard({ board: "login", format: "excalidraw", explanation: "Saving it to the repo." }))).toBe("exported board:login to design/login.excalidraw");
+    expect(t.ui.of("sentence_start").map((s) => s.text)).toContain("Saving it to the repo.");
+    expect(t.ui.transcriptLog).toContainEqual({ role: "agent", text: "Saving it to the repo." });
+  });
+});
+
+describe("board saves the store won't take", () => {
+  const untilScenes = async (t: ReturnType<typeof setup>, n: number) => {
+    for (let i = 0; i < 60 && t.ui.of("editor_scene").length < n; i++) {
+      await settle();
+      await t.clock.advance(50);
+    }
+  };
+
+  it("a drawing too big to save is an ERROR and the board is unchanged", async () => {
+    const boards = new BoardStore(new MemoryPairBoards({ storage: null }), ws, { maxBytes: 1500 });
+    const t = setup({ speed: 0, boards });
+    await boards.create("s", "sketch");
+    const before = (await boards.read("s"))!.content;
+    expect(await t.run(t.host.drawOnBoard({ board: "s", explanation: "", elements: Array.from({ length: 4 }, (_, i) => ({ type: "rectangle" as const, id: `b${i}`, label: `Box ${i}` })) }))).toMatch(/^ERROR: board:s is too big to save/);
+    expect((await boards.read("s"))!.content).toBe(before);
+  });
+
+  it("an element id someone else added meanwhile can't be merged: an ERROR that says to read the board again", async () => {
+    const t = setup();
+    await t.boards.create("s", "sketch");
+    const p = t.host.drawOnBoard({ board: "s", explanation: "", elements: [{ type: "rectangle", id: "email", label: "Email" }] });
+    await untilScenes(t, 1);
+    const now = (await t.boards.read("s"))!;
+    await t.boards.write("s", JSON.stringify({ ...JSON.parse(now.content), elements: [shapeElement("rectangle", "email", 500, 0, 10, 10)] }), now.content);
+    expect(await t.run(p)).toBe("ERROR: board:s changed meanwhile in a way that can't be merged; read it again (read_board) and redo the change.");
+    expect(JSON.parse((await t.boards.read("s"))!.content).elements.map((e: { x: number }) => e.x)).toEqual([500]);
+  });
+
+  it("an interrupted change whose save is refused says it was NOT saved", async () => {
+    const boards = new BoardStore(new MemoryPairBoards({ storage: null }), ws, { maxBytes: 2500 });
+    const t = setup({ boards });
+    await boards.create("s", "sketch");
+    await t.run(t.host.drawOnBoard({ board: "s", explanation: "", elements: [{ type: "rectangle", id: "a", x: 0, y: 0, width: 10, height: 10 }] }));
+    const drawn = t.ui.of("editor_scene").length;
+    // The first step alone (a restyle) is already too big; it's interrupted before the move.
+    const p = t.host.updateBoardElements({ board: "s", explanation: "", changes: [{ id: "a", stroke_color: "x".repeat(3000) }, { id: "a", x: 300 }] });
+    await untilScenes(t, drawn + 1);
+    t.router.onUtterance("hold on");
+    expect(await t.run(p)).toMatch(/^INTERRUPTED by the navigator\. Their words: "hold on"\..*The change to board:s was NOT saved: board:s is too big to save/s);
+  });
+
+  it("a note too big to save is an ERROR; typing into a note replaced by a sketch meanwhile is refused", async () => {
+    const boards = new BoardStore(new MemoryPairBoards({ storage: null }), ws, { maxBytes: 10 });
+    const t = setup({ speed: 0, boards });
+    await boards.create("plan", "notes");
+    expect(await t.run(t.host.typeCode({ path: "board:plan", code: "far more than ten bytes", explanation: "" }))).toMatch(/^ERROR: board:plan is too big to save/);
+    expect(await t.run(t.host.replaceCode({ path: "board:ghost", find: "a", replace: "b", explanation: "" }))).toMatch(/^ERROR: there's no board named "ghost" \(list_boards lists them; type_code creates a Notes board\)\./);
   });
 });

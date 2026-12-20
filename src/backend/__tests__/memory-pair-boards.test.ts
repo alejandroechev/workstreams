@@ -71,3 +71,24 @@ describe("MemoryPairBoards (the in-memory board store, ADR 062)", () => {
     await expect(port.writeBinaryFile("/w", "/etc/x.png", "AA==")).rejects.toThrow(/outside/);
   });
 });
+
+describe("MemoryPairBoards: edge cases", () => {
+  it("the root folder stays itself; stored junk reads as no boards", async () => {
+    const { canonicalFolder } = await import("../memory-pair-boards");
+    expect(canonicalFolder("/")).toBe("/");
+    expect(canonicalFolder("/work/a//")).toBe("/work/a");
+    for (const junk of ["{oops", '{"not":"rows"}']) {
+      const s = storage();
+      s.setItem("ws-memory-pair-boards", junk);
+      expect(await new MemoryPairBoards({ storage: s }).listBoards("/work")).toEqual([]);
+    }
+  });
+
+  it("renaming refuses a bad name and a board that's gone", async () => {
+    const port = new MemoryPairBoards({ storage: null });
+    const meta = await port.createBoard("/w", "plan", "notes");
+    await expect(port.renameBoard("/w", meta.id, "a/b")).rejects.toThrow(/can't contain/);
+    await port.deleteBoard("/w", meta.id);
+    await expect(port.renameBoard("/w", meta.id, "roadmap")).rejects.toThrow("That board no longer exists.");
+  });
+});

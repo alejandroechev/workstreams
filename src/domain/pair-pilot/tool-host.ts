@@ -707,8 +707,8 @@ export class ToolHost {
   }
 
   /**
-   * The navigator's Export (ADR 062): written now (at live), a step like the
-   * agent's. Bound to the board they asked for (`boardId`, not one that
+   * The navigator's Export (ADR 062): written now — never held, like their
+   * edits at the wheel — a step like the agent's. Bound to the board they asked for (`boardId`, not one that
    * replaced it) as they saw it (`content`): anything else exports nothing.
    */
   async exportForNavigator(args: { board: string; format: ExportFormat; folder?: string; boardId?: string; content?: string }): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
@@ -720,8 +720,8 @@ export class ToolHost {
     if (args.content !== undefined && now.content !== args.content) return { ok: false, error: `board:${now.name} changed since it was saved; nothing was exported.` };
     const prepared = await this.exportData(now, args.format, args.folder);
     if (typeof prepared === "string") return { ok: false, error: prepared.replace(/^ERROR: /, "") };
-    const done = await this.atLive("write", undefined, () => this.writeExport(prepared));
-    const out = done ? await done.value : "ERROR: not exported.";
+    // The navigator's own action: not held by the gate that holds the agent (paused, or at the wheel).
+    const out = await this.writeExport(prepared);
     return out.startsWith("ERROR") ? { ok: false, error: out.replace(/^ERROR: /, "") } : { ok: true, path: prepared.rel };
   }
 

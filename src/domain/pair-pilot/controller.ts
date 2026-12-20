@@ -1804,6 +1804,7 @@ export class PairController {
    */
   async exportBoard(path: string, format: ExportFormat, folder = "design"): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
     if (!this.boardStore) return { ok: false, error: "Design boards aren't available here." };
+    if (this.playback.behind) return { ok: false, error: "Not exported: go back to live first." };
     if (this.drive) await this.driveFlush();
     const saved = await this.flushBoardSaves(BOARD_EXPORT_WAIT_MS);
     if (!saved.ok) return { ok: false, error: `Not exported: your latest change to ${path} isn't saved (${saved.message}).` };

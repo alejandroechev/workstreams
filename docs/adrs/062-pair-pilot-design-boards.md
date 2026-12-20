@@ -141,7 +141,9 @@ unavailable.
 - **Before a message or an export** my board saves are flushed and awaited
   with one absolute deadline (`SaveBarrier`); a refusal ends the wait as such.
   The navigator's export is bound to the board's id and saved content; it is a
-  normal file change (a step in Changes, a file in Files).
+  normal file change (a step in Changes, a file in Files), written at once —
+  never held like the agent (player paused, at the wheel) — and refused while
+  rewound.
 
 ### CLI parity
 
