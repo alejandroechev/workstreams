@@ -50,7 +50,7 @@ pub const WRITE_BUILTINS: [&str; 3] = ["edit", "create", "apply_patch"];
 
 /// What a built-in write the tile applied tells the agent (it is a denial to the SDK).
 pub const APPLIED_RESULT: &str = "Applied in the navigator's shared editor (typed live). The file now contains your change; do not retry.";
-pub const CUSTOM_TOOLS: [&str; 7] = [
+pub const CUSTOM_TOOLS: [&str; 15] = [
     "say",
     "type_code",
     "replace_code",
@@ -58,7 +58,53 @@ pub const CUSTOM_TOOLS: [&str; 7] = [
     "ask_navigator",
     "delete_file",
     "show_file",
+    // Design boards (ADR 062).
+    "create_board",
+    "list_boards",
+    "read_board",
+    "draw_on_board",
+    "update_board_elements",
+    "delete_board_elements",
+    "show_board",
+    "export_board",
 ];
+
+/// A tile result carrying pictures (read_board's PNG, ADR 062): the marker
+/// the tile puts before `{"text", "images": [{"data", "mimeType"}]}`.
+pub const RICH_RESULT_PREFIX: &str = "\u{0}ws-rich-result\u{0}";
+
+/// The tile's result as the SDK takes it: text, or text plus binary results
+/// for the model (images) when the tile wrapped them.
+pub fn tool_result(result: String) -> copilot_sdk::ToolResult {
+    let Some(rest) = result.strip_prefix(RICH_RESULT_PREFIX) else {
+        return copilot_sdk::ToolResult::Text(result);
+    };
+    let Ok(v) = serde_json::from_str::<Value>(rest) else {
+        return copilot_sdk::ToolResult::Text(rest.to_string());
+    };
+    let text = v["text"].as_str().unwrap_or_default().to_string();
+    let images: Vec<copilot_sdk::types::ToolBinaryResult> = v["images"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|img| {
+                    Some(copilot_sdk::types::ToolBinaryResult {
+                        data: img["data"].as_str()?.to_string(),
+                        mime_type: img["mimeType"].as_str()?.to_string(),
+                        r#type: "image".to_string(),
+                        description: None,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if images.is_empty() {
+        return copilot_sdk::ToolResult::Text(text);
+    }
+    copilot_sdk::ToolResult::Expanded(
+        copilot_sdk::types::ToolResultExpanded::new(text, "success").with_binary_results(images),
+    )
+}
 
 /// The result a tool call gets when the turn was stopped under it.
 pub const ABORTED_RESULT: &str =
@@ -76,6 +122,7 @@ How to work:
 - Run project tooling yourself with run_command — it may write the files it generates: installing dependencies (npm install, pnpm/yarn/bun add, pip install, cargo add, …), builds, code generators and formatters. Don't ask the navigator to run them. The files they change show to the navigator as steps. Only hand-written source must be typed with type_code or replace_code.
 - You may read files with view, glob and grep, and use web_fetch, web_search, the MCP servers' tools and sub-agents (task) when they help; the navigator sees each call and its result. Everything waits while the navigator is rewound or has the wheel.
 - Never create, edit, move or delete files with run_command (except a move with `git mv`, below; no touch, rm, mv, cp, mkdir, sed -i, redirections like > or >>, tee, heredocs into files, git checkout/restore/apply, or scripts that write files) — not even if the navigator asks. Every file change must be typed with type_code or replace_code so the navigator watches it; an empty file is type_code with empty code. such commands are refused (project tooling is fine, above). To move or rename a file, use run_command with `git mv` (it shows as a step; plain mv is refused). To delete a file or a folder, use delete_file (rm is refused).
+- Design boards: the workspace has Notes boards (Markdown, with Mermaid diagrams) and Sketch boards (Excalidraw canvases), kept in Workstreams, not in the repo; each prompt ends with a "[Boards]" list. When a discussion calls for a plan, a list, pseudocode, a diagram or a UI sketch, create a board (create_board) and work there. Address a board as the path board:<name>: write Notes boards with type_code / replace_code (paced and narrated like code); draw on Sketch boards with draw_on_board (Mermaid, primitives or the wireframe kit), change their elements by id with update_board_elements / delete_board_elements, read any board with read_board (it lists the element ids), and point at elements while you explain with show_board. You can't rename or delete boards: the navigator does that. Boards stay out of the repo: use export_board only when the navigator asks to put a board in the repo.
 - Use say for anything else you want to tell the navigator (greetings, summaries, answers). Keep spoken text short and conversational: plain sentences, no markdown, no code, no bullet lists, no file contents. Say "fizzbuzz dot js", not code.
 - At natural decision points (design choices, ambiguous requirements, before something big or destructive) check in with ask_navigator and follow their answer. When you need the navigator to run something (a command you may not run, a login, a manual step), put the exact command in the question — they can copy it from the card.
 - If a tool result starts with "INTERRUPTED" or "SKIPPED", the navigator cut in. First answer their words briefly with say (or do what they ask), then continue the task. An interrupted edit is usually PARTLY applied and saved: the result tells you exactly what is in the file and how to finish it (append the remaining code, or replace the partial text). If it says the edit was NOT applied, redo it if still appropriate.
@@ -100,9 +147,9 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "type_code",
-            description: "Type code into a workspace file at human pace after speaking `explanation` aloud, then save it. mode 'overwrite' (default) replaces the whole file with `code` (only the lines that differ are retyped); mode 'append' adds `code` to the end. Keep each call to roughly 5–40 lines. Returns 'typed N chars into <path>' or an INTERRUPTED message (the part typed so far is usually saved; the message says how to finish).",
+            description: "Type code into a workspace file (or Markdown into a Notes board, path board:<name>; a missing board is created) at human pace after speaking `explanation` aloud, then save it. mode 'overwrite' (default) replaces the whole file with `code` (only the lines that differ are retyped); mode 'append' adds `code` to the end. Keep each call to roughly 5–40 lines. Returns 'typed N chars into <path>' or an INTERRUPTED message (the part typed so far is usually saved; the message says how to finish).",
             parameters: json!({"type":"object","properties":{
-                "path":{"type":"string","description":"File path relative to the workspace root."},
+                "path":{"type":"string","description":"File path relative to the workspace root, or board:<name> for a Notes board."},
                 "code":{"type":"string","description":"The exact code to type."},
                 "explanation":{"type":"string","description":"One or two spoken sentences: what you're typing and why."},
                 "title":{"type":"string","description":"A 2–5 word chapter title for this edit, e.g. \"Create the fizzbuzz function\"."},
@@ -111,9 +158,9 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "replace_code",
-            description: "Replace an exact snippet in an existing workspace file: highlights `find`, speaks `explanation`, then visibly retypes only the parts of `replace` that differ, then saves. `find` must occur exactly once (copy it exactly, including indentation). Returns an error if not found exactly once, or an INTERRUPTED message (the part done so far is usually saved; the message says how to finish).",
+            description: "Replace an exact snippet in an existing workspace file (or a Notes board, path board:<name>): highlights `find`, speaks `explanation`, then visibly retypes only the parts of `replace` that differ, then saves. `find` must occur exactly once (copy it exactly, including indentation). Returns an error if not found exactly once, or an INTERRUPTED message (the part done so far is usually saved; the message says how to finish).",
             parameters: json!({"type":"object","properties":{
-                "path":{"type":"string","description":"File path relative to the workspace root."},
+                "path":{"type":"string","description":"File path relative to the workspace root, or board:<name> for a Notes board."},
                 "find":{"type":"string","description":"Exact existing text to replace (must match exactly once)."},
                 "replace":{"type":"string","description":"Replacement text."},
                 "explanation":{"type":"string","description":"One or two spoken sentences: what you're changing and why."},
@@ -146,13 +193,141 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             name: "show_file",
             description: "Show the navigator a file, optionally a range of lines: the editor opens it, scrolls there and outlines those lines, then you speak `explanation`. Use it to point at existing code before or while discussing it; it never edits. Returns \"showing <path>\" (with the lines), an ERROR (no such file, a folder, outside the workspace), or an INTERRUPTED message.",
             parameters: json!({"type":"object","properties":{
-                "path":{"type":"string","description":"Workspace-relative file path."},
+                "path":{"type":"string","description":"Workspace-relative file path, or board:<name> for a Notes board."},
                 "start_line":{"type":"integer","description":"First line to outline (1-based). Omit to show the file without an outline."},
                 "end_line":{"type":"integer","description":"Last line to outline (default: start_line)."},
                 "explanation":{"type":"string","description":"One or two spoken sentences about what they're looking at."}
             },"required":["path"]}),
         },
+        ToolSpec {
+            name: "create_board",
+            description: "Create a design board in Workstreams (not in the repo): type 'notes' (Markdown: plans, lists, API pseudocode, ```mermaid diagrams — write it with type_code / replace_code on board:<name>) or 'sketch' (an Excalidraw canvas — draw with draw_on_board). It opens for the navigator. Speaks `explanation` first. Returns 'created the … board board:<name>' or an ERROR (a board with that name exists).",
+            parameters: json!({"type":"object","properties":{
+                "name":{"type":"string","description":"The board's name (short, e.g. 'login flow')."},
+                "type":{"type":"string","enum":["notes","sketch"],"description":"notes: Markdown (plans, lists, pseudocode, Mermaid); sketch: an Excalidraw canvas (UI sketches, diagrams)."},
+                "explanation":{"type":"string","description":"One spoken sentence on why (spoken first)."}
+            },"required":["name","type"]}),
+        },
+        ToolSpec {
+            name: "list_boards",
+            description: "List the workspace's design boards: each name, type (notes or sketch) and last change. Read one with read_board.",
+            parameters: json!({"type":"object","properties":{}}),
+        },
+        ToolSpec {
+            name: "read_board",
+            description: "Read a design board: a Notes board's Markdown, or a Sketch board as text — each element's id, type, label, position and size, its group and frame, and the connections (arrow from → to, with its label). Use the ids to change elements. The navigator sees the board. Returns the text (for a Sketch board, a PNG snapshot of it too), or an ERROR.",
+            parameters: json!({"type":"object","properties":{"board": board_arg()},"required":["board"]}),
+        },
+        ToolSpec {
+            name: "draw_on_board",
+            description: "Draw on a Sketch board (an Excalidraw canvas the navigator watches) at human pace: speaks `explanation` first, then each element pops in, labels are typed, arrows come after both ends, and the view follows. Give ONE of: `mermaid` (a flowchart, sequence, class or state diagram), `elements` (primitives: rectangle, ellipse, diamond, text, line, arrow between element ids, frame — positions and sizes optional), or `components` (wireframe-kit UI parts: button, text_input, checkbox, toggle, select, card, list, table, navbar, sidebar, tabs, modal, image, text_block — each becomes ordinary shapes, grouped, laid out top to bottom). A missing board is created as a Sketch board. Returns 'drew N elements on board:<name>: <id> (<type> \"label\"), …' (the ids to change them later), an ERROR, or an INTERRUPTED message (what was drawn is kept; it lists what wasn't).",
+            parameters: json!({"type":"object","properties":{
+                "board": board_arg(),
+                "explanation":{"type":"string","description":"One or two spoken sentences: what you're drawing and why (spoken before the drawing starts)."},
+                "title":{"type":"string","description":TITLE_HINT},
+                "mermaid":{"type":"string","description":"A Mermaid diagram (flowchart, sequence, class or state) to draw."},
+                "elements":{"type":"array","items":primitive_schema(),"description":"Primitive elements to draw, in order (arrows come after their ends)."},
+                "components":{"type":"array","items":component_schema(),"description":"Wireframe-kit components, laid out top to bottom unless given x/y."}
+            },"required":["board","explanation"]}),
+        },
+        ToolSpec {
+            name: "update_board_elements",
+            description: "Change elements already on a Sketch board by their ids (read_board lists them): move (x, y), resize (width, height), relabel (label) or restyle (stroke_color, background_color). Speaks `explanation` first; each change is animated (a move glides, a relabel is typed) and is a chapter the navigator can rewind. An unknown id is an ERROR and nothing changes. Returns 'changed N elements on board:<name>: …', an ERROR, or an INTERRUPTED message.",
+            parameters: json!({"type":"object","properties":{
+                "board": board_arg(),
+                "explanation":{"type":"string","description":"One or two spoken sentences: what you're changing and why (spoken first)."},
+                "title":{"type":"string","description":TITLE_HINT},
+                "changes":{"type":"array","items":change_schema(),"description":"One entry per element: its id and what changes."}
+            },"required":["board","explanation","changes"]}),
+        },
+        ToolSpec {
+            name: "delete_board_elements",
+            description: "Erase elements from a Sketch board by their ids (read_board lists them); a shape's label goes with it, arrows to it come loose. Speaks `explanation` first; a chapter. An unknown id is an ERROR and nothing is erased. Returns 'erased N elements from board:<name>: …', an ERROR, or an INTERRUPTED message.",
+            parameters: json!({"type":"object","properties":{
+                "board": board_arg(),
+                "explanation":{"type":"string","description":"One spoken sentence: what you're erasing and why (spoken first)."},
+                "title":{"type":"string","description":TITLE_HINT},
+                "ids":{"type":"array","items":{"type":"string"},"description":"The ids of the elements to erase (read_board lists them)."}
+            },"required":["board","explanation","ids"]}),
+        },
+        ToolSpec {
+            name: "show_board",
+            description: "Point the navigator at elements (ids) or a region of a Sketch board: the board opens, the view glides there and outlines them while you speak `explanation`. It never changes the board and isn't a chapter. Returns 'showing N elements on board:<name>' or an ERROR (no such board or element).",
+            parameters: json!({"type":"object","properties":{
+                "board": board_arg(),
+                "ids":{"type":"array","items":{"type":"string"},"description":"The elements to point at (read_board lists the ids)."},
+                "region":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"width":{"type":"number"},"height":{"type":"number"}},"required":["x","y","width","height"],"description":"Or a region of the board."},
+                "explanation":{"type":"string","description":"One or two spoken sentences on what they're looking at."}
+            },"required":["board"]}),
+        },
+        ToolSpec {
+            name: "export_board",
+            description: "Write a design board into the workspace — ONLY when the navigator asks you to put a board in the repo: a Notes board as .md, a Sketch board as .excalidraw, .svg or .png, into `folder` (default design/), as <folder>/<board-name>.<ext> (replacing an earlier export). The navigator sees it as a step. Returns 'exported board:<name> to <path>' or an ERROR.",
+            parameters: json!({"type":"object","properties":{
+                "board": board_arg(),
+                "format":{"type":"string","enum":["md","excalidraw","svg","png"],"description":"md for a Notes board; excalidraw, svg or png for a Sketch board."},
+                "folder":{"type":"string","description":"The workspace folder to write it in (default design/)."},
+                "explanation":{"type":"string","description":"One spoken sentence (spoken first)."}
+            },"required":["board","format"]}),
+        },
     ]
+}
+
+const TITLE_HINT: &str = "A short chapter title for this step, 2–6 words (e.g. 'Draw the login flow'). Shown on its card and in the timeline.";
+
+fn board_arg() -> Value {
+    json!({"type":"string","description":"The board's name (board:<name> works too)."})
+}
+
+/// A primitive element for draw_on_board (Kaksin's shape).
+fn primitive_schema() -> Value {
+    json!({"type":"object","properties":{
+        "type":{"type":"string","enum":["rectangle","ellipse","diamond","text","line","arrow","frame"],"description":"rectangle, ellipse, diamond, text, line, arrow (between two elements) or frame."},
+        "id":{"type":"string","description":"A stable id for the element (default: made from its label)."},
+        "x":{"type":"number","description":"Left, in board units (default: laid out below what's there)."},
+        "y":{"type":"number","description":"Top, in board units (y grows downwards)."},
+        "width":{"type":"number"},
+        "height":{"type":"number"},
+        "label":{"type":"string","description":"Text inside a shape, an arrow's label, a frame's name."},
+        "text":{"type":"string","description":"A text element's text."},
+        "from":{"type":"string","description":"An arrow's start: an element id (or its exact label)."},
+        "to":{"type":"string","description":"An arrow's end: an element id (or its exact label)."},
+        "points":{"type":"array","items":{"type":"array","items":{"type":"number"}},"description":"A line's points, absolute [[x, y], …]."},
+        "stroke_color":{"type":"string","description":"e.g. #1e1e1e"},
+        "background_color":{"type":"string","description":"e.g. #a5d8ff"},
+        "font_size":{"type":"number"},
+        "frame":{"type":"string","description":"The id of a frame this element goes in."}
+    },"required":["type"]})
+}
+
+/// A wireframe-kit component for draw_on_board.
+fn component_schema() -> Value {
+    json!({"type":"object","properties":{
+        "component":{"type":"string","enum":["button","text_input","checkbox","toggle","select","card","list","table","navbar","sidebar","tabs","modal","image","text_block"],"description":"A wireframe-kit component; it becomes ordinary shapes, grouped."},
+        "id":{"type":"string","description":"A stable id for its main element."},
+        "label":{"type":"string","description":"Its text: the button's caption, the input's label, the card's title…"},
+        "x":{"type":"number"},
+        "y":{"type":"number"},
+        "width":{"type":"number"},
+        "height":{"type":"number"},
+        "items":{"type":"array","items":{"type":"string"},"description":"Items: a list's, sidebar's, navbar's, tabs', select's, card's or modal's lines; a text input's placeholder."},
+        "rows":{"type":"array","items":{"type":"array","items":{"type":"string"}},"description":"A table's rows; the first is the header."},
+        "checked":{"type":"boolean","description":"A checkbox or toggle that's on."}
+    },"required":["component"]})
+}
+
+/// One element's change for update_board_elements.
+fn change_schema() -> Value {
+    json!({"type":"object","properties":{
+        "id":{"type":"string","description":"The element's id (read_board lists them)."},
+        "x":{"type":"number","description":"Move: the new left."},
+        "y":{"type":"number","description":"Move: the new top."},
+        "width":{"type":"number","description":"Resize: the new width."},
+        "height":{"type":"number","description":"Resize: the new height."},
+        "label":{"type":"string","description":"Relabel: its new text (a shape's label, a text's text, an arrow's label, a frame's name)."},
+        "stroke_color":{"type":"string","description":"Restyle: the stroke colour."},
+        "background_color":{"type":"string","description":"Restyle: the fill colour."}
+    },"required":["id"]})
 }
 
 /// Where engine output goes: the tile, as Tauri events (a recorder in tests).
@@ -2390,7 +2565,7 @@ impl copilot_sdk::tool::ToolHandler for RelayTool {
                 invocation.arguments,
             )
             .await;
-        Ok(copilot_sdk::ToolResult::Text(result))
+        Ok(tool_result(result))
     }
 }
 
@@ -4721,6 +4896,112 @@ mod tests {
             .description
             .contains("put the exact command in the question"));
         assert!(SYSTEM_PROMPT.contains("put the exact command in the question"));
+    }
+
+    #[test]
+    fn design_board_tools_are_custom_tools_with_kaksins_parameters_adr_062() {
+        let board_tools = [
+            "create_board",
+            "list_boards",
+            "read_board",
+            "draw_on_board",
+            "update_board_elements",
+            "delete_board_elements",
+            "show_board",
+            "export_board",
+        ];
+        let specs = tool_specs();
+        for name in board_tools {
+            assert!(CUSTOM_TOOLS.contains(&name), "{name}");
+            assert!(specs.iter().any(|t| t.name == name), "{name}");
+        }
+        let spec = |name: &str| specs.iter().find(|t| t.name == name).unwrap();
+        let draw = spec("draw_on_board");
+        for p in [
+            "board",
+            "explanation",
+            "title",
+            "mermaid",
+            "elements",
+            "components",
+        ] {
+            assert!(draw.parameters["properties"][p].is_object(), "{p}");
+        }
+        let kit = draw.parameters["properties"]["components"]["items"]["properties"]["component"]
+            ["enum"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(kit, 14);
+        let primitives =
+            &draw.parameters["properties"]["elements"]["items"]["properties"]["type"]["enum"];
+        assert_eq!(
+            primitives,
+            &json!([
+                "rectangle",
+                "ellipse",
+                "diamond",
+                "text",
+                "line",
+                "arrow",
+                "frame"
+            ])
+        );
+        assert_eq!(draw.parameters["required"], json!(["board", "explanation"]));
+        assert_eq!(
+            spec("create_board").parameters["properties"]["type"]["enum"],
+            json!(["notes", "sketch"])
+        );
+        assert_eq!(
+            spec("export_board").parameters["properties"]["format"]["enum"],
+            json!(["md", "excalidraw", "svg", "png"])
+        );
+        assert!(spec("export_board")
+            .description
+            .contains("ONLY when the navigator asks"));
+        assert!(
+            spec("update_board_elements").parameters["properties"]["changes"]["items"]
+                ["properties"]["id"]
+                .is_object()
+        );
+        assert_eq!(
+            spec("delete_board_elements").parameters["required"],
+            json!(["board", "explanation", "ids"])
+        );
+        assert!(spec("show_board").parameters["properties"]["region"].is_object());
+        assert!(spec("read_board").description.contains("PNG snapshot"));
+        // The text tools take board:<name> paths.
+        for name in ["type_code", "replace_code", "show_file"] {
+            assert!(
+                spec(name).parameters["properties"]["path"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("board:<name>"),
+                "{name}"
+            );
+        }
+        assert!(SYSTEM_PROMPT.contains("Design boards"));
+        assert!(SYSTEM_PROMPT.contains("use export_board only when the navigator asks"));
+        assert!(SYSTEM_PROMPT.contains("You can't rename or delete boards"));
+    }
+
+    #[test]
+    fn a_rich_tile_result_reaches_the_model_as_text_plus_a_png_adr_062() {
+        let plain = tool_result("hello".to_string());
+        assert!(matches!(plain, copilot_sdk::ToolResult::Text(ref t) if t == "hello"));
+        let rich = format!(
+            "{RICH_RESULT_PREFIX}{}",
+            json!({"text": "A sketch.", "images": [{"data": "iVBORw0KGgo=", "mimeType": "image/png"}]})
+        );
+        let v = serde_json::to_value(tool_result(rich)).unwrap();
+        assert_eq!(v["textResultForLlm"], "A sketch.");
+        assert_eq!(v["resultType"], "success");
+        assert_eq!(v["binaryResultsForLlm"][0]["mimeType"], "image/png");
+        assert_eq!(v["binaryResultsForLlm"][0]["type"], "image");
+        assert_eq!(v["binaryResultsForLlm"][0]["data"], "iVBORw0KGgo=");
+        // A broken envelope still reaches the model, as text.
+        let broken = tool_result(format!("{RICH_RESULT_PREFIX}nope"));
+        assert!(matches!(broken, copilot_sdk::ToolResult::Text(ref t) if t == "nope"));
     }
 
     #[test]

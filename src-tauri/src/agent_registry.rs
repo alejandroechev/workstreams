@@ -921,6 +921,38 @@ pub const COMMANDS: &[Command] = &[
         handler: pair_files,
     },
     Command {
+        id: "pair.boards",
+        log_params: &[],
+        summary: "List the Pair Pilot tile's design boards (ADR 062): the workspace folder's Notes (Markdown) and Sketch (Excalidraw) boards, kept in Workstreams' database (never in the repo), as boards = [{name, type: notes|sketch, updated_at (ms epoch), changed (\"3 min ago\")}] by name, like its Boards pane",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_boards,
+    },
+    Command {
+        id: "pair.board",
+        log_params: &["name"],
+        summary: "Read a Pair Pilot design board as text, like the agent's read_board (ADR 062): {name, type, text} — a Notes board's Markdown, or a Sketch board described element by element (id, type, label, position and size, groups, frames, and the connections arrow from → to) (params: name = the board's name, board:<name> works too)",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_board,
+    },
+    Command {
+        id: "pair.board.create",
+        log_params: &["type", "name"],
+        summary: "Create a Pair Pilot design board in the workspace folder, like the Boards pane's New board (ADR 062): type = notes (Markdown with a live preview, Mermaid included) or sketch (an Excalidraw canvas); name = 1–60 characters, no / or \\, unique in any case. Every Pair Pilot tile on the folder sees it; nothing is written in the workspace. Returns board = {id, name, type}",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_board_create,
+    },
+    Command {
+        id: "pair.board.export",
+        log_params: &["name", "format", "dir"],
+        summary: "Export a Pair Pilot design board into the workspace, like its Export… button (ADR 062): a Notes board as format = md, a Sketch board as excalidraw, svg or png, written to <dir>/<board-name>.<ext> (dir = a workspace folder, default design; never outside it or .git), replacing an earlier export. Your unsaved board edits are saved first; the file is a normal change (a step in Changes). Returns path",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_board_export,
+    },
+    Command {
         id: "pair.seek",
         log_params: &["beats", "edit", "chapter", "to"],
         summary: "Move the Pair Pilot player (view-only; the agent holds while behind live). One of: edit = ±n edits from the current one, playing from that edit's card (past the last is live), like Option+→; to = edit-start, the start of the current edit, like ↺ / Option+←; chapter = n, the start of edit n (1-based), like a chapter on the timeline; beats = ±n beats (a sentence, an edit or a command), pausing there",
@@ -3597,6 +3629,9 @@ fn pair_relay(
             validate_pair_selections(selections)?;
         }
     }
+    if cmd.starts_with("pair.board") {
+        validate_pair_board_params(cmd, params)?;
+    }
     if cmd == "pair.seek" {
         validate_pair_seek(params)?;
     }
@@ -3768,6 +3803,83 @@ fn pair_files(
     params: &serde_json::Value,
 ) -> Result<CommandOutcome, AgentError> {
     pair_relay(context, "pair.files", params)
+}
+
+fn pair_boards(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.boards", params)
+}
+
+fn pair_board(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.board", params)
+}
+
+fn pair_board_create(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.board.create", params)
+}
+
+fn pair_board_export(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.board.export", params)
+}
+
+/// `pair.board*`'s parameters (ADR 062), checked before the tile is asked:
+/// a board name (as the board store checks it), a type, an export format and
+/// a folder inside the workspace.
+fn validate_pair_board_params(cmd: &str, params: &serde_json::Value) -> Result<(), AgentError> {
+    let text = |key: &str| {
+        params
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let bad = |message: String, hint: &str| AgentError::new("BAD_PARAMS", message, hint);
+    if cmd == "pair.boards" {
+        return Ok(());
+    }
+    let Some(name) = text("name") else {
+        return Err(bad(format!("{cmd} needs name"), "Pass name=<board name>."));
+    };
+    let name = name.strip_prefix("board:").unwrap_or(name);
+    if let Some(problem) = crate::pair_boards::name_problem(name) {
+        return Err(bad(problem, "Pick another board name."));
+    }
+    if cmd == "pair.board.create" && !matches!(text("type"), Some("notes") | Some("sketch")) {
+        return Err(bad(
+            "pair.board.create needs type = notes or sketch".into(),
+            "Pass type=notes or type=sketch.",
+        ));
+    }
+    if cmd == "pair.board.export" {
+        if !matches!(text("format"), Some("md" | "excalidraw" | "svg" | "png")) {
+            return Err(bad(
+                "pair.board.export needs format = md, excalidraw, svg or png".into(),
+                "A Notes board exports as md; a Sketch board as excalidraw, svg or png.",
+            ));
+        }
+        if let Some(dir) = text("dir") {
+            let d = dir.replace('\\', "/");
+            let absolute = d.starts_with('/') || d.as_bytes().get(1) == Some(&b':');
+            if absolute || d.split('/').any(|part| part == ".." || part == ".git") {
+                return Err(bad(
+                    format!("pair.board.export's dir {dir} is not a folder inside the workspace"),
+                    "Pass a workspace-relative folder like design or docs/design.",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn pair_seek(
@@ -8572,6 +8684,53 @@ mod tests {
         ok("pair.live", serde_json::json!({}));
         // ADR 061: the Files pane's tree, optionally filtered like its search.
         ok("pair.files", serde_json::json!({"query": "src a"}));
+        // ADR 062: design boards.
+        ok("pair.boards", serde_json::json!({}));
+        ok("pair.board", serde_json::json!({"name": "plan"}));
+        bad("pair.board", serde_json::json!({}));
+        ok(
+            "pair.board.create",
+            serde_json::json!({"type": "sketch", "name": "login"}),
+        );
+        bad(
+            "pair.board.create",
+            serde_json::json!({"type": "doc", "name": "login"}),
+        );
+        bad("pair.board.create", serde_json::json!({"type": "notes"}));
+        bad(
+            "pair.board.create",
+            serde_json::json!({"type": "notes", "name": "a/b"}),
+        );
+        bad(
+            "pair.board.create",
+            serde_json::json!({"type": "notes", "name": "x".repeat(61)}),
+        );
+        ok(
+            "pair.board.export",
+            serde_json::json!({"name": "plan", "format": "md"}),
+        );
+        ok(
+            "pair.board.export",
+            serde_json::json!({"name": "login", "format": "png", "dir": "docs/design"}),
+        );
+        bad("pair.board.export", serde_json::json!({"name": "plan"}));
+        bad(
+            "pair.board.export",
+            serde_json::json!({"name": "plan", "format": "pdf"}),
+        );
+        bad("pair.board.export", serde_json::json!({"format": "md"}));
+        bad(
+            "pair.board.export",
+            serde_json::json!({"name": "plan", "format": "md", "dir": "../out"}),
+        );
+        bad(
+            "pair.board.export",
+            serde_json::json!({"name": "plan", "format": "md", "dir": "/etc"}),
+        );
+        bad(
+            "pair.board.export",
+            serde_json::json!({"name": "plan", "format": "md", "dir": ".git/hooks"}),
+        );
         ok("pair.seek", serde_json::json!({"beats": "-2"}));
         ok("pair.seek", serde_json::json!({"beats": 3}));
         bad("pair.seek", serde_json::json!({}));
