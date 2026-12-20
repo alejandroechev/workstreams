@@ -78,7 +78,7 @@ tile's own handler, or the OS — so they never reach `parseKeyAction`.
 | `Alt+L (Pair Pilot)` | `Option+L` | Go back to live and play, unless the ask box holds the pause | Pair Pilot |
 | `Alt+ArrowDown / Alt+ArrowUp (Pair Pilot)` | `Option+↓ / Option+↑` | Move to the next or previous line the agent changed in the shown file | Pair Pilot |
 | `Alt+H (Pair Pilot)` | `Option+H` | Take the wheel from the Pair Pilot agent (it finishes its step, then waits while you edit); while handing over, take it now; while you drive, hand back with the note in the box (also Cmd/Ctrl+Enter there) | Pair Pilot |
-| `Ctrl+P (Pair Pilot)` | `Cmd+P` | Open any workspace file in the Pair Pilot editor by typing part of its name | Pair Pilot |
+| `Ctrl+P (Pair Pilot)` | `Cmd+P` | Open the Pair Pilot file explorer (the Files pane: the workspace as a tree, recent files on top) with its search focused, to open a file by typing part of its name | Pair Pilot |
 | `Alt+Shift+F (Pair Pilot)` | `Shift+Option+F` | Turn Pair Pilot's Follow file on or off (the editor shows the file the agent works on) | Pair Pilot |
 | `Alt+Shift+S (Pair Pilot)` | `Shift+Option+S` | Turn Pair Pilot's Follow scroll on or off (on, it jumps to the agent) | Pair Pilot |
 | `Alt+Shift+M (Pair Pilot)` | `Shift+Option+M` | Cycle Pair Pilot's change marks: marks, inline diff, off | Pair Pilot |

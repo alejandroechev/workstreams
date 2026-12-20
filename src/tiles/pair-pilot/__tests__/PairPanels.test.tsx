@@ -37,10 +37,12 @@ const snapshot = (over: Partial<PairSnapshot> = {}): PairSnapshot => ({
 });
 
 describe("Rail and panes", () => {
-  it("has Changes, Chat, Tools and Settings icons and marks the open one", () => {
+  it("has Changes, Files, Chat, Tools, Settings and Shortcuts icons, in that order, and marks the open one", () => {
     const onToggle = vi.fn();
     render(<Rail open="tools" onToggle={onToggle} />);
-    expect(["changes", "chat", "tools", "settings"].map((id) => screen.getByTestId(`pp-rail-${id}`).getAttribute("aria-pressed"))).toEqual(["false", "false", "true", "false"]);
+    expect(screen.getAllByRole("button").map((b) => b.getAttribute("data-testid"))).toEqual(["pp-rail-changes", "pp-rail-files", "pp-rail-chat", "pp-rail-tools", "pp-rail-settings", "pp-rail-shortcuts"]);
+    expect(["changes", "files", "chat", "tools", "settings"].map((id) => screen.getByTestId(`pp-rail-${id}`).getAttribute("aria-pressed"))).toEqual(["false", "false", "false", "true", "false"]);
+    expect(screen.getByTestId("pp-rail-files").getAttribute("aria-label")).toBe("Files");
     expect(screen.getByTestId("pp-rail-chat").querySelector("svg")).not.toBeNull();
     fireEvent.click(screen.getByTestId("pp-rail-settings"));
     expect(onToggle).toHaveBeenCalledWith("settings");
@@ -51,6 +53,8 @@ describe("Rail and panes", () => {
     const pane = () => screen.getByTestId("pp-pane");
     expect([pane().getAttribute("data-pane"), pane().getAttribute("data-overlay"), pane().style.position]).toEqual(["chat", "false", ""]);
     expect(pane().textContent).toContain("Chat");
+    rerender(<Pane id="files" overlay={false}>body</Pane>);
+    expect(pane().textContent).toContain("Files");
     rerender(<Pane id="tools" overlay>body</Pane>);
     expect([pane().getAttribute("data-overlay"), pane().style.position]).toEqual(["true", "absolute"]);
   });

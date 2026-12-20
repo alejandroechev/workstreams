@@ -157,7 +157,7 @@ export const EXTERNAL_KEY_BINDINGS: readonly ExternalKeyBinding[] = [
     id: "pair-open-file",
     combo: "Ctrl+P (Pair Pilot)",
     macCombo: "Cmd+P",
-    description: "Open any workspace file in the Pair Pilot editor by typing part of its name",
+    description: "Open the Pair Pilot file explorer (the Files pane: the workspace as a tree, recent files on top) with its search focused, to open a file by typing part of its name",
     surface: "Pair Pilot",
   },
   {

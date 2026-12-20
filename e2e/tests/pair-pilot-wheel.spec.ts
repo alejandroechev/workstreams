@@ -2,7 +2,7 @@
  * Take the wheel (ADR 055), against the dev server with the fake pair agent:
  * the agent finishes its step (or is cut short with Take it now), then waits,
  * held, while you edit files in the tile (autosaved, a new file created from
- * the switcher), recorded as your chapters and marks; the player is off; hand
+ * the Files pane), recorded as your chapters and marks; the player is off; hand
  * back with a note and the agent gets a NOT RUN result with your diffs (or a
  * new prompt when it was idle), acknowledges them and carries on.
  */
@@ -92,24 +92,24 @@ test("Take it now ends the agent's step at once, through the interrupt path", as
   await expect(banner(page)).toHaveCount(0);
 });
 
-test("an idle agent is not held; you create a file from the switcher; handing back sends it a new prompt with your changes", async ({ page }) => {
+test("an idle agent is not held; you create a file from the Files pane; handing back sends it a new prompt with your changes", async ({ page }) => {
   await start(page, { tiles: [pairTile({ transcript: [{ id: 1, role: "agent", text: "Hi.", ts: 1 }] })], files: { "a.js": "const a = 1;\n" } });
   await expect(tile(page)).toBeVisible();
   // Option+H takes the wheel.
   await tile(page).press("Alt+KeyH");
   await expect(banner(page)).toBeVisible();
-  await page.getByTestId("pp-open-switcher").click();
-  await page.getByTestId("pp-switcher-input").fill("notes.md");
-  await page.getByTestId("pp-switcher-create").click();
+  await page.getByTestId("pp-open-files").click();
+  await page.getByTestId("pp-files-search").fill("notes.md");
+  await page.locator('[data-testid="pp-files-row"][data-kind="create"]').click();
   await expect(page.getByTestId("pp-file-path")).toHaveText("notes.md");
   await expect(page.getByTestId("pp-editor")).toHaveAttribute("data-editable", "true");
   await page.locator('[data-testid="pp-editor"] .view-lines').click();
   await page.keyboard.type("todo: tests");
   await expect.poll(() => disk(page, "notes.md"), { timeout: 5_000 }).toBe("todo: tests");
   // Paths are confined to the workspace, like the agent's.
-  await page.getByTestId("pp-open-switcher").click();
-  await page.getByTestId("pp-switcher-input").fill("../outside.md");
-  await page.getByTestId("pp-switcher-create").click();
+  await page.getByTestId("pp-open-files").click();
+  await page.getByTestId("pp-files-search").fill("../outside.md");
+  await page.locator('[data-testid="pp-files-row"][data-kind="create"]').click();
   await expect(page.getByTestId("pp-drive-error")).toContainText("outside the workspace");
   await page.getByTestId("pp-hand-back").click();
   await expect(banner(page)).toHaveCount(0);

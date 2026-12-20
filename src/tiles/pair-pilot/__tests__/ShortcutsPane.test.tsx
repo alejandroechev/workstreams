@@ -13,6 +13,7 @@ describe("ShortcutsPane", () => {
     render(<ShortcutsPane keymap={defaultKeymap(true)} mac onChange={vi.fn()} />);
     expect(keyOf("followFile")).toBe("⇧⌥F");
     expect(keyOf("openFile")).toBe("⌘P");
+    expect(row("openFile").textContent).toContain("Open the file explorer");
     expect(keyOf("playPause")).toBe("⌥Space");
     expect(screen.getAllByTestId("pp-shortcut-group").map((g) => g.textContent)).toEqual(["Player", "Editor", "Panes", "Ask"]);
   });

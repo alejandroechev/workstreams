@@ -3,7 +3,8 @@
  * typing code at human pace and explaining it aloud — while you navigate
  * from the ask box, follow the present through subtitles, chapter cards and
  * a player with a chapter timeline, see the agent's changes marked in the
- * editor, and open Changes, Chat, Tools and Settings from the right rail.
+ * editor, and open Changes, Files (ADR 061), Chat, Tools and Settings from
+ * the right rail.
  * The controller (domain) runs the tools here in the tile; the engine is the
  * backend's {@link PairPilotPort} (native SDK, or the fake pair agent).
  */
@@ -29,8 +30,9 @@ import { pairActivity } from "../domain/session-switch";
 import { pairRunning } from "../domain/pair-pilot/running";
 import { AskBox, type EditorSelection, Pane, PairEditor, Rail, SettingsPane, StartScreen, ToolsPane, Transcript, type VoiceOption } from "./pair-pilot/PairPanels";
 import { PlayerBar, Subtitles } from "./pair-pilot/Player";
-import { BASELINES, FileHeader, FileSwitcher, MARK_MODES, NAVIGATOR_COLOR, readBaseline, readMarkMode, type MarkMode } from "./pair-pilot/FileHeader";
+import { BASELINES, FileHeader, MARK_MODES, NAVIGATOR_COLOR, readBaseline, readMarkMode, type MarkMode } from "./pair-pilot/FileHeader";
 import { ChangesPane } from "./pair-pilot/ChangesPane";
+import { FilesPane } from "./pair-pilot/FilesPane";
 import { EditCard, ThinkingCard } from "./pair-pilot/Overlays";
 import RepoExplorerTile from "./RepoExplorerTile";
 
@@ -68,7 +70,7 @@ const bannerBtn: React.CSSProperties = { background: "transparent", border: "1px
 /** How often the player redraws while a chapter card counts down. */
 const CARD_TICK_MS = 100;
 const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent || "");
-const PANE_SHORTCUT: Record<PaneId, ShortcutId> = { changes: "paneChanges", chat: "paneChat", tools: "paneTools", settings: "paneSettings", shortcuts: "paneShortcuts" };
+const PANE_SHORTCUT: Record<PaneId, ShortcutId> = { changes: "paneChanges", files: "openFile", chat: "paneChat", tools: "paneTools", settings: "paneSettings", shortcuts: "paneShortcuts" };
 
 export default function PairPilotTile({ tileId, workstreamDir, isFocused, workstreamVisible, configJson, onConfigChange }: Props) {
   if (!workstreamDir) {
@@ -265,13 +267,35 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
 
   // ---- files and what the editor shows ----
   const [files, setFiles] = useState<string[]>([]);
+  // Listed again when the workspace changes, and when the Files pane opens (ADR 061).
+  const filesPaneOpen = pane === "files";
   useEffect(() => {
     let live = true;
     port.listFiles(workspace).then((f) => live && setFiles(f)).catch(() => {});
     return () => {
       live = false;
     };
-  }, [port, workspace, snapshot?.filesVersion]);
+  }, [port, workspace, snapshot?.filesVersion, filesPaneOpen]);
+  // The Files pane (ADR 061): the folders opened (and, on the way to the shown file, closed) by hand, and its focus requests.
+  const [expandedDirs, setExpandedDirs] = useState<ReadonlySet<string>>(() => new Set());
+  const [collapsedDirs, setCollapsedDirs] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleDir = useCallback((path: string, open: boolean) => {
+    const edit = (set: ReadonlySet<string>, add: boolean) => {
+      const next = new Set(set);
+      if (add) next.add(path);
+      else next.delete(path);
+      return next;
+    };
+    setExpandedDirs((s) => edit(s, open));
+    setCollapsedDirs((s) => edit(s, !open));
+  }, []);
+  const [filesFocus, setFilesFocus] = useState(0);
+  const filesFocusPending = useRef(false);
+  const takeFilesFocus = useCallback(() => {
+    const pending = filesFocusPending.current;
+    filesFocusPending.current = false;
+    return pending;
+  }, []);
 
   // Mid-turn and playing, the workstream list shows this workstream's dot green (paused or driving: off).
   const playing = snapshot?.turnActive === true && !snapshot.paused;
@@ -285,7 +309,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const followScroll = snapshot?.settings.followScroll !== false;
   const setFollow = useCallback((on: boolean) => controller.setFollowFile(on), [controller]);
   const [opened, setOpened] = useState<string[]>([]);
-  // Recent files for Open file…: opened by you, or worked on by the agent (newest first).
+  // Recent files for the Files pane: opened by you, or worked on by the agent (newest first).
   const [recent, setRecent] = useState<string[]>([]);
   const chapterCount = snapshot?.playback.chapters.length ?? 0;
   const lastChapterFile = snapshot?.playback.chapters[chapterCount - 1]?.file ?? null;
@@ -293,7 +317,6 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     if (lastChapterFile) setRecent((r) => touchRecent(r, lastChapterFile));
   }, [chapterCount, lastChapterFile]);
   const [viewPath, setViewPath] = useState<string | null>(null);
-  const [switcher, setSwitcher] = useState(false);
   // A tab's disk read, keyed by workspace and path: a slower, superseded read never lands under another tab.
   const [disk, setDisk] = useState<Record<string, string>>({});
   const diskKey = useCallback((rel: string) => `${workspace}\u0000${rel}`, [workspace]);
@@ -543,6 +566,20 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     extras.current = { ...extras.current, baseline: b };
     savePrefs();
   };
+  /** ⌘P / Ctrl+P and Open file…: the Files pane, its search focused (ADR 061). */
+  const openFilesPane = () => {
+    filesFocusPending.current = true;
+    if (pane !== "files") openPane("files");
+    setFilesFocus((n) => n + 1);
+  };
+  const createFile = (path: string) => {
+    const rel = normalizeRel(path);
+    requested.current.add(rel);
+    controller
+      .driveOpen(rel, { create: true })
+      .then(() => openFile(rel))
+      .catch((e: unknown) => setDriveError(e instanceof Error ? e.message : String(e)));
+  };
   const openExplorer = () => shownPath && setExplorerPath(`${workspace.replace(/\/+$/, "")}/${shownPath}`);
   const nextOf = <T,>(list: ReadonlyArray<{ id: T }>, now: T): T => list[(list.findIndex((x) => x.id === now) + 1) % list.length]!.id;
   const runShortcut = (id: ShortcutId) => {
@@ -557,7 +594,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       case "live": return controller.goLive();
       case "prevChange": return goToChange(-1);
       case "nextChange": return goToChange(1);
-      case "openFile": return setSwitcher(true);
+      case "openFile": return openFilesPane();
       case "followFile": return setFollow(!follow);
       case "followScroll": return onFollowScroll(!followScroll);
       case "marks": return onMarks(nextOf(MARK_MODES, marks));
@@ -594,8 +631,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     e.stopPropagation();
     if (hit !== "none") runShortcut(hit);
   };
-  const switcherFiles = fileListEntries([...files, ...snapshot.files, ...opened], snapshot.editing, snapshot.unfinished);
-  const shownMarker = switcherFiles.find((f) => f.path === shownPath)?.marker ?? null;
+  const fileEntries = fileListEntries([...files, ...snapshot.files, ...opened], snapshot.editing, snapshot.unfinished);
+  const shownMarker = fileEntries.find((f) => f.path === shownPath)?.marker ?? null;
   const chapter = snapshot.playback.chapter;
   const stage = snapshot.view.stage;
   // One card in the middle (user-requested): the question, the agent's sentence, my message, then Thinking —
@@ -615,6 +652,20 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const paneBody =
     pane === "changes" ? (
       <ChangesPane chapters={snapshot.playback.chapters} current={chapter?.index ?? null} onChapter={(i) => void controller.seekChapter(i)} />
+    ) : pane === "files" ? (
+      <FilesPane
+        files={fileEntries}
+        recent={recent}
+        current={shownPath}
+        expanded={expandedDirs}
+        collapsed={collapsedDirs}
+        onToggleDir={toggleDir}
+        onOpen={openFile}
+        onCreate={driving ? createFile : undefined}
+        onEscape={() => askRef.current?.focus()}
+        focusSignal={filesFocus}
+        takeFocus={takeFilesFocus}
+      />
     ) : pane === "chat" ? (
       <Transcript entries={snapshot.transcript} />
     ) : pane === "tools" ? (
@@ -676,7 +727,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         onBaseline={onBaseline}
         onChange={goToChange}
         onFollow={setFollow}
-        onOpenSwitcher={() => setSwitcher(true)}
+        onOpenFiles={openFilesPane}
         onOpenExplorer={openExplorer}
         wheel={wheelState}
         wheelKey={keymap.wheel ? comboLabel(keymap.wheel, IS_MAC) : undefined}
@@ -685,29 +736,6 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         onTakeNow={() => controller.takeWheelNow()}
         onHandBack={handBack}
       />
-      {switcher && (
-        <FileSwitcher
-          files={switcherFiles}
-          recent={recent}
-          onOpen={openFile}
-          onCreate={
-            driving
-              ? (path) => {
-                  const rel = normalizeRel(path);
-                  requested.current.add(rel);
-                  controller
-                    .driveOpen(rel, { create: true })
-                    .then(() => openFile(rel))
-                    .catch((e: unknown) => setDriveError(e instanceof Error ? e.message : String(e)));
-                }
-              : undefined
-          }
-          onClose={() => {
-            setSwitcher(false);
-            askRef.current?.focus();
-          }}
-        />
-      )}
       <div style={{ flex: 1, display: "flex", minHeight: 0, position: "relative" }}>
         <div
           data-testid="pp-editor-area"

@@ -232,7 +232,7 @@ export interface PairTileConfig {
   voice?: string | null;
   rate?: number;
   /** The right rail's open pane (ADR 052); unset: Changes, open by default (ADR 054). */
-  pane?: "changes" | "chat" | "tools" | "settings" | "shortcuts" | null;
+  pane?: "changes" | "files" | "chat" | "tools" | "settings" | "shortcuts" | null;
   /** The pause on each edit's chapter card, in ms (ADR 054). */
   pauseMs?: number;
   /** The linger between the changes of one edit, in ms. */

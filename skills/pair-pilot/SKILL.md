@@ -166,13 +166,26 @@ command picks the workstream's only matching tile other than yours.
 
 It returns `{tile_id, tile_type, session_id}`.
 
+## List the workspace's files
+
+```sh
+workstreams agent call pair.files               # every file the tile's Files pane lists
+workstreams agent call pair.files query="src test"   # filtered like its search
+```
+
+Returns `{files, tree}`: the sorted paths (the workspace's files — no hidden,
+`.gitignore`d, `node_modules`, `.git`, `dist`, `build` or `target` files —
+plus the agent's files mid-work) and the Files pane's tree as indented text,
+folders first and ending in `/` (ADR 061). The human opens files from that
+pane (⌘P / Ctrl+P); to point them at one, use your `show_file` tool.
+
 ## Read its status
 
 ```sh
 workstreams agent call pair.status
 ```
 
-Every pair command returns the same status:
+Every other pair command returns the same status:
 
 ```json
 {

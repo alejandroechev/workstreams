@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fileListEntries, recentFirst, touchRecent, isNarrow, statusLabel, NARROW_WIDTH, togglePane, readPane, playerStatus, baseSpeed, speedLabel, lastActionLabel, reasoningText, chapterSegments, ringProgress, chapterPreview, miniDiff, waitLabel } from "../view";
+import { fileListEntries, recentFirst, touchRecent, isNarrow, statusLabel, NARROW_WIDTH, togglePane, readPane, playerStatus, baseSpeed, speedLabel, lastActionLabel, reasoningText, chapterSegments, ringProgress, chapterPreview, miniDiff, waitLabel, explorerRows, matchPath, createCandidate, explorerTreeText } from "../view";
 import { DEFAULT_SPEED, MAX_SPEED, MIN_SPEED } from "../pacing";
 
 describe("fileListEntries", () => {
@@ -58,6 +58,7 @@ describe("v2 view helpers (ADR 052)", () => {
   it("reads a persisted pane, ignoring anything else; unset opens Changes (ADR 054)", () => {
     expect(readPane("tools")).toBe("tools");
     expect(readPane("changes")).toBe("changes");
+    expect(readPane("files")).toBe("files");
     expect(readPane("terminal")).toBeNull();
     expect(readPane(null)).toBeNull();
     expect(readPane(undefined)).toBe("changes");
@@ -203,5 +204,54 @@ describe("recent files in Open file… (user-requested)", () => {
     const out = recentFirst([e("a.js"), e("b.js"), e("c.js")], ["c.js", "gone.js", "a.js"]);
     expect(out.recent.map((f) => f.path)).toEqual(["c.js", "a.js"]);
     expect(out.rest.map((f) => f.path)).toEqual(["b.js"]);
+  });
+});
+
+describe("the file explorer's rows (ported from Kaksin)", () => {
+  const files = ["src/b.js", "src/a.js", "src/lib/deep.js", "README.md", "package.json", "test/a.test.js"];
+  const rows = (p: Partial<Parameters<typeof explorerRows>[0]>) =>
+    explorerRows({ files, recent: [], query: "", expanded: new Set(), current: null, create: null, ...p }).map(
+      (r) => `${"  ".repeat(r.depth)}${r.kind === "dir" ? (r.open ? "▾ " : "▸ ") : r.kind === "group" ? "# " : r.kind === "create" ? "+ " : ""}${r.name}${r.current ? " *" : ""}`,
+    );
+
+  it("folders first, then files, alphabetically (case-insensitive); folders collapsed", () => {
+    expect(rows({})).toEqual(["▸ src", "▸ test", "package.json", "README.md"]);
+  });
+
+  it("an expanded folder shows its children; the shown file's folders are open and it is marked", () => {
+    expect(rows({ expanded: new Set(["src"]) })).toEqual(["▾ src", "  ▸ lib", "  a.js", "  b.js", "▸ test", "package.json", "README.md"]);
+    expect(rows({ current: "src/lib/deep.js" })).toEqual(["▾ src", "  ▾ lib", "    deep.js *", "  a.js", "  b.js", "▸ test", "package.json", "README.md"]);
+    expect(rows({ current: "src/lib/deep.js", collapsed: new Set(["src/lib"]) })).toEqual(["▾ src", "  ▸ lib", "  a.js", "  b.js", "▸ test", "package.json", "README.md"]);
+  });
+
+  it("recent files that still exist come first, under Recent, then All files", () => {
+    expect(rows({ recent: ["test/a.test.js", "gone.js"] })).toEqual(["# Recent", "test/a.test.js", "# All files", "▸ src", "▸ test", "package.json", "README.md"]);
+    expect(rows({ recent: ["README.md"], current: "README.md" })[1]).toBe("README.md *");
+  });
+
+  it("searching: only the matching files, their folders open, no groups; at the wheel, Create <path>", () => {
+    expect(rows({ query: "/a.", recent: ["README.md"] })).toEqual(["▾ src", "  a.js", "▾ test", "  a.test.js"]);
+    expect(rows({ query: "zzz" })).toEqual([]);
+    expect(rows({ query: "notes.md", create: "notes.md" })).toEqual(["+ Create notes.md"]);
+    expect(rows({ query: "  " })).toEqual(rows({}));
+  });
+
+  it("matchPath: every typed fragment, in order, case-insensitive", () => {
+    expect(matchPath("test/fizzbuzz.test.js", "fizz test")).toBe(true);
+    expect(matchPath("test/fizzbuzz.test.js", "js fizz")).toBe(false);
+    expect(matchPath("SRC/A.js", "src/a")).toBe(true);
+    expect(matchPath("a.js", "")).toBe(true);
+  });
+
+  it("createCandidate: the typed path, unless empty or an existing file", () => {
+    expect(createCandidate(" notes/todo.md ", ["a.js"])).toBe("notes/todo.md");
+    expect(createCandidate("a.js", ["a.js"])).toBeNull();
+    expect(createCandidate("  ", ["a.js"])).toBeNull();
+  });
+
+  it("explorerTreeText: the whole tree as indented text, folders with a slash; a query filters it", () => {
+    expect(explorerTreeText(files)).toBe(["src/", "  lib/", "    deep.js", "  a.js", "  b.js", "test/", "  a.test.js", "package.json", "README.md"].join("\n"));
+    expect(explorerTreeText(files, "deep")).toBe(["src/", "  lib/", "    deep.js"].join("\n"));
+    expect(explorerTreeText([], "")).toBe("");
   });
 });

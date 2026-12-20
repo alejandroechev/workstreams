@@ -62,11 +62,11 @@ function installSpeech() {
   return synth;
 }
 
-/** Opens a file with the header's "Open file…" switcher (ADR 054). */
+/** Opens a file with the header's "Open file…": the Files pane, searched (ADR 061). */
 async function openWithSwitcher(name: string) {
-  fireEvent.click(await screen.findByTestId("pp-open-switcher"));
-  fireEvent.change(screen.getByTestId("pp-switcher-input"), { target: { value: name } });
-  fireEvent.click(await screen.findByText(name, { selector: '[data-testid="pp-switcher-item"]' }));
+  fireEvent.click(await screen.findByTestId("pp-open-files"));
+  fireEvent.change(screen.getByTestId("pp-files-search"), { target: { value: name } });
+  fireEvent.click(await screen.findByText(name.slice(name.lastIndexOf("/") + 1), { selector: '[data-testid="pp-files-row"][data-kind="file"] span' }));
 }
 
 beforeEach(() => {
@@ -301,15 +301,35 @@ describe("PairPilotTile player (ADR 054)", () => {
     expect(screen.getByTestId("pp-behind")).toBeTruthy();
   });
 
-  it("Cmd+P (Ctrl+P off macOS) opens the file switcher; Escape closes it", async () => {
-    setup(JSON.stringify({ pair: { speed: 0, transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }), W, { "notes.md": "# Notes" });
+  it("Cmd+P (Ctrl+P off macOS) opens the Files pane with its search focused (ADR 061); Esc clears, then back to the ask box", async () => {
+    setup(JSON.stringify({ pair: { speed: 0, transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }), W, { "notes.md": "# Notes", "src/a.js": "a" });
     const ask = await screen.findByTestId("pp-ask");
     fireEvent.keyDown(ask, { code: "KeyP", key: "p", metaKey: true, ctrlKey: false });
     fireEvent.keyDown(ask, { code: "KeyP", key: "p", ctrlKey: true, metaKey: false });
-    const input = await screen.findByTestId("pp-switcher-input");
-    expect(screen.getAllByTestId("pp-switcher-item").map((i) => i.getAttribute("data-path"))).toContain("notes.md");
-    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.getByTestId("pp-pane").getAttribute("data-pane")).toBe("files");
+    const input = (await screen.findByTestId("pp-files-search")) as HTMLInputElement;
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    await waitFor(() => expect(screen.getAllByTestId("pp-files-row").map((i) => i.getAttribute("data-path"))).toEqual(["src", "notes.md"]));
     expect(screen.queryByTestId("pp-switcher")).toBeNull();
+    fireEvent.change(input, { target: { value: "a.js" } });
+    expect(screen.getAllByTestId("pp-files-row").map((i) => i.getAttribute("data-path"))).toEqual(["src", "src/a.js"]);
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(input.value).toBe("");
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(document.activeElement).toBe(ask);
+    // The Files pane is the tile's own view state, saved with the tile.
+    expect(screen.getByTestId("pp-rail-files").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("opening a file from the Files pane shows it, turns Follow file off and marks it as the current file", async () => {
+    setup(JSON.stringify({ pair: { speed: 0, pane: "files", transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }), W, { "notes.md": "# Notes", "src/lib/deep.js": "d" });
+    fireEvent.click(await screen.findByText("src", { selector: '[data-testid="pp-files-row"] span' }));
+    fireEvent.click(await screen.findByText("lib", { selector: '[data-testid="pp-files-row"] span' }));
+    fireEvent.click(await screen.findByText("deep.js", { selector: '[data-testid="pp-files-row"] span' }));
+    await waitFor(() => expect(screen.getByTestId("pp-editor").getAttribute("data-path")).toBe("src/lib/deep.js"));
+    expect(screen.getByTestId("pp-follow").getAttribute("aria-pressed")).toBe("false");
+    await waitFor(() => expect(screen.getAllByTestId("pp-files-row").filter((r) => r.getAttribute("data-current") === "true").map((r) => r.getAttribute("data-path"))).toEqual(["src/lib/deep.js", "src/lib/deep.js"]));
+    expect(screen.getAllByTestId("pp-files-group").map((g) => g.textContent)).toEqual(["Recent", "All files"]);
   });
 
   it("speaks with the native voice when the backend has one (ADR 054), Premium voices first, keeping the chosen id", async () => {
@@ -640,13 +660,13 @@ describe("take the wheel (ADR 055)", () => {
     expect(screen.getByTestId("pp-take-wheel")).toBeTruthy();
   }, 20_000);
 
-  it("creates a file from the switcher while driving", async () => {
+  it("creates a file from the Files pane's search while driving", async () => {
     const { backend } = setup(JSON.stringify({ pair: { transcript: [{ id: 1, role: "agent", text: "hi", ts: 1 }] } }));
     fireEvent.click(await screen.findByTestId("pp-take-wheel"));
     await screen.findByTestId("pp-driving-banner");
-    fireEvent.click(screen.getByTestId("pp-open-switcher"));
-    fireEvent.change(screen.getByTestId("pp-switcher-input"), { target: { value: "notes/todo.md" } });
-    fireEvent.click(screen.getByTestId("pp-switcher-create"));
+    fireEvent.click(screen.getByTestId("pp-open-files"));
+    fireEvent.change(screen.getByTestId("pp-files-search"), { target: { value: "notes/todo.md" } });
+    fireEvent.click(screen.getByText("Create notes/todo.md"));
     await waitFor(() => expect(screen.getByTestId("pp-editor").getAttribute("data-path")).toBe("notes/todo.md"));
     expect(await backend.readFile(`${W}/notes/todo.md`)).toBe("");
     await waitFor(() => expect(screen.getByTestId("pp-editor").getAttribute("data-editable")).toBe("true"));
@@ -847,14 +867,14 @@ describe("recent files and find (user-requested)", () => {
     return utils;
   }
 
-  it("Open file… lists first the files the agent worked on and the ones I opened, newest first", async () => {
+  it("the Files pane lists first the files the agent worked on and the ones I opened, newest first", async () => {
     await started();
     await openWithSwitcher("notes.md");
-    fireEvent.click(await screen.findByTestId("pp-open-switcher"));
-    const groups = screen.getAllByTestId("pp-switcher-group").map((g) => g.textContent);
+    fireEvent.click(await screen.findByTestId("pp-open-files"));
+    const groups = screen.getAllByTestId("pp-files-group").map((g) => g.textContent);
     expect(groups).toEqual(["Recent", "All files"]);
-    const items = screen.getAllByTestId("pp-switcher-item").map((b) => b.getAttribute("data-path"));
-    expect(items.slice(0, 2)).toEqual(["notes.md", "fizzbuzz.js"]);
+    const items = screen.getAllByTestId("pp-files-row").filter((b) => b.getAttribute("data-recent") === "true").map((b) => b.getAttribute("data-path"));
+    expect(items).toEqual(["notes.md", "fizzbuzz.js"]);
   });
 
   it("Cmd/Ctrl+F opens the editor's find bar; Esc in the editor gives the ask box its focus back", async () => {

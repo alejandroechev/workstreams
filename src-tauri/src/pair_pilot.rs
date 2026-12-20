@@ -1738,11 +1738,19 @@ pub fn commit_file(
     Err("Pair Pilot is macOS only".to_string())
 }
 
-/// Workspace-relative files, honouring .gitignore, capped at `limit`.
+/// Workspace-relative files for the Files pane (ADR 061): hidden files left
+/// out, .gitignore honoured (in a git repository or not), and build output,
+/// dependencies and `.git` skipped like the snapshots do; capped at `limit`.
 pub fn list_files(root: &str, limit: usize) -> Vec<String> {
     let base = Path::new(root);
     let mut out: Vec<String> = ignore::WalkBuilder::new(base)
         .hidden(true)
+        .require_git(false)
+        .filter_entry(|e| {
+            !(e.depth() > 0
+                && e.file_type().is_some_and(|t| t.is_dir())
+                && SNAPSHOT_SKIP.contains(&e.file_name().to_string_lossy().as_ref()))
+        })
         .build()
         .flatten()
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
@@ -2849,7 +2857,7 @@ pub async fn pair_cancel_op(state: PairState<'_>, op_id: String) -> Result<(), S
 
 #[tauri::command]
 pub async fn pair_list_files(root: String) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || list_files(&root, 2000))
+    tauri::async_runtime::spawn_blocking(move || list_files(&root, 5000))
         .await
         .map_err(|e| e.to_string())
 }
@@ -4124,6 +4132,24 @@ mod tests {
         std::fs::write(dir.join(".gitignore"), "node_modules\n").unwrap();
         std::fs::write(dir.join("node_modules/x.js"), "").unwrap();
         std::fs::create_dir_all(dir.join(".git")).unwrap();
+        assert_eq!(list_files(&root, 100), vec!["src/a.js"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_file_list_skips_build_output_and_dependencies_even_without_a_gitignore() {
+        let dir = scratch("list-skip");
+        let root = dir.to_string_lossy().to_string();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.js"), "a").unwrap();
+        for skipped in ["node_modules", "dist", "build", "target"] {
+            std::fs::create_dir_all(dir.join(skipped)).unwrap();
+            std::fs::write(dir.join(skipped).join("f.txt"), "x").unwrap();
+        }
+        std::fs::create_dir_all(dir.join("src/build")).unwrap();
+        std::fs::write(dir.join("src/build/out.js"), "x").unwrap();
+        std::fs::write(dir.join(".gitignore"), "ignored.log\n").unwrap();
+        std::fs::write(dir.join("ignored.log"), "x").unwrap();
         assert_eq!(list_files(&root, 100), vec!["src/a.js"]);
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -261,7 +261,7 @@ export const spoken = (page: Page) => page.evaluate(() => (window as unknown as 
 export const pairLog = (page: Page) => page.evaluate(() => (window as unknown as { __WS_PAIR_LOG__?: Array<Record<string, unknown>> }).__WS_PAIR_LOG__ ?? []);
 export const events = (page: Page) => page.evaluate(() => (window as unknown as { __WS_PAIR_EVENTS__?: Array<Record<string, unknown>> }).__WS_PAIR_EVENTS__ ?? []);
 /** Opens a rail pane (Chat, Tools or Settings) unless it is open already. */
-export async function openPane(page: Page, id: "changes" | "chat" | "tools" | "settings") {
+export async function openPane(page: Page, id: "changes" | "files" | "chat" | "tools" | "settings") {
   if ((await page.locator(`[data-testid="pp-pane"][data-pane="${id}"]`).count()) === 0) await page.getByTestId(`pp-rail-${id}`).click();
   await expect(page.locator(`[data-testid="pp-pane"][data-pane="${id}"]`)).toBeVisible();
 }
@@ -272,11 +272,11 @@ export const transcriptTexts = async (page: Page, role?: string) => {
 /** The agent's question, shown as a sticky subtitle (ADR 052). */
 export const question = (page: Page) => page.locator('[data-testid="pp-subtitle"][data-role="question"]');
 export const WAITING = /Waiting for you/;
-/** Opens a file with the header's "Open file…" switcher (ADR 054: the tabs are gone). */
+/** Opens a file with the header's "Open file…": the Files pane, searched (ADR 061; ADR 054: the tabs are gone). */
 export async function openFile(page: Page, path: string) {
-  await page.getByTestId("pp-open-switcher").click();
-  await page.getByTestId("pp-switcher-input").fill(path);
-  await page.locator(`[data-testid="pp-switcher-item"][data-path="${path}"]`).click();
+  await page.getByTestId("pp-open-files").click();
+  await page.getByTestId("pp-files-search").fill(path);
+  await page.locator(`[data-testid="pp-files-row"][data-kind="file"][data-path="${path}"]`).click();
   await expect(page.getByTestId("pp-file-path")).toHaveText(path);
 }
 /** The shown file's marker in the header: "typing", "unfinished" or "" (none). */

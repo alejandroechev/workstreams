@@ -155,7 +155,7 @@ test("2: the agent's changes are marked — gutter bars, a deletion marker with 
   await expect(page.getByTestId("pp-baseline")).toHaveValue("edit");
 });
 
-test("3: edits are chapters on the timeline and in Changes, open by default; a header and an Open file… switcher replace the tabs", async ({ page }) => {
+test("3: edits are chapters on the timeline and in Changes, open by default; a header and Open file… (the Files pane) replace the tabs", async ({ page }) => {
   await start(page, { tiles: [pairTile(transitions({ speed: 0, pauseMs: 200 }))], files: { "notes.md": "# Notes\n" } });
   await startPairing(page);
   await answerYesAndFinish(page);
@@ -188,11 +188,12 @@ test("3: edits are chapters on the timeline and in Changes, open by default; a h
   await page.getByTestId("pp-changes-group").click();
   await page.getByTestId("pp-changes-file-toggle").click();
   await expect(rows).toHaveCount(0);
-  // Open file…: Cmd+P (Ctrl+P off macOS), filter, Enter.
+  // Open file…: Cmd+P (Ctrl+P off macOS) opens the Files pane, its search focused; filter, Enter (ADR 061).
   await page.getByTestId("pp-ask").focus();
   await page.keyboard.press("ControlOrMeta+KeyP");
-  await page.getByTestId("pp-switcher-input").fill("notes");
-  await page.getByTestId("pp-switcher-input").press("Enter");
+  await expect(page.getByTestId("pp-files-search")).toBeFocused();
+  await page.keyboard.type("notes");
+  await page.getByTestId("pp-files-search").press("Enter");
   await expect(page.getByTestId("pp-file-path")).toHaveText("notes.md");
   await expect.poll(() => editorText(page)).toBe("# Notes\n");
   await expect(page.getByTestId("pp-follow")).toHaveAttribute("aria-pressed", "false");
@@ -551,7 +552,7 @@ test("header: two rows, wrapping in a narrow tile", async ({ page }) => {
   const header = (await page.getByTestId("pp-file-header").boundingBox())!;
   const tileBox = (await tile(page).boundingBox())!;
   expect(header.x + header.width).toBeLessThanOrEqual(tileBox.x + tileBox.width + 1);
-  for (const id of ["pp-follow", "pp-follow-scroll", "pp-open-switcher", "pp-next-change"]) {
+  for (const id of ["pp-follow", "pp-follow-scroll", "pp-open-files", "pp-next-change"]) {
     const b = (await page.getByTestId(id).boundingBox())!;
     expect(b.x + b.width, id).toBeLessThanOrEqual(tileBox.x + tileBox.width + 1);
   }

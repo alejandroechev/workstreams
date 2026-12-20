@@ -188,7 +188,9 @@ instead of buried behind tabs.
   the previous one), next edit and back to live, with Option keys; moving back
   is view-only and the agent waits until you catch up. A thinking card shows
   while it thinks. Select code to attach it to your next message; a question
-  asked while rewound carries that moment. Chat, Tools (terminal + tool calls)
+  asked while rewound carries that moment. A **Files** pane shows the
+  workspace as a tree with recent files on top and a search (Cmd+P / Ctrl+P;
+  [ADR 061](docs/adrs/061-pair-pilot-files-pane.md)). Chat, Tools (terminal + tool calls)
   and Settings (voice and a voice lab, rate, mute, pause between edits,
   narrate first, base typing speed, model) open from a right rail; the
   Settings tab is global, shared live by every Pair Pilot tile

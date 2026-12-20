@@ -8,7 +8,7 @@
  * pane, the terminal in Tools, the voice and speed in Settings, files in
  * tabs, and the agent's question in the subtitles. v2's own ATs are in
  * pair-pilot-v2.spec.ts. Round 1 (ADR 054) replaced the tabs with a file
- * header and an "Open file…" switcher; its ATs are in pair-pilot-r1.spec.ts.
+ * header and "Open file…" (the Files pane, ADR 061); its ATs are in pair-pilot-r1.spec.ts.
  */
 import { test, expect, type Page } from "@playwright/test";
 import {

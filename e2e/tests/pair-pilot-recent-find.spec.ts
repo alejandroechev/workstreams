@@ -1,5 +1,5 @@
 /**
- * Recent files first in Open file…, find in a file (Cmd/Ctrl+F), and what is
+ * Recent files first in the Files pane, find in a file (Cmd/Ctrl+F), and what is
  * said shown in the middle (user-requested), against the dev server with the
  * fake pair agent.
  */
@@ -25,10 +25,11 @@ test("recent files first, find in the file, and the agent's words and mine in th
   await expect(question(page)).toBeVisible({ timeout: 60_000 });
   // Recent: the file the agent wrote, then the one I opened on top.
   await openFile(page, "notes.md");
-  await page.getByTestId("pp-open-switcher").click();
-  await expect(page.getByTestId("pp-switcher-group").first()).toHaveText("Recent");
-  await expect(page.getByTestId("pp-switcher-item").nth(0)).toHaveAttribute("data-path", "notes.md");
-  await expect(page.getByTestId("pp-switcher-item").nth(1)).toHaveAttribute("data-path", "fizzbuzz.js");
+  await page.getByTestId("pp-open-files").click();
+  await expect(page.getByTestId("pp-files-group").first()).toHaveText("Recent");
+  const recent = page.locator('[data-testid="pp-files-row"][data-recent="true"]');
+  await expect(recent.nth(0)).toHaveAttribute("data-path", "notes.md");
+  await expect(recent.nth(1)).toHaveAttribute("data-path", "fizzbuzz.js");
   await page.keyboard.press("Escape");
 
   // Find in the file: Cmd/Ctrl+F opens the editor's find bar; Esc closes it and the ask box has focus again.

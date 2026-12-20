@@ -27,7 +27,7 @@ import {
 import { DEFAULT_SPEED } from "./pacing";
 import { chipLabel, lineCount, sliceLines, withContext, type SelectionChip, type ViewingContext } from "./context";
 import { PLAY_SPEEDS, Playback, Timeline, applyEditor, type ToolStep, type Chapter, type EditorInput, type CommandState, type EditStage, type FileVersion, type PlaySpeed, type Subtitle, type TimelineMarker } from "./timeline";
-import { lastActionLabel, reasoningText, waitLabel } from "./view";
+import { explorerTreeText, fileListEntries, lastActionLabel, matchPath, reasoningText, waitLabel } from "./view";
 import { voiceAt } from "./speech";
 import { SWITCH_PROMPT_NOTE } from "../session-switch";
 
@@ -294,6 +294,12 @@ export interface PairSnapshot {
   thinking: PairThinking | null;
   /** Take the wheel (ADR 055). */
   wheel: PairWheel;
+}
+
+/** `pair.files`'s answer (ADR 061): the paths the Files pane lists, and its tree as indented text. */
+export interface PairCliFiles {
+  files: string[];
+  tree: string;
 }
 
 export interface PairCliStatus {
@@ -1254,8 +1260,9 @@ export class PairController {
   }
 
   /** A pair.* command from the agent CLI, handled exactly like the UI action. */
-  async handleCli(req: PairCliRequest): Promise<PairCliStatus> {
+  async handleCli(req: PairCliRequest): Promise<PairCliStatus | PairCliFiles> {
     const p = req.params ?? {};
+    if (req.cmd === "pair.files") return this.cliFiles(typeof p.query === "string" ? p.query : "");
     if (this.wheel !== "agent" && PLAYER_CMDS.has(req.cmd) && (this.wheel === "driving" || req.cmd !== "pair.say")) {
       throw new PairCliError("PAIR_DRIVING", "The navigator has the wheel: hand back first (pair.wheel action=handback note=…).");
     }
@@ -1369,6 +1376,12 @@ export class PairController {
     return this.cliStatus();
   }
 
+  /** `pair.files`: what the Files pane lists (ADR 061) — the workspace's files and the agent's — as paths and as a tree. */
+  private async cliFiles(query: string): Promise<PairCliFiles> {
+    const listed = await this.deps.port.listFiles(this.deps.workspace);
+    const all = fileListEntries([...listed, ...this.timeline.paths()], this.editing, this.unfinished).map((f) => f.path);
+    return { files: all.filter((f) => matchPath(f, query)), tree: explorerTreeText(all, query) };
+  }
 
   // ---- take the wheel (ADR 055) ----
 

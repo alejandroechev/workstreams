@@ -913,6 +913,14 @@ pub const COMMANDS: &[Command] = &[
         handler: pair_status,
     },
     Command {
+        id: "pair.files",
+        log_params: &["query"],
+        summary: "List the files the Pair Pilot tile's Files pane shows (ADR 061): the workspace's files (hidden files, .gitignore'd files, node_modules, .git, dist, build and target left out) plus the agent's files mid-work, as files = sorted paths and tree = the pane's tree as indented text, folders first and ending in / (params: query = optional, filters by name or path like the pane's search: every space-separated fragment, in order, case-insensitive). Open a file in the tile with its Files pane (⌘P / Ctrl+P)",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_files,
+    },
+    Command {
         id: "pair.seek",
         log_params: &["beats", "edit", "chapter", "to"],
         summary: "Move the Pair Pilot player (view-only; the agent holds while behind live). One of: edit = ±n edits from the current one, playing from that edit's card (past the last is live), like Option+→; to = edit-start, the start of the current edit, like ↺ / Option+←; chapter = n, the start of edit n (1-based), like a chapter on the timeline; beats = ±n beats (a sentence, an edit or a command), pausing there",
@@ -3753,6 +3761,13 @@ fn pair_status(
     params: &serde_json::Value,
 ) -> Result<CommandOutcome, AgentError> {
     pair_relay(context, "pair.status", params)
+}
+
+fn pair_files(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.files", params)
 }
 
 fn pair_seek(
@@ -8409,7 +8424,7 @@ mod tests {
     fn pair_commands_target_the_callers_pair_pilot_tile() {
         let db = pair_fixture();
         let me = agent("tile-1", "w1");
-        for cmd in ["pair.status", "pair.pause", "pair.resume"] {
+        for cmd in ["pair.status", "pair.pause", "pair.resume", "pair.files"] {
             let out = call(&db, &me, cmd, serde_json::json!({})).unwrap();
             assert_eq!(out.data["relay"]["tile_id"], "p1", "{cmd}");
             assert_eq!(out.data["relay"]["cmd"], cmd);
@@ -8555,6 +8570,8 @@ mod tests {
             );
         };
         ok("pair.live", serde_json::json!({}));
+        // ADR 061: the Files pane's tree, optionally filtered like its search.
+        ok("pair.files", serde_json::json!({"query": "src a"}));
         ok("pair.seek", serde_json::json!({"beats": "-2"}));
         ok("pair.seek", serde_json::json!({"beats": 3}));
         bad("pair.seek", serde_json::json!({}));

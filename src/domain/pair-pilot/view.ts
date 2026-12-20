@@ -19,7 +19,7 @@ export function fileListEntries(files: readonly string[], editing: string | null
   }));
 }
 
-/** How many recent files "Open file…" lists first. */
+/** How many recent files the file explorer lists first. */
 export const RECENT_MAX = 8;
 
 /** `path` moved to the front of the recent files (opened by you, or worked on by the agent). */
@@ -27,12 +27,112 @@ export function touchRecent(recent: readonly string[], path: string): string[] {
   return [path, ...recent.filter((p) => p !== path)].slice(0, RECENT_MAX);
 }
 
-/** The entries split for "Open file…": the recent ones that still exist (newest first), then the rest. */
+/** The entries split for the file explorer: the recent ones that still exist (newest first), then the rest. */
 export function recentFirst<T extends { path: string }>(entries: readonly T[], recent: readonly string[]): { recent: T[]; rest: T[] } {
   const byPath = new Map(entries.map((e) => [e.path, e]));
   const first = recent.map((p) => byPath.get(p)).filter((e): e is T => e !== undefined);
   const taken = new Set(first.map((e) => e.path));
   return { recent: first, rest: entries.filter((e) => !taken.has(e.path)) };
+}
+
+/** A path matches when it contains every typed fragment, in order (case-insensitive). */
+export function matchPath(path: string, query: string): boolean {
+  const parts = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const p = path.toLowerCase();
+  let at = 0;
+  for (const part of parts) {
+    const i = p.indexOf(part, at);
+    if (i === -1) return false;
+    at = i + part.length;
+  }
+  return true;
+}
+
+/** At the wheel, the search offers "Create <path>" for a typed path that is not a file yet. */
+export function createCandidate(query: string, files: readonly string[]): string | null {
+  const typed = query.trim();
+  return typed && !files.includes(typed) ? typed : null;
+}
+
+/** One row of the file explorer (ADR 061): a group heading, a folder, a file, or (at the wheel) "Create <path>". */
+export interface ExplorerRow {
+  kind: "group" | "dir" | "file" | "create";
+  /** The folder's or file's path ("" for a group heading); the new path for "create". */
+  path: string;
+  name: string;
+  depth: number;
+  open?: boolean;
+  recent?: boolean;
+  /** The file the editor shows. */
+  current?: boolean;
+}
+
+const byName = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: "base" }) || (a < b ? -1 : a > b ? 1 : 0);
+const baseName = (x: string) => x.slice(x.lastIndexOf("/") + 1);
+const ancestors = (f: string) => f.split("/").slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join("/"));
+
+/**
+ * The explorer's rows (ADR 061, ported from Kaksin): with no query, the recent
+ * files that still exist under "Recent", then "All files" as a tree — folders
+ * first, then files, alphabetically; a folder is open when expanded, or on the
+ * way to the shown file (unless closed by hand). Searching: only the matching
+ * files, every folder on their way open; at the wheel, "Create <path>".
+ */
+export function explorerRows(p: {
+  files: readonly string[];
+  recent: readonly string[];
+  query: string;
+  expanded: ReadonlySet<string>;
+  current: string | null;
+  create: string | null;
+  collapsed?: ReadonlySet<string>;
+}): ExplorerRow[] {
+  const q = p.query.trim();
+  const shown = q ? p.files.filter((f) => matchPath(f, q)) : [...p.files];
+  const open = new Set(p.expanded);
+  if (p.current) for (const a of ancestors(p.current)) if (!p.collapsed?.has(a)) open.add(a);
+  if (q) for (const f of shown) for (const a of ancestors(f)) open.add(a);
+  const out: ExplorerRow[] = [];
+  if (!q) {
+    const recent = recentFirst(p.files.map((path) => ({ path })), p.recent).recent.map((e) => e.path);
+    if (recent.length) {
+      out.push({ kind: "group", path: "", name: "Recent", depth: 0 });
+      for (const r of recent) out.push({ kind: "file", path: r, name: r, depth: 0, recent: true, ...(r === p.current ? { current: true } : {}) });
+      out.push({ kind: "group", path: "", name: "All files", depth: 0 });
+    }
+  }
+  const dirs = new Map<string, Set<string>>();
+  const filesIn = new Map<string, string[]>();
+  for (const f of shown) {
+    const parts = f.split("/");
+    for (let i = 0; i < parts.length - 1; i++) {
+      const parent = parts.slice(0, i).join("/");
+      const set = dirs.get(parent) ?? new Set<string>();
+      set.add(parts.slice(0, i + 1).join("/"));
+      dirs.set(parent, set);
+    }
+    const dir = parts.slice(0, -1).join("/");
+    filesIn.set(dir, [...(filesIn.get(dir) ?? []), f]);
+  }
+  const walk = (dir: string, depth: number) => {
+    for (const d of [...(dirs.get(dir) ?? [])].sort((a, b) => byName(baseName(a), baseName(b)))) {
+      const isOpen = open.has(d);
+      out.push({ kind: "dir", path: d, name: baseName(d), depth, open: isOpen });
+      if (isOpen) walk(d, depth + 1);
+    }
+    for (const f of (filesIn.get(dir) ?? []).sort((a, b) => byName(baseName(a), baseName(b)))) out.push({ kind: "file", path: f, name: baseName(f), depth, ...(f === p.current ? { current: true } : {}) });
+  };
+  walk("", 0);
+  if (q && p.create) out.push({ kind: "create", path: p.create, name: `Create ${p.create}`, depth: 0 });
+  return out;
+}
+
+/** The whole explorer tree as indented text (folders end in "/"), optionally filtered like its search: `pair.files`. */
+export function explorerTreeText(files: readonly string[], query = ""): string {
+  const all = new Set(files.flatMap(ancestors));
+  return explorerRows({ files, recent: [], query, expanded: all, current: null, create: null })
+    .map((r) => `${"  ".repeat(r.depth)}${r.name}${r.kind === "dir" ? "/" : ""}`)
+    .join("\n");
 }
 
 const LABELS: Record<PairStatus, string> = {
@@ -55,8 +155,8 @@ export function isNarrow(width: number): boolean {
 }
 
 /** The right rail's panes; at most one is open. Changes is open by default (ADR 054). */
-export type PaneId = "changes" | "chat" | "tools" | "settings" | "shortcuts";
-const PANES: readonly PaneId[] = ["changes", "chat", "tools", "settings", "shortcuts"];
+export type PaneId = "changes" | "files" | "chat" | "tools" | "settings" | "shortcuts";
+const PANES: readonly PaneId[] = ["changes", "files", "chat", "tools", "settings", "shortcuts"];
 
 /** Clicking a rail icon: opens its pane, replacing another, or closes it when already open. */
 export function togglePane(open: PaneId | null, clicked: PaneId): PaneId | null {

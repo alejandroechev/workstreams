@@ -12,6 +12,7 @@ import {
   CodeBracketIcon,
   Cog6ToothIcon,
   CommandLineIcon,
+  FolderIcon,
   PaperAirplaneIcon,
   PlayIcon,
   QueueListIcon,
@@ -110,13 +111,14 @@ export function StartScreen(props: {
 
 const RAIL: Array<{ id: PaneId; label: string; Icon: typeof ChatBubbleLeftRightIcon }> = [
   { id: "changes", label: "Changes", Icon: QueueListIcon },
+  { id: "files", label: "Files", Icon: FolderIcon },
   { id: "chat", label: "Chat", Icon: ChatBubbleLeftRightIcon },
   { id: "tools", label: "Tools", Icon: CommandLineIcon },
   { id: "settings", label: "Settings", Icon: Cog6ToothIcon },
   { id: "shortcuts", label: "Shortcuts", Icon: KeyIcon },
 ];
 
-/** The collapsed right rail: Changes, Chat, Tools, Settings and Shortcuts; `hint` adds each pane's key to its tooltip. */
+/** The collapsed right rail: Changes, Files (ADR 061), Chat, Tools, Settings and Shortcuts; `hint` adds each pane's key to its tooltip. */
 export function Rail({ open, onToggle, hint }: { open: PaneId | null; onToggle(pane: PaneId): void; hint?(pane: PaneId, label: string): string }) {
   return (
     <div data-testid="pp-rail" style={{ width: 32, flexShrink: 0, borderLeft: "1px solid #313244", background: "#181825", display: "flex", flexDirection: "column", alignItems: "center", gap: 8, paddingTop: 8 }}>

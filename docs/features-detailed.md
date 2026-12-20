@@ -802,9 +802,8 @@ tile; it works in the workstream's folder or worktree.
 - **Files (ADR 054).** One header above the editor names the shown file,
   which edit it is in ("edit 4 of 7 · Handle 15 first"), and marks the file
   being typed (even before it exists on disk) or left unfinished by an
-  interruption. **Open file…** (**Cmd+P**, Ctrl+P elsewhere) lists the
-  workspace's files to filter and open, the **recent** ones first (files you
-  opened and files the agent worked on, newest first); **Cmd+F** (Ctrl+F)
+  interruption. **Open file…** (**Cmd+P**, Ctrl+P elsewhere) opens the
+  **Files** pane with its search focused (ADR 061); **Cmd+F** (Ctrl+F)
   finds text in the shown file, and Esc gives the ask box its focus back; the header also has **Open in Repo
   Explorer**. The header is two rows: the file, its edit and title first,
   then the toggles and actions. **Follow file** makes the editor follow
@@ -845,14 +844,30 @@ tile; it works in the workstream's folder or worktree.
   does not finish and no new one starts until playback reaches live. The
   timeline lives for the tile's lifetime (a reload starts it empty; the
   transcript is kept).
+- **The Files pane (ADR 061).** The folder icon on the right rail (or
+  **Cmd+P** / Ctrl+P, or the header's **Open file…**, which also focus its
+  search) shows the workspace as a tree: folders first, then files,
+  alphabetically; folders closed except the ones on the way to the shown file,
+  which is highlighted and scrolled into view. Click a folder to open or close
+  it. It lists what the tile always listed — no hidden files, nothing
+  `.gitignore` ignores, no `node_modules`, `.git`, `dist`, `build` or `target`
+  — plus the agent's files mid-work (with their typing / unfinished markers),
+  and it refreshes as files change. With nothing searched, **Recent** files
+  (yours and the agent's, newest first, at most 8) come first. The search
+  filters by name or path (each space-separated fragment, in order): only the
+  matches show, their folders open; ↑/↓ move, Enter opens, Esc clears the
+  search and then gives the ask box its focus back. Opening a file shows it
+  read-only and turns Follow file off (at the wheel it opens it for editing,
+  and the search offers **Create &lt;path&gt;**). Which pane is open is the
+  tile's own.
 - **Take the wheel (ADR 055).** **Take the wheel** in the file header (or
   **Option+H**) to edit the code yourself. The agent's step in progress
   finishes first ("Handing over after this step…"); **Take it now** cuts it
   short like an interruption. Rewound, it goes live first. Then the agent
   waits — its next call doesn't run — and the editor is yours: a teal border
   and the banner "You're driving — the agent is waiting. Hand back when
-  done." Edit the shown file or any file from **Open file…**, which can also
-  **Create** one (inside the workspace). Your edits save 500 ms after you stop
+  done." Edit the shown file or any file from the **Files** pane, whose search
+  can also **Create** one (inside the workspace). Your edits save 500 ms after you stop
   typing (and on a file switch); the header says Saving… / Saved. They show as
   your chapters in teal on the timeline and in Changes ("You"), and your
   changed lines are marked in teal ("You" on hover). The player is off and the
@@ -928,7 +943,8 @@ tile; it works in the workstream's folder or worktree.
   while you are rewound, paused behind live or driving.
 - **Agents** drive it with `pair.start`, `pair.say` (with optional
   `selections`), `pair.pause`, `pair.resume`, `pair.status` (with the
-  `playhead`, the edit `settings` and the `chapters`), the player's `pair.seek
+  `playhead`, the edit `settings` and the `chapters`), `pair.files query=…`
+  (the Files pane's paths and its tree as text), the player's `pair.seek
   edit=±n | to=edit-start | chapter=n | beats=±n`, `pair.live` and `pair.speed
   value=0.5…16`, `pair.settings pause_ms=… command_timeout_s=… narrate_first=…`, `pair.wheel
   action=take|now|handback note=…`, and `pair.switch`

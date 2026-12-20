@@ -57,8 +57,9 @@ class StubPort implements PairPilotPort {
   async cancelOp(opId: string) {
     this.cancelledOps.push(opId);
   }
+  listed: string[] = [];
   async listFiles() {
-    return [];
+    return this.listed;
   }
   snapshots = 0;
   async snapshot() {
@@ -367,6 +368,19 @@ describe("PairController", () => {
     expect(await port.cli!({ requestId: "r", cmd: "pair.status", params: {} })).toMatchObject({ state: "running", session_id: "sess-1" });
     await expect(port.cli!({ requestId: "r", cmd: "pair.stop", params: {} })).rejects.toThrow(PairCliError);
     await expect(port.cli!({ requestId: "r", cmd: "pair.dance", params: {} })).rejects.toThrow(PairCliError);
+  });
+
+  it("pair.files lists the Files pane's tree as text (ADR 061), filtered like its search", async () => {
+    const { port } = setup();
+    port.listed = ["src/b.js", "README.md", "src/lib/deep.js", "src/a.js"];
+    expect(await port.cli!({ requestId: "r", cmd: "pair.files", params: {} })).toEqual({
+      files: ["README.md", "src/a.js", "src/b.js", "src/lib/deep.js"],
+      tree: ["src/", "  lib/", "    deep.js", "  a.js", "  b.js", "README.md"].join("\n"),
+    });
+    expect(await port.cli!({ requestId: "r", cmd: "pair.files", params: { query: "deep" } })).toEqual({
+      files: ["src/lib/deep.js"],
+      tree: ["src/", "  lib/", "    deep.js"].join("\n"),
+    });
   });
 
   it("dispose stops a running turn and unsubscribes", async () => {

@@ -67,7 +67,7 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
   { id: "live", label: "Go live", group: "Player", playback: true },
   { id: "mute", label: "Mute / unmute the voice", group: "Player" },
   { id: "wheel", label: "Take the wheel / take it now / hand back", group: "Editor" },
-  { id: "openFile", label: "Open a file…", group: "Editor" },
+  { id: "openFile", label: "Open the file explorer", group: "Editor" },
   { id: "find", label: "Find in file", group: "Editor" },
   { id: "followFile", label: "Follow file", group: "Editor" },
   { id: "followScroll", label: "Follow scroll", group: "Editor" },
