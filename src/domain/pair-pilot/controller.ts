@@ -5,7 +5,13 @@
  */
 import { PauseGate, realClock, type Clock, type Rng } from "./pacing";
 import { InterruptRouter } from "./router";
-import { ABORTED_RESULT, ToolHost, type PairUiEvent, type WorkspaceIo } from "./tool-host";
+import { ABORTED_RESULT, ToolHost, type ExportFormat, type PairUiEvent, type RenderReply, type RenderRequest, type WorkspaceIo } from "./tool-host";
+import { BoardStore, onBoardsChanged } from "./board-store";
+import { ago, boardListNote, boardNameOf, exportFormats, isBoardPath, richToolResult, sameBoardName, type BoardMeta, type BoardType } from "./boards";
+import { mergeScenes, parseScene } from "./sketch";
+import { describeScene, type ComponentSpec, type ElementChange, type PrimitiveSpec } from "./sketch-draw";
+import { SaveBarrier, type BarrierResult } from "./save-barrier";
+import { applyKeyEdit, takeoverScene, type KeyEdit } from "./board-edits";
 import { PathError, normalizeRel, relativeTo, resolveInWorkspace } from "./paths";
 import { TAKE_WHEEL_WORDS, driveReport, handBackPrompt, notRunResult, type WheelState } from "./wheel";
 import { restoreEol } from "./eol";
@@ -14,6 +20,7 @@ import {
   type PairAgentEvent,
   type BuiltinRequest,
   type GateAnswer,
+  type PairBoardsPort,
   type PairCliRequest,
   type PairDefaults,
   type PairPilotPort,
@@ -122,6 +129,8 @@ export interface PairView {
   tool: ToolStep | null;
   /** What show_file points at, at the playhead (user-requested): the editor outlines and scrolls there. */
   focus: { path: string; startLine: number | null; endLine: number | null } | null;
+  /** What show_board points at, at the playhead (ADR 062): the canvas glides there and outlines it. */
+  point: { path: string; ids?: string[]; region?: { x: number; y: number; width: number; height: number } } | null;
 }
 
 /**
@@ -170,6 +179,8 @@ interface DriveFile {
   hash: string | null;
   /** The disk changed under the navigator: nothing is written until they choose. */
   conflict: boolean;
+  /** A design board (ADR 062): its name, immutable id and type; its saves go to the board store. */
+  board?: { name: string; id: string; type: BoardType };
 }
 
 interface Drive {
@@ -263,6 +274,17 @@ export interface LiveDoc {
   /** Where the agent's caret is, or null when it is not typing. */
   caret: number | null;
   highlight: { from: number; to: number } | null;
+  /** A Sketch board: the elements being drawn (the view follows them). */
+  focus?: string[];
+}
+
+/** One of my board edits with the agent idle (ADR 062): its text, and whether it is saved yet. */
+export interface PairBoardDraft {
+  id: string;
+  type: BoardType;
+  content: string;
+  saving: boolean;
+  error: string | null;
 }
 
 export interface PairSnapshot {
@@ -294,7 +316,22 @@ export interface PairSnapshot {
   thinking: PairThinking | null;
   /** Take the wheel (ADR 055). */
   wheel: PairWheel;
+  /** The workspace folder's design boards (ADR 062), by name. */
+  boards: BoardMeta[];
+  /** My own board edits with the agent idle, by board path. */
+  boardDrafts: Record<string, PairBoardDraft>;
+  /** The last thing to tell me about my board saves (a conflict, a refusal); null: nothing. */
+  boardNotice: string | null;
+  /** The board the agent's document is (its path, id and type), when it is one. */
+  docBoard: { path: string; id?: string; type?: BoardType } | null;
 }
+
+/** `pair.boards`, `pair.board`, `pair.board.create` and `pair.board.export`'s answers (ADR 062). */
+export type PairCliBoards =
+  | { boards: Array<{ name: string; type: BoardType; updated_at: number; changed: string }> }
+  | { name: string; type: BoardType; text: string }
+  | { board: { id: string; name: string; type: BoardType } }
+  | { path: string };
 
 /** `pair.files`'s answer (ADR 061): the paths the Files pane lists, and its tree as indented text. */
 export interface PairCliFiles {
@@ -340,7 +377,39 @@ export interface PairControllerDeps {
   onPersist?(config: PairTileConfig, urgent?: boolean): void;
   /** Every UI event, with its timeline time (`tau`), for E2E assertions. */
   trace?(event: (PairUiEvent | { type: "transcript"; role: TranscriptRole; text: string }) & { tau: number }): void;
+  /** The workspace folder's design boards (ADR 062); unset: none. */
+  boards?: PairBoardsPort;
+  /** The tile's renderer (Mermaid to elements, a scene to PNG/SVG), lazy-loading Excalidraw. */
+  render?: (req: RenderRequest, timeoutMs: number) => Promise<RenderReply>;
 }
+
+/** My board edits with the agent idle (ADR 062), saved after typing or drawing stops. */
+interface OwnDraft {
+  path: string;
+  name: string;
+  id: string;
+  type: BoardType;
+  /** What the board held when this draft last confirmed it (a save's base). */
+  base: string;
+  content: string;
+  /** The content of the save in flight. */
+  inflight: string | null;
+  timer: AbortController | null;
+  /** A save that kept racing, tried again by itself. */
+  retry: AbortController | null;
+  error: string | null;
+  /** The board's last change this draft knows of: another tile's later change drops a settled draft (it reloads). */
+  updatedAt: number;
+}
+
+/** The edit that took the wheel (ADR 062): a drawing (from `base`), or the key on a note (at `sel`). */
+type PendingBoardEdit = { kind: "scene"; path: string; id: string; base: string; scene: string } | { kind: "key"; path: string; id: string; sel: { from: number; to: number }; edit: KeyEdit };
+
+/** How long a message or an export waits for my board saves. */
+export const BOARD_SAVE_WAIT_MS = 3_000;
+export const BOARD_EXPORT_WAIT_MS = 8_000;
+/** A save that kept racing is tried again after this long. */
+export const BOARD_RETRY_MS = 500;
 
 function newMountId(): string {
   return `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
@@ -430,6 +499,18 @@ export class PairController {
   private pendingReport: string | null = null;
   /** A report the agent has not been told yet: it goes with the next message (persisted). */
   private undelivered: string | null;
+  /** Design boards (ADR 062). */
+  private readonly boardStore: BoardStore | null;
+  private boards: BoardMeta[] = [];
+  private boardsSeq = 0;
+  private docBoard: { path: string; id?: string; type?: BoardType } | null = null;
+  private readonly ownDrafts = new Map<string, OwnDraft>();
+  private pendingBoardEdit: PendingBoardEdit | null = null;
+  private boardNotice: string | null = null;
+  /** Boards' content for the view, by path (the board's id and last change with it). */
+  private readonly boardViews = new Map<string, { id: string; type: BoardType; content: string; updatedAt: number }>();
+  private readonly boardFetching = new Set<string>();
+  private readonly boardBarrier: SaveBarrier;
 
   constructor(private readonly deps: PairControllerDeps) {
     this.gate = deps.gate ?? new PauseGate();
@@ -458,6 +539,29 @@ export class PairController {
     deps.replayVoice?.setMuted(this.settings.muted);
     this.applyVoiceSpeed();
     this.router = new InterruptRouter({ sendPrompt: (text) => this.send(navigatorPrompt(text)) });
+    this.boardStore = deps.boards ? new BoardStore(deps.boards, deps.workspace) : null;
+    const clock = deps.clock ?? realClock;
+    const timers = new Map<number, AbortController>();
+    let timerSeq = 0;
+    this.boardBarrier = new SaveBarrier({
+      flush: () => this.flushOwnDrafts(),
+      saving: () => [...this.ownDrafts.values()].some((d) => d.inflight !== null || d.retry !== null),
+      setTimer: (fn, ms) => {
+        const id = ++timerSeq;
+        const ac = new AbortController();
+        timers.set(id, ac);
+        void clock.sleep(ms, ac.signal).then(() => {
+          if (ac.signal.aborted) return;
+          timers.delete(id);
+          fn();
+        });
+        return id;
+      },
+      clearTimer: (id) => {
+        timers.get(id)?.abort();
+        timers.delete(id);
+      },
+    });
     this.tools = new ToolHost({
       workspace: deps.workspace,
       clock: deps.clock ?? realClock,
@@ -468,6 +572,8 @@ export class PairController {
       rng: deps.rng,
       commandTimeoutMs: COMMAND_TIMEOUT_MS,
       settings: () => this.liveSettings(),
+      ...(this.boardStore ? { boards: this.boardStore } : {}),
+      ...(deps.render ? { render: deps.render } : {}),
       ui: {
         broadcast: (msg) => this.onUi(msg),
         setStatus: (s) => {
@@ -508,6 +614,11 @@ export class PairController {
       }),
       this.deps.port.onCliRequest(this.deps.tileId, (req) => this.handleCli(req)),
     );
+    if (this.boardStore) {
+      const key = this.boardStore.key;
+      this.disposers.push(onBoardsChanged((changed) => changed === key && void this.refreshBoards()));
+      void this.refreshBoards();
+    }
   }
 
   /**
@@ -520,6 +631,8 @@ export class PairController {
     if (this.wheel !== "agent") this.endDriveUntold();
     this.cancelNav();
     if (this.turnActive) void this.stop();
+    // My board edits not saved yet are saved now.
+    this.flushOwnDrafts();
     this.disposed = true;
     this.connection++;
     this.ticker?.abort();
@@ -554,6 +667,10 @@ export class PairController {
       toolCalls: this.toolCalls,
       thinking: this.thinking(),
       wheel: this.wheelState(),
+      boards: this.boards,
+      boardDrafts: Object.fromEntries([...this.ownDrafts.values()].map((d) => [d.path, { id: d.id, type: d.type, content: d.content, saving: d.inflight !== null || d.retry !== null || d.content !== d.base, error: d.error }])),
+      boardNotice: this.boardNotice,
+      docBoard: this.docBoard,
     };
   }
 
@@ -644,6 +761,7 @@ export class PairController {
       stage: this.timeline.editStageAt(at),
       tool: this.timeline.toolAt(at),
       focus: this.timeline.focusAt(at),
+      point: this.timeline.pointAt(at),
     };
   }
 
@@ -1260,9 +1378,10 @@ export class PairController {
   }
 
   /** A pair.* command from the agent CLI, handled exactly like the UI action. */
-  async handleCli(req: PairCliRequest): Promise<PairCliStatus | PairCliFiles> {
+  async handleCli(req: PairCliRequest): Promise<PairCliStatus | PairCliFiles | PairCliBoards> {
     const p = req.params ?? {};
     if (req.cmd === "pair.files") return this.cliFiles(typeof p.query === "string" ? p.query : "");
+    if (req.cmd === "pair.boards" || req.cmd === "pair.board" || req.cmd === "pair.board.create" || req.cmd === "pair.board.export") return this.cliBoards(req.cmd, p);
     if (this.wheel !== "agent" && PLAYER_CMDS.has(req.cmd) && (this.wheel === "driving" || req.cmd !== "pair.say")) {
       throw new PairCliError("PAIR_DRIVING", "The navigator has the wheel: hand back first (pair.wheel action=handback note=…).");
     }
@@ -1279,6 +1398,8 @@ export class PairController {
         const connection = this.connection;
         const stillOpen = () => connection === this.connection && !this.disposed;
         const selections = await this.readSelections(this.cliSelections(p.selections, moment), moment, stillOpen);
+        // My board edits go first, as the ask box's do (ADR 062).
+        await this.flushBoardSaves(BOARD_SAVE_WAIT_MS);
         if (!stillOpen()) throw new PairCliError("PAIR_CLOSED", "The Pair Pilot tile closed.");
         this.submit(text, { selections, moment, resolvedViewing: viewing });
         break;
@@ -1383,6 +1504,345 @@ export class PairController {
     return { files: all.filter((f) => matchPath(f, query)), tree: explorerTreeText(all, query) };
   }
 
+  // ---- design boards (ADR 062) ----
+
+  /** The folder's boards, listed again (after any change from any tile on it). */
+  private async refreshBoards(): Promise<void> {
+    const store = this.boardStore;
+    if (!store) return;
+    const seq = ++this.boardsSeq;
+    let list: BoardMeta[];
+    try {
+      list = await store.list();
+    } catch {
+      return;
+    }
+    if (seq !== this.boardsSeq || this.disposed) return;
+    this.boards = list;
+    // Content of a board gone or replaced (deleted and made again under its name) is never shown as the listed one's.
+    for (const [path, v] of this.boardViews) if (this.listedBoard(path)?.id !== v.id) this.boardViews.delete(path);
+    for (const [path, d] of this.ownDrafts) {
+      const b = this.listedBoard(path);
+      if (!b || b.id !== d.id) {
+        d.timer?.abort();
+        d.retry?.abort();
+        this.ownDrafts.delete(path);
+      } else if (d.inflight === null && d.retry === null && d.content === d.base && b.updatedAt !== d.updatedAt) {
+        // Settled, and changed by someone else since: it reloads (what it shows stays until then).
+        this.boardViews.set(path, { id: d.id, type: d.type, content: d.content, updatedAt: d.updatedAt });
+        this.ownDrafts.delete(path);
+      }
+    }
+    if (this.pendingBoardEdit && this.listedBoard(this.pendingBoardEdit.path)?.id !== this.pendingBoardEdit.id) this.pendingBoardEdit = null;
+    this.boardBarrier.answered();
+    this.changed();
+  }
+
+  /** The board listed under a path's name now. */
+  private listedBoard(path: string): BoardMeta | undefined {
+    const name = boardNameOf(path);
+    return name === null ? undefined : this.boards.find((b) => sameBoardName(b.name, name));
+  }
+
+  /** The listed board, after listing again when it isn't known yet. */
+  private async findBoard(path: string): Promise<BoardMeta | undefined> {
+    const found = this.listedBoard(path);
+    if (found) return found;
+    await this.refreshBoards();
+    return this.listedBoard(path);
+  }
+
+  /**
+   * A board's content for the view (the board listed under its name now):
+   * my draft, else what was read (kept while a newer version is read). Null
+   * until it is known; it is read once and the snapshot changes.
+   */
+  boardView(path: string): { id: string; type: BoardType; content: string } | null {
+    const draft = this.ownDrafts.get(path);
+    if (draft) return { id: draft.id, type: draft.type, content: draft.content };
+    const listed = this.listedBoard(path);
+    if (!listed) return null;
+    const v = this.boardViews.get(path);
+    if (!v || v.id !== listed.id || v.updatedAt !== listed.updatedAt) this.fetchBoardView(path);
+    return v && v.id === listed.id ? { id: v.id, type: v.type, content: v.content } : null;
+  }
+
+  private fetchBoardView(path: string): void {
+    const store = this.boardStore;
+    if (!store || this.boardFetching.has(path)) return;
+    this.boardFetching.add(path);
+    void store
+      .read(path)
+      .then((rec) => {
+        if (rec && this.listedBoard(path)?.id === rec.id) this.boardViews.set(path, { id: rec.id, type: rec.type, content: rec.content, updatedAt: rec.updatedAt });
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.boardFetching.delete(path);
+        this.changed();
+      });
+  }
+
+  /** A board path's type: at live as listed (else as its history had it); rewound, as it was at the playhead. */
+  boardTypeAt(path: string, moment: Moment = this.moment()): BoardType | undefined {
+    if (!isBoardPath(path)) return undefined;
+    if (moment.behind) return this.timeline.boardTypeAt(path, moment.position) ?? this.timeline.boardType(path) ?? this.listedBoard(path)?.type;
+    return this.listedBoard(path)?.type ?? this.timeline.boardType(path);
+  }
+
+  private store(): BoardStore {
+    if (!this.boardStore) throw new PairCliError("NO_BOARDS", "Design boards aren't available here.");
+    return this.boardStore;
+  }
+
+  /** New board (the Boards pane, pair.board.create). */
+  async createBoard(name: string, type: BoardType): Promise<BoardMeta> {
+    const meta = await this.store().create(name, type);
+    await this.refreshBoards();
+    return meta;
+  }
+
+  /** Renames a board (only the navigator does); my edits to it are saved first. */
+  async renameBoard(path: string, to: string): Promise<BoardMeta> {
+    await this.flushBoardSaves(BOARD_SAVE_WAIT_MS);
+    const meta = await this.store().rename(path, to);
+    this.ownDrafts.delete(path);
+    this.boardViews.delete(path);
+    await this.refreshBoards();
+    return meta;
+  }
+
+  /** Deletes a board (only the navigator does): what was drafted or cached for it goes too. */
+  async deleteBoard(path: string): Promise<void> {
+    await this.store().delete(path);
+    const d = this.ownDrafts.get(path);
+    d?.timer?.abort();
+    d?.retry?.abort();
+    this.ownDrafts.delete(path);
+    this.boardViews.delete(path);
+    if (this.pendingBoardEdit?.path === path) this.pendingBoardEdit = null;
+    await this.refreshBoards();
+  }
+
+  /**
+   * I changed a board (the canvas, the Notes editor), made on board `boardId`
+   * from `base`. Rewound: nothing. Driving: my edit at the wheel. The agent
+   * working: it takes the wheel, and the edit lands once I drive. The agent
+   * idle: my own edit, saved after I stop. An edit made on a board that has
+   * been replaced since is dropped.
+   */
+  async boardEdit(edit: { path: string; content: string; base?: string; boardId?: string }): Promise<void> {
+    if (this.playback.behind || !this.boardStore) return;
+    const board = await this.findBoard(edit.path);
+    if (!board || (edit.boardId !== undefined && edit.boardId !== board.id)) return;
+    if (this.wheel === "driving" && this.drive) {
+      await this.driveOpen(edit.path).catch(() => {});
+      this.driveEdit(edit.path, edit.content);
+      return;
+    }
+    if (this.wheel === "handing" || this.turnActive) {
+      if (board.type !== "sketch") return;
+      const pending = this.pendingBoardEdit;
+      const base = pending?.kind === "scene" && pending.path === edit.path ? pending.base : (edit.base ?? this.boardView(edit.path)?.content ?? "");
+      this.pendingBoardEdit = { kind: "scene", path: edit.path, id: board.id, base, scene: edit.content };
+      this.takeWheelForBoard();
+      return;
+    }
+    const base = edit.base ?? this.ownDrafts.get(edit.path)?.base ?? (await this.boardStore.read(edit.path))?.content ?? "";
+    this.ownEdit(board, edit.path, edit.content, base);
+  }
+
+  /** A key (or paste) on a Notes board while the agent works: it takes the wheel, and the key is typed once I drive. */
+  boardKeyTakeover(k: { path: string; sel: { from: number; to: number }; edit: KeyEdit }): void {
+    if (this.playback.behind) return;
+    const board = this.listedBoard(k.path);
+    if (!board || board.type !== "notes") return;
+    const pending = this.pendingBoardEdit;
+    if (pending?.kind === "key" && pending.path === k.path) {
+      // More typing before the wheel is mine (or its draft is open): it joins the first key.
+      if (pending.edit.kind === "insert" && k.edit.kind === "insert") this.pendingBoardEdit = { ...pending, edit: { kind: "insert", text: pending.edit.text + k.edit.text } };
+      return;
+    }
+    if (this.wheel === "driving") {
+      const f = this.drive?.files.get(k.path);
+      if (f) this.driveEdit(k.path, applyKeyEdit(f.content, k.sel, k.edit).text);
+      return;
+    }
+    this.pendingBoardEdit = { kind: "key", path: k.path, id: board.id, sel: k.sel, edit: k.edit };
+    this.takeWheelForBoard();
+  }
+
+  /** Taking the wheel by editing a board: no waiting for the agent's step to end. */
+  private takeWheelForBoard(): void {
+    if (this.wheel === "agent") {
+      try {
+        this.takeWheel();
+      } catch {
+        return;
+      }
+    }
+    if (this.wheel === "handing") this.takeWheelNow();
+  }
+
+  /** The edit that took the wheel, onto its board as it is once I drive. */
+  private async applyPendingBoardEdit(d: Drive): Promise<void> {
+    const pending = this.pendingBoardEdit;
+    if (!pending) return;
+    try {
+      await this.driveOpen(pending.path);
+    } catch {
+      this.pendingBoardEdit = null;
+      return;
+    }
+    // The latest version of it (more typing or drawing may have joined it meanwhile).
+    const latest = this.pendingBoardEdit;
+    if (this.drive !== d || !latest || latest.path !== pending.path) return;
+    this.pendingBoardEdit = null;
+    const f = d.files.get(latest.path);
+    if (!f || f.board?.id !== latest.id) return;
+    const next = latest.kind === "scene" ? takeoverScene({ base: latest.base, scene: latest.scene }, f.content) : applyKeyEdit(f.content, latest.sel, latest.edit).text;
+    this.driveEdit(latest.path, next);
+  }
+
+  private ownEdit(board: BoardMeta, path: string, content: string, base: string): void {
+    let d = this.ownDrafts.get(path);
+    if (!d || d.id !== board.id) {
+      d = { path, name: board.name, id: board.id, type: board.type, base, content, inflight: null, timer: null, retry: null, error: null, updatedAt: board.updatedAt };
+      this.ownDrafts.set(path, d);
+    }
+    d.content = content;
+    d.error = null;
+    this.boardNotice = null;
+    this.scheduleOwn(d);
+    this.changed();
+  }
+
+  private scheduleOwn(d: OwnDraft): void {
+    d.timer?.abort();
+    const ac = new AbortController();
+    d.timer = ac;
+    void (this.deps.clock ?? realClock).sleep(DRIVE_AUTOSAVE_MS, ac.signal).then(() => {
+      if (!ac.signal.aborted) this.saveOwn(d);
+    });
+  }
+
+  /** My drafts not saved yet, now (a message or an export waits for them). */
+  private flushOwnDrafts(): void {
+    for (const d of this.ownDrafts.values()) {
+      d.timer?.abort();
+      d.timer = null;
+      this.saveOwn(d);
+    }
+  }
+
+  /**
+   * One save of a draft, conditional on what it last confirmed: a sketch
+   * merges with changes made meanwhile (the committed scene comes back, and
+   * what I drew since is rebased onto it); a note changed meanwhile takes
+   * what is there now; a save that kept racing is tried again by itself; a
+   * refusal (the board replaced or gone, too big) waits for my next edit.
+   */
+  private saveOwn(d: OwnDraft): void {
+    const store = this.boardStore;
+    if (!store || d.inflight !== null || d.content === d.base || d.error !== null) return;
+    const sent = d.content;
+    d.inflight = sent;
+    this.changed();
+    void store.write(d.name, sent, d.base, { id: d.id, type: d.type }).then(async (out) => {
+      d.inflight = null;
+      if (this.ownDrafts.get(d.path) !== d) {
+        // A draft dropped meanwhile (its board gone or replaced): nothing to show.
+      } else if (out.ok) {
+        d.base = out.content;
+        if (d.content === sent) d.content = out.content;
+        else if (d.type === "sketch") d.content = mergeScenes(sent, out.content, d.content);
+        d.updatedAt = (await store.read(d.name).catch(() => null))?.updatedAt ?? d.updatedAt;
+        if (d.content !== d.base) this.saveOwn(d);
+      } else if (out.reason === "busy") {
+        const ac = new AbortController();
+        d.retry = ac;
+        void (this.deps.clock ?? realClock).sleep(BOARD_RETRY_MS, ac.signal).then(() => {
+          if (ac.signal.aborted) return;
+          d.retry = null;
+          this.saveOwn(d);
+        });
+      } else if (out.reason === "conflict") {
+        // What is there now is the board: shown (and edited on) from here, never the stale copy.
+        const now = await store.read(d.name).catch(() => null);
+        d.base = d.content = now?.content ?? out.disk ?? d.base;
+        d.updatedAt = now?.updatedAt ?? d.updatedAt;
+        this.boardNotice = `${d.path} changed meanwhile: it shows what's there now.`;
+        this.boardBarrier.refused(`${d.path} wasn't saved (it changed meanwhile)`);
+      } else {
+        if (out.reason === "missing") this.ownDrafts.delete(d.path);
+        else d.error = out.message;
+        this.boardNotice = `${d.path} wasn't saved: ${out.message}${out.reason === "missing" ? "" : " Your edit is kept; edit again to retry."}`;
+        this.boardBarrier.refused(`${d.path} wasn't saved (${out.message})`);
+      }
+      this.boardBarrier.answered();
+      this.changed();
+    });
+  }
+
+  /**
+   * Hands over my board edits not saved yet and waits for their answers,
+   * with one deadline for every round; a refusal ends the wait as such.
+   */
+  flushBoardSaves(timeoutMs = BOARD_SAVE_WAIT_MS): Promise<BarrierResult> {
+    return this.boardBarrier.wait(timeoutMs);
+  }
+
+  /**
+   * The navigator's Export (ADR 062): my edits saved first (one deadline),
+   * then the board listed under that path now, as saved, into `folder` — a
+   * normal file change (a step). Bound to that board's id and content.
+   */
+  async exportBoard(path: string, format: ExportFormat, folder = "design"): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
+    if (!this.boardStore) return { ok: false, error: "Design boards aren't available here." };
+    if (this.drive) await this.driveFlush();
+    const saved = await this.flushBoardSaves(BOARD_EXPORT_WAIT_MS);
+    if (!saved.ok) return { ok: false, error: `Not exported: your latest change to ${path} isn't saved (${saved.message}).` };
+    const listed = await this.findBoard(path);
+    const rec = listed ? await this.boardStore.read(listed.name) : null;
+    if (!listed || !rec) return { ok: false, error: `There's no board named "${boardNameOf(path) ?? path}".` };
+    if (rec.id !== listed.id) return { ok: false, error: `Not exported: ${path} isn't the board shown any more.` };
+    return this.tools.exportForNavigator({ board: rec.name, format, folder, boardId: rec.id, content: rec.content });
+  }
+
+  /** pair.boards, pair.board, pair.board.create, pair.board.export (ADR 062): CLI parity with the Boards pane and Export. */
+  private async cliBoards(cmd: string, p: Record<string, unknown>): Promise<PairCliBoards> {
+    const store = this.store();
+    const text = (k: string) => (typeof p[k] === "string" ? (p[k] as string).trim() : p[k] === undefined || p[k] === null ? "" : String(p[k]).trim());
+    if (cmd === "pair.boards") {
+      const now = Date.now();
+      return { boards: (await store.list()).map((b) => ({ name: b.name, type: b.type, updated_at: b.updatedAt, changed: ago(b.updatedAt, now) })) };
+    }
+    const name = (boardNameOf(text("name")) ?? text("name")).trim();
+    if (!name) throw new PairCliError("BAD_PARAMS", `${cmd} needs name.`);
+    if (cmd === "pair.board") {
+      const rec = await store.read(name);
+      if (!rec) throw new PairCliError("BAD_PARAMS", `There's no board named "${name}".`);
+      return { name: rec.name, type: rec.type, text: rec.type === "notes" ? rec.content : describeScene(rec.name, parseScene(rec.content)) };
+    }
+    if (cmd === "pair.board.create") {
+      const type = text("type");
+      if (type !== "notes" && type !== "sketch") throw new PairCliError("BAD_PARAMS", "type must be notes or sketch.");
+      try {
+        const meta = await this.createBoard(name, type);
+        return { board: { id: meta.id, name: meta.name, type: meta.type } };
+      } catch (e) {
+        throw new PairCliError("BAD_PARAMS", e instanceof Error ? e.message : String(e));
+      }
+    }
+    const format = text("format");
+    if (!["md", "excalidraw", "svg", "png"].includes(format)) throw new PairCliError("BAD_PARAMS", "format must be md, excalidraw, svg or png.");
+    const board = await this.findBoard(`board:${name}`);
+    if (board && !exportFormats(board.type).includes(format as ExportFormat)) throw new PairCliError("BAD_PARAMS", board.type === "notes" ? "A Notes board exports as md." : "A Sketch board exports as excalidraw, svg or png.");
+    const out = await this.exportBoard(`board:${name}`, format as ExportFormat, text("dir") || "design");
+    if (!out.ok) throw new PairCliError("EXPORT_FAILED", out.error);
+    return { path: out.path };
+  }
+
   // ---- take the wheel (ADR 055) ----
 
   /**
@@ -1441,11 +1901,14 @@ export class PairController {
 
   private startDriving(): void {
     this.wheel = "driving";
-    this.drive = { seq: ++this.driveSeq, files: new Map(), timer: null, queue: Promise.resolve(), pending: 0, savedAt: null, error: null, ops: 0, finishing: false };
+    const drive: Drive = { seq: ++this.driveSeq, files: new Map(), timer: null, queue: Promise.resolve(), pending: 0, savedAt: null, error: null, ops: 0, finishing: false };
+    this.drive = drive;
     this.deps.voice.cancel();
     this.addTranscript("system", "You have the wheel. The agent waits until you hand it back.");
     this.applyGate();
     this.changed();
+    // The board edit that took the wheel is my first change at the wheel (ADR 062).
+    if (this.pendingBoardEdit) void this.applyPendingBoardEdit(drive);
   }
 
   /** Runs `op` after the drive's earlier creates and saves (review #5): one queue per drive. */
@@ -1467,6 +1930,16 @@ export class PairController {
     const d = this.drive;
     if (!d) throw new PairCliError("NOT_DRIVING", "Take the wheel first.");
     if (d.finishing) throw new PairCliError("NOT_DRIVING", "You are handing back.");
+    if (isBoardPath(path)) {
+      // A design board (ADR 062): its text as the board store holds it, bound to its id.
+      if (d.files.has(path)) return;
+      const rec = this.boardStore ? await this.boardStore.read(path) : null;
+      if (!rec) throw new PairCliError("BAD_PARAMS", `There's no board named "${boardNameOf(path)}".`);
+      if (this.drive !== d || d.files.has(path)) return;
+      d.files.set(path, { path, abs: "", before: rec.content, content: rec.content, saved: rec.content, hash: rec.hash, conflict: false, board: { name: rec.name, id: rec.id, type: rec.type } });
+      this.changed();
+      return;
+    }
     let abs: string;
     try {
       abs = resolveInWorkspace(this.deps.workspace, path);
@@ -1504,9 +1977,10 @@ export class PairController {
    */
   driveEdit(path: string, text: string): void {
     const d = this.drive;
-    const f = d?.files.get(normalizeRel(path));
+    const f = d?.files.get(isBoardPath(path) ? path : normalizeRel(path));
     if (!d || !f || d.finishing) return;
-    const content = restoreEol(f.content, text);
+    // A board is its text as given (a note's LF Markdown, a sketch's scene).
+    const content = f.board ? text : restoreEol(f.content, text);
     if (content === f.content) return;
     f.content = content;
     d.timer?.abort();
@@ -1545,6 +2019,16 @@ export class PairController {
       if (content === f.saved || f.conflict) continue;
       d.pending++;
       this.changed();
+      if (f.board) {
+        try {
+          await this.saveDriveBoard(d, f, content);
+        } finally {
+          d.pending--;
+          this.driveError(d);
+          this.changed();
+        }
+        continue;
+      }
       try {
         const outcome = await port.commitFile(workspace, f.abs, content, f.hash, this.driveOp(d));
         const now = await port.readFile(workspace, f.abs).catch(() => null);
@@ -1561,12 +2045,29 @@ export class PairController {
     }
   }
 
+  /**
+   * A board at the wheel (ADR 062): saved through the board store, bound to
+   * its id and type, from what it last confirmed. A sketch merges with changes
+   * made meanwhile — the committed scene comes back and what I drew since is
+   * rebased onto it; a note changed meanwhile is a conflict, as a file's.
+   */
+  private async saveDriveBoard(d: Drive, f: DriveFile, sent: string): Promise<void> {
+    const board = f.board!;
+    const out = await this.boardStore!.write(board.name, sent, f.saved, { id: board.id, type: board.type });
+    if (out.ok) {
+      if (f.content === sent) f.content = out.content;
+      else if (board.type === "sketch") f.content = mergeScenes(sent, out.content, f.content);
+      this.confirmSave(d, f, out.content, "");
+    } else if (out.reason === "conflict") f.conflict = true;
+    else d.error = `Could not save ${f.path}: ${out.message}`;
+  }
+
   private confirmSave(d: Drive, f: DriveFile, content: string, hash: string): void {
     f.saved = content;
     f.hash = hash;
     d.savedAt = (this.deps.clock ?? realClock).now();
     d.error = null;
-    this.timeline.recordNavigatorSave(d.seq, f.path, f.before, content);
+    this.timeline.recordNavigatorSave(d.seq, f.path, f.before, content, f.board?.type);
     if (this.liveDoc?.path === f.path) this.liveDoc = { ...this.liveDoc, content, caret: null, highlight: null };
     this.filesVersion++;
   }
@@ -1580,10 +2081,31 @@ export class PairController {
   /** Settles a conflict: write the navigator's version over the disk's, or take the disk's into the editor. */
   async driveResolve(path: string, choice: "mine" | "disk"): Promise<void> {
     const d = this.drive;
-    const f = d?.files.get(normalizeRel(path));
+    const f = d?.files.get(isBoardPath(path) ? path : normalizeRel(path));
     if (!d || !f) return;
     await this.enqueue(d, async () => {
       const { port, workspace } = this.deps;
+      if (f.board) {
+        const board = f.board;
+        const rec = await this.boardStore!.read(board.name);
+        if (rec?.id !== board.id) d.error = `${f.path} was deleted or replaced meanwhile.`;
+        else if (choice === "disk") {
+          f.content = f.saved = rec.content;
+          f.conflict = false;
+        } else {
+          const out = await this.boardStore!.write(board.name, f.content, null, { id: board.id, type: board.type });
+          if (out.ok) {
+            f.conflict = false;
+            f.content = out.content;
+            this.confirmSave(d, f, out.content, "");
+          }
+        }
+        if ([...d.files.values()].every((x) => !x.conflict)) d.error = null;
+        this.driveError(d);
+        this.filesVersion++;
+        this.changed();
+        return;
+      }
       const now = await port.readFile(workspace, f.abs);
       if (choice === "disk") {
         f.content = now?.content ?? "";
@@ -1712,6 +2234,9 @@ export class PairController {
       message = message ? `${handBackPrompt(report)}\n\n${message}` : handBackPrompt(report);
       this.persistAndChange(true);
     }
+    // Every prompt carries a short list of the folder's boards (ADR 062).
+    const boards = boardListNote(this.boards, Date.now());
+    if (boards) message = message ? `${message}\n\n${boards}` : boards;
     const prompt = this.switchedIn ? `${SWITCH_PROMPT_NOTE}\n\n${message}` : message;
     if (this.switchedIn) {
       this.switchedIn = false;
@@ -1760,6 +2285,36 @@ export class PairController {
         const n = (k: string) => (a[k] === undefined || a[k] === null || a[k] === "" ? undefined : Number(a[k]));
         return this.tools.showFile({ path: s("path"), startLine: n("start_line"), endLine: n("end_line"), explanation: s("explanation") });
       }
+      // Design boards (ADR 062).
+      case "create_board":
+        return this.tools.createBoard({ name: s("name"), type: a.type as BoardType, explanation: s("explanation") });
+      case "list_boards":
+        return this.tools.listBoards();
+      case "read_board": {
+        // A sketch's PNG goes to the engine with the text (the Copilot SDK takes images).
+        const out = await this.tools.readBoardRich({ board: s("board") });
+        return richToolResult(out.text, out.image);
+      }
+      case "draw_on_board":
+        return this.tools.drawOnBoard({
+          board: s("board"),
+          explanation: s("explanation"),
+          title,
+          ...(typeof a.mermaid === "string" && a.mermaid.trim() ? { mermaid: a.mermaid } : {}),
+          ...(Array.isArray(a.elements) ? { elements: a.elements as PrimitiveSpec[] } : {}),
+          ...(Array.isArray(a.components) ? { components: a.components as ComponentSpec[] } : {}),
+        });
+      case "update_board_elements":
+        return this.tools.updateBoardElements({ board: s("board"), explanation: s("explanation"), title, changes: Array.isArray(a.changes) ? (a.changes as ElementChange[]) : [] });
+      case "delete_board_elements":
+        return this.tools.deleteBoardElements({ board: s("board"), explanation: s("explanation"), title, ids: Array.isArray(a.ids) ? a.ids.map(String) : [] });
+      case "show_board": {
+        const r = a.region as { x?: unknown; y?: unknown; width?: unknown; height?: unknown } | undefined;
+        const region = r && typeof r === "object" ? { x: Number(r.x), y: Number(r.y), width: Number(r.width), height: Number(r.height) } : undefined;
+        return this.tools.showBoard({ board: s("board"), ...(Array.isArray(a.ids) ? { ids: a.ids.map(String) } : {}), ...(region ? { region } : {}), explanation: s("explanation") });
+      }
+      case "export_board":
+        return this.tools.exportBoard({ board: s("board"), format: s("format") as ExportFormat, ...(s("folder").trim() ? { folder: s("folder") } : {}), explanation: s("explanation") });
       default:
         return `ERROR: unknown tool ${call.name}.`;
     }
@@ -1891,6 +2446,10 @@ export class PairController {
         if (this.liveDoc?.path === msg.path) this.liveDoc = { ...this.liveDoc, content: msg.after, caret: null, highlight: null };
         return tl.now();
       }
+      case "board_show":
+        return tl.record({ kind: "point", path: msg.path, ...(msg.ids ? { ids: msg.ids } : {}), ...(msg.region ? { region: msg.region } : {}) });
+      case "tool_step":
+        return msg.phase === "start" ? tl.record({ kind: "tool", id: msg.id, tool: msg.tool, text: msg.label, args: msg.args }) : tl.record({ kind: "tool_end", id: msg.id, success: true, result: truncate(msg.result, TOOL_RESULT_LIMIT) });
       case "file_deleted": {
         // Staged: its card already opened the step over the file; it only goes now.
         if (msg.staged) tl.recordRemoved(msg.path);
@@ -1941,6 +2500,9 @@ export class PairController {
       case "speech_stop":
         this.deps.voice.cancel();
         break;
+      case "editor_open":
+        if (isBoardPath(msg.path)) this.docBoard = { path: msg.path, ...(msg.boardId ? { id: msg.boardId } : {}), ...(msg.boardType ? { type: msg.boardType } : {}) };
+        break;
     }
     this.changed();
   }
@@ -1954,6 +2516,7 @@ export class PairController {
       cancel: (opId) => port.cancelOp(`${tileId}:${this.mountId}:${opId}`),
       snapshot: () => port.snapshot(workspace),
       deletePath: (abs) => port.deletePath(workspace, abs),
+      ...(this.deps.boards ? { writeBinary: (abs: string, base64: string) => this.deps.boards!.writeBinaryFile(workspace, abs, base64) } : {}),
       runCommand: (command, signal, onData, timeoutMs) => {
         if (signal.aborted) return Promise.resolve({ code: null, output: "", timedOut: false, killed: true });
         const runId = `r${++this.runSeq}`;
@@ -2046,13 +2609,19 @@ function wholeNumber(v: unknown): number {
   return /^\s*[-+]?\d+\s*$/.test(String(v ?? "")) ? Number(v) : NaN;
 }
 
-const SNAPSHOT_INPUTS = new Set(["open", "saved", "rollback"]);
+const SNAPSHOT_INPUTS = new Set(["open", "saved", "rollback", "scene"]);
 
 /** A UI event's editor frame, as the timeline records it (null: not an editor frame). */
 export function editorInput(msg: PairUiEvent): EditorInput | null {
   switch (msg.type) {
-    case "editor_open":
-      return msg.original === undefined ? { kind: "open", path: msg.path, content: msg.content } : { kind: "open", path: msg.path, content: msg.content, original: msg.original };
+    case "editor_open": {
+      const board = msg.boardType ? { boardType: msg.boardType } : {};
+      return msg.original === undefined ? { kind: "open", path: msg.path, content: msg.content, ...board } : { kind: "open", path: msg.path, content: msg.content, original: msg.original, ...board };
+    }
+    case "editor_scene":
+      return { kind: "scene", path: msg.path, content: msg.content, ...(msg.focus ? { focus: msg.focus } : {}) };
+    case "editor_label":
+      return { kind: "label", path: msg.path, id: msg.id, text: msg.text };
     case "editor_saved":
       return { kind: "saved", path: msg.path, content: msg.content };
     case "editor_rollback":
