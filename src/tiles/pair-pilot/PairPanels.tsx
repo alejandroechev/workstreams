@@ -573,6 +573,16 @@ export function PairEditor({
     m.editor.revealLinesInCenter?.(outline.startLine, outline.endLine, 0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [outlineKey, mounted]);
+  // The content can change under a shown outline (a reload of the file, or it arriving after the
+  // camera moved): bring the outlined lines back into view when they are off screen.
+  useEffect(() => {
+    const m = editorRef.current;
+    if (!m || !outline || !autoScrollRef.current) return;
+    const ranges = m.editor.getVisibleRanges?.() ?? [];
+    const seen = ranges.some((r) => r.startLineNumber <= outline.startLine && r.endLineNumber >= outline.endLine);
+    if (!seen) m.editor.revealLinesInCenter?.(outline.startLine, outline.endLine, 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [content]);
   // Back to where the agent is: Follow scroll turned on (or play resumed with it on), or asked for.
   const jump = () => {
     const m = editorRef.current;

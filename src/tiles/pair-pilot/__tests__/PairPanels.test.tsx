@@ -581,6 +581,18 @@ describe("PairEditor change marks (ADR 054)", () => {
     expect(ed().seq).toBeGreaterThanOrEqual(before);
   });
 
+  it("re-reveals the outlined lines when the content changes under them and they are off screen (no extra move when visible)", () => {
+    const long = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+    const { rerender } = render(<PairEditor path="a.js" content={long} live={null} outline={{ startLine: 20, endLine: 22 }} />);
+    ed().revealed.length = 0;
+    rerender(<PairEditor path="a.js" content={`${long}more\n`} live={null} outline={{ startLine: 20, endLine: 22 }} />);
+    expect(ed().revealed).toContainEqual({ start: 20, end: 22 });
+    rerender(<PairEditor path="a.js" content={long} live={null} outline={{ startLine: 4, endLine: 6 }} />);
+    ed().revealed.length = 0;
+    rerender(<PairEditor path="a.js" content={`${long}x\n`} live={null} outline={{ startLine: 4, endLine: 6 }} />);
+    expect(ed().revealed).toEqual([]);
+  });
+
   it("outlines an edit's target as one box (top on its first line, bottom on its last) and moves the camera to it", () => {
     const { rerender } = render(<PairEditor path="a.js" content={content} live={null} outline={{ startLine: 4, endLine: 6 }} />);
     const all = () => [...ed().collections.values()].flat();
