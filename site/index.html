@@ -6,7 +6,7 @@
     <title>Workstreams — a desktop workspace for parallel Copilot CLI agents</title>
     <meta
       name="description"
-      content="A desktop workspace for parallel Copilot CLI agents — tiling, persistent sessions, and verifier-gated goal loops. Turns a fistful of Copilot CLI terminal tabs into one project-aware workspace with an in-app repo browser and local code review."
+      content="A desktop workspace for parallel Copilot CLI agents — tiling, persistent sessions, pair programming with an agent that drives, and scheduled sessions. Turns a fistful of Copilot CLI terminal tabs into one project-aware workspace with an in-app repo browser, feature runs and an Inbox for PRs and pipelines."
     />
     <link rel="canonical" href="https://alejandroechev.github.io/workstreams/" />
 
@@ -14,7 +14,7 @@
     <meta property="og:title" content="Workstreams" />
     <meta
       property="og:description"
-      content="A desktop workspace for parallel Copilot CLI agents — tiling, persistent sessions, and verifier-gated goal loops."
+      content="A desktop workspace for parallel Copilot CLI agents — tiling, persistent sessions, pair programming with an agent that drives, and scheduled sessions."
     />
     <meta property="og:image" content="assets/feature-tiling-grid.png" />
     <meta name="twitter:card" content="summary_large_image" />
@@ -34,7 +34,8 @@
         </a>
         <ul class="nav-links">
           <li><a href="#features">Features</a></li>
-          <li><a href="#loops">Goal loops</a></li>
+          <li><a href="#pair-pilot">Pair Pilot</a></li>
+          <li><a href="#scheduled">Schedules</a></li>
           <li><a href="#install">Install</a></li>
           <li>
             <a class="nav-cta" href="https://github.com/alejandroechev/workstreams">
@@ -63,7 +64,7 @@
           Workstreams is a desktop workspace for parallel
           <strong>Copilot&nbsp;CLI</strong> agents. One persistent,
           project-aware workspace per piece of work — sessions, terminals, code,
-          diffs and verifier-gated loops, all side by side.
+          diffs, a pairing agent and scheduled runs, all side by side.
         </p>
         <div class="cta-row">
           <a
@@ -120,6 +121,25 @@
 
         <div class="feature-grid">
           <article class="card">
+            <h3>Pair Pilot: an agent that drives</h3>
+            <p>
+              The agent types into a shared editor at human pace and explains
+              each step aloud while you navigate. Interrupt by typing, rewind
+              the timeline, or take the wheel.
+              <a href="#pair-pilot">More below.</a>
+            </p>
+          </article>
+
+          <article class="card">
+            <h3>Scheduled sessions</h3>
+            <p>
+              Periodic session tiles run a prompt hourly, every few hours, or
+              daily or weekly — headless, on a session that remembers earlier
+              runs, with results in the Inbox and on your phone.
+            </p>
+          </article>
+
+          <article class="card">
             <h3>Tiling that adapts to count</h3>
             <p>
               One tile fullscreens, two split, three focus and stack, four grid.
@@ -140,38 +160,64 @@
             <h3>Repo browser built in</h3>
             <p>
               Files, Diff, Log, Hooks and cross-file Search. The unstaged diff is
-              editable in place — fix it where you spotted it and save straight
-              to the working file.
+              editable in place, and the agent can sort it into a reading order
+              for you.
             </p>
-          </article>
-
-          <article class="card card-wide-demo">
-            <h3>Local code review</h3>
-            <p>
-              Comment inline on a real diff, hand the thread to the agent, and
-              read its reply in place. No PR round-trip, no chatter polluting
-              the real review.
-            </p>
-            <figure class="card-demo">
-              <video
-                controls
-                muted
-                playsinline
-                poster="assets/demos/local-code-review.png"
-                aria-label="A local working-tree review opening a diff, selecting an added line, and displaying an inline comment thread."
-              >
-                <source src="assets/demos/local-code-review.webm" type="video/webm" />
-                <source src="assets/demos/local-code-review.mp4" type="video/mp4" />
-              </video>
-              <figcaption>Synthetic working-tree diff, real review controls.</figcaption>
-            </figure>
           </article>
 
           <article class="card">
-            <h3>Task board with devlog export</h3>
+            <h3>Feature runs and the Plan tile</h3>
             <p>
-              Track work across workstreams, then export the day into your wiki
-              as markdown — one section per task, committed and pushed.
+              Hand an idea to a headless run — grill, spec, plan, implement,
+              cross-model review, validate, ship — that stops only at the gates
+              you choose. Answer grills one question at a time and watch the
+              plan's todos on a live graph.
+            </p>
+          </article>
+
+          <article class="card">
+            <h3>An Inbox for PRs and pipelines</h3>
+            <p>
+              Follow your Azure DevOps reviews and PRs, get told when pipelines
+              fail, and let a headless triage run sort real issues from
+              transient failures. Agents can message you there too.
+            </p>
+          </article>
+
+          <article class="card">
+            <h3>A phone companion</h3>
+            <p>
+              Pair an Android app by QR code to load workstreams, start or
+              message any session, and get results back from any agent —
+              signed requests through your own sync server.
+            </p>
+          </article>
+
+          <article class="card">
+            <h3>A whiteboard for thinking</h3>
+            <p>
+              The Diagram tile is Excalidraw beside your code: several boards,
+              Mermaid import, a software shape palette, and Prompt image to
+              generate a picture while you keep drawing.
+            </p>
+          </article>
+
+          <article class="card">
+            <h3>Planning your ADO work</h3>
+            <p>
+              A Planning view of your sprint's stories and your features'
+              story points. Plan a sprint, link orphaned PRs, break a feature
+              into stories — all as a draft until you publish to Azure DevOps.
+            </p>
+          </article>
+
+          <article class="card">
+            <h3>Agents that drive the app</h3>
+            <p>
+              Every session gets the local <code>workstreams agent</code> CLI to
+              create workstreams, post to the Inbox or your phone, schedule
+              work, start feature runs and drive Pair Pilot — scoped to what it
+              owns.
             </p>
           </article>
 
@@ -237,77 +283,115 @@
         </figure>
       </section>
 
-      <section id="loops" class="loops" aria-labelledby="loops-title">
-        <h2 id="loops-title">Autonomous goal loops</h2>
+      <section id="pair-pilot" class="spotlight" aria-labelledby="pair-pilot-title">
+        <h2 id="pair-pilot-title">Pair Pilot: pair with an agent that drives</h2>
         <p class="section-lede">
-          Describe an outcome in YAML. Workstreams runs an
-          orchestrator&nbsp;→&nbsp;worker pipeline against your repository until
-          the goal is met — and refuses to call it done without evidence.
+          The agent types code into a shared editor at human pace and explains
+          each step aloud. You navigate: watch, interrupt, rewind, or take the
+          wheel — and every step stays on a timeline you can replay.
         </p>
 
-        <div class="loop-grid">
-          <div class="loop-copy">
+        <ul class="checklist checklist-columns">
+          <li>
+            <strong>Interrupt by typing.</strong> Type or dictate into the
+            ask box and it pauses; press Enter and it answers, then finishes
+            from where it stopped.
+          </li>
+          <li>
+            <strong>Chapters and change marks.</strong> Each edit is a
+            chapter with a card and its target outlined; changed lines stay
+            marked, with an inline diff.
+          </li>
+          <li>
+            <strong>A player.</strong> Play, pause, 0.5×–16× speed, rewind
+            to any edit and back to live. The agent waits while you look
+            back.
+          </li>
+          <li>
+            <strong>Take the wheel.</strong> Edit any file yourself; hand
+            back with a note and the agent reads your changes and carries
+            on.
+          </li>
+          <li>
+            <strong>Design boards.</strong> Notes and Sketch boards the
+            agent writes and draws on at human pace, beside a Files pane
+            with search.
+          </li>
+          <li>
+            <strong>Everything visible.</strong> Web, MCP servers,
+            sub-agents and shell commands all show as replayable steps.
+            Keyboard-only, and it switches to and from a Copilot session
+            tile on the same session.
+          </li>
+        </ul>
+
+        <figure class="spotlight-wide">
+          <img
+            src="assets/feature-pair-pilot.png"
+            alt="A Pair Pilot tile: the shared editor with a chapter card, the agent's spoken explanation, the player timeline and the Changes pane."
+            loading="lazy"
+            decoding="async"
+          />
+          <figcaption>The shared editor, a chapter card and the player.</figcaption>
+        </figure>
+
+        <figure class="spotlight-wide">
+          <img
+            src="assets/feature-pair-pilot-board.png"
+            alt="A Pair Pilot Sketch design board: an Excalidraw canvas the agent draws on, beside the Boards pane."
+            loading="lazy"
+            decoding="async"
+          />
+          <figcaption>A Sketch design board, drawn element by element.</figcaption>
+        </figure>
+      </section>
+
+      <section id="scheduled" class="spotlight" aria-labelledby="scheduled-title">
+        <h2 id="scheduled-title">Scheduled sessions</h2>
+        <p class="section-lede">
+          A Periodic session tile runs a prompt on a schedule while the app is
+          open: a headless <code>copilot -p</code> on the tile's own session,
+          so each run remembers the last.
+        </p>
+
+        <div class="spotlight-grid">
+          <div class="spotlight-copy">
             <ul class="checklist">
               <li>
-                <strong>Evidence, not vibes.</strong> Every task must clear a
-                deterministic verifier, an independent evaluator agent, a human
-                approval gate, or a combination of the three.
+                <strong>Any rhythm.</strong> Hourly, every N hours, or daily or
+                weekly at a time.
               </li>
               <li>
-                <strong>A verifier failure is final.</strong> No agent can
-                override a failing test suite.
+                <strong>Clear outcomes.</strong> Each run ends ok, failed, timed
+                out or needs input — and you answer a question from the tile or
+                your phone.
               </li>
               <li>
-                <strong>Durable by design.</strong> Runs are recorded in SQLite,
-                pinned to the exact YAML and its hash. Pause, quit the app,
-                reopen and resume.
+                <strong>A run log.</strong> Every agent message, live, with Run
+                now and Open interactively.
               </li>
               <li>
-                <strong>Measured.</strong> Each stage records its own duration,
-                so "which step is slow" is answered from data.
-              </li>
-              <li>
-                <strong>Interruptible.</strong> Pause, stop and kill are distinct
-                guarantees, at safe boundaries.
+                <strong>Results where you are.</strong> In the Inbox and on your
+                phone; agents can create schedules themselves.
               </li>
             </ul>
           </div>
 
-          <div class="loop-code">
-            <pre><code><span class="c">// a loop is just a reviewable file</span>
-<span class="k">apiVersion</span>: workstreams.dev/v1alpha1
-<span class="k">kind</span>: Loop
-
-<span class="k">spec</span>:
-  <span class="k">objective</span>: &gt;
-    Every module has tests and
-    the suite passes.
-
-  <span class="k">verification</span>:
-    <span class="k">command</span>:
-      <span class="k">program</span>: npm
-      <span class="k">args</span>: [test]
-
-  <span class="k">limits</span>:
-    <span class="k">runTimeout</span>: 30m
-    <span class="k">taskAttempts</span>: 2</code></pre>
+          <div class="spotlight-code">
+            <pre><code><span class="c"># an agent schedules its own follow-up</span>
+workstreams agent call schedule.create \
+  prompt=@- frequency=daily:09:00</code></pre>
           </div>
         </div>
-        <figure class="loop-demo">
-          <video
-            controls
-            muted
-            playsinline
-            poster="assets/demos/goal-loop.png"
-            aria-label="A deterministic Goal Loop moving from its YAML definition through working state to measured stage timings and accepted evidence."
-          >
-            <source src="assets/demos/goal-loop.webm" type="video/webm" />
-            <source src="assets/demos/goal-loop.mp4" type="video/mp4" />
-          </video>
-          <figcaption>
-            Definition, execution state, measured stages, and accepted evidence
-            from a synthetic in-memory run.
-          </figcaption>
+
+        <figure class="spotlight-wide">
+          <img
+            src="assets/feature-periodic-session.png"
+            alt="Two Periodic session tiles: their schedules, run logs with ok and needs-input runs, and each selected run's messages."
+            loading="lazy"
+            decoding="async"
+          />
+          <figcaption>Two Periodic session tiles and their run logs.</figcaption>
         </figure>
       </section>
 
@@ -364,7 +448,7 @@ npm run tauri build</code></pre>
         <h2 id="closing-title">Keep every Copilot CLI agent in view.</h2>
         <p>
           Replace a pile of terminal tabs with one persistent workspace for
-          sessions, code, reviews, and loops that have to prove they are done.
+          sessions, code, pairing and the work you schedule.
         </p>
         <div class="cta-row">
           <a

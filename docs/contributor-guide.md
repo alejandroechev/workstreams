@@ -88,8 +88,6 @@ directories.
 | Clip | Deterministic fixture and visible flow | Generated outputs and limits |
 | --- | --- | --- |
 | `overview` | Synthetic Atlas/Beacon workstreams, files, session, and PTY output; opens a workstream and adds Repo Explorer and Terminal tiles | `overview.webm` (VP9, 6 MB), `overview.mp4` (H.264/yuv420p/faststart, 8 MB), `overview.png` (PNG, 2 MB), `overview.gif` (gifski, 12 MB); video/GIF ≤30 s |
-| `goal-loop` | Synthetic retry-reliability YAML, task, verifier, evaluator, timings, and session data; opens the definition, runs, pauses, resumes, and expands evidence | `goal-loop.webm` (VP9, 6 MB), `goal-loop.mp4` (H.264/yuv420p/faststart, 8 MB), `goal-loop.png` (PNG, 2 MB); videos ≤30 s |
-| `local-code-review` | Synthetic Orbit working-tree diff and bound session; creates a review, selects the added line, and submits an inline comment | `local-code-review.webm` (VP9, 6 MB), `local-code-review.mp4` (H.264/yuv420p/faststart, 8 MB), `local-code-review.png` (PNG, 2 MB); videos ≤30 s |
 
 All outputs live in `docs/assets/demos/`, are linked from `README.md`, and are
 published by `site/index.html` as `assets/demos/<name>`. The overview GIF is the

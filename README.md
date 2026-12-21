@@ -1,7 +1,8 @@
 # Workstreams
 
 > A desktop workspace for parallel Copilot CLI agents — tiling, persistent
-> sessions, and a focused way to answer an agent's questions.
+> sessions, pair programming with an agent that drives, and scheduled
+> sessions.
 
 [![CI](https://github.com/alejandroechev/workstreams/actions/workflows/ci.yml/badge.svg)](https://github.com/alejandroechev/workstreams/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/alejandroechev/workstreams?display_name=tag)](https://github.com/alejandroechev/workstreams/releases)
@@ -30,223 +31,232 @@ instead of buried behind tabs.
 
 ## Features
 
+### New: Pair Pilot and scheduled sessions
+
+- **Pair Pilot sessions** *(macOS)* — pair with a Copilot agent that
+  **drives** while you **navigate**. Add tile → **Pair Pilot**, or **New
+  pairing workstream** in the sidebar for a workstream that starts with one
+  ([ADR 051](docs/adrs/051-pair-pilot.md),
+  [ADR 052](docs/adrs/052-pair-pilot-v2.md),
+  [ADR 054](docs/adrs/054-pair-pilot-feedback-round-1.md)).
+  - **Human pace, explained aloud.** The agent types into a shared editor
+    character by character and explains each step out loud (macOS Premium
+    voices natively, else the WebView's), with the sentence on screen.
+  - **Interrupt by typing or dictating.** Typing in the ask box (or an
+    external dictation tool) pauses it; Enter interrupts — it keeps what it
+    typed, answers you, then finishes from where it stopped. No Stop button.
+  - **Chapters.** Each edit is a chapter: a card ("Edit 3 of 7 · fizzbuzz.js
+    · lines 4–5"), the target outlined, the explanation, then typing — only
+    the parts that differ.
+  - **Change marks.** The agent's changes stay marked — gutter bars, removed
+    text, an inline diff — since the session, your last message or this
+    edit; the **Changes** pane lists the edits by file.
+  - **A player.** The timeline is the chapters (hover for a preview):
+    play/pause, 0.5×–16× speed, rewind to the start of an edit, next edit and
+    back to live. Rewinding is view-only and the agent waits until you catch
+    up.
+  - **Take the wheel** (Option+H) to edit any file yourself, autosaved and
+    marked in teal; hand back with a note and the agent reads your diffs and
+    carries on ([ADR 055](docs/adrs/055-pair-pilot-take-the-wheel.md)).
+  - **Files pane.** The workspace as a tree, recent files on top, with a
+    search on Cmd+P / Ctrl+P
+    ([ADR 061](docs/adrs/061-pair-pilot-files-pane.md)).
+  - **Design boards.** **Notes** (Markdown with a live preview, Mermaid
+    included) and **Sketch** (an Excalidraw canvas) boards per workspace
+    folder, kept in the app rather than the repo. The agent writes notes and
+    draws sketches at human pace — element by element, from Mermaid, shapes
+    or a wireframe kit — reads them back, and exports to `design/` only when
+    you ask ([ADR 062](docs/adrs/062-pair-pilot-design-boards.md)).
+  - **Pointing.** `show_file` opens a file and outlines the lines the agent
+    is talking about, `show_board` outlines board elements
+    ([ADR 060](docs/adrs/060-pair-pilot-show-file.md)); select code or board
+    elements to attach them to your next message.
+  - **The opened tool set.** Besides its paced tools the agent can search and
+    fetch the web, use your MCP servers and sub-agents; its built-in edits are
+    typed in the shared editor and its shell commands stream into the
+    terminal, with the files they change marked. Every step is shown and
+    replayable ([ADR 057](docs/adrs/057-pair-pilot-opened-tool-set.md),
+    [ADR 059](docs/adrs/059-pair-pilot-delete-file.md)).
+  - **Keyboard-only.** Every action has a shortcut; the **Shortcuts** pane
+    (Option+/) lists and rebinds them
+    ([ADR 058](docs/adrs/058-pair-pilot-keyboard-shortcuts.md)).
+  - **Switch** a Copilot session tile into Pair Pilot and back on the
+    **same** Copilot session: plan in the CLI, implement in Pair Pilot
+    ([ADR 053](docs/adrs/053-pair-pilot-session-switch.md)).
+  - **Settings** — voice and a voice lab, rate, mute, pause between edits,
+    narrate first, typing speed, model — are global and shared live by every
+    Pair Pilot tile ([ADR 056](docs/adrs/056-pair-pilot-global-settings.md)).
+  - **Agents drive it** with the `pair.*` CLI (`pair.start`, `pair.say`,
+    `pair.seek`, `pair.wheel`, `pair.switch`, `pair.board.*`, …). A pairing
+    resumes after a restart.
+
+  ![A Pair Pilot tile: the shared editor with a chapter card, the agent's spoken explanation, the player timeline and the Changes pane.](docs/assets/feature-pair-pilot.png)
+
+  ![A Pair Pilot Sketch design board: an Excalidraw canvas the agent draws on, beside the Boards pane.](docs/assets/feature-pair-pilot-board.png)
+
+- **Scheduled sessions (Periodic session tiles)** — schedule recurring
+  Copilot work: Add tile → **Periodic session**, or ask an agent
+  (`schedule.create`)
+  ([ADR 044](docs/adrs/044-periodic-sessions.md),
+  [ADR 046](docs/adrs/046-headless-periodic-sessions.md)).
+  - **Schedules:** hourly, every N hours, or daily or weekly at a time (never
+    more often than every 5 minutes), while the app is open. Missed runs are
+    not caught up.
+  - **Headless, with memory.** Each run is a non-interactive `copilot -p` on
+    the tile's own session, so the agent remembers earlier runs and a run can
+    never wait for input.
+  - **Clear outcomes:** **ok**, **failed**, **timed out** (after an hour) or
+    **needs input** — the agent's question, in amber, which you answer from
+    the tile's reply box or your phone. Three failures in a row pause the
+    schedule.
+  - **Run log** (every agent message, appended live), **Run now**, **Edit
+    schedule**, and **Open interactively**, which resumes the session in an
+    ordinary tile and pauses the schedule while it is open.
+  - **Results** go to the Inbox and the phone when you turn those on, and
+    always to the Inbox when a run fails or needs input. The sidebar's
+    **Schedules** lists every schedule.
+
+  ![Two Periodic session tiles: their schedules, run logs with ok and needs-input runs, and each selected run's messages.](docs/assets/feature-periodic-session.png)
+
+### The workspace
+
 - **Tiling that adapts to count** — 1 fullscreen, 2 split, 3 focus+stack, 4
   grid, 5+ focus+grid. Your agents stay visible instead of stacking up as tabs.
 - **Copilot sessions, one per workstream** — a linked session with a live
   activity indicator and a bell when it goes idle. The CLI command is
   configurable globally or per repo.
-- **Goal loops that have to prove themselves** *(hidden by default;
-  `VITE_ENABLE_GOAL_LOOP=1`, [ADR 035](docs/adrs/035-hiding-unused-tiles.md))* — describe an objective in a
-  YAML definition and let a bounded orchestrator→worker pipeline run it to
-  completion. Every loop must carry deterministic verification, an independent
-  evaluator, human approval, or a mix. Runs pin the definition by hash, show a
-  measured per-stage time breakdown, and survive a pause-quit-resume.
-  [Watch a deterministic Goal Loop run](docs/assets/demos/goal-loop.webm)
-  ([MP4](docs/assets/demos/goal-loop.mp4) ·
-  [poster](docs/assets/demos/goal-loop.png)).
-- **Local code review, no round-trips** *(hidden by default;
-  `VITE_ENABLE_CODE_REVIEW=1`)* — a diff-first, PR-style tile for agent
-  or human code. Comment inline, edit code in place, and the agent replies in
-  the same threads. No Azure DevOps, no MCP.
-  [Watch a local working-tree review](docs/assets/demos/local-code-review.webm)
-  ([MP4](docs/assets/demos/local-code-review.mp4) ·
-  [poster](docs/assets/demos/local-code-review.png)).
 - **Repo browser that edits in place** — Files / Diff / Log / Hooks / Search.
   The unstaged diff is editable directly, audio, images, PDFs and SQLite files
   preview inline, and git hooks open in a real editor. Open files stay as tabs
   (a VS Code-style preview tab, pins, `Ctrl+Tab` switcher), keep their undo,
-  cursor and scroll, and come back after a restart.
-- **Search that never freezes the app** — `.gitignore`-aware content search
-  across the repo, off the UI thread, with regex and case toggles.
-- **One list, grouped into lanes** — related workstreams share a collapsible
-  folder (one button collapses or expands them all), filtered by Loaded / Not archived / All, or by typing (`Alt+K`) to
-  match on name or repo. Pick a lane (or make a new one) when creating a
-  workstream, or drag one between lanes later; archived ones sit
-  inline, dimmed, one click from coming back. The set you had open comes back
-  open on the next launch, without respawning everything in it: tiles mount when
-  you visit a workstream, not at startup.
-- **Workstreams without a repo** — pick *None* as the repo and a workstream
-  gets a new empty folder of its own (default under `~/Workstreams`), with a
-  Copilot session ready in it.
-- **Agents that can drive the app** — a session can create and update its own
-  workstreams through a local CLI, so the agent does not stop at the edge of the
-  worktree. It acts only on what it owns, and asks before destroying anything.
-- **A whiteboard for thinking** — a Diagram tile (`Alt+G`) built on Excalidraw,
-  with several boards per tile, Mermaid import into editable shapes, a software
-  shape palette, copy/export as PNG, SVG or Excalidraw, and `.excalidraw` files
-  opening as a canvas in the Repo Explorer. **✨ Prompt image** makes an image
-  from a prompt with Copilot's image tool (or refines a selected one) while you
-  keep drawing. Boards stay out of your repos until you save one, and Copilot
-  sessions can read a board, add to it, and put images on it.
+  cursor and scroll, and come back after a restart. Leave inline comments on
+  any lines for the workstream's agent to answer.
 - **Diffs in a reading order** — ask the workstream's agent to "order my diff"
   and the Repo Explorer diff sorts by its recommendation, numbered, with a
   Recommended / Name toggle. The app checks the order covers every changed file
-  and flags it when the diff has moved on since (macOS and Linux).
-- **Planning your ADO work** — a Planning view (sidebar) shows the user stories
-  of yours in the sprint you pick, and your features' done vs pending story
-  points against their target dates. Each sprint story lists its tasks, whose
-  state you can change; an **Orphaned PRs** tab finds your recent PRs with no
-  work item and links them, to an existing story or to a new story under this
-  semester's KTLO feature. Plan a sprint by dragging stories against an
-  8-story-point gauge, or break a feature into estimated stories. Every change is
-  a draft until you press **Publish to ADO**
-  ([ADR 039](docs/adrs/039-ado-planning.md)).
-- **Sync server monitoring** — a status dot in the sidebar watches the shared
-  sync server every two minutes: unreachable, CPU, memory, disk, refused logins,
-  and documents growing out of hand. Each problem raises one Inbox entry and
-  desktop notification when it starts and one when it clears
-  ([ADR 040](docs/adrs/040-sync-server-monitoring.md)).
-- **ADO Inbox** — opt in per repo to follow reviews assigned to you, PRs you opened, or both, with per-PR comment, vote, build-gate and closure events. Paste a link to any ADO pipeline (or one of its runs) to be told when its runs fail, succeed or both; each pipeline shows the repo it builds, detected from ADO, which you can override. Ask a Copilot session to `/ws-message` you when something happens and its message lands in the Inbox's **Agent messages**; read entries of every kind expire after 5 days ([ADR 041](docs/adrs/041-agent-messages-and-inbox-retention.md)). A noisy pipeline can be set to **Failure report**: one report per failing pipeline on its own schedule (every N hours, every N days at a time, or chosen weekdays at a time), with each failed run's failing step. With **Triage** on, a headless Copilot run reads the failures first in a hidden worktree and answers `VERDICT: ISSUE` or `VERDICT: NO_ISSUE`: a transient failure leaves only a green chip on the pipeline's row, while an issue (or an unclear result) posts one Inbox entry you can **Open in new workstream** on the same session; **Triage now** does the same by hand on any failed run, report or pipeline ([ADR 047](docs/adrs/047-failure-reports-and-headless-triage.md)). **Mute all** silences every Inbox source, until you turn it off or until a date ([ADR 045](docs/adrs/045-pipeline-digest-and-inbox-mute.md)).
-  Uses your `az login` account, checks every two minutes while the app is open,
-  and keeps read/unread state across restarts. The first check is silent. An
-  unread pill in the sidebar footer flags new assignments without opening it.
-  Mute a kind of event you don't care about ("Comment requirements passed") and
-  it stops being tracked in every repo.
-- **Periodic sessions** — schedule Copilot work (hourly, every N hours, daily
-  or weekly at a time, never more often than every 5 minutes) in a
-  **Periodic session** tile: Add tile → **Periodic session**, or an agent's
-  `schedule.create`. Each run is a headless, non-interactive Copilot call
-  (`-p`) on the tile's own session, so the agent remembers earlier runs and a
-  run can never wait for input: it ends **ok**, **failed**, **timed out** (after
-  an hour) or **needs input** — the agent's question, shown in amber, which you
-  answer from the tile's reply box or your phone. The tile shows its run log
-  (every agent message, appended live while running), Run now, Edit schedule, and
-  **Open interactively**, which resumes the session in an ordinary tile and
-  pauses the schedule while it is open. A run due while another is going is
-  skipped, missed runs are never caught up, and three failures in a row pause
-  the schedule. Workstreams posts results itself: to the Inbox and the phone
-  when you turn those on, and always to the Inbox when a run fails or needs
-  input. The sidebar's **Schedules** lists them all
-  ([ADR 046](docs/adrs/046-headless-periodic-sessions.md), building on
-  [ADR 044](docs/adrs/044-periodic-sessions.md)).
-- **Phone companion** *(opt-in)* — pair the
-  [Android companion](https://github.com/alejandroechev/workstreams-companion)
-  by QR code to see your workstreams from your phone, load one in the
-  background, create one, start a Copilot session with a prompt, or message
-  any existing session (it is stopped and resumed with your message, any
-  number of turns, in the same tile). Requests
-  travel through your own SyncEngine server, are signed with a secret only the
-  laptop and the phone hold, expire after five minutes and run at most once
-  ([ADR 033](docs/adrs/033-phone-companion.md)). The shared document stays
-  small: every string is stored as one value, and above 2 MB of history the
-  laptop moves to a fresh document that the phone follows by itself
-  (**Settings → Companion → Rotate now** does it on demand). Ask for the result and the
-  agent sends it back to the phone's **Messages** with the `companion-reply`
-  skill (`npm run install-skills`) — from any Copilot session, not only ones the
-  phone started: a laptop session's first message opens its own thread, which
-  you can reply to (at most 20 phone messages an hour per session,
-  [ADR 044](docs/adrs/044-periodic-sessions.md)). The phone's **Publish HTML artifacts**
-  toggle asks agents to use `/ws-artifact` for requested HTML, publish it to
-  the [shared gallery](https://alejandroechev.github.io/workstreams-artifacts/),
-  and return a clickable link. Publishing is public and opt-in; the installer
-  installs the skills globally (also `ws` and `ws-message`).
-- **Rust Pocket learning service** *(opt-in)* — pair the Rust Pocket phone
-  app from Settings → Phone with a key of its own, and Workstreams compiles and
-  tests its Rust answers with the real compiler and answers hint requests with
-  a tool-less `copilot -p`. Requests travel through a learning document on your
-  SyncEngine server, signed and run at most once
-  ([ADR 042](docs/adrs/042-rust-pocket-learning-service.md)).
-- **Answer grills one question at a time** — the Plan tile's Grill tab turns a
-  `grill-me.md` into a focused view: importance-coloured questions you can
-  filter to what matters, option buttons, the recommendation hidden until you
-  ask, and mermaid diagrams or sandboxed HTML prototypes per option. Answers
-  save straight into the file
-  ([ADR 034](docs/adrs/034-grill-answer-mode.md)). The Acceptance tab does the
-  same for approving a feature's acceptance tests: one test per screen, a
-  storyboard of mockups per UI test, Looks right / Needs change marks, and the
-  real screenshots beside the mockups once validation has run
-  ([ADR 037](docs/adrs/037-acceptance-review-mode.md)).
-- **Feature runs** — hand an idea to the flow you use by hand: **New feature
-  run** in the Plan tile starts a headless Copilot session that runs Grill,
-  Spec · Acceptance · Plan, Implement, Review (cross-model, at most 3 rounds),
-  Validate and Ship as turns of that one session, stopping only at the gates
-  you choose (grill, acceptance, plan, before ship), when the agent asks, or at
-  a failure. Answer the grill in Answer mode or approve in Acceptance Review to
-  continue; Request changes re-runs a stage with your text. Your own event
-  prompts ("after the plan, create a draft PR", "when it finishes, push") run
-  at the moments you name, and can chain. A run gets a new worktree and branch
-  `feature/<name>` with its own "feature: <name>" workstream nested under the
-  starting one, or works in this workstream's folder. The Plan tile shows a
-  stage strip for every feature (inferred for interactive ones), plus a run's
-  Log, Changes and Config; gates reach the Inbox always and your phone as you
-  choose, and a phone reply answers or approves. Agents drive runs with
-  `feature_run.*` ([ADR 049](docs/adrs/049-feature-runs.md)).
-- **Pair Pilot** — pair with a Copilot agent that *drives*: it types code into
-  a shared editor at human pace and explains each step aloud (macOS's
-  Premium voices natively, else the WebView's), while you *navigate*. Add
-  tile → Pair Pilot, or **New pairing workstream** for a workstream that
-  starts with one. Typing into the ask box (an external dictation tool works too) pauses it; Enter
-  interrupts — what it typed so far is kept, it answers, then finishes from
-  where it stopped, with no button to press. No Stop button. Each edit is a
-  **chapter**: a card ("Edit 3 of 7 · fizzbuzz.js · lines 4–5 · title"), the
-  target outlined, the explanation spoken in full, then typing — only the
-  parts that differ. The agent's changes stay **marked** in the editor (gutter
-  bars, deletions with their text, an inline diff) since the session, your
-  last message or this edit. A **Changes** pane lists the edits by file; the
-  player's timeline is the chapters (hover for a preview); play/pause, a −/+
-  speed stepper (0.5×–16×, the voice only at 1×), ↺ start of this edit (twice:
-  the previous one), next edit and back to live, with Option keys; moving back
-  is view-only and the agent waits until you catch up. A thinking card shows
-  while it thinks. Select code to attach it to your next message; a question
-  asked while rewound carries that moment. A **Files** pane shows the
-  workspace as a tree with recent files on top and a search (Cmd+P / Ctrl+P;
-  [ADR 061](docs/adrs/061-pair-pilot-files-pane.md)). A **Boards** pane
-  (Shift+Option+G) holds design boards per workspace folder, kept in the app
-  database, not the repo: **Notes** (Markdown with a live preview, Mermaid
-  included) and **Sketch** (an Excalidraw canvas). The agent writes notes with
-  its code tools (`board:<name>`), draws sketches element by element (Mermaid,
-  shapes or a wireframe kit), reads them back (as text plus a PNG snapshot),
-  points at elements, and exports only when you ask (`.md`, `.excalidraw`,
-  `.svg`, `.png` into `design/`); board steps are chapters you can rewind,
-  editing one takes the wheel, and selected elements attach to your message
-  (`pair.boards`, `pair.board.*`, [ADR 062](docs/adrs/062-pair-pilot-design-boards.md)). Chat, Tools (terminal + tool calls)
-  and Settings (voice and a voice lab, rate, mute, pause between edits,
-  narrate first, base typing speed, model) open from a right rail; the
-  Settings tab is global, shared live by every Pair Pilot tile
-  ([ADR 056](docs/adrs/056-pair-pilot-global-settings.md)). Everything the
-  agent does is shown and replayable: besides its paced tools it can search
-  and fetch the web, use your MCP servers and sub-agents, and its built-in
-  edits are typed in the shared editor while its shell commands stream into
-  the terminal, the files they change marked
-  ([ADR 057](docs/adrs/057-pair-pilot-opened-tool-set.md)); nothing runs
-  while you are rewound or driving. A pairing resumes after a restart. Agents drive it with `pair.*`
-  ([ADR 051](docs/adrs/051-pair-pilot.md), [ADR 052](docs/adrs/052-pair-pilot-v2.md),
-  [ADR 054](docs/adrs/054-pair-pilot-feedback-round-1.md)).
-  **Take the wheel** (Option+H) to edit the code yourself: the agent
-  finishes its step (or Take it now), then waits while you edit any file or
-  create one — autosaved, shown as your chapters and marks in teal. Hand back
-  with a note and the agent gets your diffs, re-reads the files and carries
-  on (`pair.wheel`, [ADR 055](docs/adrs/055-pair-pilot-take-the-wheel.md)).
-  Every action in the tile has a keyboard shortcut, so it works keyboard-only;
-  the **Shortcuts** pane (Option+/) lists and rebinds them
-  ([ADR 058](docs/adrs/058-pair-pilot-keyboard-shortcuts.md)).
-  A Copilot session tile's **Switch** button turns it into a Pair Pilot tile
-  that continues the **same** Copilot session, and back: plan in the CLI,
-  implement in Pair Pilot, keep the conversation. Refused mid-turn (a busy
-  Pair Pilot offers **Stop it and switch**); one side
-  is stopped before the other resumes. Agents can use `pair.switch`
-  ([ADR 053](docs/adrs/053-pair-pilot-session-switch.md)). In the workstream
-  list a pairing workstream shows a green Pair icon, and its working dot is
-  green while it pairs and its player plays (off while paused). The agent runs project tooling itself and deletes
-  files with its own `delete_file` tool, each a visible, rewindable step
-  ([ADR 059](docs/adrs/059-pair-pilot-delete-file.md)), and points at
-  existing code with `show_file`, which opens a file and outlines the lines
-  it is talking about ([ADR 060](docs/adrs/060-pair-pilot-show-file.md)).
-- **Live plan graph** — the Plan tile's Graph tab draws a plan's todos as an
-  interactive graph (pan, zoom, fit) that updates as a run's agent works
-  through them, with a one-minute refresh for interactive sessions. Click a
-  todo for its description, dependencies, status history, what the agent did
-  while it was in progress, its commits (with a diff) and the review findings
-  about it ([ADR 050](docs/adrs/050-live-plan-graph.md)).
+  and flags it when the diff has moved on since (macOS and Linux;
+  [ADR 032](docs/adrs/032-diff-reading-order.md)).
+- **Search that never freezes the app** — `.gitignore`-aware content search
+  across the repo, off the UI thread, with regex and case toggles.
+- **One list, grouped into lanes** — related workstreams share a collapsible
+  lane (one button collapses or expands them all), filtered by Loaded / Not
+  archived / All, or by typing (`Alt+K`) to match on name or repo. Pick a lane
+  (or make a new one) when creating a workstream, or drag one between lanes
+  later; archived ones sit inline, dimmed, one click from coming back. The set
+  you had open comes back open on the next launch, without respawning
+  everything in it ([ADR 027](docs/adrs/027-work-lanes.md)).
+- **Workstreams without a repo** — pick *None* as the repo and a workstream
+  gets a new empty folder of its own (default under `~/Workstreams`), with a
+  Copilot session ready in it.
+- **A whiteboard for thinking** — a Diagram tile (`Alt+G`) built on
+  Excalidraw, with several boards per tile, Mermaid import into editable
+  shapes, a software shape palette, and copy/export as PNG, SVG or
+  Excalidraw. **✨ Prompt image** makes an image from a prompt with Copilot's
+  image tool (or refines a selected one) while you keep drawing. Boards stay
+  out of your repos until you save one, and Copilot sessions can read a board,
+  add to it, and put images on it
+  ([ADR 043](docs/adrs/043-diagram-tile.md),
+  [ADR 048](docs/adrs/048-diagram-prompt-image.md)).
 - **Everything persists** — workstreams, tile layouts, terminal scrollback,
   open files and per-tile view state all survive a restart.
 - **Keyboard-driven** — `Alt+<letter>` opens any tile type, `Alt+Arrows` moves
   focus, `Alt+S` compares two tiles side by side. Shift-click a second tile to
   put it next to the focused one, Option-click to stack it below; drag the
   divider to resize.
-- **Code walkthrough** *(experimental; hidden by default,
-  `VITE_ENABLE_WALKTHROUGH=1`)* — record a Rust test's real execution
-  and step through it forwards *and* backwards to understand the code.
+
+### Planning and shipping features
+
+- **Answer grills one question at a time** — the Plan tile's Grill tab turns a
+  `grill-me.md` into a focused view: importance-coloured questions you can
+  filter, option buttons, the recommendation hidden until you ask, and Mermaid
+  diagrams or sandboxed HTML prototypes per option. Answers save straight into
+  the file ([ADR 034](docs/adrs/034-grill-answer-mode.md)). The **Acceptance**
+  tab does the same for approving a feature's acceptance tests: one test per
+  screen, a storyboard of mockups per UI test, Looks right / Needs change
+  marks, and the real screenshots beside the mockups once validation has run
+  ([ADR 037](docs/adrs/037-acceptance-review-mode.md)).
+- **Feature runs** — **New feature run** in the Plan tile hands an idea to a
+  headless Copilot session that runs Grill, Spec · Acceptance · Plan,
+  Implement, Review (cross-model, at most 3 rounds), Validate and Ship as turns
+  of one session. It stops only at the gates you choose, when the agent asks,
+  or at a failure; answer or approve in the Plan tile, the Inbox or from your
+  phone. Your own event prompts ("after the plan, create a draft PR") run at
+  the moments you name. A run can get its own worktree, branch and nested
+  workstream. Agents drive runs with `feature_run.*`
+  ([ADR 049](docs/adrs/049-feature-runs.md)).
+- **Live plan graph** — the Plan tile's Graph tab draws a plan's todos as an
+  interactive graph (pan, zoom, fit) that updates as the agent works through
+  them. Click a todo for its description, dependencies, status history, what
+  the agent did while it was in progress, its commits (with a diff) and the
+  review findings about it ([ADR 050](docs/adrs/050-live-plan-graph.md)).
+- **Planning your ADO work** — a Planning view (sidebar) shows your user
+  stories in the sprint you pick, and your features' done vs pending story
+  points against their target dates. Change task states, link **Orphaned PRs**
+  to a story, plan a sprint against an 8-story-point gauge, or break a feature
+  into estimated stories. Every change is a draft until you press **Publish to
+  ADO** ([ADR 039](docs/adrs/039-ado-planning.md)).
+
+### Staying informed
+
+- **Inbox for PRs, pipelines and agents** — opt in per repo to follow reviews
+  assigned to you, PRs you opened, or both, with comment, vote, build-gate and
+  closure events. Paste a link to any ADO pipeline to be told when its runs
+  fail or succeed. Agents `/ws-message` you into **Agent messages**, and
+  scheduled sessions and feature runs post there too
+  ([ADR 030](docs/adrs/030-ado-pr-inbox.md),
+  [ADR 038](docs/adrs/038-pipeline-notifications.md),
+  [ADR 041](docs/adrs/041-agent-messages-and-inbox-retention.md)).
+  - **Failure reports.** A noisy pipeline can send one report per failing
+    pipeline on its own schedule, with each failed run's failing step.
+  - **Triage.** A headless Copilot run reads the failures in a hidden worktree
+    and answers `VERDICT: ISSUE` or `VERDICT: NO_ISSUE`; only real issues post
+    an entry you can **Open in new workstream**. **Triage now** does the same
+    by hand ([ADR 047](docs/adrs/047-failure-reports-and-headless-triage.md)).
+  - **Mute all** silences every source, until you turn it off or until a date
+    ([ADR 045](docs/adrs/045-pipeline-digest-and-inbox-mute.md)); a kind of
+    event you don't care about can be muted on its own.
+  - Uses your `az login` account, checks every two minutes while the app is
+    open, keeps read state across restarts, and expires read entries after 5
+    days.
+- **Sync server monitoring** — a status dot in the sidebar watches the shared
+  sync server every two minutes: unreachable, CPU, memory, disk, refused
+  logins, and documents growing out of hand. Each problem raises one Inbox
+  entry and desktop notification when it starts and one when it clears
+  ([ADR 040](docs/adrs/040-sync-server-monitoring.md)).
+- **Phone companion** *(opt-in)* — pair the
+  [Android companion](https://github.com/alejandroechev/workstreams-companion)
+  by QR code to see your workstreams from your phone, load or create one,
+  start a Copilot session with a prompt, or message any existing session (it
+  is stopped and resumed with your message, in the same tile). Requests travel
+  through your own SyncEngine server, signed with a secret only the laptop and
+  the phone hold, expire after five minutes and run at most once
+  ([ADR 033](docs/adrs/033-phone-companion.md)).
+  - **Replies from any session.** Ask for the result and the agent sends it to
+    the phone's **Messages** with the `companion-reply` skill
+    (`npm run install-skills`) — from any Copilot session, not only ones the
+    phone started, at most 20 phone messages an hour per session.
+  - **HTML artifacts.** The phone's **Publish HTML artifacts** toggle asks
+    agents to use `/ws-artifact` for requested HTML, publish it to the
+    [shared gallery](https://alejandroechev.github.io/workstreams-artifacts/)
+    and return a link. Publishing is public and opt-in.
+  - The shared document stays small: above 2 MB of history the laptop moves to
+    a fresh one that the phone follows by itself (**Settings → Companion →
+    Rotate now** does it on demand).
+
+### Agents and services
+
+- **Agents that can drive the app** — every session Workstreams spawns gets
+  the `workstreams agent` CLI over a local socket: it can create and update
+  its own workstreams, link PRs, post to the Inbox or the phone, create
+  schedules, start feature runs, draw on boards and drive Pair Pilot. It acts
+  only on what it owns, and asks before destroying anything. No MCP, no
+  network ([ADR 026](docs/adrs/026-agent-driven-workstreams.md)).
+- **Rust Pocket learning service** *(opt-in)* — pair the Rust Pocket phone
+  app from Settings → Phone with a key of its own, and Workstreams compiles and
+  tests its Rust answers with the real compiler, validates generated card
+  packs, and answers hint requests with a tool-less `copilot -p`. Requests
+  travel through a learning document on your SyncEngine server, signed and run
+  at most once ([ADR 042](docs/adrs/042-rust-pocket-learning-service.md)).
 
 ![A four-tile adaptive grid: Copilot session, Repo Explorer, Session Meta and Terminal.](docs/assets/feature-tiling-grid.png)
 
@@ -280,9 +290,9 @@ xattr -dr com.apple.quarantine /Applications/Workstreams.app
 ```
 
 Only Apple Silicon (`aarch64`) is built. Workstreams recovers your login
-shell's `PATH` on a GUI launch, so tiles, loop verifiers and trace recording
-resolve `node`, `cargo` and Homebrew binaries with no setup — but **restart the
-app after editing your shell profile**, since the value is snapshotted at
+shell's `PATH` on a GUI launch, so tiles and headless runs resolve `node`,
+`cargo` and Homebrew binaries with no setup — but **restart the app after
+editing your shell profile**, since the value is snapshotted at
 startup. See [macOS environment](docs/features-detailed.md#macos-environment).
 
 ## Quick start
@@ -292,7 +302,8 @@ startup. See [macOS environment](docs/features-detailed.md#macos-environment).
    work runs in the background, so the app stays responsive.
 2. The workstream opens with an empty canvas. Add tiles from the `+ Add tile`
    menu or with a shortcut — `Alt+C` Copilot session, `Alt+R` Repo Explorer,
-   `Alt+T` Terminal, `Alt+P` Plan, `Alt+B` Workbench, `Alt+G` Diagram.
+   `Alt+T` Terminal, `Alt+P` Plan, `Alt+B` Workbench, `Alt+G` Diagram. **Pair
+   Pilot** and **Periodic session** tiles are in the same menu.
 3. Move between tiles with `Alt+Arrows`, and fullscreen the focused one with
    `Alt+F`.
 4. Open settings (gear icon) to tune font sizes, terminal scroll speed, the
@@ -334,7 +345,8 @@ never drift from the app. Mouse gestures and present mode are covered in the
 | Doc viewer | react-markdown + remark-gfm + Mermaid (vendored) |
 | Plan graph | React Flow (`@xyflow/react`) + dagre, loaded lazily |
 | Persistence | SQLite (rusqlite) with WAL |
-| Agent runtime | GitHub Copilot SDK for Rust (bundled compatible CLI) |
+| Agent runtime | GitHub Copilot SDK for Rust (Pair Pilot), headless `copilot -p` (scheduled sessions, feature runs) |
+| Whiteboards | Excalidraw (Diagram tile, Pair Pilot Sketch boards) |
 | Theme | Catppuccin Mocha |
 
 ## Documentation

@@ -716,6 +716,15 @@ sidebar): the usual new-workstream form, folder or new worktree, creating a
 workstream whose only tile is Pair Pilot. It can sit next to a Copilot session
 tile; it works in the workstream's folder or worktree.
 
+![A Pair Pilot tile: the shared editor with a chapter card, the agent's spoken explanation, the player timeline and the Changes pane.](assets/feature-pair-pilot.png)
+
+At a glance: the agent explains and types at human pace; typing in the ask
+box pauses or interrupts it; each edit is a chapter with change marks; a
+player rewinds and replays; **Take the wheel** lets you edit; the **Files**
+pane and **design boards** (Notes and Sketch) sit on the right rail; every
+action has a shortcut; and a Copilot session tile can switch into Pair Pilot
+and back. The details follow.
+
 - **Start.** Type the task, pick a model (the list your Copilot account
   reports; `claude-opus-5.5` by default, remembered per tile) and press
   **Start** (or `Cmd+Enter`).
@@ -884,6 +893,8 @@ tile; it works in the workstream's folder or worktree.
   your message. **Export…** writes `.md`, or `.excalidraw`, `.svg` or `.png`,
   into `design/` (or a folder you name) as a normal file change; pending board
   saves are flushed first, as before a message.
+
+  ![A Pair Pilot Sketch design board: an Excalidraw canvas the agent draws on, beside the Boards pane.](assets/feature-pair-pilot-board.png)
 - **Take the wheel (ADR 055).** **Take the wheel** in the file header (or
   **Option+H**) to edit the code yourself. The agent's step in progress
   finishes first ("Handing over after this step…"); **Take it now** cuts it
@@ -1058,7 +1069,7 @@ in the viewer toolbar.
 ## App settings
 
 Status-bar gear opens a Settings modal with one tab per section — Fonts,
-Terminal, Copilot CLI, Devlog export, Rendering, App behavior and Phone
+Terminal, Copilot CLI, Rendering, App behavior and Phone
 companion (arrow keys move between tabs). The modal keeps a fixed size within
 the window, and Reset defaults stays at the bottom on every tab:
 
@@ -1185,7 +1196,7 @@ browser; Messages stays open in the companion.
 - The window keeps running while minimised (`backgroundThrottling` is
   disabled), so requests are answered with the window in the background.
 
-## Periodic sessions
+## Scheduled sessions (Periodic session tiles)
 
 Scheduled Copilot work runs headless in a **Periodic session** tile while
 Workstreams is open ([ADR 046](adrs/046-headless-periodic-sessions.md), building
@@ -1194,6 +1205,8 @@ session; each run is the workspace's configured Copilot command, unchanged, plus
 `-p <prompt> --session-id=<S>` (first run) or `--resume=<S>` (later runs)
 `--no-ask-user --output-format json`, as a plain process in the workstream's
 folder. The agent remembers earlier runs, and no run can wait for input.
+
+![Two Periodic session tiles: their schedules, run logs with ok and needs-input runs, and each selected run's messages.](assets/feature-periodic-session.png)
 
 | Do | What happens |
 |---|---|
@@ -1251,9 +1264,8 @@ session state per linked tile.
 ## Copilot sessions
 
 Each workstream has at most one *linked* Copilot CLI session. The linked
-session is what the Repo Explorer, Code Review, Goal Loop and inline-comment
-surfaces read from and write to, which is why secondary Copilot tiles hide the
-"🔗 Link" button.
+session is what the Repo Explorer, the Plan tile and inline comments read from
+and write to, which is why secondary Copilot tiles hide the "🔗 Link" button.
 
 The tile shows a live activity indicator while the agent is working and rings a
 bell when it goes idle while unfocused. The CLI command is configurable — the
@@ -1266,171 +1278,6 @@ The command is global by default, but each **repo** can override it: open
 with the repo's command — useful when one repo needs a different launcher from
 the rest.
 
-## Goal loops
-
-> **Hidden by default (2026-10-09).** Not offered in the add-tile menu and its
-> shortcut does nothing; a saved tile shows a placeholder. The code and its data
-> are kept — set `VITE_ENABLE_GOAL_LOOP=1` to bring it back
-> ([ADR 035](adrs/035-hiding-unused-tiles.md)).
-
-A goal loop runs a bounded orchestrator → worker pipeline against the repo
-until the goal is met, and it must prove progress: every definition has to
-include deterministic verification, an independent evaluator, human approval,
-or a layered combination of those.
-
-[Watch a deterministic seeded run](assets/demos/goal-loop.webm) move from its
-reviewable definition through working state to measured stages and accepted
-evidence.
-
-Definitions are strict `files/loops/*.loop.yaml` files stored in the
-workstream's bound Copilot session (the `create-loop` skill can generate one).
-`Alt+L` (`Option+L` on macOS) opens the tile, which has two tabs:
-
-- **Definitions** lists every definition on the left and opens the selected
-  YAML in an editor on the right, the same shape as the Repo Explorer diff
-  view. **Run** in the toolbar saves any pending edit, reparses the catalog,
-  and starts the definition currently open — so a run always pins the YAML on
-  screen. Invalid files are listed too, and can be repaired in place, but
-  cannot be run.
-- **Loops** lists every run, newest first, filtered by All, Running, Completed
-  or Attention. Selecting a run shows its evidence on the right. Finished runs
-  stay readable, and each row keeps the definition it started with rather than
-  whatever is selected today.
-
-Starting a run switches to **Loops** with that run selected.
-
-Execution model:
-
-- `limits.taskAttempts` configures the **total** worker attempt budget,
-  including the initial attempt.
-- Accepted batches feed back into orchestration, and the run continues until a
-  cycle reports that the overall goal has no work remaining.
-- Verifiers may be repository scripts outside the definition folder.
-- When a task exhausts its attempt budget, the orchestrator is asked to split it
-  into narrower tasks and the run continues. The failed task is kept as
-  **Superseded** — its verifier output, evaluator feedback and timings stay
-  readable as the reason the smaller tasks exist, but it no longer blocks the
-  run or counts as needing attention. Only `attention` tasks are re-planned:
-  `blocked` and `interrupted` are deliberate escalations and go straight to a
-  human. If decomposition yields nothing usable, the run stops and says so.
-  See [ADR 025](adrs/025-orchestrator-replan-on-attention.md).
-- `limits.replanAttempts` sets how many re-plans one run may spend. It defaults
-  to `1`; use `0` to escalate to a human on the first stuck task, or a higher
-  number for objectives whose right decomposition is hard to guess up front.
-- Every run pins the exact YAML and its SHA-256 hash, so the evidence stays
-  durable even if the definition later changes.
-
-Human-gated runs persist an **Awaiting approval** stage with Approve / Request
-revision / Reject actions in the tile, plus an approval indicator in the
-sidebar.
-
-**Pause survives a restart.** Pause a run, quit the app, reopen, and Resume.
-Queued tasks are preserved and the wall-clock budget is refreshed, because time
-spent paused is not compute time.
-
-The run view is overview-first. State, elapsed time, next expected evidence and
-a **measured time breakdown** (per-role totals plus the single slowest stage)
-sit at the top, while the definition, objective, task list and event timeline
-stay collapsed. Every agent and verifier episode records its own duration, so
-"which step is slow" is answered from evidence rather than guesswork. Tasks are
-listed **newest-first** with a sort toggle and a state filter, long results
-collapse to a preview, and the list auto-opens only when something needs
-attention. Each card foregrounds only the current state or the latest
-actionable evaluator request, keeping worker JSON, evidence and historical
-evaluations behind **Details**.
-
-The same controller is scriptable, so definitions can be authored and verified
-without opening the app:
-
-```bash
-npm run loop:cli -- validate <repo> <file>   # check against the authoritative parser
-npm run loop:cli -- list <repo>              # discover definitions
-npm run loop:cli -- run-file <repo> <file>   # execute one
-```
-
-MVP1 is manual and local: a loop runs while Workstreams is open. See
-[ADR 021](adrs/021-manual-coding-goal-loop.md),
-[ADR 022](adrs/022-versioned-loop-definitions.md), and
-[ADR 023](adrs/023-human-loop-approval.md).
-
-## Task board and devlog export
-
-> **Retired (2026-09-15).** The board is hidden behind the `tasks` feature
-> flag and no longer ships enabled — see
-> [ADR 028](adrs/028-sunsetting-the-task-board.md). Tracking work in it made
-> work harder to track, and the free-form text file won. The code and all 26
-> tasks / 213 events are intentionally still there; set `VITE_ENABLE_TASKS=1`
-> to bring it back. The **Devlog export** settings tab is hidden with it
-> ([ADR 035](adrs/035-hiding-unused-tiles.md)).
->
-> The **quick-note bar** described below is *not* retired. It is the part that
-> survived — 87 manual notes on a near-daily cadence — and its history is meant
-> to become a per-workstream activity log. The rest of this section describes
-> the board as it still behaves with the flag on.
-
-The task board is a **global** surface (sidebar → **Tasks**), not a tile,
-because a task may have no workstream and often outlives the one it had.
-
-Five columns match the active status vocabulary used in a hand-written devlog
-(⚒️ 👁️ 🧊 🚗 🙋 ✅), with:
-
-- **Label swimlanes**, so a long in-progress column stays scannable.
-- **Per-column tinting with lane separators.** In progress is the most salient
-  column and labels itself `In progress (active)`, so the cue never rests on
-  colour alone.
-- **Drag-and-drop** between columns. Dropping a card back on its own column is
-  a no-op, so `🕵️` and `❌` keep their glyph.
-
-Each card shows its **open subtasks with individual state** plus a done/total
-count (completed subtasks drop off the card and stay visible in the detail
-panel) and links straight to the **workstream** it is attached to.
-
-Per task there is an **append-only activity log** and one **free-form Notes**
-field — editable multi-line context that lands in the exported page. Notes can
-be deleted but never rewritten. **URLs in log entries are clickable**, and links
-found in the notes are surfaced as a clickable row under the box; both open in
-the system browser.
-
-Input commits differ by field on purpose: the single-line **label and subtask
-boxes commit with `Enter`**, while the log entry box keeps `⌘⏎` so a multi-line
-entry is still possible.
-
-A workstream's `⋯` menu has **Create task…**, which opens the board with a task
-already created, named after the workstream, attached to it, and selected for
-renaming — and **Go to task** once it is bound, since the relation is 1:1.
-Creating a task always opens **that** task's detail pane, even if another was
-already selected. The sidebar keeps an always-on list of **in-progress tasks**
-that navigates straight to the bound workstream, or, when you are already in
-it, opens the task on the board.
-
-**Export** renders the **last work day or today** (your pick, skipping
-weekends) into your wiki as markdown — one `##` section per task with its
-labels, workstream, subtasks, notes and event log — then commits and pushes it.
-Export is one-way and never overwrites a page it did not generate. **Preview**
-shows exactly what would be written without writing anything.
-
-See [ADR 020](adrs/020-task-board-devlog-export.md).
-
-## Local code review
-
-> **Hidden by default (2026-10-09).** Not offered in the add-tile menu and its
-> shortcut does nothing; a saved tile shows a placeholder. The code and its data
-> are kept — set `VITE_ENABLE_CODE_REVIEW=1` to bring it back
-> ([ADR 035](adrs/035-hiding-unused-tiles.md)).
-
-A diff-first, PR-style review tile for AI-agent *or* human-written code, with
-no Azure DevOps round-trips and no MCP. `Alt+A` opens it.
-
-Pick a diff source (working tree, last commit, or a branch base), read the real
-diff, comment inline on the modified side, and **edit code in place** in the
-diff when the source is the working tree.
-
-Comments live in the bound Copilot session's own `session.db`. The agent reads
-and replies with its built-in `sql` tool (guided by the `code-review` skill),
-and you pull in the replies with the **Sync** button.
-
-See [ADR 014](adrs/014-code-review-tile.md).
-
 ## Search all files
 
 The Search tab (or `Ctrl+Shift+F`) runs a fast content search across the repo,
@@ -1442,7 +1289,7 @@ filename search. Searches run off the UI thread, so they never freeze the app.
 
 See [ADR 012](adrs/012-repo-content-search.md).
 
-## Editable unstaged diffs and review threads
+## Editable unstaged diffs and comment threads
 
 The **Unstaged** diff is **editable in place**: type on the modified side and
 `Cmd+S` / `Ctrl+S` (or the Save button) writes straight to the working file,
@@ -1462,54 +1309,6 @@ rather than a file on disk.
 Threads imported from an external review (for example via the
 `ado-file-comments` skill) keep the **original reviewer's name** rather than
 being attributed to you, and are read-only.
-
-## Code walkthrough (experimental)
-
-> **Hidden by default (2026-10-09).** Not offered in the add-tile menu and its
-> shortcut does nothing; a saved tile shows a placeholder. The code and its data
-> are kept — set `VITE_ENABLE_WALKTHROUGH=1` to bring it back
-> ([ADR 035](adrs/035-hiding-unused-tiles.md)).
-
-Step through a Rust test's **real execution** to understand code, not to debug
-it. Because it is a replay, you can also step **backwards**.
-
-Record once, then replay in the app:
-
-```bash
-node scripts/trace-record.mjs --test <name> [--package <crate>]
-```
-
-The walkthrough tile drives a bound Repo Explorer, so you get debug order *and*
-the freedom to wander off and hit **Resync**. Traces are stored under the owning
-Copilot session, not in your repo, so they never show up in `git status`.
-
-Replay works on any platform. **Recording** needs a debug adapter:
-
-- macOS / Linux — `lldb-dap` (Xcode Command Line Tools or an LLVM install).
-- Windows — [CodeLLDB](https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb)
-  (`code --install-extension vadimcn.vscode-lldb`), because it bundles the PDB
-  reader an MSVC-toolchain Rust build needs.
-
-Point `WORKSTREAMS_DAP_ADAPTER` at an adapter in a non-standard location.
-Recording *from the tile* is macOS-only for now; on Windows use the CLI.
-
-Test discovery is explicit rather than automatic: enter an optional Cargo
-package (`-p`) and name filter, then press **Load**. It runs in the background
-and does not open a terminal window.
-
-`Alt+D` opens the tile (disabled by default — see App settings and feature
-flags). With it focused, `↑`/`↓` step, `o` finishes the current function and
-returns to its caller, `Home`/`End` jump to the ends, and `r` resyncs the
-editor.
-
-Equivalent CLIs:
-
-```bash
-node scripts/trace-tests.mjs --manifest-dir <dir> [--package <name>] [--filter <text>]
-node scripts/trace-replay.mjs <trace.json>
-```
-
-See [ADR 018](adrs/018-code-walkthrough-debugger.md).
 
 ## Agents driving the app
 
@@ -1746,14 +1545,10 @@ what the app actually does. Do not restate those tables here.
 
 Behaviour the generated table does not capture:
 
-- **Feature-flagged tiles.** `Alt+A` (code review), `Alt+D` (code walkthrough)
-  and `Alt+L` (goal loop) sit behind the `code-review`, `debug-walkthrough` and
-  `goal-loop` sunset flags, all off by default. The keys are still parsed, but
-  the app refuses to create a hidden tile, so they do nothing
+- **Flagged rows.** A row the generated reference marks with a flag name (such
+  as `Alt+D`, flag `debug-walkthrough`) belongs to a retired tile that is
+  hidden by default, so the key does nothing
   ([ADR 010](adrs/010-feature-flags.md), [ADR 035](adrs/035-hiding-unused-tiles.md)).
-  The generated reference marks each row with its flag name rather than hiding
-  it. (`Alt+P`, the Plan tile, is no
-  longer flagged — [ADR 034](adrs/034-grill-answer-mode.md).)
 - **Editor guard.** Tile-creation shortcuts are suppressed while a Monaco
   editor has text focus, so typing `w` in a file never spawns a terminal tile.
 - **The `+ Add tile` menu is the in-app cheat sheet.** Each tile type displays
@@ -1774,9 +1569,9 @@ Apps launched from the Dock, Finder, or Spotlight inherit launchd's minimal
 hide `copilot`, `agency`, `node` and Homebrew binaries from every tile.
 
 On a GUI launch Workstreams detects this and asks your login shell for its
-`PATH` once, then uses it for spawned tiles, loop verifiers and trace
-recording — so no `PATH` setup is needed, and a verifier calling `npm` or
-`cargo` resolves the same way it does in a terminal.
+`PATH` once, then uses it for spawned tiles and headless runs — so no `PATH`
+setup is needed, and an agent calling `npm` or `cargo` resolves the same way
+it does in a terminal.
 
 Because that value is snapshotted at startup, **restart the app after editing
 your shell profile**.
