@@ -581,6 +581,24 @@ describe("PairEditor change marks (ADR 054)", () => {
     expect(ed().seq).toBeGreaterThanOrEqual(before);
   });
 
+  it("keeps bringing an off-screen outline into view for a moment (the editor may not have its content or layout yet)", async () => {
+    vi.useFakeTimers();
+    try {
+      const long = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+      render(<PairEditor path="a.js" content={long} live={null} outline={{ startLine: 20, endLine: 22 }} />);
+      const first = ed().revealed.filter((r) => r.start === 20).length;
+      await vi.advanceTimersByTimeAsync(400);
+      expect(ed().revealed.filter((r) => r.start === 20).length).toBeGreaterThan(first);
+      // Bounded: it stops retrying.
+      await vi.advanceTimersByTimeAsync(5000);
+      const settled = ed().revealed.length;
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(ed().revealed.length).toBe(settled);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("re-reveals the outlined lines when the content changes under them and they are off screen (no extra move when visible)", () => {
     const long = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
     const { rerender } = render(<PairEditor path="a.js" content={long} live={null} outline={{ startLine: 20, endLine: 22 }} />);

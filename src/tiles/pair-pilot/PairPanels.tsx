@@ -571,6 +571,16 @@ export function PairEditor({
     const m = editorRef.current;
     if (!m || !outline || !autoScrollRef.current) return;
     m.editor.revealLinesInCenter?.(outline.startLine, outline.endLine, 0);
+    // Right after an open the editor may not have its content or layout yet, and a reveal then is lost:
+    // for a moment, bring the lines back into view while they are off screen.
+    let tries = 0;
+    const timer = setInterval(() => {
+      const e = editorRef.current;
+      if (!e || !autoScrollRef.current || ++tries > 12) return clearInterval(timer);
+      const seen = (e.editor.getVisibleRanges?.() ?? []).some((r) => r.startLineNumber <= outline.startLine && r.endLineNumber >= outline.endLine);
+      if (!seen) e.editor.revealLinesInCenter?.(outline.startLine, outline.endLine, 0);
+    }, 100);
+    return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [outlineKey, mounted]);
   // The content can change under a shown outline (a reload of the file, or it arriving after the
