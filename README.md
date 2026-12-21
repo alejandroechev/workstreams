@@ -50,7 +50,8 @@ instead of buried behind tabs.
     the parts that differ.
   - **Change marks.** The agent's changes stay marked — gutter bars, removed
     text, an inline diff — since the session, your last message or this
-    edit; the **Changes** pane lists the edits by file.
+    edit; the **Changes** pane lists the edits in order (or grouped by
+    file).
   - **A player.** The timeline is the chapters (hover for a preview):
     play/pause, 0.5×–16× speed, rewind to the start of an edit, next edit and
     back to live. Rewinding is view-only and the agent waits until you catch
