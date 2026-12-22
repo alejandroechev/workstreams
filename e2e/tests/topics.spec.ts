@@ -177,6 +177,16 @@ test("AT-10: a brief is asked for, with no review, and the child starts from it 
   await expect(page.locator('[data-testid^="ask-label-"]')).toHaveCount(0);
   await expect.poll(() => prompts(page)).toEqual([expect.stringContaining("Key file: settings.ts")]);
   await expect(item(page, "Editor")).toHaveAttribute("data-active", "true");
+  // Each leads to the other, from its menu and on the topic page.
+  await item(page, "Editor").hover();
+  await item(page, "Editor").locator('[data-testid^="ws-actions-"]').click();
+  await page.getByText("Started “Rename the settings page”").click();
+  await expect(item(page, "Rename the settings page")).toHaveAttribute("data-active", "true");
+  await menu(page, "Rename the settings page", "action-open-topic");
+  await expect(page.getByTestId("topic-active")).toContainText("Started from Editor");
+  await expect(page.getByTestId("topic-active")).toContainText("Started Rename the settings page");
+  await page.locator('[data-testid^="topic-related-"]').filter({ hasText: "Editor" }).click();
+  await expect(item(page, "Editor")).toHaveAttribute("data-active", "true");
 });
 
 test("AT-12: a busy agent isn't interrupted, and you can start without a brief", async ({ page }) => {

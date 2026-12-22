@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArchiveBoxIcon, LinkIcon, PlusIcon, XMarkIcon } from "@heroicons/react/20/solid";
 import type { TopicsPort } from "../backend/topics-port";
-import { compareNames, isArchived, type LogEntry, type Tag, type Topic } from "../domain/topics";
+import { compareNames, isArchived, relatives, type LogEntry, type Tag, type Topic } from "../domain/topics";
 import { selectableRepositories } from "../domain/repository-visibility";
 import type { Project, Workstream } from "../domain/types";
 import { Button, colors, errorText, fieldStyle, TagLabel } from "./ui";
@@ -12,6 +12,8 @@ interface Props {
   projects: Project[];
   /** This topic's workstreams, archived ones included. */
   workstreams: Workstream[];
+  /** Every topic's, for what was started from where. */
+  allWorkstreams: Workstream[];
   /** As the sidebar shows it. */
   statusOf: (workstream: Workstream) => string;
   port: TopicsPort;
@@ -35,7 +37,7 @@ function day(createdAt: string): string {
 }
 
 /** Everything about one topic (ADR 063): what is known, what is going on, and what it uses. */
-export function TopicPage({ topic, tags, projects, workstreams, statusOf, port, onChanged, onOpenWorkstream, onNewWorkstream, onOpenLink, onClose, showArchivedToken = 0 }: Props) {
+export function TopicPage({ topic, tags, projects, workstreams, allWorkstreams, statusOf, port, onChanged, onOpenWorkstream, onNewWorkstream, onOpenLink, onClose, showArchivedToken = 0 }: Props) {
   const [log, setLog] = useState<LogEntry[]>([]);
   const [text, setText] = useState("");
   const [replaces, setReplaces] = useState("");
@@ -69,6 +71,19 @@ export function TopicPage({ topic, tags, projects, workstreams, statusOf, port, 
   const finished = workstreams.filter(isArchived).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   const repos = topic.project_ids.map((id) => projects.find((p) => p.id === id)).filter((p): p is Project => !!p);
   const otherTags = tags.filter((t) => !topic.tag_ids.includes(t.id)).sort((a, b) => compareNames(a.name, b.name));
+  const family = (ws: Workstream) => {
+    const { parent, children } = relatives(ws, allWorkstreams);
+    const open = (other: Workstream) => (
+      <button key={other.id} type="button" data-testid={`topic-related-${ws.id}-${other.id}`} onClick={() => onOpenWorkstream(other.id)} style={{ background: "none", border: "none", color: colors.blue, cursor: "pointer", font: "inherit", padding: 0, marginRight: 8 }}>{other.name}</button>
+    );
+    if (!parent && children.length === 0) return null;
+    return (
+      <div style={{ fontSize: 10, color: colors.faint, marginTop: 2 }}>
+        {parent && <>Started from {open(parent)}</>}
+        {children.length > 0 && <>Started {children.map(open)}</>}
+      </div>
+    );
+  };
   const heading = (label: string) => <h2 style={{ fontSize: 12, fontWeight: 600, color: colors.dim, margin: "22px 0 8px" }}>{label}</h2>;
 
   return (
@@ -170,7 +185,10 @@ export function TopicPage({ topic, tags, projects, workstreams, statusOf, port, 
           {active.length === 0 && <div style={{ ...rowStyle, border: "none", color: colors.faint }}>None right now.</div>}
           {active.map((ws) => (
             <div key={ws.id} style={rowStyle}>
-              <button type="button" data-testid={`topic-open-${ws.id}`} onClick={() => onOpenWorkstream(ws.id)} style={{ background: "none", border: "none", color: colors.blue, cursor: "pointer", font: "inherit", padding: 0, flex: 1, textAlign: "left" }}>{ws.name}</button>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <button type="button" data-testid={`topic-open-${ws.id}`} onClick={() => onOpenWorkstream(ws.id)} style={{ background: "none", border: "none", color: colors.blue, cursor: "pointer", font: "inherit", padding: 0, textAlign: "left" }}>{ws.name}</button>
+                {family(ws)}
+              </div>
               <span data-testid={`topic-status-${ws.id}`} style={{ color: colors.dim }}>{statusOf(ws)}</span>
             </div>
           ))}
@@ -183,7 +201,7 @@ export function TopicPage({ topic, tags, projects, workstreams, statusOf, port, 
           {finished.length === 0 && <div style={{ ...rowStyle, border: "none", color: colors.faint }}>None.</div>}
           {finished.map((ws) => (
             <div key={ws.id} style={rowStyle}>
-              <span style={{ flex: 1, minWidth: 0 }}>{ws.name}{ws.outcome && <span style={{ color: colors.dim }}> · {ws.outcome}</span>}</span>
+              <span style={{ flex: 1, minWidth: 0 }}>{ws.name}{ws.outcome && <span style={{ color: colors.dim }}> · {ws.outcome}</span>}{family(ws)}</span>
               <Button small data-testid={`topic-reopen-${ws.id}`} onClick={() => onOpenWorkstream(ws.id)}>Reopen</Button>
             </div>
           ))}

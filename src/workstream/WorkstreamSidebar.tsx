@@ -15,8 +15,7 @@ import {
   type ListFilter,
   type Tag,
   type Topic,
-  type TopicRow,
-} from "../domain/topics";
+  type TopicRow, relatives } from "../domain/topics";
 import { isSearching, matchesElsewhere } from "../domain/workstream-search";
 import { TagLabel } from "../topics/ui";
 import { useWorkstreamActivity, type WorkstreamActivity } from "./useWorkstreamActivity";
@@ -708,6 +707,9 @@ export default function WorkstreamSidebar({
                   onChangeStatus={(status) => onChangeStatus(ws.id, status)}
                   onChangeWorktree={onChangeWorktree ? () => onChangeWorktree(ws) : undefined}
                   onBranchOff={onBranchOff && !archived ? () => onBranchOff(ws.id) : undefined}
+                  parent={relatives(ws, workstreams).parent}
+                  startedHere={relatives(ws, workstreams).children}
+                  onOpenRelated={onSelectWorkstream}
                   onMoveToTopic={onMoveToTopic ? () => onMoveToTopic(ws.id) : undefined}
                   onOpenTopic={onOpenTopic ? () => onOpenTopic(ws.topic_id) : undefined}
                   archivedCount={topic && !archived ? archivedIn.get(topic.id) : undefined}

@@ -57,9 +57,10 @@ commands! {
     queue_agent_ask(id: String, tile_id: String) -> bool = |db, id: &String, tile: &String| handoff::queue_ask(db, id, tile);
 }
 
-/// Erases an entry's text, then the traces of it in the write-ahead log. That
-/// part waits for other readers, so it runs apart from the app's own database.
-#[tauri::command]
+/// Erases an entry's text, then removes its traces from the database's files.
+/// Rewriting those takes a moment, so it runs apart from the app's own
+/// connection.
+#[tauri::command(async)]
 pub fn erase_topic_log(
     state: State<'_, AppState>,
     topic_id: String,
@@ -69,17 +70,24 @@ pub fn erase_topic_log(
         topics::erase_log(db, &topic_id, number)?;
         Ok(db.path().map(str::to_string))
     })?;
-    if let Some(path) = path.filter(|p| !p.is_empty()) {
-        std::thread::spawn(move || {
-            for _ in 0..60 {
-                if topics::empty_journal(&path).unwrap_or(false) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_secs(5));
-            }
-        });
-    }
+    scrub_until_done(path);
     Ok(())
+}
+
+/// Finishes it in the background when the database is in use; what the app's
+/// closing interrupts is taken up at the next start.
+pub(crate) fn scrub_until_done(path: Option<String>) {
+    let Some(path) = path.filter(|p| !p.is_empty()) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        for _ in 0..10 {
+            if topics::scrub(&path).unwrap_or(false) {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    });
 }
 
 /// Where a workstream would work, for the dialog.

@@ -137,7 +137,7 @@ describe("starting", () => {
     const prompt = backend.memoryTopics.takeStartPrompt(tileId)!;
     expect(prompt.indexOf("fact30 ")).toBeLessThan(prompt.indexOf("fact29 "));
     expect(prompt).not.toContain("fact10 ");
-    expect(prompt).toMatch(/\d+ older entries are not shown/);
+    expect(prompt).toMatch(/\d+ older entries are not shown.*topic\.log before=\d+`/);
   });
 });
 

@@ -5,6 +5,8 @@ import {
   PencilSquareIcon,
   ArrowsRightLeftIcon,
   ArrowTopRightOnSquareIcon,
+  ArrowTurnDownRightIcon,
+  ArrowUturnLeftIcon,
   ArchiveBoxIcon,
   CheckCircleIcon,
   FolderArrowDownIcon,
@@ -24,6 +26,10 @@ export interface WorkstreamActionMenuProps {
   onChangeWorktree?: () => void;
   /** Start a workstream from this one, with a brief or its whole conversation. */
   onBranchOff?: () => void;
+  /** What this one was started from, and what was started from it. */
+  parent?: Workstream | null;
+  startedHere?: readonly Workstream[];
+  onOpenRelated?: (id: string) => void;
   onMoveToTopic?: () => void;
   onOpenTopic?: () => void;
   /** How many of its topic's workstreams are archived, and a way to them. */
@@ -66,6 +72,9 @@ export function WorkstreamActionMenu({
   onChangeStatus: _onChangeStatus,
   onChangeWorktree,
   onBranchOff,
+  parent,
+  startedHere = [],
+  onOpenRelated,
   onMoveToTopic,
   onOpenTopic,
   archivedCount,
@@ -169,6 +178,12 @@ export function WorkstreamActionMenu({
       {onBranchOff && (
         <MenuItem icon={<ArrowTopRightOnSquareIcon style={iconStyle} />} label="New workstream from here…" onClick={close(onBranchOff)} testid="action-branch-off" />
       )}
+      {parent && onOpenRelated && (
+        <MenuItem icon={<ArrowUturnLeftIcon style={iconStyle} />} label={`Started from “${parent.name}”`} onClick={close(() => onOpenRelated(parent.id))} testid="action-open-parent" />
+      )}
+      {onOpenRelated && startedHere.map((child) => (
+        <MenuItem key={child.id} icon={<ArrowTurnDownRightIcon style={iconStyle} />} label={`Started “${child.name}”`} onClick={close(() => onOpenRelated(child.id))} testid={`action-open-child-${child.id}`} />
+      ))}
       {onMoveToTopic && (
         <MenuItem icon={<FolderArrowDownIcon style={iconStyle} />} label="Move to topic…" onClick={close(onMoveToTopic)} testid="action-move-topic" />
       )}

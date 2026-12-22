@@ -2693,6 +2693,11 @@ fn repo_unarchive(
     set_repo_archived(context, params, false)
 }
 
+fn parsed_json(text: Option<String>) -> serde_json::Value {
+    text.and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
 fn ws_get(
     context: &CommandContext,
     params: &serde_json::Value,
@@ -2707,7 +2712,10 @@ fn ws_get(
         .query_row(
             "SELECT w.id, w.name, w.status, w.directory, w.workstream_type,
                     w.worktree_branch, w.project_id, p.name,
-                    (SELECT COUNT(*) FROM tiles t WHERE t.workstream_id = w.id)
+                    (SELECT COUNT(*) FROM tiles t WHERE t.workstream_id = w.id),
+                    (SELECT json_object('id', s.id, 'name', s.name) FROM workstreams s WHERE s.id = w.parent_id),
+                    (SELECT json_group_array(json_object('id', c.id, 'name', c.name)) FROM workstreams c WHERE c.parent_id = w.id),
+                    w.topic_id, (SELECT name FROM topics WHERE id = w.topic_id)
              FROM workstreams w LEFT JOIN projects p ON p.id = w.project_id
              WHERE w.id = ?1",
             [&id],
@@ -2722,6 +2730,10 @@ fn ws_get(
                     "repoId": row.get::<_, Option<String>>(6)?,
                     "repoName": row.get::<_, Option<String>>(7)?,
                     "tileCount": row.get::<_, i64>(8)?,
+                    "startedFrom": parsed_json(row.get(9)?),
+                    "started": parsed_json(row.get(10)?),
+                    "topicId": row.get::<_, Option<String>>(11)?,
+                    "topicName": row.get::<_, Option<String>>(12)?,
                 }))
             },
         )

@@ -237,3 +237,11 @@ export function tagColor(tagId: string): string {
   }
   return TAG_COLORS[Math.abs(hash) % TAG_COLORS.length];
 }
+
+/** The workstream this one was started from, and the ones started from it. */
+export function relatives<T extends { id: string; parent_id?: string | null }>(workstream: T, all: readonly T[]): { parent: T | null; children: T[] } {
+  return {
+    parent: (workstream.parent_id && all.find((w) => w.id === workstream.parent_id)) || null,
+    children: all.filter((w) => w.parent_id === workstream.id),
+  };
+}

@@ -3030,6 +3030,7 @@ export default function App() {
               tags={tags}
               projects={projects}
               workstreams={workstreams.filter((w) => w.topic_id === shownTopic.id)}
+              allWorkstreams={workstreams}
               statusOf={(ws) =>
                 ws.status === "creating" ? "Being created" : ws.status === "create_failed" ? "Couldn't be created"
                   : activity.finished.has(ws.id) ? "Waiting for you" : activity.working.has(ws.id) ? "Working"

@@ -42,8 +42,10 @@ There was also no good way to branch off. "Fork to new worktree" opened the
 
 `topic_log` rows are numbered per topic. Triggers refuse every update, delete
 and replacement except one: erasing an entry's text, for a secret that got in. Only the app can
-do that, and it overwrites the text in the file (`secure_delete`), then empties
-the write-ahead log as soon as nothing else is reading it. Backups made earlier keep it.
+do that, and it then rewrites the database (`VACUUM`) and empties the write-ahead
+log. `secure_delete` wasn't enough: SQLite left the text behind when it moved
+rows between pages, and a Finish proposal had held a copy. A flag makes the next
+start finish it if the app closes first. Backups made earlier keep it.
 
 An entry can name the one it replaces. New workstreams get the *current* entries,
 newest first, up to 2,000 words, with the command to read the rest. Agents write
@@ -74,6 +76,8 @@ worktree something was changed in meanwhile: it is kept, and you are told.
   over 400 words is sent back. On start, `recover` sends again what wasn't surely
   typed, and fails what a closed app left
   half-way, so it can be tried again.
+- **Parent and child lead to each other**, in the workstream's menu, on the topic
+  page and in `ws.get`.
 - **The child can read its parent's conversation** with `ws.parent`, read-only,
   so a short brief is safe.
 

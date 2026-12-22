@@ -351,7 +351,8 @@ fn a_long_log_is_given_newest_first_within_the_limit() {
     assert!(section.find("fact30 ").unwrap() < section.find("fact29 ").unwrap());
     assert!(!section.contains("fact10 "), "older ones are left out");
     assert!(
-        section.contains("10 older entries are not shown") && section.contains("topic.log"),
+        section.contains("10 older entries are not shown")
+            && section.contains("topic.log before=11`"),
         "{section}"
     );
 }

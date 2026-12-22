@@ -51,7 +51,7 @@ export function ArchiveWorkstreamDialog({ workstreamName, isWorktree, onConfirm,
           Archive &ldquo;{workstreamName}&rdquo;?
         </div>
         <div style={{ fontSize: 12, color: "#a6adc8", marginBottom: 16 }}>
-          It will move to the archived section and its tiles will be closed.
+          It leaves the list and its tiles will be closed. You can reopen it from its topic page or the All filter.
           Running processes will be stopped; state is preserved.
         </div>
 

@@ -31,7 +31,7 @@ function Page({ on }: { on: Record<string, (value?: never) => void> }) {
   useEffect(() => { void load(); }, []);
   if (!state) return null;
   return (
-    <TopicPage {...state} projects={projects} statusOf={() => "Waiting for you"} port={backend.topics()} onChanged={() => void load()}
+    <TopicPage {...state} allWorkstreams={state.workstreams} projects={projects} statusOf={() => "Waiting for you"} port={backend.topics()} onChanged={() => void load()}
       onOpenWorkstream={on.open as never} onNewWorkstream={on.create} onOpenLink={on.link as never} onClose={on.close} />
   );
 }

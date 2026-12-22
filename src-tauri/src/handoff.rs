@@ -532,11 +532,15 @@ pub fn log_section(db: &Connection, topic_id: &str) -> Result<Option<String>, St
         ));
     }
     let left_out = current.len() - lines.len();
+    let before = match lines.len() {
+        0 => String::new(),
+        shown => format!(" before={}", current[shown - 1].number),
+    };
     let more = if left_out == 0 {
         String::new()
     } else {
         format!(
-            "\n{left_out} older {} not shown. Read them when you need them: `workstreams agent call topic.log`",
+            "\n{left_out} older {} not shown. Read them when you need them: `workstreams agent call topic.log{before}`",
             if left_out == 1 { "entry is" } else { "entries are" }
         )
     };

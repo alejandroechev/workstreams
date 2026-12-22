@@ -279,7 +279,7 @@ export class MemoryTopics {
       lines.push(`- #${entry.number}: ${entry.text}`);
     }
     const left = current.length - lines.length;
-    const more = left ? `\n${left} older entries are not shown. Read them when you need them: \`workstreams agent call topic.log\`` : "";
+    const more = left ? `\n${left} older entries are not shown. Read them when you need them: \`workstreams agent call topic.log${lines.length ? ` before=${current[lines.length - 1].number}` : ""}\`` : "";
     return `## What we know about the topic "${this.topic(topicId).name}"\n${lines.join("\n")}${more}`;
   }
 

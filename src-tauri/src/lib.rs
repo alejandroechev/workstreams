@@ -7765,6 +7765,9 @@ pub fn run() {
         }
         std::thread::spawn(move || session_fork::remove_unfinished(&root));
     }
+    if topics::needs_scrub(&conn).unwrap_or(false) {
+        topic_commands::scrub_until_done(conn.path().map(str::to_string));
+    }
 
     let poller = Arc::new(SessionPoller::new());
     let fs_watcher = Arc::new(FsWatcher::new());

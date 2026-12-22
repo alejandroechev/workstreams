@@ -592,36 +592,61 @@ pub fn insert_log(
     Ok(())
 }
 
+/// Set while erased text may still be in the database's files.
+const SCRUB_KEY: &str = "topics.scrub";
+
 /// Erases an entry's text for good, leaving its number and an "erased" mark.
-/// `secure_delete` overwrites the old text in the file; [`empty_journal`] then
-/// removes it from the write-ahead log.
+/// SQLite leaves old bytes in its files, so [`scrub`] must follow.
 pub fn erase_log(db: &Connection, topic_id: &str, number: i64) -> Result<(), String> {
-    db.execute_batch("PRAGMA secure_delete = ON;")
-        .map_err(err)?;
-    let changed = db
+    let tx = db.unchecked_transaction().map_err(err)?;
+    let changed = tx
         .execute(
             "UPDATE topic_log SET text = NULL, erased_at = ?3 WHERE topic_id = ?1 AND number = ?2 AND erased_at IS NULL",
             params![topic_id, number, crate::now()],
         )
-        .map_err(err);
-    let _ = db.execute_batch("PRAGMA secure_delete = OFF;");
-    if changed? == 0 {
+        .map_err(err)?;
+    if changed == 0 {
         return Err(format!("There is no entry #{number} to erase"));
     }
-    Ok(())
+    tx.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, '1')",
+        [SCRUB_KEY],
+    )
+    .map_err(err)?;
+    tx.commit().map_err(err)
 }
 
-/// Moves the write-ahead log into the database and empties it. False while
-/// something else is reading; closing the app does it too.
-pub fn empty_journal(path: &str) -> Result<bool, String> {
-    let db = Connection::open(path).map_err(err)?;
-    db.busy_timeout(std::time::Duration::from_millis(500))
-        .map_err(err)?;
-    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-        r.get::<_, i64>(0)
-    })
-    .map(|busy| busy == 0)
+/// Whether an erased entry still has to be removed from the files.
+pub fn needs_scrub(db: &Connection) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM settings WHERE key = ?1)",
+        [SCRUB_KEY],
+        |r| r.get(0),
+    )
     .map_err(err)
+}
+
+/// Rewrites the database from what is in it now and empties its write-ahead
+/// log, so nothing deleted stays in either: not an erased entry, nor the copy
+/// a Finish proposal held. Overwriting the row alone (`secure_delete`) missed
+/// the bytes SQLite leaves when it moves rows between pages. On a connection of
+/// its own; false while something else is using the database.
+pub fn scrub(path: &str) -> Result<bool, String> {
+    let db = Connection::open(path).map_err(err)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(err)?;
+    if db.execute_batch("VACUUM").is_err() {
+        return Ok(false);
+    }
+    let busy: i64 = db
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+        .map_err(err)?;
+    if busy != 0 {
+        return Ok(false);
+    }
+    db.execute("DELETE FROM settings WHERE key = ?1", [SCRUB_KEY])
+        .map_err(err)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -907,7 +932,22 @@ mod tests {
         add_log(&db, &topic, "kept", None, None).unwrap();
         add_log(&db, &topic, "SECRET-MARKER-4711", Some(1), None).unwrap();
         erase_log(&db, &topic, 2).unwrap();
-        assert!(empty_journal(path.to_str().unwrap()).unwrap());
+        // Many entries after it make SQLite move rows between pages.
+        for n in 0..150 {
+            add_log(
+                &db,
+                &topic,
+                &format!("later {n} {}", "word ".repeat(40)),
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        db.execute("INSERT INTO agent_asks (id, kind, workstream_id, status, data_json, created_at) VALUES ('q', 'finish', 'a', 'ready', '{\"text\":\"SECRET-MARKER-4711\"}', '1')", []).unwrap();
+        db.execute("DELETE FROM agent_asks", []).unwrap();
+        assert!(needs_scrub(&db).unwrap());
+        assert!(scrub(path.to_str().unwrap()).unwrap());
+        assert!(!needs_scrub(&db).unwrap());
         for file in std::fs::read_dir(dir.path()).unwrap().flatten() {
             let bytes = std::fs::read(file.path()).unwrap();
             assert!(

@@ -248,6 +248,10 @@ fn branching_off_in_chat_starts_a_child_in_the_named_or_same_topic() {
     .unwrap();
     assert_eq!(same.data["topic"], "Mine");
     assert_eq!(same.data["branch"], "alejandroe/rename-settings");
+    let child = same.data["workstreamId"].clone();
+    let parent = ask(&db, "ws.get", json!({ "id": "w1" })).unwrap().data;
+    assert_eq!(parent["started"][0]["id"], child);
+    assert_eq!(parent["startedFrom"], Value::Null);
     assert!(same.data["warning"].as_str().unwrap().contains("2 files"));
     assert_eq!(same.change.unwrap().action, "started");
     let other = json!({ "goal": "npx", "brief": "b", "topic": "Kaksin", "repo": "app" });
