@@ -365,6 +365,7 @@ describe("TauriBackend", () => {
       projectId: "p1",
       workstreamType: "worktree",
       worktreeBranch: "branch",
+      topicId: null,
     });
   });
 

@@ -37,7 +37,7 @@ describe("ChangeWorktreeForm", () => {
     status: "active",
     project_id: null,
     workstream_type: "worktree",
-    worktree_branch: "main",
+    worktree_branch: "main", topic_id: "t",
     created_at: "",
     updated_at: "",
   };

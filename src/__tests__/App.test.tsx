@@ -18,6 +18,8 @@ import type {
   WorkstreamLayout,
 } from "../domain/types";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { MemoryTopics } from "../backend/memory-topics";
+import { memoryTopicsPort } from "../backend/topics-port";
 
 const mocks = vi.hoisted(() => {
   let closeHandler:
@@ -153,7 +155,7 @@ const workstreams: Workstream[] = [
     status: "active",
     project_id: null,
     workstream_type: "standalone",
-    worktree_branch: null,
+    worktree_branch: null, topic_id: "t",
     created_at: now,
     updated_at: now,
   },
@@ -167,11 +169,13 @@ const workstreams: Workstream[] = [
     status: "active",
     project_id: null,
     workstream_type: "standalone",
-    worktree_branch: null,
+    worktree_branch: null, topic_id: "t",
     created_at: now,
     updated_at: now,
   },
 ];
+
+const topicsPort = memoryTopicsPort(new MemoryTopics({ workstreams: () => [], projects: () => [], tiles: () => [], addWorkstream: () => { throw new Error("not used"); }, addTile: async () => { throw new Error("not used"); }, emit: () => {} }));
 
 function createBackend(): Backend {
   const layouts = new Map<string, WorkstreamLayout>(
@@ -422,11 +426,7 @@ function createBackend(): Backend {
     traceStaleness: vi.fn(async () => "fresh" as const),
     listRustTests: vi.fn(async () => []),
     recordCodeTrace: vi.fn(async () => "/t.json"),
-    listWorkLanes: vi.fn(async () => []),
-    createWorkLane: vi.fn(),
-    renameWorkLane: vi.fn(),
-    deleteWorkLane: vi.fn(),
-    assignWorkstreamLane: vi.fn(),
+    topics: () => topicsPort,
     listSessionAcceptanceTests: vi.fn(async () => []),
     setSessionAcceptanceStatus: vi.fn(),
   } as Backend;
@@ -659,7 +659,7 @@ describe("clicking an archived workstream", () => {
     status: "archived",
     project_id: null,
     workstream_type: "worktree",
-    worktree_branch: "feature/x",
+    worktree_branch: "feature/x", topic_id: "t",
     created_at: "2026-01-01",
     updated_at: "2026-01-01",
   });

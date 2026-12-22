@@ -44,6 +44,8 @@ export interface CreateWorkstreamInput {
    * Pilot tile for "New pairing workstream" (ADR 051).
    */
   firstTile?: "copilot_session" | "pair_pilot";
+  /** The topic to join; its own without one. */
+  topicId?: string;
 }
 
 export interface CreateWorkstreamResult {
@@ -68,6 +70,7 @@ export async function createWorkstreamFlow(
     projectId: input.projectId,
     workstreamType: input.workstreamType,
     worktreeBranch: input.worktreeBranch,
+    ...(input.topicId ? { topicId: input.topicId } : {}),
   });
 
   // Persist a non-default initial status (e.g. "creating" for worktrees).

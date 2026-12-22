@@ -1,0 +1,204 @@
+import "@testing-library/jest-dom/vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { render, fireEvent, cleanup, screen, within } from "@testing-library/react";
+import WorkstreamSidebar from "../WorkstreamSidebar";
+import type { Topic } from "../../domain/topics";
+import type { Project, Workstream } from "../../domain/types";
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn().mockResolvedValue(() => {}),
+}));
+
+const now = new Date().toISOString();
+
+const mkWs = (id: string, over: Partial<Workstream> = {}): Workstream => ({
+  id,
+  name: id,
+  description: null,
+  directory: null,
+  git_repo: null,
+  git_branch: null,
+  status: "active",
+  project_id: null,
+  workstream_type: "standalone",
+  worktree_branch: null, topic_id: "t",
+  created_at: now,
+  updated_at: now,
+  ...over,
+});
+
+const project: Project = {
+  id: "p1",
+  name: "App",
+  directory: "/repos/app",
+  git_remote: null,
+  color: "#89b4fa",
+  copilot_command: null,
+  created_at: now,
+  updated_at: now,
+};
+
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+});
+
+describe("archive cleanup in the unified list", () => {
+  /**
+   * Regression: merging the archived section into the main list dropped the
+   * removal warning and its Retry, leaving a failed worktree deletion with no
+   * visible signal and no recovery.
+   */
+  it("shows a failed worktree removal and offers a retry", () => {
+    const onRetryRemove = vi.fn();
+    render(
+      <WorkstreamSidebar
+        projects={[project]}
+        workstreams={[mkWs("a", { status: "archived" })]}
+        loadedWsIds={new Set()}
+        activeWsId={null}
+        onSelectWorkstream={vi.fn()}
+        onCreateProject={vi.fn()}
+        onImportProject={vi.fn()}
+        onCreateWorkstream={vi.fn()}
+        onArchiveWorkstream={vi.fn()}
+        onRenameWorkstream={vi.fn()}
+        onUpdateProject={vi.fn()}
+        onChangeStatus={vi.fn()}
+        onRetryRemove={onRetryRemove}
+        provisioning={
+          new Map([["a", { op: "archive", phase: "remove-failed", warning: "git said no" }]]) as never
+        }
+      />,
+    );
+
+    // Archived rows are hidden by default.
+    fireEvent.click(screen.getByTestId("ws-list-filter-all"));
+    expect(screen.getByTestId("ws-remove-warning-a")).toHaveTextContent("git said no");
+    fireEvent.click(screen.getByTestId("ws-retry-remove-a"));
+    expect(onRetryRemove).toHaveBeenCalledWith("a");
+  });
+
+  it("shows cleanup progress while a worktree is being removed", () => {
+    render(
+      <WorkstreamSidebar
+        projects={[project]}
+        workstreams={[mkWs("a", { status: "archiving" })]}
+        loadedWsIds={new Set()}
+        activeWsId={null}
+        onSelectWorkstream={vi.fn()}
+        onCreateProject={vi.fn()}
+        onImportProject={vi.fn()}
+        onCreateWorkstream={vi.fn()}
+        onArchiveWorkstream={vi.fn()}
+        onRenameWorkstream={vi.fn()}
+        onUpdateProject={vi.fn()}
+        onChangeStatus={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("ws-list-filter-all"));
+    expect(screen.getByTestId("ws-archiving-a")).toBeInTheDocument();
+  });
+});
+
+describe("topics in the sidebar", () => {
+  const topic = (id: string, name: string, over: Partial<Topic> = {}): Topic => ({
+    id, name, status: "active", default_project_id: null, tag_ids: [], project_ids: [], links: [], log_count: 0, ...over,
+  });
+  const tags = [{ id: "g1", name: "Tools" }, { id: "g2", name: "Personal" }];
+  const madrid = topic("m", "Madrid", { tag_ids: ["g2"] });
+  const clock = topic("c", "Clock", { tag_ids: ["g1", "g2"] });
+  const list = [mkWs("Flights", { topic_id: "m" }), mkWs("Airbnb", { topic_id: "m" }), mkWs("Clock", { topic_id: "c" })];
+  const show = (over: Partial<React.ComponentProps<typeof WorkstreamSidebar>> = {}) => {
+    const handlers = { onSelectWorkstream: vi.fn(), onMoveWorkstream: vi.fn(), onOpenTopic: vi.fn(), onMoveToTopic: vi.fn(), onBranchOff: vi.fn(), onFinishWorkstream: vi.fn() };
+    render(
+      <WorkstreamSidebar
+        projects={[]} workstreams={list} topics={[madrid, clock]} tags={tags} loadedWsIds={new Set()} activeWsId={null}
+        onCreateProject={vi.fn()} onImportProject={vi.fn()} onCreateWorkstream={vi.fn()} onArchiveWorkstream={vi.fn()}
+        onRenameWorkstream={vi.fn()} onUpdateProject={vi.fn()} onChangeStatus={vi.fn()} {...handlers} {...over}
+      />,
+    );
+    return handlers;
+  };
+  const names = () => screen.queryAllByTestId("workstream-item").map((e) => e.getAttribute("data-workstream-id"));
+  afterEach(() => localStorage.clear());
+
+  it("shows a topic with one workstream as one row that opens it, and expands one with several", () => {
+    const { onSelectWorkstream } = show();
+    fireEvent.click(within(screen.getByTestId("ws-topic-c")).getByTestId("workstream-item"));
+    expect(onSelectWorkstream).toHaveBeenCalledWith("Clock");
+    expect(screen.queryByTestId("ws-topic-toggle-c")).toBeNull();
+    expect(names()).toEqual(["Clock", "Airbnb", "Flights"]);
+    fireEvent.click(screen.getByTestId("ws-topic-toggle-m"));
+    expect(names()).toEqual(["Clock"]);
+    expect(localStorage.getItem("ws-sidebar-collapsed-sections")).toContain('"m":true');
+  });
+
+  it("names the topic and its lone workstream when they differ", () => {
+    show({ topics: [topic("c", "Time tools")], workstreams: [list[2]] });
+    expect(screen.getByText("Time tools")).toBeInTheDocument();
+    expect(screen.getByTestId("ws-name-Clock")).toHaveTextContent("Clock");
+  });
+
+  it("filters by tag, listing a topic with two tags once, and never says lane", () => {
+    show();
+    fireEvent.click(screen.getByTestId("ws-tag-filter-g1"));
+    expect(names()).toEqual(["Clock"]);
+    expect(screen.getByTestId("ws-tag-filter-g1")).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByTestId("ws-tag-filter-all"));
+    expect(names()).toHaveLength(3);
+    expect(document.body.textContent).not.toMatch(/lane/i);
+  });
+
+  it("forgets a filter whose tag is gone", () => {
+    localStorage.setItem("ws-sidebar-tag", "deleted");
+    show();
+    expect(names()).toHaveLength(3);
+  });
+
+  it("moves a workstream by dropping it on another topic, not on its own", () => {
+    const { onMoveWorkstream } = show();
+    const flights = screen.getByText("Flights").closest("[data-testid=workstream-item]")!;
+    const data = { setData: vi.fn(), effectAllowed: "" };
+    fireEvent.dragStart(flights, { dataTransfer: data });
+    fireEvent.drop(screen.getByTestId("ws-topic-m"), { dataTransfer: data });
+    expect(onMoveWorkstream).not.toHaveBeenCalled();
+    fireEvent.dragStart(flights, { dataTransfer: data });
+    fireEvent.dragOver(screen.getByTestId("ws-topic-c"), { dataTransfer: data });
+    fireEvent.drop(screen.getByTestId("ws-topic-c"), { dataTransfer: data });
+    expect(onMoveWorkstream).toHaveBeenCalledWith("Flights", "c");
+  });
+
+  it("offers starting, moving, finishing and the topic page from a workstream's menu", () => {
+    const handlers = show({ workstreams: [...list, mkWs("Old", { topic_id: "c", status: "archived" })] });
+    const pick = (action: string) => {
+      fireEvent.click(screen.getByTestId("ws-actions-Clock"));
+      fireEvent.click(screen.getByTestId(action));
+    };
+    pick("action-branch-off");
+    expect(handlers.onBranchOff).toHaveBeenCalledWith("Clock");
+    pick("action-move-topic");
+    expect(handlers.onMoveToTopic).toHaveBeenCalledWith("Clock");
+    pick("action-finish");
+    expect(handlers.onFinishWorkstream).toHaveBeenCalledWith("Clock");
+    pick("action-open-topic");
+    expect(handlers.onOpenTopic).toHaveBeenLastCalledWith("c");
+    pick("action-topic-archived");
+    expect(handlers.onOpenTopic).toHaveBeenLastCalledWith("c", true);
+  });
+
+  it("keeps a topic with a log when its workstreams are archived, and opens its page", () => {
+    const { onOpenTopic } = show({ topics: [topic("m", "Madrid", { log_count: 1 })], workstreams: [mkWs("Flights", { topic_id: "m", status: "archived" })] });
+    fireEvent.click(screen.getByTestId("ws-topic-toggle-m"));
+    expect(onOpenTopic).toHaveBeenCalledWith("m");
+    fireEvent.click(screen.getByTestId("ws-topic-archived-m"));
+    expect(onOpenTopic).toHaveBeenLastCalledWith("m", true);
+  });
+
+  it("shows on a collapsed topic that one of its agents is waiting", () => {
+    show({ activity: { working: new Set(), finished: new Set(["Flights"]) } });
+    fireEvent.click(screen.getByTestId("ws-topic-toggle-m"));
+    expect(within(screen.getByTestId("ws-topic-m")).getByTestId("ws-indicator-bell")).toBeInTheDocument();
+  });
+});

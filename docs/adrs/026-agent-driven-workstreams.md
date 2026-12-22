@@ -236,7 +236,7 @@ local branch, track a remote one, or create a new one from the base.
 
 Not yet implemented, and deliberately out of scope here:
 
-- **Handoff** — create a workstream with a worktree and spawn its session primed
+- **Handoff** (built in [ADR 063](063-topics-and-starting-workstreams.md)) — create a workstream with a worktree and spawn its session primed
   with context. The mechanism is settled (stage the brief under app data, spawn
   with `copilot -i`, have the agent copy it into its own session `files/`), but
   the spawn plumbing is not built.

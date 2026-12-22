@@ -41,6 +41,8 @@ interface Props {
   onRestart?: (tileId: string) => void;
   onUpdateTileConfig?: (tileId: string, configJson: string) => void;
   onSwitchTile?: (tileId: string) => void;
+  /** New workstream from this session (ADR 063). */
+  onBranchOff?: (tileId: string) => void;
   workstreamDir?: string;
   workstreamId?: string;
   spawnedPtyIds?: Set<string>;
@@ -71,6 +73,7 @@ function TileGridImpl({
   onRestart,
   onUpdateTileConfig,
   onSwitchTile,
+  onBranchOff,
   workstreamDir,
   workstreamId,
   spawnedPtyIds,
@@ -239,6 +242,7 @@ function TileGridImpl({
             onRestart={onRestart}
             onUpdateTileConfig={onUpdateTileConfig}
             onSwitchTile={onSwitchTile}
+            onBranchOff={onBranchOff}
             workstreamDir={workstreamDir}
             workstreamId={workstreamId}
             alreadyRunning={spawnedPtyIds?.has(tile.id)}

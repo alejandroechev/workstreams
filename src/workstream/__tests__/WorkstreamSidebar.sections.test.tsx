@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, fireEvent, cleanup, screen, within } from "@testing-library/react";
+import { render, fireEvent, cleanup, screen } from "@testing-library/react";
 import WorkstreamSidebar from "../WorkstreamSidebar";
 import type { Project, Workstream } from "../../domain/types";
 
@@ -20,7 +20,7 @@ const mkWs = (id: string, over: Partial<Workstream> = {}): Workstream => ({
   status: "active",
   project_id: null,
   workstream_type: "standalone",
-  worktree_branch: null,
+  worktree_branch: null, topic_id: "t",
   created_at: now,
   updated_at: now,
   ...over,
@@ -78,47 +78,6 @@ describe("WorkstreamSidebar unified list", () => {
     }
   });
 
-  it("puts unfiled workstreams in a No lane group", () => {
-    renderSidebar([mkWs("a")], new Set());
-
-    const unfiled = screen.getByTestId("ws-lane-__no_lane__");
-    expect(within(unfiled).getByText("a")).toBeInTheDocument();
-  });
-
-  it("nests workstreams under their lane", () => {
-    renderSidebar([mkWs("a", { lane_id: "l1" }), mkWs("b")], new Set(), {
-      lanes: [{ id: "l1", name: "Media Store" }],
-    });
-
-    const lane = screen.getByTestId("ws-lane-l1");
-    expect(within(lane).getByText("a")).toBeInTheDocument();
-    expect(within(lane).queryByText("b")).not.toBeInTheDocument();
-    expect(screen.getByText("Media Store")).toBeInTheDocument();
-  });
-
-  /**
-   * "No lane" is the drop target for taking a workstream *out* of a lane, so it
-   * cannot disappear when every workstream happens to be filed.
-   */
-  it("keeps the No lane group even when it is empty", () => {
-    renderSidebar([mkWs("a", { lane_id: "l1" })], new Set(), {
-      lanes: [{ id: "l1", name: "Media Store" }],
-    });
-
-    expect(screen.getByTestId("ws-lane-__no_lane__")).toBeInTheDocument();
-  });
-
-  it("collapses a lane and persists the choice", () => {
-    renderSidebar([mkWs("a", { lane_id: "l1" })], new Set(), {
-      lanes: [{ id: "l1", name: "Media Store" }],
-    });
-
-    expect(screen.getByText("a")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("ws-lane-toggle-l1"));
-    expect(screen.queryByText("a")).not.toBeInTheDocument();
-    expect(localStorage.getItem("ws-sidebar-collapsed-sections")).toContain("l1");
-  });
-
   it("filters to loaded workstreams only", () => {
     renderSidebar([mkWs("a"), mkWs("b")], new Set(["a"]));
 
@@ -138,12 +97,6 @@ describe("WorkstreamSidebar unified list", () => {
       .getAllByTestId("workstream-item")
       .find((row) => row.getAttribute("data-workstream-id") === "b");
     expect(archived).toHaveAttribute("data-archived", "true");
-  });
-
-  it("reports how many rows a filter is hiding", () => {
-    renderSidebar([mkWs("a"), mkWs("b", { status: "archived" })], new Set());
-
-    expect(screen.getByTestId("ws-lane-hidden-__no_lane__")).toHaveTextContent("1 hidden");
   });
 
   /**

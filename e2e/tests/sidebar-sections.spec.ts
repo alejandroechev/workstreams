@@ -39,13 +39,6 @@ test.beforeEach(async ({ page }) => {
 });
 
 test.describe("Sidebar workstream list", () => {
-  test("renders one list with a No lane group", async ({ page }) => {
-    // The old Live / Idle split conflated a runtime fact with a persisted
-    // status; there is now one list grouped by lane.
-    await expect(page.locator('[data-testid="ws-lane-__no_lane__"]')).toBeVisible();
-    await expect(page.locator('[data-testid="ws-list-filter"]')).toBeVisible();
-  });
-
   test("a newly created workstream is visible in the list", async ({ page }) => {
     await createWorkstream(page, "Section Demo");
 
@@ -53,25 +46,6 @@ test.describe("Sidebar workstream list", () => {
     await expect(
       page.locator('[data-testid="workstream-item"]', { hasText: "Section Demo" }),
     ).toBeVisible();
-  });
-
-  test("a lane can be collapsed and expanded", async ({ page }) => {
-    await createWorkstream(page, "Toggle Demo");
-    const before = await page.locator('[data-testid="workstream-item"]').count();
-    expect(before).toBeGreaterThan(0);
-
-    // Unfiled workstreams live in the No lane group.
-    const key = "__no_lane__";
-
-    await page.locator(`[data-testid="ws-lane-toggle-${key}"]`).click();
-    await expect
-      .poll(() => page.locator('[data-testid="workstream-item"]').count())
-      .toBeLessThan(before);
-
-    await page.locator(`[data-testid="ws-lane-toggle-${key}"]`).click();
-    await expect
-      .poll(() => page.locator('[data-testid="workstream-item"]').count())
-      .toBe(before);
   });
 });
 

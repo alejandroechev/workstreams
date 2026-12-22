@@ -22,6 +22,7 @@ pub mod feature_run_engine;
 pub mod feature_runs;
 mod file_io;
 mod fs_watcher;
+pub mod handoff;
 mod inbox_messages;
 pub mod inbox_mute;
 mod inbox_retention;
@@ -47,11 +48,14 @@ mod pipeline_investigate;
 mod pipeline_triage;
 mod pty;
 mod repo_create;
+mod session_fork;
 mod session_link;
 mod session_poller;
 mod shell_env;
 mod sync_monitor;
 mod tasks;
+mod topic_commands;
+pub mod topics;
 mod trace_record;
 
 use db::open_db;
@@ -107,23 +111,17 @@ pub struct Workstream {
     pub project_id: Option<String>,
     pub workstream_type: String,
     pub worktree_branch: Option<String>,
-    /// Work lane this workstream sits in. `None` is "No lane", which is a real
-    /// place in the sidebar rather than an absence.
-    pub lane_id: Option<String>,
+    /// The topic it is in (ADR 063). The database fills it on insert.
+    pub topic_id: String,
+    /// The workstream it was started from, if any.
+    pub parent_id: Option<String>,
+    /// What it achieved, kept when it is finished.
+    pub outcome: Option<String>,
     /// Whether this workstream was open when the app last closed.
     ///
     /// The set is restored at startup; the tiles are not. A restored row shows
     /// as loaded in the sidebar and mounts its tiles on first visit.
     pub is_loaded: bool,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-/// A named container for related workstreams.
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct WorkLane {
-    pub id: String,
-    pub name: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -258,8 +256,10 @@ fn workstream_from_row(row: &Row<'_>) -> rusqlite::Result<Workstream> {
         worktree_branch: row.get(9)?,
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
-        lane_id: row.get(12)?,
+        topic_id: row.get(12)?,
         is_loaded: row.get::<_, i64>(13)? != 0,
+        parent_id: row.get(14)?,
+        outcome: row.get(15)?,
     })
 }
 
@@ -267,7 +267,7 @@ fn get_workstream_by_id(db: &Connection, id: &str) -> Result<Workstream, String>
     db.query_row(
         "SELECT id, name, description, directory, git_repo, git_branch, status,
                 project_id, workstream_type, worktree_branch, created_at, updated_at,
-                lane_id, is_loaded
+                topic_id, is_loaded, parent_id, outcome
          FROM workstreams WHERE id = ?1",
         [id],
         workstream_from_row,
@@ -1864,6 +1864,7 @@ fn detect_git_remote(directory: &str) -> Option<String> {
 // ── Workstream Commands ────────────────────────────────────────────────
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn create_workstream(
     state: State<'_, AppState>,
     name: String,
@@ -1872,6 +1873,7 @@ fn create_workstream(
     project_id: Option<String>,
     workstream_type: Option<String>,
     worktree_branch: Option<String>,
+    topic_id: Option<String>,
 ) -> Result<Workstream, String> {
     let db = state.db.lock().unwrap();
     insert_workstream(
@@ -1886,6 +1888,8 @@ fn create_workstream(
             // A workstream made through the UI has no creating session, and that
             // absence is meaningful: scope checks treat it as nobody's.
             created_by_session: None,
+            topic_id,
+            parent_id: None,
         },
     )
 }
@@ -1899,6 +1903,9 @@ pub struct NewWorkstream {
     pub workstream_type: Option<String>,
     pub worktree_branch: Option<String>,
     pub created_by_session: Option<String>,
+    /// The topic to join; without one the database makes it its own.
+    pub topic_id: Option<String>,
+    pub parent_id: Option<String>,
 }
 
 /// Creates a workstream and its default layout.
@@ -1909,24 +1916,29 @@ pub struct NewWorkstream {
 pub fn insert_workstream(db: &Connection, input: NewWorkstream) -> Result<Workstream, String> {
     let id = uuid::Uuid::new_v4().to_string();
     let ts = now();
-    let ws_type = input.workstream_type.unwrap_or_else(|| "standalone".into());
 
     db.execute(
-        "INSERT INTO workstreams (id, name, description, directory, status, project_id, workstream_type, worktree_branch, created_by_session, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, ?7, ?8, ?9, ?9)",
-        (
-            &id,
-            &input.name,
-            &input.description,
-            &input.directory,
-            &input.project_id,
-            &ws_type,
-            &input.worktree_branch,
-            &input.created_by_session,
-            &ts,
-        ),
+        "INSERT INTO workstreams (id, name, description, directory, status, project_id, workstream_type,
+            worktree_branch, created_by_session, topic_id, parent_id, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+        rusqlite::params![
+            id,
+            input.name,
+            input.description,
+            input.directory,
+            input.project_id,
+            input.workstream_type.as_deref().unwrap_or("standalone"),
+            input.worktree_branch,
+            input.created_by_session,
+            input.topic_id,
+            input.parent_id,
+            ts,
+        ],
     )
     .map_err(|e| format!("DB error: {e}"))?;
+    if let (Some(topic), Some(project)) = (&input.topic_id, &input.project_id) {
+        topics::add_repo(db, topic, project)?;
+    }
 
     db.execute(
         "INSERT INTO workstream_layouts (workstream_id, layout_mode, tile_order_json, updated_at)
@@ -1935,192 +1947,7 @@ pub fn insert_workstream(db: &Connection, input: NewWorkstream) -> Result<Workst
     )
     .map_err(|e| format!("DB error: {e}"))?;
 
-    Ok(Workstream {
-        id,
-        name: input.name,
-        description: input.description,
-        directory: input.directory,
-        git_repo: None,
-        git_branch: None,
-        status: "active".into(),
-        project_id: input.project_id,
-        workstream_type: ws_type,
-        worktree_branch: input.worktree_branch,
-        // A new workstream starts unfiled; the operator or an agent places it.
-        lane_id: None,
-        // Creation does not open it. The caller selects it if it wants it
-        // loaded, and that path is what records the flag.
-        is_loaded: false,
-        created_at: ts.clone(),
-        updated_at: ts,
-    })
-}
-
-/// Creates a lane, or returns the existing one with that name.
-///
-/// Idempotent because the caller usually wants "a lane called X to exist", and
-/// making that an error would force every caller to list first.
-/// Validates a lane name for both creation and rename.
-///
-/// Shared deliberately: the first version guarded only creation, so a rename
-/// could reintroduce every problem the guard existed to prevent -- a lane called
-/// "none" that shadows the clearing sentinel, or a Unicode-equivalent duplicate
-/// the ASCII-only unique index does not catch.
-///
-/// `allow_id` is the lane being renamed, which must not collide with itself.
-fn validate_lane_name(
-    db: &Connection,
-    name: &str,
-    allow_id: Option<&str>,
-) -> Result<String, String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err("A lane needs a name".to_string());
-    }
-    // `ws.lane lane=none` means "take it out of its lane", so a lane actually
-    // called that could never be assigned to.
-    if trimmed.eq_ignore_ascii_case(agent_registry::CLEAR_LANE) {
-        return Err(format!(
-            "\"{trimmed}\" is reserved — it means \"no lane\". Pick another name."
-        ));
-    }
-    if let Some(existing) = find_lane_by_name(db, trimmed)? {
-        if allow_id != Some(existing.id.as_str()) {
-            return Err(format!("A lane named {} already exists", existing.name));
-        }
-    }
-    Ok(trimmed.to_string())
-}
-
-pub fn upsert_lane(db: &Connection, name: &str) -> Result<WorkLane, String> {
-    let trimmed = name.trim();
-    // Creation is idempotent, so an existing lane is returned rather than
-    // rejected -- the collision check in validate_lane_name is for rename.
-    if let Some(existing) = find_lane_by_name(db, trimmed)? {
-        return Ok(existing);
-    }
-    let trimmed = validate_lane_name(db, name, None)?;
-    let trimmed = trimmed.as_str();
-    let lane = WorkLane {
-        id: uuid::Uuid::new_v4().to_string(),
-        name: trimmed.to_string(),
-        created_at: now(),
-        updated_at: now(),
-    };
-    db.execute(
-        "INSERT INTO work_lanes (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
-        (&lane.id, &lane.name, &lane.created_at),
-    )
-    .map_err(|e| format!("DB error: {e}"))?;
-    Ok(lane)
-}
-
-/// Looks a lane up by name, case-insensitively.
-///
-/// Folds in Rust rather than relying on SQLite's `lower()`, which is ASCII-only
-/// in the bundled build — so `Équipe` and `équipe` would otherwise be two lanes
-/// here and one in the in-memory stub.
-pub fn find_lane_by_name(db: &Connection, name: &str) -> Result<Option<WorkLane>, String> {
-    let folded = name.trim().to_lowercase();
-    let mut statement = db
-        .prepare("SELECT id, name, created_at, updated_at FROM work_lanes")
-        .map_err(|e| format!("DB error: {e}"))?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok(WorkLane {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                created_at: row.get(2)?,
-                updated_at: row.get(3)?,
-            })
-        })
-        .map_err(|e| format!("DB error: {e}"))?;
-    for lane in rows {
-        let lane = lane.map_err(|e| format!("DB error: {e}"))?;
-        if lane.name.trim().to_lowercase() == folded {
-            return Ok(Some(lane));
-        }
-    }
-    Ok(None)
-}
-
-/// Places a workstream in a lane, or removes it from one when `lane_id` is
-/// `None`.
-pub fn set_workstream_lane(
-    db: &Connection,
-    workstream_id: &str,
-    lane_id: Option<&str>,
-) -> Result<(), String> {
-    let changed = db
-        .execute(
-            "UPDATE workstreams SET lane_id = ?2, updated_at = ?3 WHERE id = ?1",
-            (workstream_id, lane_id, now()),
-        )
-        .map_err(|e| format!("DB error: {e}"))?;
-    if changed == 0 {
-        return Err(format!("No workstream with id {workstream_id}"));
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn list_work_lanes(state: State<'_, AppState>) -> Result<Vec<WorkLane>, String> {
-    let db = state.db.lock().unwrap();
-    let mut stmt = db
-        .prepare("SELECT id, name, created_at, updated_at FROM work_lanes")
-        .map_err(|e| format!("DB error: {e}"))?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok(WorkLane {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                created_at: row.get(2)?,
-                updated_at: row.get(3)?,
-            })
-        })
-        .map_err(|e| format!("DB error: {e}"))?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("DB error: {e}"))
-}
-
-#[tauri::command]
-fn create_work_lane(state: State<'_, AppState>, name: String) -> Result<WorkLane, String> {
-    let db = state.db.lock().unwrap();
-    upsert_lane(&db, &name)
-}
-
-#[tauri::command]
-fn rename_work_lane(state: State<'_, AppState>, id: String, name: String) -> Result<(), String> {
-    let db = state.db.lock().unwrap();
-    // The same validation creation uses, excluding this lane from the collision
-    // check so renaming a lane to a different casing of its own name works.
-    let trimmed = validate_lane_name(&db, &name, Some(&id))?;
-    db.execute(
-        "UPDATE work_lanes SET name = ?2, updated_at = ?3 WHERE id = ?1",
-        (&id, &trimmed, now()),
-    )
-    .map_err(|e| format!("DB error: {e}"))?;
-    Ok(())
-}
-
-/// Deletes a lane. Its workstreams survive, re-filed as "No lane" by the
-/// `ON DELETE SET NULL` on the column.
-#[tauri::command]
-fn delete_work_lane(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let db = state.db.lock().unwrap();
-    db.execute("DELETE FROM work_lanes WHERE id = ?1", [&id])
-        .map_err(|e| format!("DB error: {e}"))?;
-    Ok(())
-}
-
-#[tauri::command]
-fn assign_workstream_lane(
-    state: State<'_, AppState>,
-    workstream_id: String,
-    lane_id: Option<String>,
-) -> Result<(), String> {
-    let db = state.db.lock().unwrap();
-    set_workstream_lane(&db, &workstream_id, lane_id.as_deref())
+    get_workstream_by_id(db, &id)
 }
 
 #[tauri::command]
@@ -2130,7 +1957,7 @@ fn list_workstreams(state: State<'_, AppState>) -> Result<Vec<Workstream>, Strin
         .prepare(
             "SELECT id, name, description, directory, git_repo, git_branch, status,
                     project_id, workstream_type, worktree_branch, created_at, updated_at,
-                    lane_id, is_loaded
+                    topic_id, is_loaded, parent_id, outcome
              FROM workstreams ORDER BY created_at ASC",
         )
         .map_err(|e| format!("DB error: {e}"))?;
@@ -2719,6 +2546,35 @@ impl agent_registry::Provisioner for AppProvisioner {
             .filter(|sha| !sha.is_empty())
     }
 
+    fn uncommitted_files(&self, directory: &str) -> usize {
+        git_cmd()
+            .args(["status", "--porcelain"])
+            .current_dir(directory)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).lines().count())
+            .unwrap_or(0)
+    }
+
+    fn remove_unchanged_worktree(
+        &self,
+        project_directory: &str,
+        path: &str,
+        branch: &str,
+        commit: &str,
+    ) -> Result<(), String> {
+        remove_unchanged_worktree_git(project_directory, path, branch, commit)
+    }
+
+    fn delete_branch_at(&self, project_directory: &str, branch: &str, commit: &str) {
+        // `update-ref -d` with the old value: a branch that moved is kept.
+        let _ = git_cmd()
+            .args(["update-ref", "-d", &format!("refs/heads/{branch}"), commit])
+            .current_dir(project_directory)
+            .output();
+    }
+
     fn default_branch(&self, project_directory: &str) -> Option<String> {
         detect_default_remote_branch(project_directory)
             .or_else(|| detect_local_default_branch(project_directory))
@@ -2736,6 +2592,43 @@ impl agent_registry::Provisioner for AppProvisioner {
     fn fetch_branch(&self, project_directory: &str, branch: &str) -> Result<(), String> {
         fetch_branch_inner(project_directory, branch)
     }
+}
+
+fn remove_unchanged_worktree_git(
+    project_directory: &str,
+    path: &str,
+    branch: &str,
+    commit: &str,
+) -> Result<(), String> {
+    let git = |directory: &str, args: &[&str]| -> Result<String, String> {
+        let out = git_cmd()
+            .args(args)
+            .current_dir(directory)
+            .output()
+            .map_err(|e| format!("git {} failed: {e}", args[0]))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    };
+    // `git worktree remove` would delete ignored files, such as an `.env`.
+    let files = git(
+        path,
+        &[
+            "status",
+            "--porcelain",
+            "--ignored",
+            "--untracked-files=all",
+        ],
+    )?;
+    if !files.is_empty()
+        || git(path, &["symbolic-ref", "--short", "HEAD"])? != branch
+        || git(path, &["rev-parse", "HEAD"])? != commit
+    {
+        return Err("Something changed in it.".into());
+    }
+    git(project_directory, &["worktree", "remove", path]).map(|_| ())
 }
 
 /// Removes a worktree an investigation made but won't use, and its branch
@@ -2807,6 +2700,31 @@ fn serve_agent_request(
         (Err(error), true) => return agent_socket::AgentResponse::failed(error),
         (Err(_), false) => None,
     };
+
+    // Copying a conversation or making a worktree takes seconds, so those
+    // commands take the lock themselves, only while they need it.
+    if let Some(result) = agent_registry::dispatch_unlocked(
+        &request,
+        db,
+        caller.as_ref(),
+        &AppProvisioner { app: app.clone() },
+    ) {
+        if let Ok(conn) = db.lock() {
+            agent_registry::log_command(
+                &conn,
+                &request.cmd,
+                caller.as_ref(),
+                &request.params,
+                &result,
+                0,
+            );
+        }
+        if let Some(change) = result.as_ref().ok().and_then(|o| o.change.as_ref()) {
+            let _ = app.emit("state-changed", change);
+        }
+        let _ = app.emit("agent-asks", ());
+        return agent_registry::respond(result);
+    }
 
     // File reads and image decoding happen before the app-wide lock.
     let prepared = agent_registry::prepare(&request);
@@ -2933,6 +2851,14 @@ fn spawn_terminal(
     )
 }
 
+/// The session a Copilot process opens.
+enum Target<'a> {
+    Resume(&'a str),
+    /// A new session with an id chosen by us.
+    New(&'a str),
+    Unnamed,
+}
+
 /// Program and argv for a Copilot session tile.
 ///
 /// The command template is whitespace-split (it is a setting, not user text).
@@ -2940,7 +2866,7 @@ fn spawn_terminal(
 /// never passes through a shell or gets split.
 fn copilot_launch(
     command: Option<&str>,
-    resume_session_id: Option<&str>,
+    target: Target,
     initial_prompt: Option<&str>,
 ) -> Result<(String, Vec<String>), String> {
     let template = command
@@ -2953,8 +2879,10 @@ fn copilot_launch(
         .ok_or("empty copilot command template")?
         .to_string();
     let mut args: Vec<String> = parts.map(|s| s.to_string()).collect();
-    if let Some(sid) = resume_session_id {
-        args.push(format!("--resume={sid}"));
+    match target {
+        Target::Resume(id) => args.push(format!("--resume={id}")),
+        Target::New(id) => args.push(format!("--session-id={id}")),
+        Target::Unnamed => {}
     }
     if let Some(prompt) = initial_prompt.filter(|p| !p.trim().is_empty()) {
         args.push("-i".to_string());
@@ -2991,17 +2919,53 @@ fn spawn_copilot_session(
     // link before a re-link can't start (and get a token for) the old session.
     // An investigation tile runs the configured command as it is; the user
     // owns its permissions (ADR 045).
-    let env = {
+    // A first message kept for this session (ADR 063), whoever starts it. The
+    // session's id is chosen here, so whether it arrived can always be told.
+    let session = resume_session_id
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let session_dir = session_poller::session_state_dir(&session)?;
+    let (env, delivery, linked) = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         if let Some(session_id) = resume_session_id.as_deref() {
             companion_messages::check_resume_target(&db, &tile_id, session_id)?;
         }
-        workstream_env_from_db(&db, &tile_id, &state.agent_identities)
+        let delivery = match &initial_prompt {
+            Some(_) => None,
+            None => handoff::take_start_prompt(
+                &db,
+                &tile_id,
+                &session,
+                session_fork::history_size(&session_dir),
+            )?,
+        };
+        let linked = match &delivery {
+            Some(_) => session_link::link_found_session(&db, &tile_id, &session, None, &now())?,
+            None => None,
+        };
+        (
+            workstream_env_from_db(&db, &tile_id, &state.agent_identities),
+            delivery,
+            linked,
+        )
+    };
+    if let Some(tile) = linked {
+        let _ = app.emit("tile-updated", &tile);
+    }
+    // A session that never got a message may not exist yet, or can't be resumed.
+    let target = match (&resume_session_id, &delivery) {
+        (Some(id), Some(_)) if session_fork::has_message(&session_dir, 0) => Target::Resume(id),
+        (_, Some(_)) => Target::New(&session),
+        (Some(id), None) => Target::Resume(id),
+        (None, None) => Target::Unnamed,
     };
     let (program, args) = copilot_launch(
         command.as_deref(),
-        resume_session_id.as_deref(),
-        initial_prompt.as_deref(),
+        target,
+        delivery
+            .as_ref()
+            .map(|d| d.prompt.as_str())
+            .or(initial_prompt.as_deref()),
     )?;
     let pid = state.pty.spawn(
         &app,
@@ -3012,7 +2976,22 @@ fn spawn_copilot_session(
         rows.unwrap_or(30),
         cols.unwrap_or(120),
         env,
-    )?;
+    );
+    let pid = match pid {
+        Ok(pid) => pid,
+        Err(error) => {
+            // It never got its first message: keep it for the next start.
+            if let (Some(delivery), Ok(db)) = (&delivery, state.db.lock()) {
+                let _ = handoff::release_start_prompt(&db, delivery.claim);
+            }
+            topic_commands::fork_did_not_start(&app, &tile_id, &error);
+            return Err(error);
+        }
+    };
+    if let Some(delivery) = &delivery {
+        topic_commands::watch_start_prompt(&app, delivery.claim, pid);
+    }
+    topic_commands::watch_fork(&app, &tile_id, pid);
     // Only register pending if we don't already know the session_id (resume
     // case has the id up front so the regular watch_with_id path is enough).
     if resume_session_id.is_none() {
@@ -7779,6 +7758,13 @@ pub fn run() {
     {
         eprintln!("[triage] Startup reconciliation failed: {error}");
     }
+    // Briefs, forks and first messages the last run left half-way (ADR 063).
+    if let Ok(root) = session_fork::sessions_root() {
+        if let Err(error) = handoff::recover(&conn, &root) {
+            eprintln!("[topics] Startup recovery failed: {error}");
+        }
+        std::thread::spawn(move || session_fork::remove_unfinished(&root));
+    }
 
     let poller = Arc::new(SessionPoller::new());
     let fs_watcher = Arc::new(FsWatcher::new());
@@ -7996,11 +7982,38 @@ pub fn run() {
             // Workstream
             create_workstream,
             list_workstreams,
-            list_work_lanes,
-            create_work_lane,
-            rename_work_lane,
-            delete_work_lane,
-            assign_workstream_lane,
+            topic_commands::list_topics,
+            topic_commands::list_tags,
+            topic_commands::create_topic,
+            topic_commands::rename_topic,
+            topic_commands::set_topic_archived,
+            topic_commands::move_workstream_to_topic,
+            topic_commands::create_tag,
+            topic_commands::rename_tag,
+            topic_commands::delete_tag,
+            topic_commands::set_topic_tags,
+            topic_commands::set_topic_repos,
+            topic_commands::set_topic_default_repo,
+            topic_commands::add_topic_link,
+            topic_commands::remove_topic_link,
+            topic_commands::list_topic_log,
+            topic_commands::add_topic_log,
+            topic_commands::erase_topic_log,
+            topic_commands::give_topic_context,
+            topic_commands::list_agent_asks,
+            topic_commands::workstreams_waiting_to_start,
+            topic_commands::ask_for_brief,
+            topic_commands::ask_to_finish,
+            topic_commands::mark_agent_asked,
+            topic_commands::dismiss_agent_ask,
+            topic_commands::finish_workstream,
+            topic_commands::queue_agent_ask,
+            topic_commands::mark_agent_sending,
+            topic_commands::preview_start,
+            topic_commands::start_workstream,
+            topic_commands::start_without_brief,
+            topic_commands::session_agent_state,
+            topic_commands::fail_agent_ask,
             update_workstream,
             set_workstream_loaded,
             delete_workstream,
@@ -8238,18 +8251,64 @@ mod tests {
     /// argv entry after `-i`, never through a shell and never split, so
     /// quotes, newlines or `$(...)` in it are just text.
     #[test]
+    fn a_worktree_is_only_removed_while_nothing_in_it_changed() {
+        let root = std::env::temp_dir().join(format!("ws-wt-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo = repo.to_str().unwrap();
+        let git = |dir: &str, args: &[&str]| {
+            let out = git_cmd()
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(repo, &["init", "-q"]);
+        std::fs::write(root.join("repo/.gitignore"), ".env\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-qm", "init"]);
+        let commit = git(repo, &["rev-parse", "HEAD"]);
+        let path = root.join("wt");
+        let wt = path.to_str().unwrap();
+        git(repo, &["worktree", "add", "-q", "-b", "mine", wt]);
+        let remove = || remove_unchanged_worktree_git(repo, wt, "mine", &commit);
+        std::fs::write(path.join(".env"), "KEY=1").unwrap();
+        assert!(remove().is_err(), "an ignored file is someone's work too");
+        std::fs::remove_file(path.join(".env")).unwrap();
+        git(wt, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        assert!(remove().is_err(), "a commit");
+        git(wt, &["reset", "-q", "--hard", &commit]);
+        git(wt, &["switch", "-qc", "other"]);
+        assert!(remove().is_err(), "another branch");
+        git(wt, &["switch", "-q", "mine"]);
+        remove().unwrap();
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn copilot_launch_passes_an_initial_prompt_as_a_single_argument() {
         let prompt = "Fix it\nthen \"say\" $(whoami) done";
-        let (program, args) =
-            copilot_launch(Some("agency copilot --yolo"), None, Some(prompt)).unwrap();
+        let (program, args) = copilot_launch(
+            Some("agency copilot --yolo"),
+            Target::New("x"),
+            Some(prompt),
+        )
+        .unwrap();
         assert_eq!(program, "agency");
-        assert_eq!(args, vec!["copilot", "--yolo", "-i", prompt]);
+        assert_eq!(
+            args,
+            vec!["copilot", "--yolo", "--session-id=x", "-i", prompt]
+        );
     }
 
     #[test]
     fn copilot_launch_keeps_resume_and_default_behaviour() {
         assert_eq!(
-            copilot_launch(None, Some("abc"), None).unwrap(),
+            copilot_launch(None, Target::Resume("abc"), None).unwrap(),
             (
                 "agency".to_string(),
                 vec![
@@ -8260,7 +8319,7 @@ mod tests {
             )
         );
         assert_eq!(
-            copilot_launch(Some("  copilot  "), None, Some("   ")).unwrap(),
+            copilot_launch(Some("  copilot  "), Target::Unnamed, Some("   ")).unwrap(),
             ("copilot".to_string(), Vec::<String>::new()),
             "a blank prompt adds nothing"
         );
@@ -9946,135 +10005,6 @@ Body here.
         )
         .unwrap()
             != 0
-    }
-
-    // ── Work lanes ─────────────────────────────────────────────────────
-
-    fn lane_db() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        crate::db::init_db(&conn).unwrap();
-        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-        conn
-    }
-
-    /// Callers want "a lane called X to exist", so asking twice must not be an
-    /// error they have to special-case.
-    #[test]
-    fn creating_a_lane_twice_returns_the_same_lane() {
-        let db = lane_db();
-        let first = upsert_lane(&db, "Media Store").expect("create");
-        let again = upsert_lane(&db, "  media store  ").expect("create again");
-        assert_eq!(first.id, again.id, "case and padding must not fork a lane");
-        assert_eq!(again.name, "Media Store", "the original name is kept");
-    }
-
-    /// The sentinel and a lane name must never mean two different things.
-    #[test]
-    fn a_lane_cannot_be_called_none() {
-        let db = lane_db();
-        for reserved in ["none", "None", "  NONE  "] {
-            let error = upsert_lane(&db, reserved).expect_err("reserved");
-            assert!(error.contains("reserved"), "{reserved:?}: {error}");
-        }
-    }
-
-    /// SQLite's bundled lower() is ASCII-only, so folding in SQL would make
-    /// these two lanes here and one in the in-memory stub.
-    /// Rename must enforce everything creation does. Guarding only creation
-    /// let a rename reintroduce a reserved name or a duplicate the ASCII-only
-    /// unique index cannot see.
-    #[test]
-    fn renaming_a_lane_enforces_the_same_rules_as_creating_one() {
-        let db = lane_db();
-        let equipe = upsert_lane(&db, "Équipe").expect("lane");
-        let other = upsert_lane(&db, "Other").expect("lane");
-
-        // A Unicode-equivalent duplicate: the unique index would allow it.
-        let error = validate_lane_name(&db, "équipe", Some(&other.id)).expect_err("duplicate");
-        assert!(error.contains("already exists"), "{error}");
-
-        // The reserved sentinel.
-        for reserved in ["none", " NONE "] {
-            assert!(
-                validate_lane_name(&db, reserved, Some(&other.id)).is_err(),
-                "{reserved:?}"
-            );
-        }
-
-        // Renaming a lane to a different casing of its own name is fine.
-        validate_lane_name(&db, "ÉQUIPE", Some(&equipe.id)).expect("self-rename");
-        // And an ordinary new name is fine.
-        validate_lane_name(&db, "Tooling", Some(&other.id)).expect("new name");
-    }
-
-    #[test]
-    fn lane_lookup_folds_non_ascii_case() {
-        let db = lane_db();
-        let lane = upsert_lane(&db, "Équipe").expect("lane");
-        assert_eq!(
-            find_lane_by_name(&db, "équipe")
-                .expect("find")
-                .map(|l| l.id),
-            Some(lane.id.clone())
-        );
-        // And creating it again under the other casing reuses it.
-        assert_eq!(upsert_lane(&db, "ÉQUIPE").expect("again").id, lane.id);
-    }
-
-    #[test]
-    fn a_lane_needs_a_name() {
-        let db = lane_db();
-        assert!(upsert_lane(&db, "   ").is_err());
-    }
-
-    #[test]
-    fn a_workstream_can_be_placed_in_a_lane_and_taken_out_again() {
-        let db = lane_db();
-        db.execute(
-            "INSERT INTO workstreams (id, name, status, created_at, updated_at)
-             VALUES ('ws-1','One','active','2026-01-01','2026-01-01')",
-            [],
-        )
-        .unwrap();
-        let lane = upsert_lane(&db, "Tooling").expect("lane");
-
-        set_workstream_lane(&db, "ws-1", Some(&lane.id)).expect("assign");
-        let placed: Option<String> = db
-            .query_row("SELECT lane_id FROM workstreams WHERE id='ws-1'", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(placed.as_deref(), Some(lane.id.as_str()));
-
-        // Removing from a lane is the same call with None -- there is no
-        // separate "unassign" path to keep in step.
-        set_workstream_lane(&db, "ws-1", None).expect("clear");
-        let cleared: Option<String> = db
-            .query_row("SELECT lane_id FROM workstreams WHERE id='ws-1'", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(cleared, None);
-    }
-
-    #[test]
-    fn assigning_a_lane_to_an_unknown_workstream_is_an_error() {
-        let db = lane_db();
-        let error = set_workstream_lane(&db, "ws-missing", None).expect_err("no such workstream");
-        assert!(error.contains("ws-missing"), "{error}");
-    }
-
-    #[test]
-    fn finding_a_lane_by_name_ignores_case() {
-        let db = lane_db();
-        let lane = upsert_lane(&db, "Media Store").expect("lane");
-        assert_eq!(
-            find_lane_by_name(&db, "MEDIA STORE")
-                .expect("find")
-                .map(|l| l.id),
-            Some(lane.id)
-        );
-        assert!(find_lane_by_name(&db, "Nope").expect("find").is_none());
     }
 
     // ── PTY env injection ──────────────────────────────────────────────

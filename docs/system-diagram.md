@@ -46,7 +46,8 @@ graph TB
             NativeSpeechRS["native_speech.rs (ADR 054, macOS)<br/>AVSpeechSynthesizer via objc2-avf-audio, on the main thread<br/>voices (Premium / Enhanced / default), speak / stop / pause / resume<br/>delegate → pair-speech events (start / finish / cancel)"]
             RunnerRS["periodic_runner.rs + periodic_runs.rs (ADR 046)<br/>headless copilot -p child process, JSONL parser<br/>ok / failed / timed_out (60 min, kill process group) / needs_input<br/>run log: newest 50 per tile + events files"]
             DiffOrderRS["diff_order.rs (ADR 032)<br/>exact-file-set check<br/>file-set + content fingerprints<br/>freshness: current / content / files"]
-            WorkLanesRS["work_lanes + lane_id<br/>named folders for related workstreams<br/>unique names, ON DELETE SET NULL"]
+            TopicsRS["topics.rs (ADR 063)<br/>topics, tags, repos, links, append-only topic_log<br/>triggers: every workstream has one topic<br/>one-time migration from lanes, after a backup"]
+            HandoffRS["handoff.rs + session_fork.rs (ADR 063)<br/>plan (locked) → make (unlocked) → record (locked)<br/>start_prompts: first messages, handed over once<br/>agent_asks: briefs, full forks, Finish<br/>full fork: copies ~/.copilot/session-state/&lt;id&gt;, then checks it opens"]
             PullRequestsRS["pull_requests.rs<br/>ADO PR URL parsing<br/>canonical identity for dedup<br/>link storage only, no network"]
             PrInboxRS["pr_inbox.rs + pipeline_inbox.rs<br/>one app-lifetime polling worker, 120s<br/>pipelines added by link, checked after PRs (ADR 038)<br/>pipeline_digest.rs: scheduled failure reports + step fetch (ADR 045, 047)<br/>pipeline_triage.rs: headless triage via periodic_runner,<br/>hidden worktrees, verdict, cap, cleanup (ADR 047)<br/>inbox_mute.rs: one gate for every Inbox writer<br/>az token + strict ADO HTTP targets<br/>reviewer/author search + deep poll (cap 25)<br/>diff engine: comments, votes, gates, closure"]
             AgentCliRS["agent_cli.rs<br/>workstreams agent ...<br/>JSON stdout / human stderr / exit codes"]
@@ -56,7 +57,7 @@ graph TB
     end
 
     subgraph Storage["Persistence"]
-        AppDB["workstreams.db<br/>(SQLite — workstreams, tiles, layouts, scrollback<br/>+ command_log audit/telemetry<br/>+ workstream_pull_requests N:M links<br/>+ work_lanes<br/>+ diff_orders<br/>+ diagram_boards / diagram_additions<br/>+ pair_boards (ADR 062)<br/>+ periodic_schedules (ADR 044) / periodic_runs (ADR 046)<br/>+ feature_runs / feature_run_log (ADR 049)<br/>+ feature_run_todo_history (ADR 050))"]
+        AppDB["workstreams.db<br/>(SQLite — workstreams, tiles, layouts, scrollback<br/>+ command_log audit/telemetry<br/>+ workstream_pull_requests N:M links<br/>+ topics / tags / topic_log (ADR 063)<br/>+ start_prompts / agent_asks<br/>+ diff_orders<br/>+ diagram_boards / diagram_additions<br/>+ pair_boards (ADR 062)<br/>+ periodic_schedules (ADR 044) / periodic_runs (ADR 046)<br/>+ feature_runs / feature_run_log (ADR 049)<br/>+ feature_run_todo_history (ADR 050))"]
         PrInboxDB["workstreams.db inbox state<br/>pr_inbox_config / baselines / seen / events<br/>pipeline_watches / pipeline_events<br/>pipeline_digests / pipeline_digest_runs (ADR 045)<br/>pipeline_triages / pipeline_triage_starts (ADR 047)<br/>agent_messages / inbox_tombstones (ADR 041)<br/>read entries expire after 5 days, startup + hourly<br/>role-scoped baselines + per-PR sub-state<br/>account-scoped dedup + durable read state"]
         CopilotDB["~/.copilot/session-store.db<br/>(read-only enrichment)"]
         CopilotSessionDB["~/.copilot/session-state/&lt;id&gt;/session.db<br/>(bound session — file_comments, RW)"]
@@ -72,7 +73,7 @@ graph TB
     end
 
     subgraph SyncCloud["User's SyncEngine server"]
-        CompanionDoc["Companion Automerge document (schema 2: immutable strings)<br/>laptop: workstreams, lanes, lastSeenAt<br/>laptop.tiles: session tiles (no transcript)<br/>requests: signed load / create / session / message<br/>sessions: phone-started sessions + agent messages<br/>movedTo: signed pointer when rotated (> 2 MB)<br/>+ ephemeral presence every 10s"]
+        CompanionDoc["Companion Automerge document (schema 2: immutable strings)<br/>laptop: workstreams, topics, tags (as lanes), lastSeenAt<br/>laptop.tiles: session tiles (no transcript)<br/>requests: signed load / create / session / message<br/>sessions: phone-started sessions + agent messages<br/>movedTo: signed pointer when rotated (> 2 MB)<br/>+ ephemeral presence every 10s"]
         LearningDoc["Rust Pocket learning document (ADR 042)<br/>requests: signed check / help, harness travels along<br/>results: signed, bound to the request hash<br/>laptop.lastSeenAt + ephemeral presence"]
     end
 

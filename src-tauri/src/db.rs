@@ -724,6 +724,96 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             is_read INTEGER NOT NULL DEFAULT 0
         );
 
+        -- Topics (ADR 063): what you keep caring about. Every workstream is in
+        -- exactly one; a one-off is a topic with one workstream.
+        CREATE TABLE IF NOT EXISTS topics (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            default_project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS tags (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS tags_name_unique ON tags (lower(name));
+        CREATE TABLE IF NOT EXISTS topic_tags (
+            topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+            tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+            PRIMARY KEY (topic_id, tag_id)
+        );
+        CREATE TABLE IF NOT EXISTS topic_repos (
+            topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            PRIMARY KEY (topic_id, project_id)
+        );
+        CREATE TABLE IF NOT EXISTS topic_links (
+            id TEXT PRIMARY KEY,
+            topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            url TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        -- What was learned, append-only: the triggers below refuse every change
+        -- except erasing an entry's text. The author has no foreign key, since
+        -- an entry outlives the workstream that wrote it.
+        CREATE TABLE IF NOT EXISTS topic_log (
+            topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+            number INTEGER NOT NULL,
+            text TEXT,
+            replaces INTEGER,
+            author_workstream_id TEXT,
+            author_name TEXT,
+            created_at TEXT NOT NULL,
+            erased_at TEXT,
+            PRIMARY KEY (topic_id, number)
+        );
+        -- The first message of a session, until its agent has it: handed over
+        -- once, by whatever starts its process, and again if that process ended
+        -- before reading it (ADR 063). `claim` names one attempt, `session_id` the
+        -- session it goes to and `history` how long that was before.
+        -- `ask_id` is the request it carries, if any: cancelling that cancels it.
+        CREATE TABLE IF NOT EXISTS start_prompts (
+            tile_id TEXT PRIMARY KEY REFERENCES tiles(id) ON DELETE CASCADE,
+            prompt TEXT NOT NULL,
+            claim INTEGER,
+            pid INTEGER,
+            session_id TEXT,
+            history INTEGER NOT NULL DEFAULT 0,
+            ask_id TEXT,
+            created_at TEXT NOT NULL
+        );
+        -- Things under way between you and a session's agent: writing a brief
+        -- for a new workstream, copying a conversation, proposing what to keep
+        -- on Finish. A row goes when it is done, so it survives a restart.
+        CREATE TABLE IF NOT EXISTS agent_asks (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
+            tile_id TEXT,
+            status TEXT NOT NULL,
+            data_json TEXT NOT NULL DEFAULT '{}',
+            error TEXT,
+            created_at TEXT NOT NULL
+        );
+        -- `INSERT OR REPLACE` deletes the old row without the delete trigger.
+        CREATE TRIGGER IF NOT EXISTS topic_log_no_replace BEFORE INSERT ON topic_log
+        WHEN EXISTS (SELECT 1 FROM topic_log WHERE topic_id = NEW.topic_id AND number = NEW.number)
+        BEGIN SELECT RAISE(ABORT, 'the topic log is append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS topic_log_no_delete BEFORE DELETE ON topic_log
+        BEGIN SELECT RAISE(ABORT, 'the topic log is append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS topic_log_no_update BEFORE UPDATE ON topic_log
+        WHEN NOT (OLD.erased_at IS NULL AND NEW.erased_at IS NOT NULL AND NEW.text IS NULL
+            AND NEW.topic_id = OLD.topic_id AND NEW.number = OLD.number
+            AND NEW.replaces IS OLD.replaces AND NEW.created_at = OLD.created_at
+            AND NEW.author_workstream_id IS OLD.author_workstream_id
+            AND NEW.author_name IS OLD.author_name)
+        BEGIN SELECT RAISE(ABORT, 'the topic log is append-only'); END;
+
         CREATE INDEX IF NOT EXISTS command_log_created_idx ON command_log (created_at);
         CREATE INDEX IF NOT EXISTS command_log_command_idx ON command_log (command);
         CREATE INDEX IF NOT EXISTS task_events_task_idx ON task_events (task_id);
@@ -783,6 +873,13 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         // 23 workstreams' worth of terminals and Copilot sessions at once is
         // not what "leave my desk as I left it" should cost.
         "ALTER TABLE workstreams ADD COLUMN is_loaded INTEGER NOT NULL DEFAULT 0",
+        // Topics (ADR 063): the topic a workstream is in (triggers fill it, so it
+        // is only NULL inside an insert), the workstream it was started from,
+        // and what it achieved, kept when it is finished.
+        "ALTER TABLE workstreams ADD COLUMN topic_id TEXT REFERENCES topics(id)",
+        "ALTER TABLE workstreams ADD COLUMN parent_id TEXT",
+        "ALTER TABLE workstreams ADD COLUMN parent_session_id TEXT",
+        "ALTER TABLE workstreams ADD COLUMN outcome TEXT",
         // The PR inbox grew from "notify me when I am assigned a review" into a
         // per-PR event stream. Older databases predate every column below.
         "ALTER TABLE pr_inbox_config ADD COLUMN watch_mode TEXT NOT NULL DEFAULT 'reviewer'",
@@ -895,6 +992,7 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     crate::pr_inbox::backfill_mute_keys(conn)?;
 
     crate::loops::init_loop_schema(conn)?;
+    crate::topics::migrate(conn)?;
     crate::feature_runs::init_schema(conn)?;
 
     Ok(())
@@ -1106,6 +1204,14 @@ mod tests {
             "loop_events",
             "workstream_pull_requests",
             "work_lanes",
+            "topics",
+            "tags",
+            "topic_tags",
+            "topic_repos",
+            "topic_links",
+            "topic_log",
+            "start_prompts",
+            "agent_asks",
             "diff_orders",
             "diagram_boards",
             "diagram_additions",

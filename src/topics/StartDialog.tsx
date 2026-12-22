@@ -1,0 +1,135 @@
+import { useEffect, useMemo, useState } from "react";
+import { compareNames, type Topic } from "../domain/topics";
+import { selectableRepositories } from "../domain/repository-visibility";
+import type { Place, StartMode, StartOptions, StartPreview } from "../domain/start-workstream";
+import type { Project } from "../domain/types";
+import { Button, colors, Dialog, errorText, fieldStyle, labelStyle } from "./ui";
+
+interface Props {
+  /** The workstream it starts from; without one it is a new workstream in `topicId`. */
+  parent?: { workstreamId: string; tileId: string; name: string };
+  topicId: string;
+  topics: Topic[];
+  projects: Project[];
+  preview: (options: StartOptions) => Promise<StartPreview>;
+  /** Resolves once it is under way. */
+  onStart: (options: StartOptions) => Promise<void>;
+  onCancel: () => void;
+}
+
+const NEW = "__new__";
+const PLACE_LABELS: Record<Place, string> = { worktree: "A new worktree", repo: "The repository itself", folder: "Its own folder" };
+
+/** New workstream from here (ADR 063): a goal, a brief or the whole conversation, and where it goes. */
+export function StartDialog({ parent, topicId, topics, projects, preview, onStart, onCancel }: Props) {
+  const [goal, setGoal] = useState("");
+  const [mode, setMode] = useState<StartMode>("brief");
+  const [topic, setTopic] = useState(topicId);
+  const [newTopic, setNewTopic] = useState("");
+  const [place, setPlace] = useState<Place | null>(null);
+  const [projectId, setProjectId] = useState<string | null>(null);
+  const [previewed, setPreviewed] = useState<{ key: string; preview: StartPreview | null } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<{ text: string; fork: boolean } | null>(null);
+
+  const options = useMemo<StartOptions>(() => ({
+    goal: goal.trim(),
+    ...(parent ? { mode, parentWorkstreamId: parent.workstreamId, parentTileId: parent.tileId } : {}),
+    ...(topic === NEW ? { newTopic: newTopic.trim() } : { topicId: topic }),
+    ...(projectId && place !== "folder" ? { projectId } : {}),
+    ...(place ? { place } : {}),
+  }), [goal, mode, parent, topic, newTopic, projectId, place]);
+
+  // The goal doesn't change where it works, so typing it asks nothing.
+  const { goal: _goal, mode: _mode, ...where } = options;
+  const whereKey = JSON.stringify(where);
+  useEffect(() => {
+    let current = true;
+    const timer = setTimeout(() => {
+      preview({ goal: "", ...(JSON.parse(whereKey) as Omit<StartOptions, "goal">) })
+        .then((next) => { if (current) { setPreviewed({ key: whereKey, preview: next }); setError((e) => (e?.fork ? e : null)); } })
+        .catch((e: unknown) => { if (current) { setPreviewed({ key: whereKey, preview: null }); setError({ text: errorText(e), fork: false }); } });
+    }, 120);
+    return () => { current = false; clearTimeout(timer); };
+  }, [preview, whereKey]);
+
+  const shown = previewed?.preview;
+  // What stays behind must be on screen before you can start.
+  const settled = !!shown && previewed?.key === whereKey;
+  const ready = settled && !!goal.trim() && (topic !== NEW || !!newTopic.trim()) && !busy;
+  const start = async (chosen: StartOptions) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await onStart(chosen);
+    } catch (e) {
+      setError({ text: errorText(e), fork: chosen.mode === "fork" });
+      setBusy(false);
+    }
+  };
+  const currentPlace = place ?? shown?.place ?? "folder";
+
+  return (
+    <Dialog title={parent ? "New workstream from here" : "New workstream"} testId="start-dialog" onCancel={busy ? () => {} : onCancel}>
+      <form onSubmit={(e) => { e.preventDefault(); if (ready) void start(options); }}>
+        <label style={labelStyle} htmlFor="start-goal">Goal</label>
+        <textarea
+          id="start-goal" data-testid="start-goal" autoFocus rows={3} value={goal} placeholder="What is it for?" style={{ ...fieldStyle, resize: "vertical" }}
+          onChange={(e) => setGoal(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && ready) { e.preventDefault(); void start(options); } }}
+        />
+        {parent && (
+          <fieldset style={{ border: "none", padding: 0, margin: "12px 0 0", fontSize: 12 }}>
+            <legend style={{ ...labelStyle, margin: 0 }}>What its agent gets</legend>
+            {([["brief", "Brief", `The agent of "${parent.name}" writes a short handoff`],
+              ["fork", "Full conversation", "An independent copy, with its files and todos. It starts with as much context used"]] as const).map(([value, label, help]) => (
+              <label key={value} style={{ display: "flex", gap: 8, alignItems: "baseline", padding: "3px 0", cursor: "pointer" }}>
+                <input type="radio" name="start-mode" data-testid={`start-mode-${value}`} checked={mode === value} onChange={() => { setMode(value); setError(null); }} />
+                <span>{label}<span style={{ color: colors.faint, marginLeft: 6, fontSize: 11 }}>{help}</span></span>
+              </label>
+            ))}
+          </fieldset>
+        )}
+        <label style={labelStyle} htmlFor="start-topic">Topic</label>
+        <select id="start-topic" data-testid="start-topic" value={topic} onChange={(e) => { setTopic(e.target.value); }} style={fieldStyle}>
+          {topics.filter((t) => t.status === "active" || t.id === topicId).sort((a, b) => compareNames(a.name, b.name)).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+          <option value={NEW}>New topic…</option>
+        </select>
+        {topic === NEW && (
+          <input data-testid="start-new-topic" aria-label="New topic's name" value={newTopic} placeholder="Topic name" onChange={(e) => setNewTopic(e.target.value)} style={{ ...fieldStyle, marginTop: 6 }} />
+        )}
+        <label style={labelStyle} htmlFor="start-place">Works in</label>
+        <div style={{ display: "flex", gap: 6 }}>
+          <select id="start-place" data-testid="start-place" value={currentPlace} onChange={(e) => setPlace(e.target.value as Place)} style={fieldStyle}>
+            {(Object.keys(PLACE_LABELS) as Place[]).map((p) => <option key={p} value={p}>{PLACE_LABELS[p]}</option>)}
+          </select>
+          {currentPlace !== "folder" && (
+            <select data-testid="start-repo" aria-label="Repository" value={projectId ?? shown?.projectId ?? ""} onChange={(e) => { setProjectId(e.target.value || null); }} style={fieldStyle}>
+              <option value="">Choose a repository</option>
+              {selectableRepositories(projects).slice().sort((a, b) => compareNames(a.name, b.name)).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+          )}
+        </div>
+        {parent && settled && !!shown?.leftBehind && (
+          <div data-testid="start-left-behind" role="status" style={{ marginTop: 10, fontSize: 11, color: colors.yellow }}>
+            {shown.leftBehind} {shown.leftBehind === 1 ? "file" : "files"} with uncommitted changes will stay in &ldquo;{parent.name}&rdquo;.
+          </div>
+        )}
+        {error && (
+          <div data-testid="start-error" role="alert" style={{ marginTop: 10, fontSize: 12, color: colors.red }}>
+            {error.fork ? `The full conversation couldn't be copied: ${error.text} Nothing was changed.` : error.text}
+            {error.fork && (
+              <div style={{ marginTop: 6 }}>
+                <Button small data-testid="start-brief-instead" onClick={() => { setMode("brief"); void start({ ...options, mode: "brief" }); }}>Start with a brief</Button>
+              </div>
+            )}
+          </div>
+        )}
+        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 18 }}>
+          <Button data-testid="start-cancel" onClick={onCancel} disabled={busy}>Cancel</Button>
+          <Button data-testid="start-submit" type="submit" primary disabled={!ready}>{busy ? (mode === "fork" ? "Copying…" : "Starting…") : "Start"}</Button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}

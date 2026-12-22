@@ -3,7 +3,7 @@ import { useState, useEffect } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import type { Project } from "../domain/types";
-import { compareNames, type WorkLane } from "../domain/work-lanes";
+import { compareNames, type Topic } from "../domain/topics";
 import { selectableRepositories } from "../domain/repository-visibility";
 import { folderSlug } from "../companion/folders";
 
@@ -34,33 +34,33 @@ interface Props {
     pullBaseFirst?: boolean;
     /** With no repo: the folder the new workstream's own folder is created in. */
     parentFolder?: string;
-    /** The work lane to file it in; null for none. */
-    laneId?: string | null;
-    /** A lane to create and file it in, instead of `laneId`. */
-    newLaneName?: string;
+    /** The topic to join; its own when neither is given. */
+    topicId?: string;
+    /** A topic to create and join, instead of `topicId`. */
+    newTopicName?: string;
   }) => void;
   onCancel: () => void;
   /** Where folders for workstreams without a repo go by default (`~` allowed). */
   standaloneRoot?: string;
-  /** Work lanes the new workstream can be filed in. */
-  lanes?: WorkLane[];
+  /** Topics the new workstream can join. */
+  topics?: Topic[];
   /** "New pairing workstream" (ADR 051): its only tile is Pair Pilot, so there is no session to choose. */
   pairing?: boolean;
 }
 
-const NEW_LANE = "__new__";
+const NEW_TOPIC = "__new__";
 
 function slugify(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
 }
 
-export default function WorkstreamCreateForm({ project: initialProject, projects, onSubmit, onCancel, standaloneRoot = "~/Workstreams", lanes = [], pairing = false }: Props) {
-  const [laneChoice, setLaneChoice] = useState<string>("");
-  const [newLaneName, setNewLaneName] = useState("");
-  const lane = laneChoice === NEW_LANE
-    ? { laneId: null, newLaneName: newLaneName.trim() }
-    : { laneId: laneChoice || null, newLaneName: undefined };
-  const laneReady = laneChoice !== NEW_LANE || !!newLaneName.trim();
+export default function WorkstreamCreateForm({ project: initialProject, projects, onSubmit, onCancel, standaloneRoot = "~/Workstreams", topics = [], pairing = false }: Props) {
+  const [topicChoice, setTopicChoice] = useState<string>("");
+  const [newTopicName, setNewTopicName] = useState("");
+  const topic = topicChoice === NEW_TOPIC
+    ? { topicId: undefined, newTopicName: newTopicName.trim() }
+    : { topicId: topicChoice || undefined, newTopicName: undefined };
+  const topicReady = topicChoice !== NEW_TOPIC || !!newTopicName.trim();
   const availableProjects = selectableRepositories(projects);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(initialProject?.id || null);
   const project = selectedProjectId ? availableProjects.find((p) => p.id === selectedProjectId) : undefined;
@@ -127,7 +127,7 @@ export default function WorkstreamCreateForm({ project: initialProject, projects
   };
 
   const handleSubmit = () => {
-    if (!name.trim() || !laneReady) return;
+    if (!name.trim() || !topicReady) return;
     if (repoChoice === "standalone") {
       if (!parentFolder.trim()) return;
       onSubmit(name.trim(), "", {
@@ -135,7 +135,7 @@ export default function WorkstreamCreateForm({ project: initialProject, projects
         workstreamType: "standalone",
         sessionChoice: effectiveSession,
         parentFolder: parentFolder.trim(),
-        ...lane,
+        ...topic,
       });
       return;
     }
@@ -150,7 +150,7 @@ export default function WorkstreamCreateForm({ project: initialProject, projects
         undefined,
       sessionChoice: effectiveSession,
       pullBaseFirst: repoChoice === "worktree" ? pullBaseFirst : undefined,
-      ...lane,
+      ...topic,
     });
   };
 
@@ -164,7 +164,7 @@ export default function WorkstreamCreateForm({ project: initialProject, projects
     { value: "standalone", label: "New Folder", desc: "A new empty folder of its own, no repo" },
     { value: "import_worktree", label: "Existing Folder", desc: "Point to a folder you already have" },
   ];
-  const canSubmit = laneReady && (repoChoice === "standalone"
+  const canSubmit = topicReady && (repoChoice === "standalone"
     ? !!name.trim() && !!parentFolder.trim()
     : !!name.trim() && !!directory && !(repoChoice === "worktree" && !branchName.trim()));
 
@@ -273,33 +273,33 @@ export default function WorkstreamCreateForm({ project: initialProject, projects
           }}
         />
 
-        {/* Work lane */}
-        <label style={{ fontSize: 11, color: "#a6adc8", display: "block", marginBottom: 4 }}>Work lane</label>
+        {/* Topic */}
+        <label style={{ fontSize: 11, color: "#a6adc8", display: "block", marginBottom: 4 }}>Topic</label>
         <select
-          data-testid="ws-create-lane"
-          value={laneChoice}
-          onChange={(e) => setLaneChoice(e.target.value)}
+          data-testid="ws-create-topic"
+          value={topicChoice}
+          onChange={(e) => setTopicChoice(e.target.value)}
           onKeyDown={(e) => e.stopPropagation()}
-          style={{ ...fieldStyle, marginBottom: laneChoice === NEW_LANE ? 6 : 14, cursor: "pointer" }}
+          style={{ ...fieldStyle, marginBottom: topicChoice === NEW_TOPIC ? 6 : 14, cursor: "pointer" }}
         >
-          <option value="">No lane</option>
-          {[...lanes].sort((a, b) => compareNames(a.name, b.name)).map((l) => (
+          <option value="">Its own topic</option>
+          {topics.filter((t) => t.status === "active").sort((a, b) => compareNames(a.name, b.name)).map((l) => (
             <option key={l.id} value={l.id}>{l.name}</option>
           ))}
-          <option value={NEW_LANE}>New lane…</option>
+          <option value={NEW_TOPIC}>New topic…</option>
         </select>
-        {laneChoice === NEW_LANE && (
+        {topicChoice === NEW_TOPIC && (
           <input
-            data-testid="ws-create-new-lane"
+            data-testid="ws-create-new-topic"
             type="text"
-            value={newLaneName}
-            onChange={(e) => setNewLaneName(e.target.value)}
+            value={newTopicName}
+            onChange={(e) => setNewTopicName(e.target.value)}
             onKeyDown={(e) => {
               e.stopPropagation();
               if (e.key === "Escape") onCancel();
               if (e.key === "Enter") handleSubmit();
             }}
-            placeholder="Lane name"
+            placeholder="Topic name"
             style={{ ...fieldStyle, marginBottom: 14 }}
           />
         )}

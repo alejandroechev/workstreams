@@ -249,6 +249,26 @@ pub trait Provisioner: Send + Sync {
         None
     }
 
+    /// How many files have changes that aren't committed.
+    fn uncommitted_files(&self, _directory: &str) -> usize {
+        0
+    }
+
+    /// Deletes a branch we just made, if it still points at `commit`.
+    fn delete_branch_at(&self, _project_directory: &str, _branch: &str, _commit: &str) {}
+
+    /// Removes a worktree we made on `branch` at `commit`, unless anything in
+    /// it changed, ignored files included.
+    fn remove_unchanged_worktree(
+        &self,
+        _project_directory: &str,
+        _path: &str,
+        _branch: &str,
+        _commit: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// The repo's default branch name (`main`), when it can be told.
     fn default_branch(&self, _project_directory: &str) -> Option<String> {
         None
@@ -765,26 +785,98 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "ws.create",
         log_params: &["projectId", "type", "branch"],
-        summary: "Create a workstream. type=worktree needs repo+branch; type=base_repo needs repo; type=standalone needs directory",
+        summary: "Create a workstream. type=worktree needs repo+branch; type=base_repo needs repo; type=standalone needs directory. It gets its own topic, or topic= an existing one",
         requires_identity: true,
         destructive: false,
         handler: ws_create,
     },
     Command {
-        id: "ws.lanes",
-        log_params: &[],
-        summary: "List the work lanes that exist",
+        id: "ws.branch_off",
+        log_params: &["ask", "mode"],
+        summary: "Start a new workstream from this one, with its own agent (params: goal; brief=@- up to 400 words: what its agent needs, with only what matters for the goal; mode=brief|fork, where fork copies this whole conversation instead of a brief; topic= a topic's name or id, default this one's, a new name creates it; repo=, place=worktree|repo|folder and name= to override where it works; ask= when the app asked for the brief). Only when the user asks for it",
         requires_identity: true,
         destructive: false,
-        handler: ws_lanes,
+        handler: ws_branch_off,
     },
     Command {
-        id: "ws.lane",
-        log_params: &["ws"],
-        summary: "Put a workstream in a work lane (params: lane, ws; lane=none to clear)",
+        id: "ws.parent",
+        log_params: &["from", "limit"],
+        summary: "Read the conversation this workstream was started from, read-only (params: query = words to look for, or omit it for the latest messages; limit default 10; from = a message number to read on from)",
         requires_identity: true,
         destructive: false,
-        handler: ws_lane,
+        handler: ws_parent,
+    },
+    Command {
+        id: "ws.finish_proposal",
+        log_params: &["ask"],
+        summary: "Answer the app's request to finish this workstream: what its topic should remember (params: ask, proposal=@- as JSON {outcome, entries: [{text, replaces}], links: [{title, url}]}). The user chooses what to keep",
+        requires_identity: true,
+        destructive: false,
+        handler: ws_finish_proposal,
+    },
+    Command {
+        id: "topic.list",
+        log_params: &["filter"],
+        summary: "List topics: name, tags, repos, status and number of log entries (params: filter=active|all; default active)",
+        requires_identity: true,
+        destructive: false,
+        handler: topic_list,
+    },
+    Command {
+        id: "topic.get",
+        log_params: &[],
+        summary: "Show one topic with its workstreams, repos and links (params: topic = name or id; default this workstream's)",
+        requires_identity: true,
+        destructive: false,
+        handler: topic_get,
+    },
+    Command {
+        id: "topic.create",
+        log_params: &[],
+        summary: "Create a topic (params: name, repo = its default repository). Only when the user asks for it",
+        requires_identity: true,
+        destructive: false,
+        handler: topic_create,
+    },
+    Command {
+        id: "topic.move",
+        log_params: &["ws"],
+        summary: "Move a workstream to an existing topic (params: topic = name or id, ws; default this workstream)",
+        requires_identity: true,
+        destructive: false,
+        handler: topic_move,
+    },
+    Command {
+        id: "topic.tag",
+        log_params: &[],
+        summary: "Add or remove existing tags on this workstream's topic (params: add, remove = a tag's name). Tags are created in the app",
+        requires_identity: true,
+        destructive: false,
+        handler: topic_tag,
+    },
+    Command {
+        id: "topic.log",
+        log_params: &["before", "limit"],
+        summary: "Read a topic's log, newest first (params: topic; limit default 20; before = an entry number to page back; replaced=yes to include replaced entries)",
+        requires_identity: true,
+        destructive: false,
+        handler: topic_log,
+    },
+    Command {
+        id: "topic.log_add",
+        log_params: &["replaces"],
+        summary: "Add an entry to this workstream's topic log, which can't be edited later (params: text=@-, replaces = the number of an outdated entry). Only when the user asks for it, and never with secrets",
+        requires_identity: true,
+        destructive: false,
+        handler: topic_log_add,
+    },
+    Command {
+        id: "topic.link",
+        log_params: &[],
+        summary: "Add a link to this workstream's topic (params: url, title). Only when the user asks for it",
+        requires_identity: true,
+        destructive: false,
+        handler: topic_link,
     },
     Command {
         id: "pr.link",
@@ -2318,6 +2410,12 @@ fn ws_create(
         Caller::Human => None,
     };
 
+    // Checked before anything is made on disk.
+    let topic_id = match optional_str(params, "topic") {
+        Some(_) => Some(target_topic(context, params)?.id),
+        None => None,
+    };
+
     let (directory, project_id, worktree_branch) = match kind.as_str() {
         "worktree" => {
             let repo = required_str(params, "repo").map_err(|_| {
@@ -2403,6 +2501,8 @@ fn ws_create(
             // From the resolved identity, never a parameter: provenance is what
             // scope checks read.
             created_by_session,
+            topic_id,
+            parent_id: None,
         },
     )
     .map_err(|error| {
@@ -2437,6 +2537,8 @@ fn ws_create(
             "The workstream exists but has no session tile; open it in the app.",
         )
     })?;
+    crate::handoff::give_topic_context(context.db, &workstream.id, &tile.id)
+        .map_err(topic_error)?;
 
     let change = StateChange::new("workstream", &workstream.id, "created");
     Ok(CommandOutcome::changed(
@@ -2865,75 +2967,595 @@ fn pr_list(
     })))
 }
 
-/// Sentinel for "take this workstream out of its lane".
-///
-/// Reserved as a lane name so the two can never mean different things: the app
-/// refuses to create a lane called this.
-pub const CLEAR_LANE: &str = "none";
+fn topic_error(error: String) -> AgentError {
+    AgentError::new(
+        "TOPIC_ERROR",
+        error,
+        "Run topic.list to see the topics, or topic.log to see this one's entries.",
+    )
+}
 
-fn ws_lane(
+/// The topic `topic=` names, or the caller's own.
+fn target_topic(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<crate::topics::Topic, AgentError> {
+    let Some(wanted) = optional_str(params, "topic") else {
+        let id =
+            crate::topics::topic_of(context.db, &own_workstream(context)?).map_err(topic_error)?;
+        return crate::topics::get_topic(context.db, &id).map_err(topic_error);
+    };
+    let mut found = crate::topics::find_topics(context.db, &wanted).map_err(topic_error)?;
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(no_such_topic(context.db, &wanted)),
+        _ => Err(ambiguous_topic(&wanted, &found)),
+    }
+}
+
+fn ambiguous_topic(wanted: &str, found: &[crate::topics::Topic]) -> AgentError {
+    let ids: Vec<_> = found.iter().map(|t| t.id.as_str()).collect();
+    AgentError::new(
+        "AMBIGUOUS_TOPIC",
+        format!("{} topics are named {wanted}", found.len()),
+        format!("Pass topic=<id>, one of: {}.", ids.join(", ")),
+    )
+}
+
+fn no_such_topic(db: &Connection, wanted: &str) -> AgentError {
+    let folded = wanted.trim().to_lowercase();
+    let close: Vec<String> = crate::topics::list_topics(db)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.status == "active")
+        .map(|t| t.name)
+        .filter(|name| {
+            let name = name.to_lowercase();
+            name.contains(&folded)
+                || folded.contains(&name)
+                || folded
+                    .split_whitespace()
+                    .any(|w| w.len() > 3 && name.contains(w))
+        })
+        .take(5)
+        .collect();
+    let hint = if close.is_empty() {
+        "Run topic.list to see the topics.".to_string()
+    } else {
+        format!(
+            "Did you mean: {}? Run topic.list to see them all.",
+            close.join(", ")
+        )
+    };
+    AgentError::new(
+        "NO_SUCH_TOPIC",
+        format!("There is no topic named {wanted}"),
+        hint,
+    )
+}
+
+fn topic_json(
+    db: &Connection,
+    topic: &crate::topics::Topic,
+) -> Result<serde_json::Value, AgentError> {
+    let names = |sql: &str| -> Result<Vec<String>, AgentError> {
+        let mut statement = db.prepare(sql).map_err(db_error)?;
+        let rows = statement
+            .query_map([&topic.id], |r| r.get(0))
+            .map_err(db_error)?;
+        rows.collect::<Result<_, _>>().map_err(db_error)
+    };
+    Ok(serde_json::json!({
+        "id": topic.id,
+        "name": topic.name,
+        "status": topic.status,
+        "tags": names("SELECT t.name FROM topic_tags x JOIN tags t ON t.id = x.tag_id WHERE x.topic_id = ?1 ORDER BY t.name")?,
+        "repos": names("SELECT p.name FROM topic_repos x JOIN projects p ON p.id = x.project_id WHERE x.topic_id = ?1 ORDER BY p.name")?,
+        "logEntries": topic.log_count,
+    }))
+}
+
+fn topic_list(
     context: &CommandContext,
     params: &serde_json::Value,
 ) -> Result<CommandOutcome, AgentError> {
-    let workstream_id = target_workstream(context, params)?;
-    let lane = required_str(params, "lane")?;
-
-    // "none" clears rather than naming a lane, because an agent that can file a
-    // workstream should be able to unfile it without a second command. Trimmed
-    // first so " none " means the same thing as "none".
-    let (lane_id, lane_name) = if lane.trim().eq_ignore_ascii_case(CLEAR_LANE) {
-        (None, None)
-    } else {
-        // Look up, never create. An agent may file a workstream into a lane;
-        // deciding what the lanes *are* is the operator's call, and a create-on
-        // -assign would let a single typo add a permanent folder nobody chose.
-        let existing = crate::find_lane_by_name(context.db, &lane)
-            .map_err(|error| AgentError::new("LANE_LOOKUP_FAILED", error, "Retry once."))?;
-        let found = existing.ok_or_else(|| {
-            AgentError::new(
-                "NO_SUCH_LANE",
-                format!("There is no lane named {lane}"),
-                "Run ws.lanes to see the lanes that exist. Ask the human to create one if you need a new lane.",
-            )
-        })?;
-        (Some(found.id), Some(found.name))
+    context.caller()?;
+    let all = match optional_str(params, "filter").as_deref() {
+        None | Some("active") => false,
+        Some("all") => true,
+        Some(other) => {
+            return Err(AgentError::new(
+                "BAD_PARAMS",
+                format!("Unknown filter: {other}"),
+                "Use filter=active or filter=all.",
+            ))
+        }
     };
-
-    crate::set_workstream_lane(context.db, &workstream_id, lane_id.as_deref()).map_err(
-        |error| {
-            AgentError::new(
-                "LANE_ASSIGN_FAILED",
-                error,
-                "Run ws.list to see the workstreams you can act on.",
-            )
-        },
-    )?;
-
-    Ok(CommandOutcome::changed(
-        serde_json::json!({
-            "workstreamId": workstream_id,
-            "lane": lane_name,
-        }),
-        StateChange::new("workstream", &workstream_id, "lane_changed"),
+    let topics = crate::topics::list_topics(context.db)
+        .map_err(topic_error)?
+        .iter()
+        .filter(|t| all || t.status == "active")
+        .map(|t| topic_json(context.db, t))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(CommandOutcome::read(
+        serde_json::json!({ "topics": topics }),
     ))
 }
 
-fn ws_lanes(
+fn topic_get(
     context: &CommandContext,
-    _params: &serde_json::Value,
+    params: &serde_json::Value,
 ) -> Result<CommandOutcome, AgentError> {
-    context.caller()?;
+    let topic = target_topic(context, params)?;
+    let mut data = topic_json(context.db, &topic)?;
     let mut statement = context
         .db
-        .prepare("SELECT name FROM work_lanes")
+        .prepare("SELECT id, name, status, outcome FROM workstreams WHERE topic_id = ?1 ORDER BY created_at")
         .map_err(db_error)?;
-    let mut names = statement
-        .query_map([], |row| row.get::<_, String>(0))
+    let workstreams = statement
+        .query_map([&topic.id], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "status": r.get::<_, String>(2)?,
+                "outcome": r.get::<_, Option<String>>(3)?,
+            }))
+        })
         .map_err(db_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_error)?;
-    names.sort_by_key(|name| name.to_lowercase());
-    Ok(CommandOutcome::read(serde_json::json!({ "lanes": names })))
+    data["workstreams"] = serde_json::json!(workstreams);
+    data["links"] = serde_json::json!(topic.links);
+    Ok(CommandOutcome::read(data))
+}
+
+fn topic_create(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    context.caller()?;
+    let name = required_str(params, "name")?;
+    // A second topic by the same name is nearly always a slip, and makes both hard to name.
+    if let Some(existing) = crate::topics::find_topics(context.db, &name)
+        .map_err(topic_error)?
+        .iter()
+        .find(|t| t.status == "active")
+    {
+        return Err(AgentError::new(
+            "TOPIC_EXISTS",
+            format!("There is already a topic named {}", existing.name),
+            format!("Use topic={}.", existing.id),
+        ));
+    }
+    let repo = match optional_str(params, "repo") {
+        Some(repo) => Some(load_project(context.db, &repo)?.id),
+        None => None,
+    };
+    let topic =
+        crate::topics::create_topic(context.db, &name, repo.as_deref()).map_err(topic_error)?;
+    Ok(CommandOutcome::changed(
+        topic_json(context.db, &topic)?,
+        StateChange::new("topic", &topic.id, "created"),
+    ))
+}
+
+fn topic_move(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let workstream = target_workstream(context, params)?;
+    required_str(params, "topic")?;
+    let topic = target_topic(context, params)?;
+    crate::topics::move_workstream(context.db, &workstream, &topic.id).map_err(topic_error)?;
+    Ok(CommandOutcome::changed(
+        serde_json::json!({ "workstreamId": workstream, "topic": topic.name }),
+        StateChange::new("topic", &topic.id, "moved"),
+    ))
+}
+
+fn topic_tag(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let topic = target_topic(context, &serde_json::Value::Null)?;
+    let tags = crate::topics::list_tags(context.db).map_err(topic_error)?;
+    let find = |key: &str| -> Result<Option<String>, AgentError> {
+        let Some(name) = optional_str(params, key) else {
+            return Ok(None);
+        };
+        let folded = name.trim().to_lowercase();
+        let known = tags
+            .iter()
+            .find(|t| t.name.to_lowercase() == folded)
+            .map(|t| t.id.clone());
+        known.map(Some).ok_or_else(|| {
+            let names: Vec<_> = tags.iter().map(|t| t.name.as_str()).collect();
+            AgentError::new(
+                "NO_SUCH_TAG",
+                format!("There is no tag named {name}"),
+                format!(
+                    "Tags: {}. Ask the user to create a new one in the app.",
+                    names.join(", ")
+                ),
+            )
+        })
+    };
+    let (add, remove) = (find("add")?, find("remove")?);
+    if add.is_none() && remove.is_none() {
+        return Err(AgentError::new(
+            "MISSING_PARAM",
+            "Nothing to change",
+            "Pass add=<tag> or remove=<tag>.",
+        ));
+    }
+    let mut ids = topic.tag_ids.clone();
+    ids.retain(|id| Some(id) != remove.as_ref() && Some(id) != add.as_ref());
+    ids.extend(add);
+    crate::topics::set_tags(context.db, &topic.id, &ids).map_err(topic_error)?;
+    let topic = crate::topics::get_topic(context.db, &topic.id).map_err(topic_error)?;
+    Ok(CommandOutcome::changed(
+        topic_json(context.db, &topic)?,
+        StateChange::new("topic", &topic.id, "tagged"),
+    ))
+}
+
+fn entry_number(params: &serde_json::Value, key: &str) -> Result<Option<i64>, AgentError> {
+    let value = match params.get(key) {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::String(text)) => {
+            text.trim().trim_start_matches('#').parse::<i64>().ok()
+        }
+        Some(value) => value.as_i64(),
+    };
+    value.filter(|n| *n > 0).map(Some).ok_or_else(|| {
+        AgentError::new(
+            "BAD_PARAMS",
+            format!("{key} must be a whole number above 0"),
+            format!("For example {key}=3."),
+        )
+    })
+}
+
+fn topic_log(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let topic = target_topic(context, params)?;
+    let limit = entry_number(params, "limit")?.unwrap_or(20).min(200) as usize;
+    let before = entry_number(params, "before")?.unwrap_or(i64::MAX);
+    let replaced = optional_str(params, "replaced").as_deref() == Some("yes");
+    let mut entries: Vec<_> = crate::topics::list_log(context.db, &topic.id)
+        .map_err(topic_error)?
+        .into_iter()
+        .filter(|e| e.number < before && (replaced || e.is_current()))
+        .rev()
+        .collect();
+    let more = entries.len() > limit;
+    entries.truncate(limit);
+    let next = more.then(|| entries.last().map(|e| e.number)).flatten();
+    Ok(CommandOutcome::read(
+        serde_json::json!({ "topic": topic.name, "entries": entries, "next_before": next }),
+    ))
+}
+
+fn topic_log_add(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let workstream = own_workstream(context)?;
+    let topic = target_topic(context, &serde_json::Value::Null)?;
+    let entry = crate::topics::add_log(
+        context.db,
+        &topic.id,
+        &required_str(params, "text")?,
+        entry_number(params, "replaces")?,
+        Some(&workstream),
+    )
+    .map_err(topic_error)?;
+    Ok(CommandOutcome::changed(
+        serde_json::json!({ "topic": topic.name, "number": entry.number, "replaces": entry.replaces }),
+        StateChange::new("topic", &topic.id, "logged"),
+    ))
+}
+
+fn topic_link(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let topic = target_topic(context, &serde_json::Value::Null)?;
+    let title = optional_str(params, "title").unwrap_or_default();
+    let link =
+        crate::topics::add_link(context.db, &topic.id, &title, &required_str(params, "url")?)
+            .map_err(topic_error)?;
+    Ok(CommandOutcome::changed(
+        serde_json::json!(link),
+        StateChange::new("topic", &topic.id, "linked"),
+    ))
+}
+
+fn ws_finish_proposal(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let workstream = own_workstream(context)?;
+    let ask = required_str(params, "ask")?;
+    let proposal: crate::handoff::Proposal = serde_json::from_str(&required_str(params, "proposal")?).map_err(|e| {
+        AgentError::new(
+            "BAD_PROPOSAL",
+            format!("The proposal isn't valid JSON: {e}"),
+            r#"Send {"outcome": "...", "entries": [{"text": "..."}], "links": [{"title": "...", "url": "https://..."}]}."#,
+        )
+    })?;
+    crate::handoff::save_proposal(context.db, &ask, &workstream, &proposal)
+        .map_err(handoff_error)?;
+    Ok(CommandOutcome::changed(
+        serde_json::json!({ "saved": true, "next": "The user chooses what to keep. Nothing else to do." }),
+        StateChange::new("ask", &ask, "ready"),
+    ))
+}
+
+fn handoff_error(error: String) -> AgentError {
+    AgentError::new(
+        "BRANCH_OFF_FAILED",
+        error,
+        "Nothing was left behind. Fix the cause, or tell the user.",
+    )
+}
+
+/// Commands that take seconds of disk or git work, so they hold the database
+/// only while they need it. `None` for every other command.
+pub fn dispatch_unlocked(
+    request: &AgentRequest,
+    db: &Mutex<Connection>,
+    caller: Option<&Caller>,
+    provisioner: &dyn Provisioner,
+) -> Option<Result<CommandOutcome, AgentError>> {
+    let caller = caller?;
+    let with_db =
+        |work: &mut dyn FnMut(&Connection) -> Result<(), AgentError>| -> Result<(), AgentError> {
+            let db = db.lock().map_err(|_| {
+                AgentError::new(
+                    "APP_BUSY",
+                    "The app's database is temporarily unavailable",
+                    "Retry in a moment.",
+                )
+            })?;
+            work(&db)
+        };
+    match request.cmd.as_str() {
+        "ws.branch_off" => Some(branch_off(&with_db, caller, &request.params, provisioner)),
+        "ws.parent" => Some(read_parent(&with_db, caller, &request.params)),
+        _ => None,
+    }
+}
+
+type WithDb<'a> =
+    &'a dyn Fn(&mut dyn FnMut(&Connection) -> Result<(), AgentError>) -> Result<(), AgentError>;
+
+/// The registry's own handlers, for callers that already hold the lock.
+fn ws_branch_off(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    branch_off(
+        &|work| work(context.db),
+        context.caller()?,
+        params,
+        context.provisioner()?,
+    )
+}
+
+fn ws_parent(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    read_parent(&|work| work(context.db), context.caller()?, params)
+}
+
+/// A brief is short on purpose. Agents count words roughly, so a little over
+/// 400 is let through.
+fn check_brief(brief: &str) -> Result<(), AgentError> {
+    let words = brief.split_whitespace().count();
+    if words <= 450 {
+        return Ok(());
+    }
+    Err(AgentError::new(
+        "BAD_PARAMS",
+        format!("The brief has {words} words; the limit is 400"),
+        "Keep only what the new agent needs to start, and run the command again. It can look up the rest with ws.parent.",
+    ))
+}
+
+fn branch_off_options(
+    db: &Connection,
+    caller: &Caller,
+    params: &serde_json::Value,
+) -> Result<crate::handoff::StartOptions, AgentError> {
+    let Caller::Agent {
+        tile_id,
+        workstream_id,
+        ..
+    } = caller
+    else {
+        return Err(AgentError::new(
+            "NO_WORKSTREAM",
+            "Only a session of a workstream can branch off",
+            "Run this from the workstream's Copilot session.",
+        ));
+    };
+    let mode = optional_str(params, "mode").unwrap_or_else(|| "brief".into());
+    if !["brief", "fork"].contains(&mode.as_str()) {
+        return Err(AgentError::new(
+            "BAD_PARAMS",
+            format!("Unknown mode: {mode}"),
+            "Use mode=brief or mode=fork.",
+        ));
+    }
+    let brief = optional_str(params, "brief");
+    if mode == "brief" && brief.is_none() {
+        return Err(AgentError::new("MISSING_PARAM", "The new agent needs a brief", "Pass brief=@- with at most 400 words on standard input, or mode=fork to copy the whole conversation."));
+    }
+    check_brief(brief.as_deref().unwrap_or_default())?;
+    let (mut topic_id, mut new_topic) = (None, None);
+    if let Some(wanted) = optional_str(params, "topic") {
+        let found = crate::topics::find_topics(db, &wanted).map_err(topic_error)?;
+        match found.as_slice() {
+            [] => new_topic = Some(wanted),
+            [one] => topic_id = Some(one.id.clone()),
+            many => return Err(ambiguous_topic(&wanted, many)),
+        }
+    }
+    Ok(crate::handoff::StartOptions {
+        goal: required_str(params, "goal")?,
+        name: optional_str(params, "name"),
+        mode: Some(mode),
+        brief,
+        parent_workstream_id: Some(workstream_id.clone()),
+        parent_tile_id: Some(tile_id.clone()),
+        topic_id,
+        new_topic,
+        project_id: match optional_str(params, "repo") {
+            Some(repo) => Some(load_project(db, &repo)?.id),
+            None => None,
+        },
+        place: optional_str(params, "place"),
+        ask: None,
+    })
+}
+
+fn branch_off(
+    with_db: WithDb,
+    caller: &Caller,
+    params: &serde_json::Value,
+    provisioner: &dyn Provisioner,
+) -> Result<CommandOutcome, AgentError> {
+    let ask = optional_str(params, "ask");
+    let mut options = None;
+    with_db(&mut |db| {
+        options = Some(match &ask {
+            // What was chosen in the dialog; the agent only adds the brief.
+            Some(ask) => {
+                let brief = required_str(params, "brief")?;
+                check_brief(&brief)?;
+                let asked = crate::handoff::get_ask(db, ask).map_err(handoff_error)?;
+                if Some(asked.workstream_id.as_str()) != caller.workstream_id() {
+                    return Err(handoff_error(
+                        "That request isn't for this workstream.".into(),
+                    ));
+                }
+                let mut options = crate::handoff::claim_brief(db, ask).map_err(handoff_error)?;
+                options.brief = Some(brief);
+                options
+            }
+            None => branch_off_options(db, caller, params)?,
+        });
+        Ok(())
+    })?;
+    let options = options.unwrap_or_default();
+    let created_by = match caller {
+        Caller::Agent { tile_id, .. } => Some(tile_id.as_str()),
+        Caller::Human => None,
+    };
+    let started =
+        start_workstream(with_db, &options, provisioner, created_by).map_err(handoff_error);
+    with_db(&mut |db| {
+        match (&ask, &started) {
+            (Some(ask), Ok(_)) => crate::handoff::remove_ask(db, ask),
+            (Some(ask), Err(error)) => crate::handoff::fail_ask(db, ask, &error.message),
+            (None, _) => Ok(()),
+        }
+        .map_err(handoff_error)
+    })?;
+    let (started, left_behind) = started?;
+    let change = StateChange::new("workstream", &started.workstream_id, "started");
+    let mut data = serde_json::json!(started);
+    if left_behind > 0 {
+        data["warning"] = serde_json::json!(format!("{left_behind} files with uncommitted changes stay here; the new workstream doesn't have them. Tell the user."));
+    }
+    Ok(CommandOutcome::changed(data, change))
+}
+
+/// Plans, makes and records a workstream, holding the database only to read
+/// and to save. Shared with the app's own commands.
+pub fn start_workstream(
+    with_db: WithDb,
+    options: &crate::handoff::StartOptions,
+    provisioner: &dyn Provisioner,
+    created_by: Option<&str>,
+) -> Result<(crate::handoff::Started, usize), String> {
+    use crate::handoff;
+    let as_agent = |e: String| handoff_error(e);
+    let mut plan = None;
+    with_db(&mut |db| {
+        plan = Some(handoff::plan(db, options).map_err(as_agent)?);
+        Ok(())
+    })
+    .map_err(|e| e.message)?;
+    let plan = plan.ok_or("Nothing was planned.")?;
+    let left_behind = plan.preview(provisioner).left_behind;
+    let home = dirs::home_dir().ok_or("no home directory")?;
+    let sessions = crate::session_fork::sessions_root()?;
+    let made = handoff::make(&plan, provisioner, &home, &sessions)?;
+    let mut started = None;
+    let saved = with_db(&mut |db| {
+        started = Some(handoff::record(db, &plan, &made, created_by).map_err(as_agent)?);
+        Ok(())
+    });
+    if let Err(error) = saved {
+        handoff::undo(&made, provisioner, &sessions);
+        return Err(error.message);
+    }
+    started
+        .map(|s| (s, left_behind))
+        .ok_or_else(|| "Nothing was saved.".into())
+}
+
+fn read_parent(
+    with_db: WithDb,
+    caller: &Caller,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    let own = caller
+        .workstream_id()
+        .map(str::to_string)
+        .unwrap_or_default();
+    let query = optional_str(params, "query");
+    let limit = entry_number(params, "limit")?.unwrap_or(10).min(50) as usize;
+    let from = entry_number(params, "from")?;
+    let mut found = None;
+    with_db(&mut |db| {
+        found = Some(
+            crate::handoff::parent_session(db, &own)
+                .map_err(|e| AgentError::new("NO_PARENT", e, "Ask the user instead."))?,
+        );
+        Ok(())
+    })?;
+    let (name, session) = found.unwrap_or_default();
+    let read = crate::session_poller::session_state_dir(&session)
+        .and_then(|dir| crate::session_fork::read_messages(&dir, query.as_deref()))
+        .map_err(|e| AgentError::new("NO_PARENT", e, "Ask the user instead."))?;
+    let total = read.len();
+    let mut messages: Vec<_> = match from {
+        Some(from) => read
+            .into_iter()
+            .filter(|m| m.number as i64 >= from)
+            .take(limit)
+            .collect(),
+        None => read.into_iter().skip(total.saturating_sub(limit)).collect(),
+    };
+    for message in &mut messages {
+        if message.text.chars().count() > 4000 {
+            message.text = message
+                .text
+                .chars()
+                .take(4000)
+                .chain(" [cut]".chars())
+                .collect();
+        }
+    }
+    Ok(CommandOutcome::read(
+        serde_json::json!({ "parent": name, "matches": total, "messages": messages }),
+    ))
 }
 
 /// The diff a `diff.order.*` call is about, and where it lives on disk.
@@ -7799,163 +8421,6 @@ mod tests {
         assert_eq!(detail["tileCount"], 1);
     }
 
-    // ── Work lanes ─────────────────────────────────────────────────────────
-
-    fn seed_lane(db: &Connection, name: &str) -> String {
-        crate::upsert_lane(db, name).expect("lane").id
-    }
-
-    #[test]
-    fn an_agent_can_file_a_workstream_in_an_existing_lane_and_unfile_it() {
-        let db = memory_db();
-        seed_workstream(&db, "ws-own", None);
-        let lane_id = seed_lane(&db, "Media Store");
-        let caller = agent("tile-1", "ws-own");
-
-        let filed = call(
-            &db,
-            &caller,
-            "ws.lane",
-            serde_json::json!({ "lane": "media store" }),
-        )
-        .expect("file")
-        .data;
-        assert_eq!(
-            filed["lane"], "Media Store",
-            "the lane's own casing is kept"
-        );
-        let placed: Option<String> = db
-            .query_row(
-                "SELECT lane_id FROM workstreams WHERE id='ws-own'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(placed.as_deref(), Some(lane_id.as_str()));
-
-        // "none" is the inverse, so filing and unfiling are one command.
-        for sentinel in ["none", " NONE "] {
-            call(
-                &db,
-                &caller,
-                "ws.lane",
-                serde_json::json!({ "lane": sentinel }),
-            )
-            .unwrap_or_else(|error| panic!("{sentinel:?}: {error:?}"));
-            let after: Option<String> = db
-                .query_row(
-                    "SELECT lane_id FROM workstreams WHERE id='ws-own'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(after, None, "{sentinel:?} should clear the lane");
-            call(
-                &db,
-                &caller,
-                "ws.lane",
-                serde_json::json!({ "lane": "Media Store" }),
-            )
-            .expect("refile");
-        }
-    }
-
-    /// Assignment only, by decision: one typo should not add a permanent folder
-    /// to someone's sidebar.
-    #[test]
-    fn filing_into_a_lane_that_does_not_exist_creates_nothing() {
-        let db = memory_db();
-        seed_workstream(&db, "ws-own", None);
-        seed_lane(&db, "Media Store");
-
-        let error = call(
-            &db,
-            &agent("tile-1", "ws-own"),
-            "ws.lane",
-            serde_json::json!({ "lane": "Media Stor" }),
-        )
-        .expect_err("typo");
-        assert_eq!(error.code, "NO_SUCH_LANE");
-        assert!(error.hint.contains("ws.lanes"), "{}", error.hint);
-
-        let lanes: i64 = db
-            .query_row("SELECT COUNT(*) FROM work_lanes", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(lanes, 1, "a typo must not create a lane");
-    }
-
-    #[test]
-    fn an_agent_can_see_which_lanes_exist() {
-        let db = memory_db();
-        seed_workstream(&db, "ws-own", None);
-        seed_lane(&db, "Tooling");
-        seed_lane(&db, "Media Store");
-
-        let listed = call(
-            &db,
-            &agent("tile-1", "ws-own"),
-            "ws.lanes",
-            serde_json::Value::Null,
-        )
-        .expect("list")
-        .data;
-        assert_eq!(
-            listed["lanes"],
-            serde_json::json!(["Media Store", "Tooling"])
-        );
-    }
-
-    #[test]
-    fn filing_a_workstream_out_of_scope_is_refused() {
-        let db = memory_db();
-        seed_workstream(&db, "ws-own", None);
-        seed_workstream(&db, "ws-stranger", Some("tile-9"));
-
-        let error = call(
-            &db,
-            &agent("tile-1", "ws-own"),
-            "ws.lane",
-            serde_json::json!({ "lane": "Mine", "ws": "ws-stranger" }),
-        )
-        .expect_err("out of scope");
-        assert_eq!(error.code, "OUT_OF_SCOPE");
-
-        let moved: Option<String> = db
-            .query_row(
-                "SELECT lane_id FROM workstreams WHERE id='ws-stranger'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(moved, None, "the refusal must prevent the write");
-    }
-
-    #[test]
-    fn filing_without_a_lane_name_says_so() {
-        let db = memory_db();
-        seed_workstream(&db, "ws-own", None);
-        let error = call(
-            &db,
-            &agent("tile-1", "ws-own"),
-            "ws.lane",
-            serde_json::json!({}),
-        )
-        .expect_err("no lane");
-        assert_eq!(error.code, "MISSING_PARAM");
-    }
-
-    /// The log records which workstream moved, never the lane name -- that is
-    /// caller-supplied text like any other.
-    #[test]
-    fn filing_records_the_workstream_but_not_the_lane_name() {
-        let logged = summarise_params(
-            find("ws.lane"),
-            &serde_json::json!({ "ws": "ws-1", "lane": "A private codename" }),
-        );
-        assert!(!logged.contains("private codename"), "{logged}");
-        assert!(logged.contains("\"ws\""), "{logged}");
-    }
-
     // ── Pull request links ─────────────────────────────────────────────────
 
     fn seed_workstream(db: &Connection, id: &str, creator: Option<&str>) {
@@ -9565,3 +10030,7 @@ mod tests {
         assert!(bad.message.contains("a → a"));
     }
 }
+
+#[cfg(test)]
+#[path = "topic_command_tests.rs"]
+mod topic_command_tests;

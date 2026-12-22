@@ -8,7 +8,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { TauriPairPilot } from "./tauri-pair-pilot";
 import { TauriPairBoards } from "./tauri-pair-boards";
 import type { PairBoardsPort, PairPilotPort } from "../domain/pair-pilot/types";
-import type { WorkLane } from "../domain/work-lanes";
+import { tauriTopics, type TopicsPort } from "./topics-port";
 import type { FeatureRun, FeatureRunDetail, FeatureRunWorkspace } from "../domain/feature-run-engine";
 import type { FeatureRunConfig } from "../domain/feature-runs";
 import type { PrInboxSnapshot, PrWatchMode, PrInboxMute } from "../domain/pr-inbox";
@@ -240,33 +240,18 @@ export class TauriBackend implements Backend {
     return invoke<Workstream[]>("list_workstreams");
   }
 
-  async listWorkLanes(): Promise<WorkLane[]> {
-    return invoke<WorkLane[]>("list_work_lanes");
+  topics(): TopicsPort {
+    return tauriTopics;
   }
 
-  async createWorkLane(name: string): Promise<WorkLane> {
-    return invoke<WorkLane>("create_work_lane", { name });
-  }
-
-  async renameWorkLane(id: string, name: string): Promise<void> {
-    return invoke<void>("rename_work_lane", { id, name });
-  }
-
-  async deleteWorkLane(id: string): Promise<void> {
-    return invoke<void>("delete_work_lane", { id });
-  }
-
-  async assignWorkstreamLane(workstreamId: string, laneId: string | null): Promise<void> {
-    return invoke<void>("assign_workstream_lane", { workstreamId, laneId });
-  }
-
-  async createWorkstream(name: string, directory: string, opts?: { projectId?: string; workstreamType?: string; worktreeBranch?: string }): Promise<Workstream> {
+  async createWorkstream(name: string, directory: string, opts?: { projectId?: string; workstreamType?: string; worktreeBranch?: string; topicId?: string }): Promise<Workstream> {
     return invoke<Workstream>("create_workstream", {
       name,
       directory,
       projectId: opts?.projectId,
       workstreamType: opts?.workstreamType,
       worktreeBranch: opts?.worktreeBranch,
+      topicId: opts?.topicId ?? null,
     });
   }
 

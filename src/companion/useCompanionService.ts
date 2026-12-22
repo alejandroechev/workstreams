@@ -18,7 +18,7 @@ import { syncServerUrls } from "./sync-server";
 import { isKnownSchema, SCHEMA_VERSION, SESSION_RETENTION_MS, signMove, verifyMove } from "./protocol";
 import { DEFAULT_ROTATION, hasOpenRequest, type RotationOptions, type RotationResult } from "./rotation";
 import type { Tile, Workstream } from "../domain/types";
-import type { WorkLane } from "../domain/work-lanes";
+import type { Tag, Topic } from "../domain/topics";
 
 /** What the app provides to the companion; read fresh on every use. */
 export interface CompanionBindings {
@@ -33,7 +33,8 @@ export interface CompanionBindings {
   listSessions(): Promise<CompanionStoredSession[]>;
   pruneSessions(now: number, retentionMs: number): Promise<number>;
   workstreams: Workstream[];
-  lanes: WorkLane[];
+  topics: Topic[];
+  tags: Tag[];
   loadedIds: ReadonlySet<string>;
   /** Running Copilot session tiles per workstream. */
   sessionCounts: ReadonlyMap<string, number>;
@@ -525,11 +526,12 @@ export function useCompanionService(bindings: CompanionBindings, explicitDeps?: 
   const laptopState = useMemo(
     () => buildLaptopState({
       workstreams: bindings.workstreams,
-      lanes: bindings.lanes,
+      topics: bindings.topics,
+      tags: bindings.tags,
       loadedIds: bindings.loadedIds,
       sessionCounts: bindings.sessionCounts,
     }),
-    [bindings.workstreams, bindings.lanes, bindings.loadedIds, bindings.sessionCounts],
+    [bindings.workstreams, bindings.topics, bindings.tags, bindings.loadedIds, bindings.sessionCounts],
   );
   const laptopKey = JSON.stringify(laptopState);
   useEffect(() => {

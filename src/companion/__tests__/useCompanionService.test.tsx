@@ -15,7 +15,7 @@ const SECRET = fixtures.secret;
 const ws = (id: string, name: string, over: Partial<Workstream> = {}): Workstream => ({
   id, name, description: null, directory: `/dirs/${id}`, git_repo: null, git_branch: null,
   status: "active", project_id: null, workstream_type: "standalone", worktree_branch: null,
-  lane_id: null, created_at: "", updated_at: "", ...over,
+  topic_id: "t", created_at: "", updated_at: "", ...over,
 });
 
 function bindings(over: Partial<CompanionBindings> = {}): CompanionBindings {
@@ -25,7 +25,8 @@ function bindings(over: Partial<CompanionBindings> = {}): CompanionBindings {
     listSessions: vi.fn(async () => []),
     pruneSessions: vi.fn(async () => 0),
     workstreams: [ws("a", "Alpha"), ws("b", "Beta")],
-    lanes: [],
+    topics: [],
+    tags: [],
     loadedIds: new Set(["a"]),
     sessionCounts: new Map([["a", 1]]),
     commandFor: () => "copilot --yolo",

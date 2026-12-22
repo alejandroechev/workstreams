@@ -3,7 +3,6 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, fireEvent, cleanup, screen } from "@testing-library/react";
 import WorkstreamSidebar from "../WorkstreamSidebar";
 import type { Project, Workstream } from "../../domain/types";
-import type { WorkLane } from "../../domain/work-lanes";
 
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn().mockResolvedValue(() => {}),
@@ -21,7 +20,7 @@ const mkWs = (id: string, over: Partial<Workstream> = {}): Workstream => ({
   status: "active",
   project_id: null,
   workstream_type: "standalone",
-  worktree_branch: null,
+  worktree_branch: null, topic_id: "t",
   created_at: now,
   updated_at: now,
   ...over,
@@ -38,7 +37,6 @@ const project: Project = {
   updated_at: now,
 };
 
-const lane = (id: string, name: string): WorkLane => ({ id, name });
 
 function renderSidebar(
   workstreams: Workstream[],
@@ -130,34 +128,6 @@ describe("workstream list search", () => {
   });
 });
 
-describe("workstream list search and lanes", () => {
-  const lanes = [lane("l1", "Alpha"), lane("l2", "Beta")];
-  const rows = [
-    mkWs("alpha work", { lane_id: "l1" }),
-    mkWs("beta work", { lane_id: "l2" }),
-  ];
-
-  it("keeps every lane visible when not searching, so each stays a drop target", () => {
-    renderSidebar(rows, { lanes });
-    expect(screen.queryByTestId("ws-lane-l1")).toBeInTheDocument();
-    expect(screen.queryByTestId("ws-lane-l2")).toBeInTheDocument();
-  });
-
-  it("hides lanes with no matches while searching", () => {
-    renderSidebar(rows, { lanes });
-    type("alpha");
-    expect(screen.queryByTestId("ws-lane-l1")).toBeInTheDocument();
-    expect(screen.queryByTestId("ws-lane-l2")).not.toBeInTheDocument();
-  });
-
-  it("brings the empty lanes back when the search is cleared", () => {
-    renderSidebar(rows, { lanes });
-    type("alpha");
-    type("");
-    expect(screen.queryByTestId("ws-lane-l2")).toBeInTheDocument();
-  });
-});
-
 describe("workstream list search across filter stops", () => {
   /**
    * The search looks broken otherwise: you are on Loaded, you type the name of
@@ -192,21 +162,3 @@ describe("workstream list search across filter stops", () => {
  * Folding the text query into it made every lane sprout a "2 hidden" badge
  * mid-search, announcing that a search hides non-matches.
  */
-describe("workstream list search and the hidden-count badge", () => {
-  it("does not count rows hidden by the search itself", () => {
-    renderSidebar([mkWs("media store"), mkWs("encoder")]);
-    type("media");
-    expect(screen.queryByTestId("ws-lane-hidden-__no_lane__")).not.toBeInTheDocument();
-  });
-
-  it("still counts rows the filter stop is holding back", () => {
-    // "media pipeline" matches the text but is archived, so under the default
-    // Not archived stop it is genuinely hidden by the stop -- worth saying.
-    renderSidebar([
-      mkWs("media store"),
-      mkWs("media pipeline", { status: "archived" }),
-    ]);
-    type("media");
-    expect(screen.getByTestId("ws-lane-hidden-__no_lane__")).toBeInTheDocument();
-  });
-});

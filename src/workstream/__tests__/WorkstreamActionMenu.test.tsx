@@ -14,7 +14,7 @@ const baseWs: Workstream = {
   status: "active",
   project_id: null,
   workstream_type: "base_repo",
-  worktree_branch: null,
+  worktree_branch: null, topic_id: "t",
   created_at: now,
   updated_at: now,
 };
@@ -25,7 +25,7 @@ function renderMenu(overrides: Partial<Parameters<typeof WorkstreamActionMenu>[0
     onRename: vi.fn(),
     onChangeStatus: vi.fn(),
     onChangeWorktree: vi.fn(),
-    onFork: vi.fn(),
+    onBranchOff: vi.fn(),
     onArchive: vi.fn(),
   };
   render(
@@ -40,18 +40,23 @@ function renderMenu(overrides: Partial<Parameters<typeof WorkstreamActionMenu>[0
 }
 
 describe("WorkstreamActionMenu", () => {
-  it("renders all action entries when both fork + change-worktree handlers are provided", () => {
+  it("renders all action entries when the start + change-worktree handlers are provided", () => {
     renderMenu();
     expect(screen.getByTestId("action-rename")).toBeTruthy();
     expect(screen.getByTestId("action-change-worktree")).toBeTruthy();
-    expect(screen.getByTestId("action-fork")).toBeTruthy();
+    expect(screen.getByTestId("action-branch-off")).toBeTruthy();
     expect(screen.getByTestId("action-archive")).toBeTruthy();
   });
 
-  it("hides fork + change-worktree when handlers are not provided", () => {
-    renderMenu({ onFork: undefined, onChangeWorktree: undefined });
-    expect(screen.queryByTestId("action-fork")).toBeNull();
+  it("hides start + change-worktree when handlers are not provided", () => {
+    renderMenu({ onBranchOff: undefined, onChangeWorktree: undefined });
+    expect(screen.queryByTestId("action-branch-off")).toBeNull();
     expect(screen.queryByTestId("action-change-worktree")).toBeNull();
+  });
+
+  it("has no fork to a worktree any more", () => {
+    renderMenu();
+    expect(screen.getByTestId("workstream-action-menu").textContent).not.toMatch(/fork/i);
   });
 
   it("does not surface status options (status UI removed)", () => {
@@ -117,7 +122,7 @@ describe("WorkstreamActionMenu", () => {
       onRename: vi.fn(),
       onChangeStatus: vi.fn(),
       onChangeWorktree: vi.fn(),
-      onFork: vi.fn(),
+      onBranchOff: vi.fn(),
       onArchive: vi.fn(),
     };
     render(

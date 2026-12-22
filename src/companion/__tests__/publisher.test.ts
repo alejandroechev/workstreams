@@ -9,6 +9,7 @@ import fixtures from "../protocol/fixtures.json";
 const SECRET = fixtures.secret;
 import { createInMemoryHub } from "../doc";
 import { PRESENCE_INTERVAL_MS } from "../protocol";
+import type { Topic } from "../../domain/topics";
 import type { Workstream } from "../../domain/types";
 
 afterEach(() => vi.useRealTimers());
@@ -16,41 +17,47 @@ afterEach(() => vi.useRealTimers());
 const ws = (id: string, name: string, over: Partial<Workstream> = {}): Workstream => ({
   id, name, description: null, directory: null, git_repo: null, git_branch: null,
   status: "active", project_id: null, workstream_type: "standalone", worktree_branch: null,
-  lane_id: null, created_at: "", updated_at: "", ...over,
+  topic_id: "t", created_at: "", updated_at: "", ...over,
 });
 
-const lanes = [
-  { id: "lane-z", name: "Zeta" },
-  { id: "lane-a", name: "Alpha" },
-];
+const topic = (id: string, name: string, tagIds: string[] = []): Topic => ({
+  id, name, status: "active", default_project_id: null, tag_ids: tagIds, project_ids: [], links: [], log_count: 0,
+});
+const tags = [{ id: "tag-z", name: "Zeta" }, { id: "tag-a", name: "Alpha" }];
 
 describe("what the laptop publishes", () => {
-  it("lists non-archived workstreams in sidebar order with loaded state and session counts", () => {
+  it("lists topics and their non-archived workstreams in sidebar order, with tags also as lanes", () => {
     const state = buildLaptopState({
       workstreams: [
-        ws("1", "beta", { lane_id: "lane-a" }),
-        ws("2", "Alpha 10", { lane_id: "lane-a" }),
-        ws("3", "Alpha 9", { lane_id: "lane-a" }),
-        ws("4", "In zeta", { lane_id: "lane-z" }),
-        ws("5", "Unfiled"),
-        ws("6", "Gone", { status: "archived", lane_id: "lane-a" }),
-        ws("7", "Stale lane", { lane_id: "deleted-lane" }),
+        ws("1", "Flights 10", { topic_id: "madrid" }),
+        ws("2", "Flights 9", { topic_id: "madrid" }),
+        ws("3", "Clock", { topic_id: "clock" }),
+        ws("4", "Gone", { status: "archived", topic_id: "madrid" }),
+        ws("5", "Only archived", { status: "archived", topic_id: "old" }),
       ],
-      lanes,
-      loadedIds: new Set(["2", "5"]),
-      sessionCounts: new Map([["2", 2], ["4", 1]]),
+      topics: [topic("madrid", "Madrid", ["tag-z", "deleted"]), topic("clock", "clock", ["tag-a", "tag-z"]), topic("old", "Old")],
+      tags,
+      loadedIds: new Set(["1"]),
+      sessionCounts: new Map([["1", 2]]),
     });
-    // Lanes by name (Alpha, Zeta), names with numeric collation, unfiled last.
-    expect(state.workstreams.map((w) => w.name)).toEqual(["Alpha 9", "Alpha 10", "beta", "In zeta", "Stale lane", "Unfiled"]);
-    expect(state.workstreams.find((w) => w.id === "2")).toEqual({ id: "2", name: "Alpha 10", laneId: "lane-a", loaded: true, sessionCount: 2 });
-    expect(state.workstreams.find((w) => w.id === "7")?.laneId).toBeNull();
-    expect(state.workstreams.find((w) => w.id === "6")).toBeUndefined();
-    expect(state.lanes).toEqual([{ id: "lane-a", name: "Alpha" }, { id: "lane-z", name: "Zeta" }]);
+    expect(state.workstreams.map((w) => w.name)).toEqual(["Clock", "Flights 9", "Flights 10"]);
+    expect(state.workstreams[2]).toEqual({ id: "1", name: "Flights 10", laneId: "tag-z", topicId: "madrid", loaded: true, sessionCount: 2 });
+    expect(state.topics).toEqual([{ id: "clock", name: "clock", tagIds: ["tag-a", "tag-z"] }, { id: "madrid", name: "Madrid", tagIds: ["tag-z"] }]);
+    // What a phone app from before topics reads: tags as lanes, the first tag as the lane.
+    expect(state.lanes).toEqual([{ id: "tag-a", name: "Alpha" }, { id: "tag-z", name: "Zeta" }]);
+    expect(state.workstreams[0].laneId).toBe("tag-a");
   });
 });
 
 describe("publishing", () => {
-  const state = buildLaptopState({ workstreams: [ws("1", "One")], lanes: [], loadedIds: new Set(), sessionCounts: new Map() });
+  it("writes when only a topic changed", () => {
+    const laptop = createInMemoryHub().peer();
+    publishLaptopState(laptop, state);
+    expect(publishLaptopState(laptop, { ...state, topics: [{ ...state.topics[0], name: "Renamed" }] })).toBe(true);
+    expect(laptop.read().laptop.topics?.[0].name).toBe("Renamed");
+  });
+
+  const state = buildLaptopState({ workstreams: [ws("1", "One")], topics: [topic("t", "One")], tags: [], loadedIds: new Set(), sessionCounts: new Map() });
 
   it("writes the state, and writes nothing when it has not changed", () => {
     const hub = createInMemoryHub();
@@ -123,7 +130,7 @@ describe("presence", () => {
     const hub = createInMemoryHub();
     const laptop = hub.peer();
     laptop.change((d) => { d.schemaVersion = 3; });
-    expect(publishLaptopState(laptop, { workstreams: [{ id: "a", name: "A", laneId: null, loaded: false, sessionCount: 0 }], lanes: [] })).toBe(false);
+    expect(publishLaptopState(laptop, { workstreams: [{ id: "a", name: "A", laneId: null, loaded: false, sessionCount: 0 }], lanes: [], topics: [] })).toBe(false);
     expect(laptop.read().laptop.workstreams).toEqual([]);
   });
 });
@@ -302,13 +309,13 @@ describe("keeping the document's history small", () => {
       id: `ws-${i}-0123456789abcdef`, name: `Workstream number ${i}`, laneId: i % 3 ? `lane-${i % 3}` : null, loaded: i === loaded, sessionCount: i % 4,
     }));
     const lanes = [{ id: "lane-1", name: "One" }, { id: "lane-2", name: "Two" }];
-    publishLaptopState(handle, { workstreams: ws(1), lanes });
+    publishLaptopState(handle, { workstreams: ws(1), lanes, topics: [] });
     const before = ops();
-    expect(publishLaptopState(handle, { workstreams: ws(2), lanes })).toBe(true);
+    expect(publishLaptopState(handle, { workstreams: ws(2), lanes, topics: [] })).toBe(true);
     expect(ops() - before).toBeLessThan(5);
     expect(handle.read().laptop.workstreams).toEqual(ws(2));
     const fewer = ws(2).slice(5);
-    publishLaptopState(handle, { workstreams: fewer, lanes: lanes.slice(1) });
+    publishLaptopState(handle, { workstreams: fewer, lanes: lanes.slice(1), topics: [] });
     expect(handle.read().laptop).toMatchObject({ workstreams: fewer, lanes: lanes.slice(1) });
   });
 });

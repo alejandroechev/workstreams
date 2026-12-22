@@ -29,7 +29,6 @@ import { subscribeTasksChanged } from "./domain/task-events-bus";
 import ProjectCreateForm from "./workstream/ProjectCreateForm";
 import RepoCreateForm from "./workstream/RepoCreateForm";
 import WorkstreamCreateForm from "./workstream/WorkstreamCreateForm";
-import ForkWorkstreamForm from "./workstream/ForkWorkstreamForm";
 import { ChangeWorktreeForm } from "./workstream/ChangeWorktreeForm";
 import { WorktreeCreationOverlay } from "./ui/WorktreeCreationOverlay";
 import { ArchiveWorkstreamDialog } from "./workstream/ArchiveWorkstreamDialog";
@@ -74,7 +73,15 @@ import {
 import { workbenchStore } from "./domain/workbench-store-instance";
 import { setWorkbenchStoreForDispatcher } from "./domain/workbench-events";
 import { useBackend } from "./backend/context";
-import { decideUnarchive, type WorkLane } from "./domain/work-lanes";
+import { decideUnarchive, isArchived } from "./domain/topics";
+import type { AgentAsk, FinishProposal, StartedWorkstream, StartOptions } from "./domain/start-workstream";
+import { useAgentAsks, useTopics } from "./topics/useTopics";
+import { StartDialog } from "./topics/StartDialog";
+import { FinishDialog } from "./topics/FinishDialog";
+import { TopicPage } from "./topics/TopicPage";
+import { AsksList, MoveDialog, OneBox, TagsDialog } from "./topics/SidebarExtras";
+import { useWorkstreamActivity } from "./workstream/useWorkstreamActivity";
+import { forgetDraft, hasDraft, whileHoldingInput } from "./tiles/draft-input";
 import type { Project, Workstream, Tile, TileType } from "./domain/types";
 import type { LoopSummary } from "./domain/loop";
 import { countUnreadInbox } from "./domain/pipeline-inbox";
@@ -96,6 +103,7 @@ import { stopSession } from "./companion/stop-session";
 import { postTileNotice, takePendingNotice } from "./domain/tile-notices";
 import { relinkTile } from "./companion/relink";
 import { homeDir } from "@tauri-apps/api/path";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { createStandaloneFolder } from "./companion/folders";
 import { loadCompanionSettings, saveCompanionSettings, tauriSettingsStore } from "./companion/settings";
 
@@ -114,7 +122,6 @@ export default function App() {
   const syncMonitor = useSyncMonitor(backend);
   const planning = usePlanning(backend, showPlanning);
   const [projects, setProjects] = useState<Project[]>([]);
-  const [workLanes, setWorkLanes] = useState<WorkLane[]>([]);
   const [workstreams, setWorkstreams] = useState<Workstream[]>([]);
   const [loopSummaries, setLoopSummaries] = useState<LoopSummary[]>([]);
   const [companionReady, setCompanionReady] = useState(false);
@@ -385,6 +392,9 @@ export default function App() {
       return changed ? next : prev;
     });
   }, []);
+  const topicsPort = useMemo(() => backend.topics(), [backend]);
+  const { topics, tags, refresh: refreshTopics } = useTopics(topicsPort);
+  const activity = useWorkstreamActivity(workstreams, activeWsId);
   const [showSessionPicker, setShowSessionPicker] = useState(false);
   const [linkingTileId, setLinkingTileId] = useState<string | null>(null);
   const [showProjectCreate, setShowProjectCreate] = useState(false);
@@ -444,10 +454,13 @@ export default function App() {
       .catch(() => {});
     return () => { cancelled = true; };
   }, [showWsCreate.show]);
-  const [showForkWs, setShowForkWs] = useState<{
-    show: boolean;
-    wsId?: string;
-  }>({ show: false });
+  /** New workstream from here, or in a topic when there is no parent (ADR 063). */
+  const [startDialog, setStartDialog] = useState<{ topicId: string; parent?: { workstreamId: string; tileId: string; name: string } } | null>(null);
+  const [topicPage, setTopicPage] = useState<{ id: string; showArchived: number } | null>(null);
+  const [movingWs, setMovingWs] = useState<Workstream | null>(null);
+  const [editingTags, setEditingTags] = useState(false);
+  /** What a workstream leaves behind, once its agent proposed it (or without one). */
+  const [finishing, setFinishing] = useState<{ ws: Workstream; isWorktree: boolean; proposal: FinishProposal; askId: string | null } | null>(null);
   const [changeWorktreeTarget, setChangeWorktreeTarget] =
     useState<Workstream | null>(null);
   /** Pending archive awaiting the confirm dialog (offers worktree delete). */
@@ -500,6 +513,8 @@ export default function App() {
       void unlisten.then((dispose) => dispose());
     };
   }, [refreshLoopSummaries]);
+  /** What agents did to workstreams, for the effect below that can act on it. */
+  const [agentChange, setAgentChange] = useState<{ action: "started" | "removed"; id: string } | null>(null);
   /**
    * Keeps the sidebar honest when something other than the UI changes state.
    *
@@ -529,11 +544,14 @@ export default function App() {
         return;
       }
       if (entity !== "workstream") return;
+      const { action, id } = event.payload as { action?: string; id?: string };
       backend
         .listWorkstreams()
         .then((list) => {
           workstreamsRef.current = list;
           setWorkstreams(list);
+          // One an agent started from another begins working right away (ADR 063).
+          if (id && (action === "started" || action === "removed")) setAgentChange({ action, id });
         })
         .catch((error) =>
           console.error("Failed to reload workstreams:", error),
@@ -543,6 +561,7 @@ export default function App() {
       void unlisten.then((dispose) => dispose());
     };
   }, [backend]);
+
 
   const previousWsTiles = useRef<
     Map<string, { tiles: Tile[]; order: string[] }>
@@ -667,11 +686,9 @@ export default function App() {
     Promise.all([
       backend.listProjects(),
       backend.listWorkstreams(),
-      backend.listWorkLanes(),
     ]).then(
-      async ([p, ws, lanes]) => {
+      async ([p, ws]) => {
         setProjects(p);
-        setWorkLanes(lanes);
         setWorkstreams(ws);
         // The phone companion acts only once workstreams and the Copilot
         // command settings are known (ADR 033).
@@ -1205,9 +1222,9 @@ export default function App() {
     worktreeBranch?: string;
     baseBranch?: string;
     pullBaseFirst?: boolean;
-    /** The work lane to file it in, or a new lane's name. */
-    laneId?: string | null;
-    newLaneName?: string;
+    /** The topic to join, or a new topic's name; its own without either. */
+    topicId?: string;
+    newTopicName?: string;
     /** A pairing workstream starts with a Pair Pilot tile instead of a session. */
     firstTile?: "copilot_session" | "pair_pilot";
   };
@@ -1400,17 +1417,14 @@ export default function App() {
         }
       }
 
-      // The lane first: a lane that can't be made stops the create, rather
-      // than leaving a workstream filed somewhere the user didn't pick.
-      let laneId = payload.laneId ?? null;
-      if (payload.newLaneName) {
+      // The topic first: one that can't be made stops the create, rather than
+      // leaving a workstream somewhere you didn't pick.
+      let topicId = payload.topicId;
+      if (payload.newTopicName) {
         try {
-          const lane = await backend.createWorkLane(payload.newLaneName);
-          laneId = lane.id;
-          setWorkLanes((prev) => (prev.some((l) => l.id === lane.id) ? prev : [...prev, lane]));
+          topicId = (await topicsPort.create(payload.newTopicName)).id;
         } catch (e) {
-          const msg = typeof e === "string" ? e : (e as Error)?.message || String(e);
-          alert(`Could not create the lane: ${msg}`);
+          alert(`Could not create the topic: ${typeof e === "string" ? e : (e as Error)?.message || String(e)}`);
           return null;
         }
       }
@@ -1429,6 +1443,7 @@ export default function App() {
           effectiveDirectory,
           initialStatus: needsWorktree ? "creating" : "active",
           firstTile: payload.firstTile,
+          topicId,
         });
       } catch (e) {
         const msg =
@@ -1438,13 +1453,9 @@ export default function App() {
       }
 
       const { workstream: ws, pinnedTile: tile } = result;
-      if (laneId) {
-        try {
-          await backend.assignWorkstreamLane(ws.id, laneId);
-          ws.lane_id = laneId;
-        } catch (e) {
-          console.error("Failed to file the new workstream in its lane:", e);
-        }
+      // A new session in a topic starts with what the topic knows.
+      if (topicId && !presetSessionId && payload.firstTile !== "pair_pilot") {
+        await topicsPort.giveContext(ws.id, tile.id).catch((e) => console.error("Failed to pass on the topic's log:", e));
       }
 
       // If a session was pre-selected, bake its id into the tile config now so
@@ -1501,7 +1512,7 @@ export default function App() {
       setTileOrder([tile.id]);
       return { ws, tile, effectiveDirectory, pendingProvision: false };
     },
-    [backend, fireCreateWorktree],
+    [backend, topicsPort, fireCreateWorktree],
   );
 
   // Global listener for id-keyed worktree provisioning progress. Routes each
@@ -1562,8 +1573,8 @@ export default function App() {
         baseBranch?: string;
         pullBaseFirst?: boolean;
         parentFolder?: string;
-        laneId?: string | null;
-        newLaneName?: string;
+        topicId?: string;
+        newTopicName?: string;
         pairing?: boolean;
       },
     ) => {
@@ -1595,8 +1606,8 @@ export default function App() {
         worktreeBranch: opts.worktreeBranch,
         baseBranch: opts.baseBranch,
         pullBaseFirst: opts.pullBaseFirst,
-        laneId: opts.laneId,
-        newLaneName: opts.newLaneName,
+        topicId: opts.topicId,
+        newTopicName: opts.newTopicName,
         firstTile: opts.pairing ? "pair_pilot" : undefined,
       };
 
@@ -1665,6 +1676,17 @@ export default function App() {
     [backend],
   );
 
+  // Whether the directory is *actually* a git worktree, the check
+  // remove_worktree uses: a stored type may be older than the folder.
+  const detectWorktree = useCallback(async (ws: Workstream): Promise<boolean> => {
+    if (!ws.directory) return false;
+    try {
+      return !!(await invoke<{ is_worktree: boolean }>("detect_worktree_info", { directory: ws.directory }))?.is_worktree;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const handleArchiveWorkstream = useCallback(
     async (id: string) => {
       const ws = workstreams.find((w) => w.id === id);
@@ -1677,34 +1699,18 @@ export default function App() {
         return;
       }
       if (!confirmDiscardDirtyFileBuffers("archive workstream")) return;
-      // Detect whether the directory is *actually* a git worktree at runtime
-      // (the same check remove_worktree uses). We can't rely on the stored
-      // workstream_type string — older/imported/forked workstreams may not
-      // have it set to "worktree" even when their directory is a real
-      // worktree. Default to false on any detection failure.
-      let isWorktree = false;
-      if (ws.directory) {
-        try {
-          const info = await invoke<{ is_worktree: boolean }>(
-            "detect_worktree_info",
-            { directory: ws.directory },
-          );
-          isWorktree = !!info?.is_worktree;
-        } catch {
-          /* not a git dir / detection failed → no checkbox */
-        }
-      }
+      const isWorktree = await detectWorktree(ws);
       // Defer to the confirmation dialog (offers worktree deletion).
       setArchiveConfirm({ ws, isWorktree });
     },
-    [workstreams, backend, confirmDiscardDirtyFileBuffers],
+    [workstreams, unarchiveAndOpen, detectWorktree, confirmDiscardDirtyFileBuffers],
   );
 
   const performArchive = useCallback(
     async (ws: Workstream, deleteWorktree: boolean) => {
       const id = ws.id;
       // Archive: close PTYs for tiles in this workstream
-      const wsTiles = tiles.filter((t) => t.workstream_id === id);
+      const wsTiles = wsStatesRef.current.get(id)?.tiles ?? [];
       for (const t of wsTiles) {
         spawnedPtys.current.delete(t.id);
         await backend.closeTerminal(t.id).catch(() => {});
@@ -1734,7 +1740,7 @@ export default function App() {
         fireRemoveWorktree(id, ws.directory!);
       }
     },
-    [workstreams, activeWsId, tiles, backend, fireRemoveWorktree],
+    [workstreams, activeWsId, backend, fireRemoveWorktree],
   );
 
   // Close a loaded workstream: stop its inner tiles/processes (kill PTYs,
@@ -1798,110 +1804,177 @@ export default function App() {
     [wsStates, restoredLoadedIds, activeWsId, backend, confirmDiscardDirtyFileBuffers],
   );
 
-  const handleForkWorkstream = useCallback(
-    async (
-      sourceWsId: string,
-      opts: {
-        name: string;
-        branchName: string;
-        baseBranch: string;
-        archiveOld: boolean;
-      },
-    ) => {
-      const sourceWs = workstreams.find((w) => w.id === sourceWsId);
-      if (!sourceWs) return;
+  // ── Topics and starting workstreams (ADR 063) ─────────────────────────
+  const reloadWorkstreams = useCallback(async () => {
+    const list = await backend.listWorkstreams();
+    workstreamsRef.current = list;
+    setWorkstreams(list);
+  }, [backend]);
 
-      // Find the copilot session ID from the source workstream's tiles
-      const sourceTiles = await backend.listTiles(sourceWsId);
-      const sessionTile = sourceTiles.find(
-        (t) => t.tile_type === "copilot_session",
-      );
-      let sessionId: string | null = null;
-      if (sessionTile) {
-        try {
-          const cfg = JSON.parse(sessionTile.config_json || "{}");
-          sessionId = cfg.copilot_session_id || cfg.resume_by_id || null;
-        } catch {
-          /* ignore */
-        }
+  /** Opens a workstream over whatever is showing, a topic page included. */
+  const openWorkstream = useCallback((id: string) => {
+    setTopicPage(null);
+    selectWorkstream(id);
+  }, [selectWorkstream]);
+
+  /** Shows a workstream that was just started, and starts its agent. */
+  const openStarted = useCallback((started: StartedWorkstream, select: boolean) => {
+    void reloadWorkstreams().then(async () => {
+      await mountWorkstream(started.workstreamId);
+      if (!select) return;
+      setTopicPage(null);
+      setActiveWsId(started.workstreamId);
+    }).catch((e) => console.error("Failed to open the new workstream:", e));
+  }, [reloadWorkstreams, mountWorkstream]);
+
+  useEffect(() => {
+    if (!agentChange) return;
+    const { action, id } = agentChange;
+    if (action === "started") { void mountWorkstream(id); return; }
+    // A copied conversation that didn't open was taken back out.
+    for (const tile of wsStatesRef.current.get(id)?.tiles ?? []) spawnedPtys.current.delete(tile.id);
+    setWsStates((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Map(prev);
+      next.delete(id);
+      return next;
+    });
+    setActiveWsId((active) => (active === id ? null : active));
+  }, [agentChange, mountWorkstream]);
+
+  // Agents that still had to start when the app last closed.
+  const resumedStarts = useRef(false);
+  useEffect(() => {
+    if (resumedStarts.current || workstreams.length === 0) return;
+    resumedStarts.current = true;
+    void topicsPort.waitingToStart().then((ids) => {
+      for (const id of ids) if (workstreamsRef.current.some((w) => w.id === id && w.status === "active")) void mountWorkstream(id);
+    }).catch((e) => console.error("Failed to resume starting workstreams:", e));
+  }, [workstreams, topicsPort, mountWorkstream]);
+
+  /** A workstream's Copilot tile that has a conversation, preferring `tileId`. */
+  const sessionTileOf = useCallback(async (wsId: string, tileId?: string | null) => {
+    const sessions = (await backend.listTiles(wsId)).filter((t) => t.tile_type === "copilot_session").map((tile) => {
+      const config = JSON.parse(tile.config_json || "{}") as { copilot_session_id?: string; resume_by_id?: string; cwd?: string };
+      return { tile, cwd: config.cwd, sessionId: config.copilot_session_id || config.resume_by_id || null };
+    });
+    return tileId ? sessions.find((s) => s.tile.id === tileId) ?? null : sessions.find((s) => s.sessionId) ?? null;
+  }, [backend]);
+
+  /** Tiles found without a process at the last look. */
+  const endedTiles = useRef(new Set<string>());
+  const agentAsks = useAgentAsks(topicsPort, {
+    async stateOf(ask) {
+      const found = await sessionTileOf(ask.workstreamId, ask.tileId);
+      if (!found || !spawnedPtys.current.has(found.tile.id)) return "stopped";
+      const id = found.tile.id;
+      const state = found.sessionId ? await topicsPort.agentState(id, found.sessionId) : "busy";
+      if (state === "stopped") {
+        // Ended, unless it is only being started or restarted right now.
+        const restarting = (window as unknown as { __wsIntentionalRestartIds?: Set<string> }).__wsIntentionalRestartIds?.has(id);
+        if (restarting || !endedTiles.current.has(id)) { endedTiles.current.add(id); return "busy"; }
+        endedTiles.current.delete(id);
+        spawnedPtys.current.delete(id);
+        forgetDraft(id);
+        return "stopped";
       }
-
-      // Derive the worktree path up front (fast), then create the forked
-      // workstream record in a `creating` state and provision in the background.
-      if (!sourceWs.directory) return;
-      let newDir: string;
-      try {
-        const derived = await invoke<{ path: string; exists: boolean }>(
-          "derive_worktree_path",
-          {
-            projectDirectory: sourceWs.directory,
-            branchName: opts.branchName,
-          },
-        );
-        if (derived.exists) {
-          alert(`Cannot fork: a directory already exists at\n${derived.path}`);
-          return;
-        }
-        newDir = derived.path;
-      } catch (e) {
-        console.error("Failed to prepare fork worktree:", e);
-        return;
-      }
-
-      // Create new workstream record (creating) at the derived directory.
-      const newWs = await backend.createWorkstream(opts.name, newDir, {
-        projectId: sourceWs.project_id || undefined,
-        workstreamType: "worktree",
-        worktreeBranch: opts.branchName,
-      });
-      await backend.updateWorkstream(newWs.id, { status: "creating" });
-      newWs.status = "creating";
-
-      // Create copilot_session tile with the same session ID (resume)
-      const config = JSON.stringify({
-        session_name: opts.name,
-        copilot_session_id: sessionId,
-        resume_by_id: sessionId,
-        command_template: "agency copilot --yolo",
-        cwd: newDir,
-        is_resumed: !!sessionId,
-        created_at: new Date().toISOString(),
-      });
-      await backend.createTile(newWs.id, "copilot_session", opts.name, config);
-      await backend.updateLayout(newWs.id, {
-        tile_order_json: JSON.stringify([
-          (await backend.listTiles(newWs.id))[0]?.id,
-        ]),
-      });
-
-      // Optionally archive old workstream
-      if (opts.archiveOld) {
-        for (const t of sourceTiles) {
-          spawnedPtys.current.delete(t.id);
-          await backend.closeTerminal(t.id).catch(() => {});
-        }
-        await backend.updateWorkstream(sourceWsId, { status: "archived" });
-        setWorkstreams((prev) =>
-          prev.map((w) =>
-            w.id === sourceWsId ? { ...w, status: "archived" } : w,
-          ),
-        );
-      }
-
-      // Insert the forked ws in the sidebar (creating). It provisions in the
-      // background like a normal worktree create, and opens once ready.
-      setWorkstreams((prev) => [newWs, ...prev]);
-      setShowForkWs({ show: false });
-      openWhenReadyRef.current.set(newWs.id, activeWsIdRef.current);
-      fireCreateWorktree(newWs.id, {
-        projectDirectory: sourceWs.directory,
-        branchName: opts.branchName,
-        baseBranch: opts.baseBranch ?? null,
-        pullBaseFirst: false,
-      });
+      endedTiles.current.delete(id);
+      return hasDraft(id) ? "typing" : state;
     },
-    [workstreams, backend, fireCreateWorktree],
-  );
+    async type(ask) {
+      const running = await whileHoldingInput(ask.tileId!, async () => {
+        // Checked again now that nothing you type can come in between.
+        if ((await this.stateOf(ask)) !== "idle") return true;
+        // Marked first: typing it twice is worse than starting without a brief.
+        await topicsPort.markSending(ask.id);
+        try {
+          await backend.writeToTerminal(ask.tileId!, ask.data.prompt!);
+          // As its own keystroke, after the text has settled: together, the CLI
+          // takes the Enter as part of a paste.
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          await backend.writeToTerminal(ask.tileId!, "\r");
+        } catch {
+          return false;
+        }
+        await topicsPort.markAsked(ask.id);
+        return true;
+      });
+      if (running) return;
+      // Its process had ended: start the session with it instead.
+      spawnedPtys.current.delete(ask.tileId!);
+      await this.startWith(ask);
+    },
+    async startWith(ask) {
+      const found = await sessionTileOf(ask.workstreamId, ask.tileId);
+      if (!found) throw new Error("The session it was meant for is no longer open here.");
+      // Opened meanwhile: it is asked like any running session.
+      if (spawnedPtys.current.has(found.tile.id)) return;
+      // Taken before anything is awaited, so opening the workstream now can't
+      // start a second process for the tile.
+      spawnedPtys.current.add(found.tile.id);
+      try {
+        await topicsPort.queueAsk(ask.id, found.tile.id);
+        await mountWorkstream(ask.workstreamId);
+        await backend.spawnCopilotSession(found.tile.id, found.cwd || defaultRootDir(), found.sessionId, 30, 120, commandForWsId(ask.workstreamId));
+      } catch (error) {
+        spawnedPtys.current.delete(found.tile.id);
+        throw error;
+      }
+    },
+  });
+
+  const openBranchOff = useCallback(async (wsId: string, tileId?: string) => {
+    const ws = workstreamsRef.current.find((w) => w.id === wsId);
+    const found = await sessionTileOf(wsId, tileId);
+    if (!ws || !found?.sessionId) {
+      window.alert("This workstream has no Copilot conversation to start from yet. From Pair Pilot, switch the tile to a Copilot session first.");
+      return;
+    }
+    setStartDialog({ topicId: ws.topic_id, parent: { workstreamId: wsId, tileId: found.tile.id, name: ws.name } });
+  }, [sessionTileOf]);
+
+  const refreshAsks = agentAsks.refresh;
+  const startFromDialog = useCallback(async (options: StartOptions) => {
+    if (options.parentWorkstreamId && options.mode !== "fork") await topicsPort.askForBrief(options);
+    else openStarted(await topicsPort.start(options), !options.parentWorkstreamId);
+    setStartDialog(null);
+    await refreshAsks();
+  }, [topicsPort, openStarted, refreshAsks]);
+
+  const briefInstead = async (ask: AgentAsk) => {
+    try {
+      await topicsPort.askForBrief({ ...ask.data.options!, mode: "brief" });
+      await topicsPort.dismissAsk(ask.id);
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : String(error));
+    }
+    await refreshAsks();
+  };
+
+  const startFinish = async (wsId: string) => {
+    const ws = workstreams.find((w) => w.id === wsId);
+    if (!ws) return;
+    const found = await sessionTileOf(wsId);
+    // No agent to ask: you can still write what to keep yourself.
+    if (!found) { setFinishing({ ws, isWorktree: await detectWorktree(ws), proposal: { outcome: "", entries: [], links: [] }, askId: null }); return; }
+    await topicsPort.askToFinish(wsId, found.tile.id).catch((e: unknown) => window.alert(e instanceof Error ? e.message : String(e)));
+    await refreshAsks();
+  };
+  const reviewFinish = async (ask: AgentAsk) => {
+    const ws = workstreams.find((w) => w.id === ask.workstreamId);
+    if (ws && ask.data.proposal) setFinishing({ ws, isWorktree: await detectWorktree(ws), proposal: ask.data.proposal, askId: ask.id });
+  };
+
+  const moveWorkstream = useCallback(async (wsId: string, to: { topicId: string } | { newTopic: string }) => {
+    const topicId = "topicId" in to ? to.topicId : (await topicsPort.create(to.newTopic)).id;
+    await topicsPort.moveWorkstream(wsId, topicId);
+    await Promise.all([reloadWorkstreams(), refreshTopics()]);
+  }, [topicsPort, reloadWorkstreams, refreshTopics]);
+
+  // Topics follow their workstreams: names, archiving and removal change them.
+  const topicsKey = workstreams.map((w) => `${w.id}:${w.topic_id}:${isArchived(w) ? 1 : 0}:${w.name}`).join("|");
+  useEffect(() => { void refreshTopics(); }, [topicsKey, refreshTopics]);
+  const shownTopic = topicPage ? topics.find((t) => t.id === topicPage.id) ?? null : null;
 
   const handleChangeWorktreeSubmit = useCallback(
     async (
@@ -2617,7 +2690,8 @@ export default function App() {
     listSessions: () => backend.companionListSessions(),
     pruneSessions: (now, retentionMs) => backend.companionPruneSessions(now, retentionMs),
     workstreams,
-    lanes: workLanes,
+    topics,
+    tags,
     loadedIds: loadedWsIds,
     sessionCounts: companionSessionCounts,
     sessionTiles: companionPublishTiles,
@@ -2846,7 +2920,7 @@ export default function App() {
         loopSummaries={loopSummaries}
         loadedWsIds={loadedWsIds}
         searchFocusToken={searchFocusToken}
-        onSelectWorkstream={selectWorkstream}
+        onSelectWorkstream={openWorkstream}
         provisioning={provisioning}
         onRetryCreate={handleRetryCreate}
         onRetryRemove={handleRetryRemove}
@@ -2895,52 +2969,34 @@ export default function App() {
         onCloseWorkstream={handleCloseWorkstream}
         onRenameWorkstream={handleRenameWorkstream}
         onUpdateProject={handleUpdateProject}
-        lanes={workLanes}
-        onCreateLane={async (name) => {
-          try {
-            const lane = await backend.createWorkLane(name);
-            // Idempotent server-side, so re-adding an existing name must not
-            // produce a duplicate row in the list either.
-            setWorkLanes((prev) =>
-              prev.some((l) => l.id === lane.id) ? prev : [...prev, lane],
-            );
-          } catch (error) {
-            console.error("Failed to create lane:", error);
-          }
-        }}
-        onDeleteLane={async (laneId) => {
-          try {
-            await backend.deleteWorkLane(laneId);
-            setWorkLanes((prev) => prev.filter((l) => l.id !== laneId));
-            // Members survive the lane; mirror the DB's ON DELETE SET NULL so
-            // the sidebar does not need a refetch to look right.
-            setWorkstreams((prev) =>
-              prev.map((w) => (w.lane_id === laneId ? { ...w, lane_id: null } : w)),
-            );
-          } catch (error) {
-            console.error("Failed to delete lane:", error);
-          }
-        }}
-        onAssignLane={async (workstreamId, laneId) => {
-          // Optimistic: the row moves as the drag ends rather than after a
-          // round trip, and a failure re-reads rather than guessing.
-          setWorkstreams((prev) =>
-            prev.map((w) => (w.id === workstreamId ? { ...w, lane_id: laneId } : w)),
-          );
-          try {
-            await backend.assignWorkstreamLane(workstreamId, laneId);
-          } catch (error) {
-            console.error("Failed to assign lane:", error);
-            backend.listWorkstreams().then(setWorkstreams).catch(() => {});
-          }
-        }}
+        topics={topics}
+        tags={tags}
+        activity={activity}
+        onMoveWorkstream={(wsId, topicId) => void moveWorkstream(wsId, { topicId }).catch((e: unknown) => window.alert(e instanceof Error ? e.message : String(e)))}
+        onMoveToTopic={(wsId) => setMovingWs(workstreams.find((w) => w.id === wsId) ?? null)}
+        onOpenTopic={(id, showArchived) => setTopicPage((prev) => ({ id, showArchived: showArchived ? (prev?.showArchived ?? 0) + 1 : 0 }))}
+        onEditTags={() => setEditingTags(true)}
+        startArea={
+          <>
+            <OneBox onStart={async (goal) => { openStarted(await topicsPort.start({ goal }), true); }} />
+            <AsksList
+              asks={agentAsks.asks}
+              nameOf={(id) => workstreams.find((w) => w.id === id)?.name ?? "a workstream"}
+              onStartWithoutBrief={(ask) => void topicsPort.startWithoutBrief(ask.id).then((started) => openStarted(started, false)).catch(() => {}).finally(agentAsks.refresh)}
+              onStartWithBrief={(ask) => void briefInstead(ask)}
+              onReviewFinish={(ask) => void reviewFinish(ask)}
+              onDismiss={(ask) => void topicsPort.dismissAsk(ask.id).finally(agentAsks.refresh)}
+            />
+          </>
+        }
         onChangeStatus={async (id, status) => {
           await backend.updateWorkstream(id, { status });
           setWorkstreams((prev) =>
             prev.map((w) => (w.id === id ? { ...w, status } : w)),
           );
         }}
-        onForkWorkstream={(id) => setShowForkWs({ show: true, wsId: id })}
+        onBranchOff={(id) => void openBranchOff(id)}
+        onFinishWorkstream={(id) => void startFinish(id)}
         onChangeWorktree={(ws) => setChangeWorktreeTarget(ws)}
       />
 
@@ -2967,6 +3023,26 @@ export default function App() {
             and PTYs in sync across switches — no unmount/remount churn.
             Source of truth: wsStates map (one entry per loaded workstream).
           */}
+          {shownTopic && (
+            <TopicPage
+              key={shownTopic.id}
+              topic={shownTopic}
+              tags={tags}
+              projects={projects}
+              workstreams={workstreams.filter((w) => w.topic_id === shownTopic.id)}
+              statusOf={(ws) =>
+                ws.status === "creating" ? "Being created" : ws.status === "create_failed" ? "Couldn't be created"
+                  : activity.finished.has(ws.id) ? "Waiting for you" : activity.working.has(ws.id) ? "Working"
+                    : pairWorkstreams.running.has(ws.id) ? "Pairing" : loadedWsIds.has(ws.id) ? "Idle" : "Stopped"}
+              port={topicsPort}
+              onChanged={() => void refreshTopics()}
+              onOpenWorkstream={openWorkstream}
+              onNewWorkstream={() => setStartDialog({ topicId: shownTopic.id })}
+              onOpenLink={(url) => void openUrl(url).catch((e: unknown) => console.error("Couldn't open the link:", e))}
+              onClose={() => setTopicPage(null)}
+              showArchivedToken={topicPage?.showArchived}
+            />
+          )}
           {Array.from(wsStates.entries()).map(([wsId, st]) => {
             const isActive = wsId === activeWsId;
             return (
@@ -3105,6 +3181,7 @@ export default function App() {
                       : undefined
                   }
                   onSwitchTile={isActive ? onSwitchTileClick : undefined}
+                  onBranchOff={isActive ? (tileId) => void openBranchOff(wsId, tileId) : undefined}
                   onUpdateTileConfig={async (tileId, configJson) => {
                     // Hidden workstreams keep saving too: a Pair Pilot works on
                     // while you look elsewhere (ADR 051).
@@ -3361,7 +3438,7 @@ export default function App() {
           }
           projects={projects}
           standaloneRoot={standaloneRoot}
-          lanes={workLanes}
+          topics={topics}
           pairing={showWsCreate.pairing}
           onSubmit={(name, directory, opts) => handleCreateWorkstream(name, directory, { ...opts, pairing: showWsCreate.pairing })}
           onCancel={() => setShowWsCreate({ show: false })}
@@ -3399,37 +3476,60 @@ export default function App() {
         />
       )}
 
-      {/* Fork workstream modal */}
-      {showForkWs.show &&
-        showForkWs.wsId &&
-        (() => {
-          const ws = workstreams.find((w) => w.id === showForkWs.wsId);
-          if (!ws) return null;
-          // Find linked session ID from copilot tiles
-          const sessionTile = tiles.find(
-            (t) =>
-              t.tile_type === "copilot_session" && t.workstream_id === ws.id,
-          );
-          let sessionId: string | null = null;
-          if (sessionTile) {
+      {startDialog && (
+        <StartDialog
+          parent={startDialog.parent}
+          topicId={startDialog.topicId}
+          topics={topics}
+          projects={projects}
+          preview={topicsPort.preview}
+          onStart={startFromDialog}
+          onCancel={() => setStartDialog(null)}
+        />
+      )}
+      {finishing && (
+        <FinishDialog
+          workstreamName={finishing.ws.name}
+          topicName={topics.find((t) => t.id === finishing.ws.topic_id)?.name ?? finishing.ws.name}
+          proposal={finishing.proposal}
+          isWorktree={finishing.isWorktree}
+          onSave={async (kept, deleteWorktree) => {
+            await topicsPort.finish(finishing.ws.id, kept);
+            // Saved and archived; what is left is closing what it had open.
             try {
-              const cfg = JSON.parse(sessionTile.config_json || "{}");
-              sessionId = cfg.copilot_session_id || cfg.resume_by_id || null;
-            } catch {
-              /* */
+              await performArchive(finishing.ws, deleteWorktree);
+            } catch (e) {
+              console.error("Couldn't close the finished workstream:", e);
+              await reloadWorkstreams();
             }
-          }
-          return (
-            <ForkWorkstreamForm
-              workstreamName={ws.name}
-              workstreamDir={ws.directory || ""}
-              currentBranch={ws.git_branch || ws.worktree_branch || null}
-              sessionId={sessionId}
-              onSubmit={(opts) => handleForkWorkstream(ws.id, opts)}
-              onCancel={() => setShowForkWs({ show: false })}
-            />
-          );
-        })()}
+            setWorkstreams((prev) => prev.map((w) => (w.id === finishing.ws.id ? { ...w, outcome: kept.outcome || null } : w)));
+            setFinishing(null);
+            await Promise.all([refreshTopics(), agentAsks.refresh()]);
+          }}
+          onCancel={() => {
+            if (finishing.askId) void topicsPort.dismissAsk(finishing.askId).finally(agentAsks.refresh);
+            setFinishing(null);
+          }}
+        />
+      )}
+      {movingWs && (
+        <MoveDialog
+          workstreamName={movingWs.name}
+          topicId={movingWs.topic_id}
+          topics={topics}
+          onMove={async (to) => { await moveWorkstream(movingWs.id, to); setMovingWs(null); }}
+          onCancel={() => setMovingWs(null)}
+        />
+      )}
+      {editingTags && (
+        <TagsDialog
+          tags={tags}
+          onRename={(id, name) => topicsPort.renameTag(id, name).then(refreshTopics)}
+          onDelete={(id) => topicsPort.deleteTag(id).then(refreshTopics)}
+          onCreate={(name) => topicsPort.createTag(name).then(refreshTopics)}
+          onClose={() => setEditingTags(false)}
+        />
+      )}
     </div>
     </TileSchedulesContext.Provider>
   );

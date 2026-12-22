@@ -713,6 +713,8 @@ pub fn record_start(
                 workstream_type: Some("worktree".into()),
                 worktree_branch: plan.branch.clone(),
                 created_by_session: None,
+                topic_id: None,
+                parent_id: None,
             },
         )?;
         let tile = crate::insert_tile(

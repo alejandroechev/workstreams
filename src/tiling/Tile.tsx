@@ -1,6 +1,6 @@
 // @test-skip: Thin React wrapper; pure border logic in tile-border.ts is tested
 import { ReactNode, createElement, memo, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowsRightLeftIcon } from "@heroicons/react/24/outline";
+import { ArrowsRightLeftIcon, ArrowTopRightOnSquareIcon } from "@heroicons/react/24/outline";
 import TerminalTile from "../tiles/TerminalTile";
 import { sideBySideForClick, type SideBySideOrientation } from "../domain/tile-layout-mode";
 import CopilotSessionTile from "../tiles/CopilotSessionTile";
@@ -81,6 +81,8 @@ interface TileProps {
   onUpdateTileConfig?: (tileId: string, configJson: string, title?: string) => void;
   /** Switches a Copilot session tile to Pair Pilot or back, in place (ADR 053). */
   onSwitchTile?: (tileId: string) => void;
+  /** New workstream from this session (ADR 063). */
+  onBranchOff?: (tileId: string) => void;
   workstreamDir?: string;
   workstreamId?: string;
   alreadyRunning?: boolean;
@@ -116,6 +118,7 @@ function TileWrapperImpl({
   onRestart,
   onUpdateTileConfig,
   onSwitchTile,
+  onBranchOff,
   workstreamDir,
   workstreamId,
   alreadyRunning,
@@ -541,6 +544,17 @@ function TileWrapperImpl({
           </span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 4 }} onDoubleClick={(e) => e.stopPropagation()}>
+          {onBranchOff && isSessionTile && (
+            <button
+              data-testid={`tile-branch-off-${tile.id}`}
+              onClick={(e) => { e.stopPropagation(); onBranchOff(tile.id); }}
+              style={{ background: "none", border: "none", color: "#585b70", cursor: "pointer", padding: "0 3px", lineHeight: 1, display: "flex" }}
+              title="New workstream from here"
+              aria-label="New workstream from here"
+            >
+              <ArrowTopRightOnSquareIcon style={{ width: 13, height: 13 }} />
+            </button>
+          )}
           {onSwitchTile && (isSessionTile || tile.tile_type === "pair_pilot") && (
             <button
               data-testid={`tile-switch-${tile.id}`}

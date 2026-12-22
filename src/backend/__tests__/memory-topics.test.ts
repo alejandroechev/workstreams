@@ -1,0 +1,162 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { MemoryBackend } from "../memory-backend";
+import { autoName } from "../memory-topics";
+import type { TopicsPort } from "../topics-port";
+
+let backend: MemoryBackend;
+let topics: TopicsPort;
+beforeEach(() => {
+  backend = new MemoryBackend();
+  topics = backend.topics();
+});
+const session = (id: string) => JSON.stringify({ copilot_session_id: id });
+
+describe("topics follow their workstreams", () => {
+  it("gives each workstream its own topic, or the one it was made in", async () => {
+    const repo = await backend.createProject("App", "/app");
+    const one = await backend.createWorkstream("One", "/w", { projectId: repo.id });
+    const two = await backend.createWorkstream("Two", "/x", { topicId: one.topic_id });
+    expect(two.topic_id).toBe(one.topic_id);
+    expect(await topics.list()).toMatchObject([{ name: "One", default_project_id: repo.id, project_ids: [repo.id], status: "active" }]);
+  });
+
+  it("removes an emptied topic unless it has a log, and archives a quiet one", async () => {
+    const [a, b, c] = await Promise.all(["A", "B", "C"].map((n) => backend.createWorkstream(n, "/w")));
+    await topics.addLog(b.topic_id, "known");
+    await topics.moveWorkstream(a.id, c.topic_id);
+    await topics.moveWorkstream(b.id, c.topic_id);
+    expect((await topics.list()).map((t) => t.name)).toEqual(["B", "C"]);
+    for (const ws of [a, b, c]) await backend.updateWorkstream(ws.id, { status: "archived" });
+    expect((await topics.list()).map((t) => t.status)).toEqual(["active", "archived"]);
+    await expect(topics.setArchived(b.topic_id, true)).resolves.toBeUndefined();
+    await backend.updateWorkstream(a.id, { status: "active" });
+    await expect(topics.setArchived(c.topic_id, true)).rejects.toThrow(/Archive its workstreams first/);
+    await expect(topics.moveWorkstream(a.id, "nope")).rejects.toThrow(/No topic/);
+  });
+
+  it("renames a topic with its only workstream until you name it yourself", async () => {
+    const ws = await backend.createWorkstream("Old", "/w");
+    await backend.updateWorkstream(ws.id, { name: "New" });
+    expect((await topics.list())[0].name).toBe("New");
+    await topics.rename(ws.topic_id, "Mine");
+    await backend.updateWorkstream(ws.id, { name: "Newer" });
+    expect((await topics.list())[0].name).toBe("Mine");
+  });
+});
+
+it("keeps a log that only grows, with one way to erase", async () => {
+  const topic = await topics.create("Madrid");
+  await topics.addLog(topic.id, " February ");
+  await topics.addLog(topic.id, "March", 1);
+  await expect(topics.addLog(topic.id, "x", 9)).rejects.toThrow(/no entry #9/);
+  await expect(topics.addLog(topic.id, "  ")).rejects.toThrow(/needs some text/);
+  expect((await topics.listLog(topic.id)).map((e) => [e.number, e.text, e.replaced_by])).toEqual([[1, "February", 2], [2, "March", null]]);
+  await topics.eraseLog(topic.id, 2);
+  expect((await topics.listLog(topic.id))[1]).toMatchObject({ number: 2, text: null, erased: true });
+  expect((await topics.listLog(topic.id))[0].replaced_by).toBeNull();
+  await expect(topics.eraseLog(topic.id, 2)).rejects.toThrow(/to erase/);
+});
+
+it("keeps tags, repos and links on a topic", async () => {
+  const topic = await topics.create("Kaksin");
+  const [p, q] = [await backend.createProject("P", "/p"), await backend.createProject("Q", "/q")];
+  const tag = await topics.createTag("Équipe");
+  expect((await topics.createTag(" équipe ")).id).toBe(tag.id);
+  const other = await topics.createTag("Other");
+  await expect(topics.renameTag(other.id, "ÉQUIPE")).rejects.toThrow(/already exists/);
+  await topics.renameTag(other.id, "Tools");
+  await topics.setTags(topic.id, [tag.id, other.id]);
+  await topics.deleteTag(tag.id);
+  await topics.setDefaultRepo(topic.id, p.id);
+  await topics.setRepos(topic.id, [q.id]);
+  const link = await topics.addLink(topic.id, "", "https://x.test");
+  await expect(topics.addLink(topic.id, "", "javascript:x")).rejects.toThrow(/http/);
+  expect(await topics.list()).toMatchObject([{ tag_ids: [other.id], project_ids: [q.id], default_project_id: null, links: [{ title: "https://x.test" }] }]);
+  await topics.removeLink(link.id);
+  expect((await topics.list())[0].links).toEqual([]);
+  await expect(topics.create(" ")).rejects.toThrow(/needs a name/);
+});
+
+describe("starting", () => {
+  const parentOf = async () => {
+    const repo = await backend.createProject("App", "/app");
+    const parent = await backend.createWorkstream("Parent", "/app-wt", { projectId: repo.id });
+    const tile = await backend.createTile(parent.id, "copilot_session", "s", session("s1"));
+    return { repo, parent, from: { goal: "Rename it", parentWorkstreamId: parent.id, parentTileId: tile.id } };
+  };
+
+  it("starts a one-off on its text, once", async () => {
+    const started = await topics.start({ goal: "compare e-readers" });
+    expect(started).toMatchObject({ name: "Compare e-readers", topic: "Compare e-readers" });
+    expect(await topics.waitingToStart()).toEqual([started.workstreamId]);
+    expect(backend.memoryTopics.takeStartPrompt(started.tileId)).toBe("compare e-readers");
+    expect(await topics.waitingToStart()).toEqual([]);
+    await expect(topics.start({ goal: " " })).rejects.toThrow();
+  });
+
+  it("works in a worktree of the parent's repo, another repo as it is, or a folder", async () => {
+    const { parent, from } = await parentOf();
+    const other = await backend.createProject("Kaksin", "/kaksin");
+    backend.memoryTopics.uncommitted.set("/app-wt", 3);
+    expect(await topics.preview(from)).toEqual({ place: "worktree", projectId: parent.project_id, topicId: parent.topic_id, leftBehind: 3 });
+    expect(await topics.preview({ ...from, newTopic: "kaksin" })).toMatchObject({ place: "repo", projectId: other.id, topicId: null });
+    const madrid = await topics.create("Madrid");
+    expect(await topics.preview({ ...from, topicId: madrid.id })).toMatchObject({ place: "folder", projectId: null });
+    await expect(topics.preview({ ...from, topicId: madrid.id, place: "worktree" })).rejects.toThrow(/Choose a repository/);
+  });
+
+  it("starts from a brief once, whoever gets there first", async () => {
+    const { from } = await parentOf();
+    const ask = await topics.askForBrief(from);
+    await topics.markSending(ask.id);
+    await expect(topics.markSending(ask.id)).rejects.toThrow(/already handled/);
+    await topics.markAsked(ask.id);
+    await expect(topics.markAsked(ask.id)).rejects.toThrow(/already handled/);
+    const started = await topics.startWithoutBrief(ask.id);
+    expect(backend.memoryTopics.takeStartPrompt(started.tileId)).not.toContain("Brief");
+    await expect(backend.memoryTopics.startAsked(ask.id, "late")).rejects.toThrow(/already handled/);
+    expect(await topics.listAsks()).toEqual([]);
+  });
+
+  it("says why a full fork failed, and leaves nothing", async () => {
+    const { from } = await parentOf();
+    backend.memoryTopics.forkError = "unreadable";
+    await expect(topics.start({ ...from, mode: "fork" })).rejects.toThrow("unreadable");
+    expect(await topics.listAsks()).toEqual([]);
+    expect(await backend.listWorkstreams()).toHaveLength(1);
+    backend.memoryTopics.forkError = null;
+    const { workstreamId } = await topics.start({ ...from, mode: "fork" });
+    const [tile] = await backend.listTiles(workstreamId);
+    expect(JSON.parse(tile.config_json).copilot_session_id).not.toBe("s1");
+  });
+
+  it("passes on the current log, newest first and within the limit", async () => {
+    const topic = await topics.create("Big");
+    for (let i = 1; i <= 30; i += 1) await topics.addLog(topic.id, `fact${i} ${"word ".repeat(95)}`);
+    const { tileId } = await topics.start({ goal: "Go", topicId: topic.id });
+    const prompt = backend.memoryTopics.takeStartPrompt(tileId)!;
+    expect(prompt.indexOf("fact30 ")).toBeLessThan(prompt.indexOf("fact29 "));
+    expect(prompt).not.toContain("fact10 ");
+    expect(prompt).toMatch(/\d+ older entries are not shown/);
+  });
+});
+
+it("finishes with what was kept", async () => {
+  const ws = await backend.createWorkstream("Flights", "/w");
+  const ask = await topics.askToFinish(ws.id, "t");
+  expect((await topics.askToFinish(ws.id, "t")).id).toBe(ask.id);
+  const proposal = { outcome: "Booked", entries: [{ text: "By January" }], links: [{ title: "T", url: "https://t.test" }] };
+  backend.memoryTopics.propose(ask.id, proposal);
+  await expect(topics.finish(ws.id, { ...proposal, links: [{ title: "", url: "ftp://x" }] })).rejects.toThrow();
+  expect(await topics.listLog(ws.topic_id)).toEqual([]);
+  await topics.finish(ws.id, proposal);
+  expect(await topics.listLog(ws.topic_id)).toMatchObject([{ text: "By January", author_name: "Flights" }]);
+  expect(await topics.listAsks()).toEqual([]);
+  expect((await backend.listWorkstreams())[0].outcome).toBe("Booked");
+});
+
+it("names from the first words", () => {
+  expect(autoName("  fix it. ")).toBe("Fix it");
+  expect(autoName("...")).toBe("New workstream");
+  expect(autoName("x".repeat(90))).toHaveLength(48);
+});

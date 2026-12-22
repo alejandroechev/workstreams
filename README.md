@@ -139,13 +139,19 @@ instead of buried behind tabs.
   [ADR 032](docs/adrs/032-diff-reading-order.md)).
 - **Search that never freezes the app** — `.gitignore`-aware content search
   across the repo, off the UI thread, with regex and case toggles.
-- **One list, grouped into lanes** — related workstreams share a collapsible
-  lane (one button collapses or expands them all), filtered by Loaded / Not
-  archived / All, or by typing (`Alt+K`) to match on name or repo. Pick a lane
-  (or make a new one) when creating a workstream, or drag one between lanes
-  later; archived ones sit inline, dimmed, one click from coming back. The set
-  you had open comes back open on the next launch, without respawning
-  everything in it ([ADR 027](docs/adrs/027-work-lanes.md)).
+- **Topics that remember** — group workstreams by what they're about, with tags,
+  repositories, links and an append-only log. Every new workstream in a topic
+  starts knowing what the earlier ones learned. **Finish** asks the agent what is
+  worth keeping before archiving
+  ([ADR 063](docs/adrs/063-topics-and-starting-workstreams.md)).
+- **New workstream from here** — branch off any session with a short brief its
+  agent writes, or a full, independent copy of the conversation. Works from the
+  app, or by asking in chat.
+- **One box for one-offs** — type a task, press Enter, and an agent is on it in
+  its own folder.
+- **A list that stays short** — filter by tag, by Loaded / Not archived / All, or
+  by typing (`Alt+K`). The set you had open comes back open on the next launch,
+  without respawning everything in it.
 - **Workstreams without a repo** — pick *None* as the repo and a workstream
   gets a new empty folder of its own (default under `~/Workstreams`), with a
   Copilot session ready in it.

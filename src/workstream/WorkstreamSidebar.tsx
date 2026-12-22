@@ -5,25 +5,21 @@ import { listen } from "@tauri-apps/api/event";
 import type { Project, Workstream } from "../domain/types";
 import type { PrInboxRepo, PrWatchMode } from "../domain/pr-inbox";
 import {
-  groupByLane,
-  laneKey,
-  allLanesCollapsed,
-  withAllLanes,
-  laneLabel,
-  laneColor,
+  isArchived,
+  isSingle,
   matchesFilter,
+  tagColor,
+  topicRows,
   LIST_FILTERS,
   LIST_FILTER_LABELS,
-  NO_LANE_ID,
   type ListFilter,
-  type WorkLane,
-} from "../domain/work-lanes";
-import {
-  isSearching,
-  matchesText,
-  matchesElsewhere,
-  laneVisibleWhileSearching,
-} from "../domain/workstream-search";
+  type Tag,
+  type Topic,
+  type TopicRow,
+} from "../domain/topics";
+import { isSearching, matchesElsewhere } from "../domain/workstream-search";
+import { TagLabel } from "../topics/ui";
+import { useWorkstreamActivity, type WorkstreamActivity } from "./useWorkstreamActivity";
 import { RepoManagerModal } from "./RepoManagerModal";
 import type { ProvisioningState } from "../domain/worktree-provisioning";
 import {
@@ -34,8 +30,6 @@ import {
   UserGroupIcon,
   ChevronDownIcon,
   ChevronRightIcon,
-  ChevronDoubleDownIcon,
-  ChevronDoubleUpIcon,
   FolderIcon,
   ClipboardDocumentListIcon,
   ArrowPathRoundedSquareIcon,
@@ -45,6 +39,9 @@ import {
   XMarkIcon,
   InboxIcon,
   BellSlashIcon,
+  PencilSquareIcon,
+  RectangleStackIcon,
+  ArchiveBoxIcon,
   RocketLaunchIcon,
   CalendarDaysIcon,
   ClockIcon,
@@ -154,16 +151,22 @@ interface Props {
       archived?: boolean;
     },
   ) => void;
-    /** Lanes to render as folders. Empty means only "No lane" shows. */
-  lanes?: WorkLane[];
-  /** Moves a workstream into a lane, or out of one when `laneId` is null. */
-  onAssignLane?: (workstreamId: string, laneId: string | null) => void;
-  /** Creates a lane. Without this the add control is hidden. */
-  onCreateLane?: (name: string) => void;
-  /** Deletes a lane; its workstreams fall back to "No lane". */
-  onDeleteLane?: (laneId: string) => void;
+  topics?: Topic[];
+  tags?: Tag[];
+  /** What each workstream's agents are doing; the sidebar listens itself without it. */
+  activity?: WorkstreamActivity;
+  /** Moves a workstream to another topic (a drag, or its menu). */
+  onMoveWorkstream?: (workstreamId: string, topicId: string) => void;
+  onMoveToTopic?: (workstreamId: string) => void;
+  /** Opens a topic's page, at its archived workstreams when asked. */
+  onOpenTopic?: (topicId: string, showArchived?: boolean) => void;
+  onEditTags?: () => void;
+  /** The one box and what is under way with agents, above the list. */
+  startArea?: React.ReactNode;
   onChangeStatus: (id: string, status: Workstream['status']) => void;
-  onForkWorkstream?: (id: string) => void;
+  /** New workstream from here (ADR 063). */
+  onBranchOff?: (id: string) => void;
+  onFinishWorkstream?: (id: string) => void;
   onChangeWorktree?: (ws: Workstream) => void;
   /** Per-workstream worktree provisioning state (create/archive progress). */
   provisioning?: Map<string, ProvisioningState>;
@@ -181,8 +184,6 @@ interface Props {
 //   - working: any Copilot session in the workstream is non-idle
 //   - stopped: workstream hasn't been loaded yet (gray hollow square)
 //   - idle:    nothing rendered (preserves spacing via a fixed-width slot)
-const ACTIVE_ACTIVITIES = new Set(["thinking", "tool_use", "responding", "background_task"]);
-
 // Shared style for the sidebar's "+" affordances (Workstreams / Repos
 // section headers). Larger hit area + hover background so the action is
 // obvious without crowding the header.
@@ -277,13 +278,18 @@ export default function WorkstreamSidebar({
   onArchiveWorkstream,
   onCloseWorkstream,
   onRenameWorkstream,
-  lanes = [],
-  onAssignLane,
-  onCreateLane,
-  onDeleteLane,
+  topics = [],
+  tags = [],
+  activity,
+  onMoveWorkstream,
+  onMoveToTopic,
+  onOpenTopic,
+  onEditTags,
+  startArea,
   onUpdateProject,
   onChangeStatus,
-  onForkWorkstream,
+  onBranchOff,
+  onFinishWorkstream,
   onChangeWorktree,
   provisioning,
   onRetryCreate,
@@ -291,12 +297,6 @@ export default function WorkstreamSidebar({
   onDiscardWorkstream,
 }: Props) {
   const [renamingWsId, setRenamingWsId] = useState<string | null>(null);
-  // An inline input rather than window.prompt, which WKWebView does not
-  // implement -- the button silently did nothing in the packaged app while
-  // working in every test environment.
-  const [addingLane, setAddingLane] = useState(false);
-  const [newLaneName, setNewLaneName] = useState("");
-  const newLaneInputRef = useRef<HTMLInputElement>(null);
   const [renameValue, setRenameValue] = useState("");
   const renameInputRef = useRef<HTMLInputElement>(null);
   const [actionMenuWsId, setActionMenuWsId] = useState<string | null>(null);
@@ -304,8 +304,6 @@ export default function WorkstreamSidebar({
   const [hoveredWsId, setHoveredWsId] = useState<string | null>(null);
   const [draggedWsId, setDraggedWsId] = useState<string | null>(null);
   const [workstreamsCollapsed, setWorkstreamsCollapsed] = useState(false);
-  // Idle starts collapsed: it is the pile you keep but are not working on, and
-  // leaving it open reproduces exactly the crowding this split exists to fix.
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean | undefined>>(
     () => {
       try {
@@ -315,17 +313,27 @@ export default function WorkstreamSidebar({
       return {};
     },
   );
-  /** Lanes default to expanded; a collapsed one is remembered by lane id. */
-  const updateCollapsed = (change: (prev: Record<string, boolean | undefined>) => Record<string, boolean | undefined>) => {
-    setCollapsedSections((prev) => {
-      const next = change(prev);
-      try {
-        localStorage.setItem("ws-sidebar-collapsed-sections", JSON.stringify(next));
-      } catch { /* persistence is best-effort */ }
-      return next;
-    });
+  /** Topics default to expanded; a collapsed one is remembered by its id. */
+  const toggleTopic = (id: string) => setCollapsedSections((prev) => {
+    const next = { ...prev, [id]: !prev[id] };
+    try {
+      localStorage.setItem("ws-sidebar-collapsed-sections", JSON.stringify(next));
+    } catch { /* persistence is best-effort */ }
+    return next;
+  });
+
+  const [tagFilter, setTagFilter] = useState<string | null>(() => {
+    try { return localStorage.getItem("ws-sidebar-tag"); } catch { return null; }
+  });
+  const chooseTag = (id: string | null) => {
+    setTagFilter(id);
+    try {
+      if (id) localStorage.setItem("ws-sidebar-tag", id);
+      else localStorage.removeItem("ws-sidebar-tag");
+    } catch { /* persistence is best-effort */ }
   };
-  const toggleLane = (key: string) => updateCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
+  // A deleted tag must not leave the list filtered by nothing you can see.
+  const tagId = tags.some((t) => t.id === tagFilter) ? tagFilter : null;
 
   const [listFilter, setListFilter] = useState<ListFilter>(() => {
     try {
@@ -359,84 +367,16 @@ export default function WorkstreamSidebar({
     searchInputRef.current?.focus();
     searchInputRef.current?.select();
   }, [searchFocusToken]);
-  /** The lane a drag is hovering, so the drop target is visible. */
-  const [dragOverLaneKey, setDragOverLaneKey] = useState<string | null>(null);
+  /** The topic a drag is hovering, so the drop target is visible. */
+  const [dragOverTopicId, setDragOverTopicId] = useState<string | null>(null);
   const [showRepoManager, setShowRepoManager] = useState(false);
 
   const liveCountRef = useRef(0);
 
-  // Live activity status per workstream (from session poller)
-  const [wsActivity, setWsActivity] = useState<Record<string, string>>({});
-  const prevActivityRef = useRef<Record<string, string>>({});
-  // Workstreams with pending bell notification (agent finished)
-  const [wsBell, setWsBell] = useState<Set<string>>(new Set());
-
-  // Clear bell when workstream is focused
-  useEffect(() => {
-    if (activeWsId && wsBell.has(activeWsId)) {
-      setWsBell((prev) => {
-        const next = new Set(prev);
-        next.delete(activeWsId);
-        return next;
-      });
-    }
-  }, [activeWsId]);
-
-  // Direct BEL signal from Copilot session tiles: a window-level
-  // CustomEvent("workstream-bell", { detail: { workstreamId } }) raises the
-  // sidebar bell on the matching row when that workstream isn't focused.
-  // The activity-poller path below ALSO raises the bell (on active→idle), so
-  // the two triggers coexist: BEL fires immediately when the agent emits \a;
-  // active→idle fires when it finishes a turn without BEL.
-  const activeWsIdRef = useRef(activeWsId);
-  useEffect(() => { activeWsIdRef.current = activeWsId; }, [activeWsId]);
-  useEffect(() => {
-    const onBell = (e: Event) => {
-      const detail = (e as CustomEvent).detail as { workstreamId?: string } | undefined;
-      const wsId = detail?.workstreamId;
-      if (!wsId) return;
-      if (wsId === activeWsIdRef.current) return;
-      setWsBell((prev) => {
-        if (prev.has(wsId)) return prev;
-        const next = new Set(prev);
-        next.add(wsId);
-        return next;
-      });
-    };
-    window.addEventListener("workstream-bell", onBell);
-    return () => window.removeEventListener("workstream-bell", onBell);
-  }, []);
-
-  // Listen for workstream activity events
-  useEffect(() => {
-    const unlistens: Promise<() => void>[] = [];
-    for (const ws of workstreams) {
-      unlistens.push(
-        listen<string>(`workstream-activity-${ws.id}`, (event) => {
-          const newStatus = event.payload;
-          const prevStatus = prevActivityRef.current[ws.id];
-          setWsActivity((prev) => ({ ...prev, [ws.id]: newStatus }));
-          prevActivityRef.current[ws.id] = newStatus;
-
-          // Detect active→idle transition: show bell if not focused
-          const wasActive = prevStatus && ["thinking", "tool_use", "responding"].includes(prevStatus);
-          const nowIdle = newStatus === "idle";
-          if (wasActive && nowIdle && ws.id !== activeWsId) {
-            setWsBell((prev) => new Set(prev).add(ws.id));
-          }
-        })
-      );
-    }
-    return () => {
-      unlistens.forEach((u) => u.then((fn) => fn()));
-    };
-  }, [workstreams.map((w) => w.id).join(","), activeWsId]);
+  const ownActivity = useWorkstreamActivity(activity ? [] : workstreams, activeWsId);
+  const { working, finished } = activity ?? ownActivity;
 
   // Auto-focus rename input
-  useEffect(() => {
-    if (addingLane) newLaneInputRef.current?.focus();
-  }, [addingLane]);
-
   useEffect(() => {
     if (renamingWsId && renameInputRef.current) {
       renameInputRef.current.focus();
@@ -444,14 +384,13 @@ export default function WorkstreamSidebar({
     }
   }, [renamingWsId]);
 
-  // Drag expresses lane membership: a row is the thing dragged, a lane is the
-  // thing dropped on. Nothing here targets another row.
+  // Dragging a workstream onto a topic moves it there.
   const handleDragStart = (e: React.DragEvent, wsId: string) => {
     setDraggedWsId(wsId);
     e.dataTransfer.effectAllowed = "move";
     try { e.dataTransfer.setData("text/plain", wsId); } catch { /* ignore */ }
   };
-  const handleDragEnd = () => { setDraggedWsId(null); setDragOverLaneKey(null); };
+  const handleDragEnd = () => { setDraggedWsId(null); setDragOverTopicId(null); };
 
   // One list. The old Live / Idle / Archived split conflated two axes: whether
   // a workstream's tiles are loaded (runtime) and whether it is archived
@@ -465,34 +404,10 @@ export default function WorkstreamSidebar({
     projectId ? projects.find((p) => p.id === projectId) : undefined;
   const repoName = (projectId: string | null) => getProject(projectId)?.name;
   const searching = isSearching(search);
-  const visibleWorkstreams = workstreams.filter(
-    (ws) => matchesFilter(ws, listFilter, loadedWsIds) && matchesText(ws, search, repoName),
-  );
+  const byId = new Map(workstreams.map((w) => [w.id, w]));
+  const rows = topicRows({ topics, workstreams, filter: listFilter, tagId, search, loadedWsIds, repoName });
+  const visibleWorkstreams = rows.flatMap((row) => row.workstreams);
   const elsewhereCount = matchesElsewhere(workstreams, visibleWorkstreams, search, repoName);
-  const laneGroups = groupByLane(visibleWorkstreams, lanes).filter((group) =>
-    laneVisibleWhileSearching(group.workstreams.length, searching),
-  );
-  const laneKeys = laneGroups.map(laneKey);
-  const everyLaneCollapsed = allLanesCollapsed(collapsedSections, laneKeys);
-  /**
-   * Per lane, how many rows the current *stop* is hiding.
-   *
-   * Deliberately ignores the text query. The badge exists to say "the filter
-   * you picked is holding rows back" — which is worth knowing because you did
-   * not choose it just now. Rows excluded by what you are actively typing need
-   * no such announcement: a search that hides non-matches is a search working.
-   * Counting those made every lane sprout a "2 hidden" badge mid-search.
-   */
-  const hiddenByLane = new Map<string, number>();
-  for (const ws of workstreams) {
-    if (matchesFilter(ws, listFilter, loadedWsIds)) continue;
-    // Still gated on the text query, so a lane you have filtered away entirely
-    // does not report hidden rows from behind the search.
-    if (!matchesText(ws, search, repoName)) continue;
-    const key =
-      ws.lane_id && lanes.some((lane) => lane.id === ws.lane_id) ? ws.lane_id : NO_LANE_ID;
-    hiddenByLane.set(key, (hiddenByLane.get(key) ?? 0) + 1);
-  }
   const activeWorkstreams = workstreams.filter(
     (ws) => ws.status !== "archived" && ws.status !== "archiving",
   );
@@ -522,19 +437,20 @@ export default function WorkstreamSidebar({
     loopSummaries.map((summary) => [summary.workstreamId, summary]),
   );
 
-  // One row implementation shared by the Live and Idle sections. Hoisted out
-  // of the old single `.map()` so splitting the list by status cannot make the
-  // two sections drift apart.
   // A run's child workstream sits under the one it was started from (ADR 049).
-  const byId = new Map(workstreams.map((w) => [w.id, w]));
+  const visibleIds = new Set(visibleWorkstreams.map((w) => w.id));
   const childrenOf = new Map<string, Workstream[]>();
   for (const ws of workstreams) {
     const parent = childOf?.get(ws.id);
-    if (parent && byId.has(parent)) childrenOf.set(parent, [...(childrenOf.get(parent) ?? []), ws]);
+    if (parent && byId.has(parent) && visibleIds.has(parent) && visibleIds.has(ws.id)) childrenOf.set(parent, [...(childrenOf.get(parent) ?? []), ws]);
   }
   const nestedIds = new Set([...childrenOf.values()].flat().map((w) => w.id));
 
-  const renderWorkstreamRow = (ws: Workstream, nested = false) => {
+  const archivedIn = new Map<string, number>();
+  for (const ws of workstreams) if (isArchived(ws)) archivedIn.set(ws.topic_id, (archivedIn.get(ws.topic_id) ?? 0) + 1);
+
+  /** `topic` when this row stands for its whole topic. */
+  const renderWorkstreamRow = (ws: Workstream, nested = false, topic?: Topic) => {
           const isActive = ws.id === activeWsId;
           const project = getProject(ws.project_id);
           const isBeingDragged = draggedWsId === ws.id;
@@ -542,9 +458,7 @@ export default function WorkstreamSidebar({
           const loopRunning = runningLoopStates.has(loop?.runState ?? "");
           const loopNeedsAttention = loop?.runState === "attention";
           const loopNeedsApproval = loop?.runState === "awaiting_approval";
-          // Archived rows now sit in the list rather than a separate section,
-          // so transparency is what separates them from live work.
-          const isArchived = ws.status === "archived" || ws.status === "archiving";
+          const archived = isArchived(ws);
           return (
             <div
               key={ws.id}
@@ -552,13 +466,10 @@ export default function WorkstreamSidebar({
               data-workstream-id={ws.id}
               data-parent-id={nested ? childOf?.get(ws.id) : undefined}
               data-active={isActive ? "true" : "false"}
-              data-archived={isArchived ? "true" : "false"}
+              data-archived={archived ? "true" : "false"}
               draggable={renamingWsId !== ws.id}
               onDragStart={(e) => handleDragStart(e, ws.id)}
-              // No drop handling on the row itself. Dropping is a statement
-              // about which lane a workstream belongs to, so the event bubbles
-              // to the enclosing lane -- which also makes dropping onto a row
-              // inside a lane do the forgiving thing rather than nothing.
+              // A drop on a row bubbles to its topic, which takes it.
               onDragEnd={handleDragEnd}
               onClick={() => onSelectWorkstream(ws.id)}
               onMouseEnter={() => setHoveredWsId(ws.id)}
@@ -568,11 +479,8 @@ export default function WorkstreamSidebar({
                 marginBottom: 1,
                 borderRadius: 4,
                 cursor: isBeingDragged ? "grabbing" : "pointer",
-                opacity: isBeingDragged ? 0.4 : isArchived ? 0.45 : 1,
+                opacity: isBeingDragged ? 0.4 : archived ? 0.45 : 1,
                 background: isActive ? "#313244" : "transparent",
-                // No per-repo colour bar here any more: the lane it sits in now
-                // carries the colour, and two competing accents in one row made
-                // both harder to read. The repo is still named in the row.
                 border: isActive ? "1px solid #45475a" : "1px solid transparent",
                 boxShadow: isActive ? "0 1px 0 rgba(137, 180, 250, 0.18) inset" : "none",
                 transition: "background 0.1s, border-color 0.1s",
@@ -598,8 +506,8 @@ export default function WorkstreamSidebar({
                   minWidth: 0,
                 }}>
                   <ActivityIndicator
-                    bell={wsBell.has(ws.id)}
-                    active={ACTIVE_ACTIVITIES.has(wsActivity[ws.id] ?? "")}
+                    bell={finished.has(ws.id)}
+                    active={working.has(ws.id)}
                     stopped={!!loadedWsIds && !loadedWsIds.has(ws.id)}
                     pairing={pairRunningWsIds?.has(ws.id) ?? false}
                   />
@@ -639,7 +547,7 @@ export default function WorkstreamSidebar({
                     />
                   ) : (
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {ws.name}
+                      {topic?.name ?? ws.name}
                     </span>
                   )}
                   {featureRunBadges?.get(ws.id) && (
@@ -681,6 +589,7 @@ export default function WorkstreamSidebar({
                     />
                   )}
                 </div>
+                {topic && tagLabels(topic)}
                 {renamingWsId !== ws.id && (
                   <button
                     type="button"
@@ -709,6 +618,12 @@ export default function WorkstreamSidebar({
                   </button>
                 )}
               </div>
+
+              {topic && topic.name !== ws.name && renamingWsId !== ws.id && (
+                <div data-testid={`ws-name-${ws.id}`} style={{ fontSize: 11, color: "#7f849c", marginTop: 1, marginLeft: 20, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {ws.name}
+                </div>
+              )}
 
               {/* Archive cleanup, and its failure.
                   Archived rows used to have their own renderer carrying this;
@@ -792,7 +707,12 @@ export default function WorkstreamSidebar({
                   onRename={() => { setRenameValue(ws.name); setRenamingWsId(ws.id); }}
                   onChangeStatus={(status) => onChangeStatus(ws.id, status)}
                   onChangeWorktree={onChangeWorktree ? () => onChangeWorktree(ws) : undefined}
-                  onFork={onForkWorkstream ? () => onForkWorkstream(ws.id) : undefined}
+                  onBranchOff={onBranchOff && !archived ? () => onBranchOff(ws.id) : undefined}
+                  onMoveToTopic={onMoveToTopic ? () => onMoveToTopic(ws.id) : undefined}
+                  onOpenTopic={onOpenTopic ? () => onOpenTopic(ws.topic_id) : undefined}
+                  archivedCount={topic && !archived ? archivedIn.get(topic.id) : undefined}
+                  onShowArchived={onOpenTopic ? () => onOpenTopic(ws.topic_id, true) : undefined}
+                  onFinish={onFinishWorkstream && !archived ? () => onFinishWorkstream(ws.id) : undefined}
                   onArchive={() => onArchiveWorkstream(ws.id)}
                   onCreateTask={
                     onCreateTaskForWorkstream && !workstreamsWithTasks?.has(ws.id)
@@ -876,6 +796,82 @@ export default function WorkstreamSidebar({
           );
   };
 
+  const tagLabels = (topic: Topic) =>
+    topic.tag_ids.map((id) => tags.find((t) => t.id === id)).filter((t): t is Tag => !!t).map((tag) => <TagLabel key={tag.id} tag={tag} />);
+
+  const renderTopic = (row: TopicRow) => {
+    const { topic } = row;
+    const members = row.workstreams.filter((ws) => !nestedIds.has(ws.id));
+    // Its only workstream shows under the one it was started from.
+    if (members.length === 0 && row.workstreams.length > 0) return null;
+    const withChildren = (ws: Workstream, own?: Topic) => [
+      renderWorkstreamRow(ws, false, own),
+      ...(childrenOf.get(ws.id) ?? []).map((child) => renderWorkstreamRow(child, true)),
+    ];
+    const collapsed = collapsedSections[topic.id] === true;
+    const target = dragOverTopicId === topic.id;
+    const archivedCount = archivedIn.get(topic.id) ?? 0;
+    return (
+      <div
+        key={topic.id}
+        data-testid={`ws-topic-${topic.id}`}
+        data-topic-name={topic.name}
+        onDragOver={(e) => {
+          if (!draggedWsId || !onMoveWorkstream || byId.get(draggedWsId)?.topic_id === topic.id) return;
+          e.preventDefault();
+          setDragOverTopicId(topic.id);
+        }}
+        onDragLeave={() => setDragOverTopicId((id) => (id === topic.id ? null : id))}
+        onDrop={(e) => {
+          e.preventDefault();
+          if (draggedWsId && onMoveWorkstream && byId.get(draggedWsId)?.topic_id !== topic.id) onMoveWorkstream(draggedWsId, topic.id);
+          setDraggedWsId(null);
+          setDragOverTopicId(null);
+        }}
+        style={{ borderRadius: 4, background: target ? "#1e1e2e" : "transparent", outline: target ? "1px dashed #89b4fa" : "none", marginBottom: 2 }}
+      >
+        {isSingle({ topic, workstreams: members }) ? withChildren(members[0], topic) : (
+          <>
+            <div
+              data-testid="topic-item"
+              onContextMenu={(e) => { if (onOpenTopic) { e.preventDefault(); onOpenTopic(topic.id); } }}
+              style={{ display: "flex", alignItems: "center", gap: 4, padding: "5px 8px 5px 4px", fontSize: 12, color: "#bac2de", opacity: topic.status === "archived" ? 0.45 : 1 }}
+            >
+              <button
+                type="button"
+                data-testid={`ws-topic-toggle-${topic.id}`}
+                // With nothing to expand, the name opens the page instead.
+                onClick={() => (members.length > 0 ? toggleTopic(topic.id) : onOpenTopic?.(topic.id))}
+                aria-expanded={members.length > 0 ? !collapsed : undefined}
+                title={members.length === 0 ? "Open topic page" : collapsed ? `Show ${topic.name}` : `Hide ${topic.name}`}
+                style={{ display: "flex", alignItems: "center", gap: 4, flex: 1, minWidth: 0, background: "none", border: "none", color: "inherit", cursor: "pointer", font: "inherit", fontWeight: 600, padding: 0, textAlign: "left" }}
+              >
+                {members.length === 0 ? <span style={{ width: 12, flexShrink: 0 }} />
+                  : collapsed ? <ChevronRightIcon style={{ width: 12, height: 12, flexShrink: 0 }} /> : <ChevronDownIcon style={{ width: 12, height: 12, flexShrink: 0 }} />}
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{topic.name}</span>
+                {collapsed && members.length > 0 && (
+                  <ActivityIndicator bell={members.some((w) => finished.has(w.id))} active={members.some((w) => working.has(w.id))} stopped={false} pairing={members.some((w) => pairRunningWsIds?.has(w.id))} />
+                )}
+              </button>
+              {tagLabels(topic)}
+              {archivedCount > 0 && onOpenTopic && (
+                <button type="button" data-testid={`ws-topic-archived-${topic.id}`} onClick={() => onOpenTopic(topic.id, true)} title={`${archivedCount} archived: list and reopen them`} style={{ ...sidebarBtnStyle, fontSize: 10, display: "flex", gap: 2, alignItems: "center" }}>
+                  <ArchiveBoxIcon style={{ width: 11, height: 11 }} />{archivedCount}
+                </button>
+              )}
+              {onOpenTopic && (
+                <button type="button" data-testid={`ws-topic-open-${topic.id}`} aria-label={`Open topic page of ${topic.name}`} title="Open topic page" onClick={() => onOpenTopic(topic.id)} style={sidebarBtnStyle}>
+                  <RectangleStackIcon style={{ width: 13, height: 13 }} />
+                </button>
+              )}
+            </div>
+            {!collapsed && <div style={{ marginLeft: 12 }}>{members.map((ws) => withChildren(ws))}</div>}
+          </>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div style={{
       width: 240,
@@ -942,21 +938,6 @@ export default function WorkstreamSidebar({
             {pendingApprovalCount} {pendingApprovalCount === 1 ? "approval" : "approvals"}
           </span>
         )}
-        {!workstreamsCollapsed && laneGroups.length > 0 && (
-          <button
-            data-testid="ws-lanes-toggle-all"
-            onClick={() => updateCollapsed((prev) => withAllLanes(prev, laneKeys, !everyLaneCollapsed))}
-            style={{ ...addButtonStyle, marginLeft: runningLoopCount > 0 || pendingApprovalCount > 0 ? 0 : "auto" }}
-            onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.background = "#313244"; (e.currentTarget as HTMLElement).style.color = "#cdd6f4"; }}
-            onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.background = "transparent"; (e.currentTarget as HTMLElement).style.color = "#a6adc8"; }}
-            title={everyLaneCollapsed ? "Expand all lanes" : "Collapse all lanes"}
-            aria-label={everyLaneCollapsed ? "Expand all lanes" : "Collapse all lanes"}
-          >
-            {everyLaneCollapsed
-              ? <ChevronDoubleDownIcon style={{ width: 14, height: 14 }} />
-              : <ChevronDoubleUpIcon style={{ width: 14, height: 14 }} />}
-          </button>
-        )}
         {onCreatePairingWorkstream && (
           <button
             data-testid="new-pairing-workstream-button"
@@ -982,6 +963,7 @@ export default function WorkstreamSidebar({
         </button>
       </div>
 
+      {startArea}
       {workstreamsCollapsed && <div style={{ flex: 1 }} />}
       {!workstreamsCollapsed && (
       <div style={{ flex: 1, overflowY: "auto", padding: "0 4px" }}>
@@ -1099,187 +1081,32 @@ export default function WorkstreamSidebar({
             another filter
           </div>
         )}
-        {onCreateLane &&
-          (addingLane ? (
-            <input
-              ref={newLaneInputRef}
-              data-testid="ws-new-lane-input"
-              type="text"
-              value={newLaneName}
-              placeholder="Lane name"
-              onChange={(e) => setNewLaneName(e.target.value)}
-              onKeyDown={(e) => {
-                e.stopPropagation();
-                if (e.key === "Enter") {
-                  const name = newLaneName.trim();
-                  if (name) onCreateLane(name);
-                  setAddingLane(false);
-                  setNewLaneName("");
-                }
-                if (e.key === "Escape") {
-                  setAddingLane(false);
-                  setNewLaneName("");
-                }
-              }}
-              onBlur={() => {
-                setAddingLane(false);
-                setNewLaneName("");
-              }}
-              style={{
-                width: "100%",
-                background: "#313244",
-                border: "1px solid #45475a",
-                borderRadius: 3,
-                color: "#cdd6f4",
-                padding: "3px 6px",
-                fontSize: 11,
-                fontFamily: "inherit",
-                outline: "none",
-                margin: "2px 0",
-              }}
-            />
-          ) : (
-            <button
-              data-testid="ws-add-lane"
-              onClick={() => setAddingLane(true)}
-              style={{
-                ...sectionHeaderStyle,
-                color: "#6c7086",
-                justifyContent: "flex-start",
-                gap: 4,
-              }}
-              title="New work lane"
-            >
-              <PlusIcon style={{ width: 10, height: 10 }} />
-              <span>New lane</span>
-            </button>
-          ))}
-        {laneGroups.map((group) => {
-          const key = laneKey(group);
-          const collapsed = collapsedSections[key] === true;
-          const hidden = hiddenByLane.get(key) ?? 0;
-          const accent = laneColor(group.lane?.id ?? null);
-          // Every lane renders, empty or not. Hiding an empty one would make a
-          // lane you just created impossible to drag into, and would make a
-          // lane whose rows are all filtered out look deleted.
-          return (
-            <div
-              key={key}
-              data-testid={`ws-lane-${key}`}
-              onDragOver={(e) => {
-                if (!draggedWsId || !onAssignLane) return;
-                e.preventDefault();
-                setDragOverLaneKey(key);
-              }}
-              onDragLeave={() => setDragOverLaneKey((k) => (k === key ? null : k))}
-              onDrop={(e) => {
-                e.preventDefault();
-                if (draggedWsId && onAssignLane) {
-                  onAssignLane(draggedWsId, group.lane?.id ?? null);
-                }
-                setDraggedWsId(null);
-                setDragOverLaneKey(null);
-              }}
-              style={{
-                borderRadius: 4,
-                // A left bar in the lane's own colour, so the vertical extent
-                // of a lane is visible at a glance and two lanes are told
-                // apart by colour rather than by reading their headers.
-                borderLeft: `3px solid ${accent}`,
-                background: dragOverLaneKey === key ? "#1e1e2e" : "transparent",
-                outline: dragOverLaneKey === key ? `1px dashed ${accent}` : "none",
-                paddingLeft: 5,
-                marginBottom: 8,
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center" }}>
+        {tags.length > 0 && (
+          <div data-testid="ws-tag-filter" style={{ display: "flex", flexWrap: "wrap", gap: 3, padding: "0 4px 6px", alignItems: "center" }}>
+            {[null, ...tags.slice().sort((a, b) => a.name.localeCompare(b.name))].map((tag) => {
+              const chosen = tagId === (tag?.id ?? null);
+              const color = tag ? tagColor(tag.id) : "#a6adc8";
+              return (
                 <button
-                  data-testid={`ws-lane-toggle-${key}`}
-                  onClick={() => toggleLane(key)}
-                  aria-expanded={!collapsed}
-                  style={{
-                    ...sectionHeaderStyle,
-                    // The header carries the lane's colour too. A 3px bar alone
-                    // is easy to miss while scanning; tinting the label is what
-                    // actually makes two lanes separable at a glance.
-                    color: group.lane ? accent : "#6c7086",
-                    // Brighter than the old section headers: a lane is a thing
-                    // you organise by, not a divider you read past.
-                    fontSize: 10,
-                    minWidth: 0,
-                    marginTop: 0,
-                  }}
-                  title={collapsed ? `Show ${laneLabel(group)}` : `Hide ${laneLabel(group)}`}
+                  key={tag?.id ?? "all"}
+                  type="button"
+                  data-testid={`ws-tag-filter-${tag?.id ?? "all"}`}
+                  aria-pressed={chosen}
+                  onClick={() => chooseTag(tag && !chosen ? tag.id : null)}
+                  style={{ background: chosen ? `${color}33` : "transparent", color, border: `1px solid ${color}${chosen ? "" : "55"}`, borderRadius: 8, padding: "0 7px", fontSize: 10, lineHeight: "16px", cursor: "pointer", fontFamily: "inherit" }}
                 >
-                  {collapsed
-                    ? <ChevronRightIcon style={{ width: 10, height: 10, flexShrink: 0 }} />
-                    : <ChevronDownIcon style={{ width: 10, height: 10, flexShrink: 0 }} />}
-                  <span
-                    style={{
-                      flex: 1,
-                      textAlign: "left",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {laneLabel(group)}
-                  </span>
-                  {hidden > 0 && (
-                    <span
-                      data-testid={`ws-lane-hidden-${key}`}
-                      style={{ ...sectionCountStyle, color: "#585b70", flexShrink: 0 }}
-                      title={`${hidden} hidden by the current filter`}
-                    >
-                      {hidden} hidden
-                    </span>
-                  )}
-                  <span
-                    data-testid={`ws-lane-count-${key}`}
-                    style={{ ...sectionCountStyle, flexShrink: 0 }}
-                  >
-                    {group.workstreams.length}
-                  </span>
+                  {tag?.name ?? "All"}
                 </button>
-                {group.lane && onDeleteLane && (
-                  <button
-                    data-testid={`ws-lane-delete-${key}`}
-                    onClick={() => {
-                      // Named in the prompt because the reassurance is the
-                      // point: deleting a lane is a filing change, not a
-                      // destructive one.
-                      const ok = window.confirm(
-                        `Delete the lane "${group.lane?.name}"? Its workstreams move to No lane.`,
-                      );
-                      if (ok && group.lane) onDeleteLane(group.lane.id);
-                    }}
-                    style={{
-                      // Sits beside the toggle rather than below it: the toggle
-                      // is width:100%, so as a plain sibling this wrapped onto
-                      // its own line.
-                      flexShrink: 0,
-                      background: "none",
-                      border: "none",
-                      color: "#45475a",
-                      cursor: "pointer",
-                      fontSize: 11,
-                      lineHeight: 1,
-                      padding: "0 6px",
-                      alignSelf: "center",
-                    }}
-                    title={`Delete lane ${group.lane.name}`}
-                  >
-                    ×
-                  </button>
-                )}
-              </div>
-              {!collapsed && group.workstreams.filter((ws) => !nestedIds.has(ws.id)).map((ws) => [
-                renderWorkstreamRow(ws),
-                ...(childrenOf.get(ws.id) ?? []).map((child) => renderWorkstreamRow(child, true)),
-              ])}
-            </div>
-          );
-        })}
+              );
+            })}
+            {onEditTags && (
+              <button type="button" data-testid="ws-edit-tags" aria-label="Edit tags" title="Edit tags" onClick={onEditTags} style={sidebarBtnStyle}>
+                <PencilSquareIcon style={{ width: 11, height: 11 }} />
+              </button>
+            )}
+          </div>
+        )}
+        {rows.map(renderTopic)}
       </div>
       )}
 
@@ -1483,29 +1310,6 @@ const sidebarBtnStyle: React.CSSProperties = {
   lineHeight: 1,
   display: "flex",
   alignItems: "center",
-};
-
-const sectionHeaderStyle: React.CSSProperties = {
-  display: "flex",
-  alignItems: "center",
-  gap: 4,
-  width: "100%",
-  padding: "3px 6px",
-  marginTop: 2,
-  background: "none",
-  border: "none",
-  color: "#585b70",
-  cursor: "pointer",
-  fontSize: 9,
-  fontWeight: 600,
-  textTransform: "uppercase",
-  letterSpacing: 0.8,
-  fontFamily: "inherit",
-};
-
-const sectionCountStyle: React.CSSProperties = {
-  color: "#45475a",
-  fontSize: 9,
 };
 
 const footerButtonStyle: React.CSSProperties = {

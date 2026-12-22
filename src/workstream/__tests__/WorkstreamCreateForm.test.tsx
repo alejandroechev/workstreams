@@ -108,38 +108,39 @@ describe("WorkstreamCreateForm", () => {
     expect(screen.queryByRole("option", { name: "Archived" })).toBeNull();
   });
 
-  describe("work lane", () => {
-    const lanes = [{ id: "l2", name: "Waimea" }, { id: "l1", name: "Agency" }];
+  describe("topic", () => {
+    const topic = (id: string, name: string, status: "active" | "archived" = "active") => ({ id, name, status, default_project_id: null, tag_ids: [], project_ids: [], links: [], log_count: 0 });
+    const topics = [topic("l2", "Waimea"), topic("l1", "Agency"), topic("l0", "Gone", "archived")];
     const fillStandalone = () => fireEvent.change(screen.getByTestId("ws-create-name"), { target: { value: "x" } });
 
-    it("defaults to no lane and lists the lanes by name", () => {
+    it("defaults to its own topic and lists the active ones by name", () => {
       const onSubmit = vi.fn();
-      render(<WorkstreamCreateForm projects={projects} lanes={lanes} onSubmit={onSubmit} onCancel={vi.fn()} />);
-      const select = screen.getByTestId("ws-create-lane") as HTMLSelectElement;
-      expect([...select.options].map((o) => o.textContent)).toEqual(["No lane", "Agency", "Waimea", "New lane…"]);
+      render(<WorkstreamCreateForm projects={projects} topics={topics} onSubmit={onSubmit} onCancel={vi.fn()} />);
+      const select = screen.getByTestId("ws-create-topic") as HTMLSelectElement;
+      expect([...select.options].map((o) => o.textContent)).toEqual(["Its own topic", "Agency", "Waimea", "New topic…"]);
       fillStandalone();
       fireEvent.click(screen.getByTestId("ws-create-submit"));
-      expect(onSubmit.mock.calls[0][2]).toMatchObject({ laneId: null, newLaneName: undefined });
+      expect(onSubmit.mock.calls[0][2]).toMatchObject({ topicId: undefined, newTopicName: undefined });
     });
 
-    it("files the workstream in the lane picked", () => {
+    it("joins the topic picked", () => {
       const onSubmit = vi.fn();
-      render(<WorkstreamCreateForm projects={projects} lanes={lanes} onSubmit={onSubmit} onCancel={vi.fn()} />);
-      fireEvent.change(screen.getByTestId("ws-create-lane"), { target: { value: "l2" } });
+      render(<WorkstreamCreateForm projects={projects} topics={topics} onSubmit={onSubmit} onCancel={vi.fn()} />);
+      fireEvent.change(screen.getByTestId("ws-create-topic"), { target: { value: "l2" } });
       fillStandalone();
       fireEvent.click(screen.getByTestId("ws-create-submit"));
-      expect(onSubmit.mock.calls[0][2]).toMatchObject({ laneId: "l2", newLaneName: undefined });
+      expect(onSubmit.mock.calls[0][2]).toMatchObject({ topicId: "l2", newTopicName: undefined });
     });
 
-    it("can create a new lane, which needs a name", () => {
+    it("can create a new topic, which needs a name", () => {
       const onSubmit = vi.fn();
-      render(<WorkstreamCreateForm projects={projects} lanes={lanes} onSubmit={onSubmit} onCancel={vi.fn()} />);
+      render(<WorkstreamCreateForm projects={projects} topics={topics} onSubmit={onSubmit} onCancel={vi.fn()} />);
       fillStandalone();
-      fireEvent.change(screen.getByTestId("ws-create-lane"), { target: { value: "__new__" } });
+      fireEvent.change(screen.getByTestId("ws-create-topic"), { target: { value: "__new__" } });
       expect(screen.getByTestId("ws-create-submit")).toBeDisabled();
-      fireEvent.change(screen.getByTestId("ws-create-new-lane"), { target: { value: "  Investigations  " } });
+      fireEvent.change(screen.getByTestId("ws-create-new-topic"), { target: { value: "  Investigations  " } });
       fireEvent.click(screen.getByTestId("ws-create-submit"));
-      expect(onSubmit.mock.calls[0][2]).toMatchObject({ laneId: null, newLaneName: "Investigations" });
+      expect(onSubmit.mock.calls[0][2]).toMatchObject({ topicId: undefined, newTopicName: "Investigations" });
     });
   });
 

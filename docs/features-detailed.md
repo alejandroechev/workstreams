@@ -1110,7 +1110,7 @@ whether the companion is connected, connecting, or why it is not.
 
 | Phone action | What happens on the laptop |
 | --- | --- |
-| See the list | Every non-archived workstream, in sidebar order, with lane, loaded state and session count. Updates as you change things here. |
+| See the list | Every non-archived workstream, in sidebar order, by topic, with its tags, loaded state and session count. Updates as you change things here. |
 | Swipe a not-loaded row → **Load** | Loads it in the background. The workstream you are looking at stays on screen. |
 | **+** → name (and optional prompt) | Creates a standalone workstream (no repo, no worktree) in a new empty folder under the folder root (default `~/Workstreams`, configurable; shared with the desktop's no-repo workstreams), loads it, and with a prompt adds a Copilot session running it. |
 | Tap a row → prompt → **Start session** | Loads the workstream if needed, then appends a Copilot session tile running the repo's Copilot command (or the global one) with `-i <prompt>`. A workstream with sessions opens its **Sessions** list first; **+** starts a new one. |
@@ -1327,7 +1327,17 @@ workstreams agent call repo.unarchive repo=<id>
 workstreams agent call ws.list               # what may I act on?
 workstreams agent call ws.get id=ws-a1b2     # one workstream in full
 workstreams agent call ws.update id=ws-a1b2 name="Phase 2"
-workstreams agent call ws.lane lane="Media Store"   # or lane=none to unfile
+
+# A new workstream from this one, with its own agent; mode=fork copies the conversation.
+workstreams agent call ws.branch_off goal="Add an npx command" topic=Kaksin brief=@- <<'END'
+...
+END
+workstreams agent call ws.parent query="settings"    # search the one this came from
+
+workstreams agent call topic.list
+workstreams agent call topic.log                      # newest first
+workstreams agent call topic.log_add text="Travel in March" replaces=1
+workstreams agent call topic.move topic="Madrid 2027" # also topic.get, .create, .tag, .link
 
 # The common flow: a workstream with its own worktree and branch.
 workstreams agent call ws.create name="Read chunks" type=worktree \
@@ -1394,27 +1404,71 @@ values. No caller-supplied text reaches the log, so an audit trail cannot become
 a transcript. See
 [ADR 026](adrs/026-agent-driven-workstreams.md).
 
-Not yet implemented: handing a task off to a freshly provisioned workstream with
-a primed session, and Windows support (named pipes need their own answer for the
+Not yet implemented: Windows support (named pipes need their own answer for the
 path and permission model).
 
-## Work lanes and the workstream list
+## Topics and the workstream list
 
-Workstreams live in one list, grouped into **work lanes** — collapsible folders
-for related work. A lane holds any number of workstreams, a workstream sits in
-at most one, and a lane is independent of the repository: `project_id` already
-carries that, so a lane can span several repos or split one.
+A **topic** is something you keep coming back to: an app, a trip, a feature. It
+holds workstreams, tags, repositories, links and a log. Every workstream is in
+one topic. A one-off is a topic with a single workstream, shown as one row; a
+topic with more has an arrow.
 
-The double-chevron button in the Workstreams header collapses every lane at
-once, or expands them all when they're all collapsed; like a single lane's
-state, it's remembered.
+- **Start a one-off** by typing it into the box at the top and pressing Enter. It
+  gets its own folder, a name from its first words, and an agent already on it.
+- **Move a workstream** by dragging it onto a topic, or with **Move to topic…**
+  in its `…` menu, where you can also name a new topic.
+- **Tags** go on topics, as many as you like. The buttons above the list show
+  only the topics with one; the pencil renames and deletes them.
 
-Drag a workstream onto a lane to file it, or onto **No lane** to take it out.
-"No lane" is always visible, even when empty, because it is what you drag onto
-to remove a workstream from a lane. Dropping onto a row joins that row's lane.
+Your lanes became tags, and each workstream you had got its own topic.
 
-Lane names are unique regardless of case, and **deleting a lane never deletes
-its workstreams** — they fall back to "No lane".
+### The topic page
+
+**Open topic page** in a workstream's menu, or the stack icon on a topic, shows:
+
+- **The log**: numbered entries that can't be edited or deleted. An entry can say
+  it replaces an older one, which then stays only as history. **Erase…** removes
+  an entry's text for good, for a password that got in; only you can do it.
+- **Active workstreams** with their status, and **archived** ones with what they
+  achieved and a **Reopen** button.
+- **Repositories**, one of them the default for new workstreams, and **links**.
+
+A new workstream in a topic starts with the log's current entries, newest first,
+up to about 2,000 words. Agents add to it only when you ask, for example "add
+what we decided to the topic".
+
+### New workstream from here
+
+In a session tile's header or a workstream's menu. Give it a goal and choose what
+its agent gets:
+
+| | Brief (default) | Full conversation |
+| --- | --- | --- |
+| Its agent knows | A handoff of at most 400 words from this one's agent | Everything up to the last finished turn |
+| Context used at the start | Very little | As much as this one |
+| Comes along | — | Files and todos; not schedules, goals or running commands |
+
+It joins the same topic unless you pick another. For the same repository it gets
+a new worktree, and the dialog says how many uncommitted files stay behind.
+
+If the agent is busy you'll see **Brief pending**; nothing interrupts it, and
+**Start without a brief** is there if you don't want to wait. You can also just
+ask in chat, on the laptop or the phone: "start a Kaksin workstream from here to
+add an npx command", or "full fork".
+
+The new agent can search the conversation it came from when something is missing.
+A full fork is an independent copy. If the Copilot CLI can't open it, nothing is
+left behind and you can start with a brief instead.
+
+### Finish
+
+**Finish…** in a workstream's menu asks its agent what the topic should remember.
+You choose which entries and links to keep, and it is archived. **Archive** saves
+nothing. A topic with an empty log is archived with its last workstream; one that
+knows something stays.
+
+### Finding things
 
 **Filter by text.** A box above the stops narrows the list as you type, matching
 the workstream name **and** its repo name — so "waimea" finds every workstream
@@ -1423,16 +1477,11 @@ anywhere, `Esc` or the `×` clears it. It is not persisted: a stop is a standing
 preference, a search is a question you asked once, and reopening the app to a
 list mysteriously missing most of its rows would be a bug.
 
-Two things behave differently while you are typing:
-
-- **Empty lanes disappear.** They normally stay visible as drop targets
-  ([ADR 027](adrs/027-work-lanes.md)), but that is about dragging, and eight
-  empty lane headers around one hit is unreadable. They come back when the box
-  is cleared.
-- **A failed creation stays visible** whatever you type, for the same reason it
-  survives every other filter: it has no other signal, so a search that hides it
-  hides the only evidence something is broken. A workstream that is merely
-  `creating` gets no such exemption.
+A topic's name matches too, and then all of its workstreams show. **A failed
+creation stays visible** whatever you type, for the same reason it survives every
+other filter: it has no other signal, so a search that hides it hides the only
+evidence something is broken. A workstream that is merely `creating` gets no such
+exemption.
 
 If the text matches nothing under the current stop but *does* match elsewhere,
 the list says so and gives the count — otherwise searching for something you
@@ -1464,18 +1513,17 @@ how you put something away, and it would not stay away.
 
 `creating` and `create_failed` stay visible under **every** filter: a failed
 creation has no other signal, so hiding it would make a broken workstream
-vanish exactly when it needs attention. A lane whose rows are all filtered out
-keeps its folder and shows a hidden count, so it never looks deleted.
+vanish exactly when it needs attention.
 
 **Clicking an archived workstream** offers to unarchive and open it. It asks
 first, and refuses when the worktree is gone — archiving can delete the
 worktree, so unarchiving blindly would open an empty workspace that looks broken
 for invisible reasons.
 
-Ordering is automatic: lanes and workstreams sort by name, case-insensitively
-and with numeric collation, so `PR 10` follows `PR 9`. Manual drag-ordering was
-removed so that drag could mean lane membership and nothing else.
-See [ADR 027](adrs/027-work-lanes.md).
+Ordering is automatic: topics and workstreams sort by name, case-insensitively
+and with numeric collation, so `PR 10` follows `PR 9`. See
+[ADR 063](adrs/063-topics-and-starting-workstreams.md) and, for the filters,
+[ADR 027](adrs/027-work-lanes.md).
 
 ## Workstream lifecycle
 

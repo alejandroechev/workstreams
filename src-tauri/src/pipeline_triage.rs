@@ -1528,6 +1528,8 @@ fn open_inside(db: &Connection, id: &str, home: &str) -> Result<Opened, String> 
                     workstream_type: Some(kind.into()),
                     worktree_branch,
                     created_by_session: None,
+                    topic_id: None,
+                    parent_id: None,
                 },
             )?;
             db.execute(

@@ -6,6 +6,9 @@ import {
   ArrowsRightLeftIcon,
   ArrowTopRightOnSquareIcon,
   ArchiveBoxIcon,
+  CheckCircleIcon,
+  FolderArrowDownIcon,
+  RectangleStackIcon,
   MoonIcon,
   ClipboardDocumentListIcon,
 } from "@heroicons/react/20/solid";
@@ -19,7 +22,15 @@ export interface WorkstreamActionMenuProps {
   /** @deprecated kept for prop compatibility; UI no longer surfaces this. */
   onChangeStatus?: (status: WorkstreamStatus) => void;
   onChangeWorktree?: () => void;
-  onFork?: () => void;
+  /** Start a workstream from this one, with a brief or its whole conversation. */
+  onBranchOff?: () => void;
+  onMoveToTopic?: () => void;
+  onOpenTopic?: () => void;
+  /** How many of its topic's workstreams are archived, and a way to them. */
+  archivedCount?: number;
+  onShowArchived?: () => void;
+  /** Ask its agent what the topic should keep, then archive. */
+  onFinish?: () => void;
   onArchive: () => void;
   /**
    * Create a task for this workstream and open it on the board. Optional so
@@ -54,7 +65,12 @@ export function WorkstreamActionMenu({
   onRename,
   onChangeStatus: _onChangeStatus,
   onChangeWorktree,
-  onFork,
+  onBranchOff,
+  onMoveToTopic,
+  onOpenTopic,
+  archivedCount,
+  onShowArchived,
+  onFinish,
   onArchive,
   onCreateTask,
   onGoToTask,
@@ -150,13 +166,17 @@ export function WorkstreamActionMenu({
         />
       )}
 
-      {onFork && (
-        <MenuItem
-          icon={<ArrowTopRightOnSquareIcon style={iconStyle} />}
-          label="Fork to new worktree"
-          onClick={close(onFork)}
-          testid="action-fork"
-        />
+      {onBranchOff && (
+        <MenuItem icon={<ArrowTopRightOnSquareIcon style={iconStyle} />} label="New workstream from here…" onClick={close(onBranchOff)} testid="action-branch-off" />
+      )}
+      {onMoveToTopic && (
+        <MenuItem icon={<FolderArrowDownIcon style={iconStyle} />} label="Move to topic…" onClick={close(onMoveToTopic)} testid="action-move-topic" />
+      )}
+      {onOpenTopic && (
+        <MenuItem icon={<RectangleStackIcon style={iconStyle} />} label="Open topic page" onClick={close(onOpenTopic)} testid="action-open-topic" />
+      )}
+      {!!archivedCount && onShowArchived && (
+        <MenuItem icon={<ArchiveBoxIcon style={iconStyle} />} label={`Archived workstreams (${archivedCount})`} onClick={close(onShowArchived)} testid="action-topic-archived" />
       )}
 
       {onGoToTask ? (
@@ -186,6 +206,10 @@ export function WorkstreamActionMenu({
           onClick={close(onCloseWorkstream)}
           testid="action-close"
         />
+      )}
+
+      {onFinish && (
+        <MenuItem icon={<CheckCircleIcon style={iconStyle} />} label="Finish…" onClick={close(onFinish)} testid="action-finish" />
       )}
 
       <MenuItem

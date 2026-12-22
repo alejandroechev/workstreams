@@ -10,7 +10,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 const now = new Date().toISOString();
 const mk = (id: string, name: string): Workstream => ({
   id, name, description: null, directory: `/repos/${id}`, git_repo: null, git_branch: null, status: "active",
-  project_id: null, workstream_type: "base_repo", worktree_branch: null, created_at: now, updated_at: now,
+  project_id: null, workstream_type: "base_repo", worktree_branch: null, topic_id: "t", created_at: now, updated_at: now,
 });
 
 describe("WorkstreamSidebar feature runs (ADR 049)", () => {

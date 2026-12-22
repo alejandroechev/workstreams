@@ -41,8 +41,12 @@ export interface Workstream {
   project_id: string | null;
   workstream_type: string;
   worktree_branch: string | null;
-  /** Work lane this workstream sits in; `null` is the "No lane" group. */
-  lane_id?: string | null;
+  /** The topic it is in (ADR 063); the backend always sets one. */
+  topic_id: string;
+  /** The workstream it was started from. */
+  parent_id?: string | null;
+  /** What it achieved, kept when it is finished. */
+  outcome?: string | null;
   /**
    * Whether this workstream was open when the app last closed.
    *

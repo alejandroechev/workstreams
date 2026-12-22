@@ -75,12 +75,19 @@ export type UnsignedRequest = Omit<CompanionRequest, "signature" | "outcome">;
 export interface PublishedWorkstream {
   id: string;
   name: string;
+  /** Its topic's first tag, for phone apps from before topics (ADR 063). */
   laneId: string | null;
+  /** The topic it is in. Missing from a laptop from before topics. */
+  topicId?: string;
   loaded: boolean;
   sessionCount: number;
 }
 
+/** A tag. Published as `lanes`, its name from before topics. */
 export interface PublishedLane { id: string; name: string }
+
+/** A topic with workstreams to show (ADR 063), in the laptop's order. */
+export interface PublishedTopic { id: string; name: string; tagIds: string[] }
 
 /**
  * A Copilot session tile on the laptop, phone- or laptop-started, that the
@@ -108,6 +115,8 @@ export interface CompanionDocument {
   laptop: {
     workstreams: PublishedWorkstream[];
     lanes: PublishedLane[];
+    /** Optional and additive at schema version 2 (ADR 063). */
+    topics?: PublishedTopic[];
     /** ms epoch; written every few minutes for the "last seen" text. */
     lastSeenAt: number | null;
     /** Copilot session tiles the phone may message. Optional and additive at schema version 1. */

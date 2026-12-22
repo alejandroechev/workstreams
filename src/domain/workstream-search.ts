@@ -1,7 +1,7 @@
 /**
  * Free-text filtering of the workstream list.
  *
- * Separate from `work-lanes.ts` because it answers a different question. The
+ * Separate from `topics.ts` because it answers a different question. The
  * three stops there (Loaded / Not archived / All) are about a workstream's
  * *state*; this is about its *identity*. They compose — text narrows within
  * the current stop — but neither is a special case of the other.
@@ -11,8 +11,8 @@ import type { Workstream } from "./types";
 /**
  * Whether the user is actually searching.
  *
- * Whitespace is not a search. Getting this wrong would collapse every empty
- * lane and fire the "no matches" hint the moment someone hit the space bar.
+ * Whitespace is not a search. Getting this wrong would fire the "no matches"
+ * hint the moment someone hit the space bar.
  */
 export function isSearching(query: string): boolean {
   return query.trim().length > 0;
@@ -56,26 +56,6 @@ export function matchesText(
 
   const repo = repoName?.(workstream.project_id);
   return !!repo && repo.toLowerCase().includes(needle);
-}
-
-/**
- * Whether a lane's header should render given how many rows survived the
- * filters.
- *
- * `groupByLane` emits every lane unconditionally, because a lane is a drop
- * target and hiding an empty one makes a lane you just created impossible to
- * drag into (ADR 027). That reasoning does not survive a text search: you are
- * reading a result set, not dragging, and eight empty lane headers wrapped
- * around a single hit is unreadable.
- *
- * So the rule is conditional rather than a reversal — empty lanes disappear
- * *while searching* and come straight back when the box is cleared.
- */
-export function laneVisibleWhileSearching(
-  matchCount: number,
-  searching: boolean,
-): boolean {
-  return matchCount > 0 || !searching;
 }
 
 /**

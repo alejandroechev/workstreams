@@ -31,7 +31,7 @@ function ws(id: string, projectId: string | null, status: Workstream["status"] =
     status,
     project_id: projectId,
     workstream_type: "standalone",
-    worktree_branch: null,
+    worktree_branch: null, topic_id: "t",
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",
   };

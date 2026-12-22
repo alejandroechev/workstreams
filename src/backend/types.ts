@@ -3,7 +3,7 @@ import type { NativeSpeechPort } from "../domain/pair-pilot/native-speech";
 import type { DiffOrderView } from "../domain/diff-reading-order";
 import type { PeriodicRun, PeriodicRunKind, PeriodicSchedule, ScheduleFrequency } from "../domain/periodic-schedules";
 import type { DiagramAddition, DiagramBoard, PromptImageQuality, PromptImageShape } from "../diagram/types";
-import type { WorkLane } from "../domain/work-lanes";
+import type { TopicsPort } from "./topics-port";
 import type { FeatureRun, FeatureRunDetail, FeatureRunWorkspace } from "../domain/feature-run-engine";
 import type { FeatureRunConfig } from "../domain/feature-runs";
 import type { PairBoardsPort, PairPilotPort } from "../domain/pair-pilot/types";
@@ -178,16 +178,9 @@ export interface Backend {
   deleteProject(id: string): Promise<void>;
   // Workstreams
   listWorkstreams(): Promise<Workstream[]>;
-  /** Work lanes, the folders the sidebar groups workstreams into. */
-  listWorkLanes(): Promise<WorkLane[]>;
-  /** Creates a lane, or returns the existing one with that name. */
-  createWorkLane(name: string): Promise<WorkLane>;
-  renameWorkLane(id: string, name: string): Promise<void>;
-  /** Deletes a lane. Its workstreams survive, re-filed as "No lane". */
-  deleteWorkLane(id: string): Promise<void>;
-  /** Moves a workstream into a lane, or out of one when `laneId` is null. */
-  assignWorkstreamLane(workstreamId: string, laneId: string | null): Promise<void>;
-  createWorkstream(name: string, directory: string, opts?: { projectId?: string; workstreamType?: string; worktreeBranch?: string }): Promise<Workstream>;
+  /** Topics, tags, logs, and starting workstreams (ADR 063). */
+  topics(): TopicsPort;
+  createWorkstream(name: string, directory: string, opts?: { projectId?: string; workstreamType?: string; worktreeBranch?: string; topicId?: string }): Promise<Workstream>;
   updateWorkstream(id: string, updates: Partial<Workstream>): Promise<void>;
   /**
    * Record whether a workstream is currently open, so the loaded set survives

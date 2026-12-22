@@ -366,21 +366,22 @@ fn pull_requests_link_list_and_unlink_through_the_cli() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Files a workstream into a lane and back out, through the real binary.
+/// Topics end to end through the real binary: read, tag, log with a multi-line
+/// entry on stdin, replace it, link, and move (ADR 063).
 #[test]
-fn work_lanes_are_assignable_through_the_cli() {
-    let dir = scratch_dir("lane");
+fn topics_are_read_logged_and_moved_through_the_cli() {
+    use std::io::Write;
+    let dir = scratch_dir("topic");
     let path = socket_path_in(&dir, 8);
     let db_path = dir.join("ws.db");
     let db = workstreams_lib::db::open_db(&db_path).expect("db");
     db.execute(
         "INSERT INTO workstreams (id, name, status, created_at, updated_at)
-         VALUES ('ws-1','One','active','2026-01-01','2026-01-01')",
+         VALUES ('ws-1','Flights','active','2026-01-01','2026-01-01')",
         [],
     )
     .expect("seed");
-    // The operator creates lanes; an agent may only file into them.
-    workstreams_lib::upsert_lane(&db, "Media Store").expect("lane");
+    workstreams_lib::topics::upsert_tag(&db, "Personal").expect("tag");
     drop(db);
 
     let identities = std::sync::Arc::new(IdentityRegistry::new());
@@ -390,43 +391,66 @@ fn work_lanes_are_assignable_through_the_cli() {
         serve_with_db(std::sync::Arc::clone(&identities), db_path.clone()),
     )
     .expect("start server");
-
-    let run = |args: &[&str]| {
-        let output = cli()
+    let run_with = |stdin: &str, args: &[&str]| {
+        let mut child = cli()
+            .args(["agent", "call"])
             .args(args)
             .env(SOCKET_ENV_VAR, &path)
             .env(TOKEN_ENV_VAR, &token)
-            .output()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .expect("run the CLI");
-        serde_json::from_str::<serde_json::Value>(&String::from_utf8_lossy(&output.stdout))
-            .expect("parse stdout")
+        // A command that doesn't read stdin may have closed it.
+        let _ = child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(stdin.as_bytes());
+        let output = child.wait_with_output().expect("wait");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("parse stdout")
     };
+    let run = |args: &[&str]| run_with("", args);
 
-    let listed = run(&["agent", "call", "ws.lanes"]);
-    assert_eq!(listed["data"]["lanes"], serde_json::json!(["Media Store"]));
+    assert_eq!(run(&["topic.list"])["data"]["topics"][0]["name"], "Flights");
+    assert_eq!(run(&["topic.tag", "add=Personel"])["code"], "NO_SUCH_TAG");
+    assert_eq!(
+        run(&["topic.tag", "add=personal"])["data"]["tags"],
+        serde_json::json!(["Personal"])
+    );
 
-    // A name that does not exist is refused rather than created.
-    let typo = run(&["agent", "call", "ws.lane", "lane=Media Stor"]);
-    assert_eq!(typo["code"], "NO_SUCH_LANE", "{typo}");
+    let first = run_with(
+        "Fly in \"February\"\nwith $5 bags",
+        &["topic.log_add", "text=@-"],
+    );
+    assert_eq!(first["data"]["number"], 1, "{first}");
+    run(&["topic.log_add", "text=Fly in March", "replaces=1"]);
+    let log = run(&["topic.log"]);
+    assert_eq!(log["data"]["entries"][0]["text"], "Fly in March");
+    assert_eq!(log["data"]["entries"].as_array().map(Vec::len), Some(1));
+    let whole = run(&["topic.log", "replaced=yes"]);
+    assert_eq!(
+        whole["data"]["entries"][1]["text"],
+        "Fly in \"February\"\nwith $5 bags"
+    );
+    assert_eq!(whole["data"]["entries"][1]["replaced_by"], 2);
 
-    let filed = run(&["agent", "call", "ws.lane", "lane=Media Store"]);
-    assert_eq!(filed["ok"], true, "{filed}");
-    assert_eq!(filed["data"]["lane"], "Media Store");
-
-    // The lane survives in storage rather than only in the reply.
-    let check = workstreams_lib::db::open_db(&db_path).expect("db");
-    let lane: Option<String> = check
-        .query_row(
-            "SELECT lane_id FROM workstreams WHERE id='ws-1'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("read lane");
-    assert!(lane.is_some(), "the workstream should be filed");
-    drop(check);
-
-    let cleared = run(&["agent", "call", "ws.lane", "lane=none"]);
-    assert_eq!(cleared["data"]["lane"], serde_json::Value::Null);
+    assert_eq!(
+        run(&["topic.link", "url=https://fares.test", "title=Fares"])["ok"],
+        true
+    );
+    assert_eq!(run(&["topic.create", "name=Madrid 2027"])["ok"], true);
+    assert_eq!(
+        run(&["topic.move", "topic=madrid 2027"])["data"]["topic"],
+        "Madrid 2027"
+    );
+    // The old topic keeps what it knows.
+    assert_eq!(
+        run(&["topic.get", "topic=Flights"])["data"]["links"][0]["title"],
+        "Fares"
+    );
+    assert_eq!(run(&["ws.parent"])["code"], "NO_PARENT");
 
     drop(server);
     std::fs::remove_dir_all(&dir).ok();

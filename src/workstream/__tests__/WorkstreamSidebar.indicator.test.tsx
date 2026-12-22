@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { act, fireEvent, render, cleanup } from "@testing-library/react";
+import { act, render, cleanup } from "@testing-library/react";
 import WorkstreamSidebar from "../WorkstreamSidebar";
 import type { Workstream } from "../../domain/types";
 import type { LoopSummary } from "../../domain/loop";
@@ -19,7 +19,7 @@ const mk = (id: string, name: string): Workstream => ({
   status: "active",
   project_id: null,
   workstream_type: "base_repo",
-  worktree_branch: null,
+  worktree_branch: null, topic_id: "t",
   created_at: now,
   updated_at: now,
 });

@@ -18,7 +18,7 @@ const mk = (id: string, name: string): Workstream => ({
   status: "active",
   project_id: null,
   workstream_type: "base_repo",
-  worktree_branch: null,
+  worktree_branch: null, topic_id: "t",
   created_at: now,
   updated_at: now,
 });

@@ -2,7 +2,6 @@ import { describe, it, expect } from "vitest";
 import {
   matchesText,
   isSearching,
-  laneVisibleWhileSearching,
   matchesElsewhere,
 } from "../workstream-search";
 import type { Workstream, WorkstreamStatus } from "../types";
@@ -22,6 +21,7 @@ function ws(
     project_id: over.project_id ?? null,
     workstream_type: "standalone",
     worktree_branch: null,
+    topic_id: "t",
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",
   };
@@ -29,7 +29,7 @@ function ws(
 
 describe("isSearching", () => {
   it("treats blank input as not searching", () => {
-    // Whitespace must not collapse the lanes or trip the "no matches" hint.
+    // Whitespace must not trip the "no matches" hint.
     for (const raw of ["", "   ", "\t"]) {
       expect(isSearching(raw), JSON.stringify(raw)).toBe(false);
     }
@@ -94,34 +94,6 @@ describe("matchesText", () => {
   });
 });
 
-describe("laneVisibleWhileSearching", () => {
-  /**
-   * `groupByLane` emits every lane unconditionally, because a lane is a drop
-   * target and hiding an empty one makes a newly created lane impossible to
-   * drag into (ADR 027). That reasoning does not survive a text search: you
-   * are reading, not dragging, and eight empty headers around one hit makes
-   * the result unreadable.
-   */
-  it("hides an empty lane while searching", () => {
-    expect(laneVisibleWhileSearching(0, true)).toBe(false);
-  });
-
-  it("keeps an empty lane when not searching, so it stays a drop target", () => {
-    expect(laneVisibleWhileSearching(0, false)).toBe(true);
-  });
-
-  it("keeps a lane that has matches", () => {
-    expect(laneVisibleWhileSearching(3, true)).toBe(true);
-    expect(laneVisibleWhileSearching(3, false)).toBe(true);
-  });
-});
-
-/**
- * The failure this prevents: you are on Loaded, you type the name of a
- * workstream you archived last week, and the list goes empty. Nothing is
- * broken, but the search looks broken -- and the fix (change the stop) is the
- * one thing the empty list does not tell you.
- */
 describe("matchesElsewhere", () => {
   const all = [
     ws("media store"),

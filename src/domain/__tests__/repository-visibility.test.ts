@@ -36,7 +36,7 @@ function workstream(
     status,
     project_id: projectId,
     workstream_type: "standalone",
-    worktree_branch: null,
+    worktree_branch: null, topic_id: "t",
     created_at: "",
     updated_at: "",
   };

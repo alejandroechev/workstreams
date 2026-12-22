@@ -1,9 +1,10 @@
 /**
- * E2E for the unified workstream list: lanes, filtering, and unarchiving.
+ * E2E for the workstream list: filtering, archiving and its menu. Topics have
+ * their own spec (topics.spec.ts).
  *
  * Vite dev server with VITE_E2E=1 (MemoryBackend + Tauri invoke shim). These
- * flows are here rather than in jsdom because drag-and-drop and the dialogs
- * have no meaningful jsdom equivalent.
+ * flows are here rather than in jsdom because focus and menu placement have no
+ * meaningful jsdom equivalent.
  */
 import { test, expect, type Page } from "@playwright/test";
 
@@ -46,109 +47,11 @@ async function createWorkstream(page: Page, name: string) {
   await expect(page.getByRole("textbox", { name: "Terminal input" }).last()).toBeFocused();
 }
 
-async function addLane(page: Page, name: string) {
-  // An inline input, not a dialog: window.prompt does not exist in the Tauri
-  // webview, so a prompt-based control is dead in the packaged app while
-  // working perfectly here in Chromium.
-  // The input cancels on blur, and a just-created terminal can take focus late
-  // and close it, so retry until the lane exists.
-  const lanes = page.locator('[data-testid^="ws-lane-toggle-"]', { hasText: name });
-  await expect(async () => {
-    await page.locator('[data-testid="ws-add-lane"]').click();
-    const input = page.locator('[data-testid="ws-new-lane-input"]');
-    await input.fill(name, { timeout: 2000 });
-    await input.press("Enter", { timeout: 2000 });
-    await expect(lanes).toHaveCount(1, { timeout: 1000 });
-  }).toPass({ timeout: 15000 });
-}
-
-test.describe("workstream lanes", () => {
+test.describe("workstream list", () => {
   test.beforeEach(async ({ page }) => {
     await configureInvokeHandlers(page);
     await page.goto("/");
     await page.waitForLoadState("networkidle");
-  });
-
-  test("a new lane appears as a folder, empty and ready to drop into", async ({ page }) => {
-    await addLane(page, "Media Store");
-
-    // Empty lanes must render, or a lane you just made is impossible to use.
-    await expect(page.locator('[data-testid="ws-lane-lane-1"]')).toBeVisible();
-    await expect(page.locator('[data-testid="ws-lane-toggle-lane-1"]')).toContainText(
-      "Media Store",
-    );
-  });
-
-  test("a new workstream can be filed in a lane from the create form, existing or new", async ({ page }) => {
-    await addLane(page, "Media Store");
-    const fill = async (name: string) => {
-      await page.locator('[data-testid="new-workstream-button"]').click();
-      await page.locator('[data-testid="ws-create-project"]').selectOption({ label: "Demo" });
-      await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-      await page.locator('[data-testid="ws-create-name"]').fill(name);
-    };
-
-    await fill("Read chunks");
-    await page.locator('[data-testid="ws-create-lane"]').selectOption({ label: "Media Store" });
-    await page.locator('[data-testid="ws-create-submit"]').click();
-    await expect(page.locator('[data-testid="ws-lane-lane-1"] [data-testid="workstream-item"]')).toContainText("Read chunks");
-
-    await fill("Triage");
-    await page.locator('[data-testid="ws-create-lane"]').selectOption({ label: "New lane…" });
-    await expect(page.locator('[data-testid="ws-create-submit"]')).toBeDisabled();
-    await page.locator('[data-testid="ws-create-new-lane"]').fill("Investigations");
-    await page.locator('[data-testid="ws-create-submit"]').click();
-    const lane = page.locator('[data-testid^="ws-lane-lane-"]', { has: page.locator('[data-testid^="ws-lane-toggle-"]', { hasText: "Investigations" }) });
-    await expect(lane.locator('[data-testid="workstream-item"]')).toContainText("Triage");
-  });
-
-  test("dragging a workstream into a lane nests it there", async ({ page }) => {
-    await createWorkstream(page, "Read chunks");
-    await addLane(page, "Media Store");
-
-    const row = page.locator('[data-testid="workstream-item"]', { hasText: "Read chunks" });
-    const lane = page.locator('[data-testid="ws-lane-lane-1"]');
-    await row.dragTo(lane);
-
-    await expect(lane.locator('[data-testid="workstream-item"]')).toContainText("Read chunks");
-  });
-
-  test("collapsing a lane hides its workstreams", async ({ page }) => {
-    await createWorkstream(page, "Read chunks");
-    await addLane(page, "Media Store");
-    const row = page.locator('[data-testid="workstream-item"]', { hasText: "Read chunks" });
-    const lane = page.locator('[data-testid="ws-lane-lane-1"]');
-    await row.dragTo(lane);
-
-    await page.locator('[data-testid="ws-lane-toggle-lane-1"]').click();
-    await expect(
-      page.locator('[data-testid="workstream-item"]', { hasText: "Read chunks" }),
-    ).toHaveCount(0);
-  });
-
-  test("one button collapses every lane, and expands them all again", async ({ page }) => {
-    await createWorkstream(page, "Read chunks");
-    await createWorkstream(page, "Loose end");
-    await addLane(page, "Media Store");
-    await page.locator('[data-testid="workstream-item"]', { hasText: "Read chunks" })
-      .dragTo(page.locator('[data-testid="ws-lane-lane-1"]'));
-    const rows = page.locator('[data-testid="workstream-item"]');
-    await expect(rows).toHaveCount(2);
-
-    const toggle = page.locator('[data-testid="ws-lanes-toggle-all"]');
-    await expect(toggle).toHaveAttribute("title", "Collapse all lanes");
-    await toggle.click();
-    await expect(rows).toHaveCount(0);
-    await expect(toggle).toHaveAttribute("title", "Expand all lanes");
-
-    // Remembered like a single lane's state (the in-memory backend forgets
-    // the workstreams themselves on reload, so this reads what is stored).
-    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("ws-sidebar-collapsed-sections") ?? "{}"));
-    expect(stored).toMatchObject({ "lane-1": true, __no_lane__: true });
-
-    await toggle.click();
-    await expect(rows).toHaveCount(2);
-    await expect(toggle).toHaveAttribute("title", "Collapse all lanes");
   });
 
   test("the filter selection sticks and keeps open work visible", async ({ page }) => {
@@ -216,7 +119,7 @@ test.describe("workstream lanes", () => {
     const rowBox = (await row.boundingBox())!;
     // Shrink the window so the row sits just above its bottom edge.
     const width = page.viewportSize()!.width;
-    const height = Math.ceil(rowBox.y + rowBox.height + 20);
+    const height = Math.ceil(rowBox.y + rowBox.height + 80);
     await page.setViewportSize({ width, height });
 
     await row.hover();

@@ -1,5 +1,6 @@
 // @test-skip: xterm.js + copilot session wrapper, validated end-to-end via CDP
 import { useEffect, useRef, useCallback, useState } from "react";
+import { sendInput } from "./draft-input";
 import { Terminal } from "@xterm/xterm";
 import { subscribeTileNotices, terminalSafe } from "../domain/tile-notices";
 import { FitAddon } from "@xterm/addon-fit";
@@ -183,8 +184,9 @@ export default function CopilotSessionTile({
     updateStatus("running");
 
     // Forward keystrokes to PTY
+    const write = (text: string) => { invoke("write_to_pty", { tileId, data: text }).catch(() => {}); };
     term.onData((data) => {
-      invoke("write_to_pty", { tileId, data }).catch(() => {});
+      sendInput(tileId, data, write);
     });
 
     // Handle special key combos
@@ -199,7 +201,7 @@ export default function CopilotSessionTile({
 
       if (ev.key === "Enter" && (ev.shiftKey || ev.ctrlKey)) {
         ev.preventDefault();
-        invoke("write_to_pty", { tileId, data: "\n" }).catch(() => {});
+        sendInput(tileId, "\n", write);
         return false;
       }
 
@@ -218,7 +220,8 @@ export default function CopilotSessionTile({
       if (ev.key === "v" && ev.ctrlKey && !ev.shiftKey) {
         ev.preventDefault();
         readTextFromClipboard().then((text) => {
-          if (text) invoke("write_to_pty", { tileId, data: text }).catch(() => {});
+          if (!text) return;
+          sendInput(tileId, text, write);
         }).catch(() => {});
         return false;
       }

@@ -589,7 +589,7 @@ pub fn tail_file(path: &std::path::Path, n: usize) -> Vec<String> {
 
 // ── Process liveness check via lock files ──────────────────────────────
 
-fn check_process_alive(session_dir: &std::path::Path) -> bool {
+pub fn check_process_alive(session_dir: &std::path::Path) -> bool {
     // Look for inuse.*.lock files
     let entries = match std::fs::read_dir(session_dir) {
         Ok(e) => e,
@@ -703,7 +703,7 @@ pub fn session_state_dir(session_id: &str) -> Result<std::path::PathBuf, String>
 }
 
 #[cfg(windows)]
-fn is_pid_alive(pid: u32) -> bool {
+pub fn is_pid_alive(pid: u32) -> bool {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
 
@@ -724,7 +724,7 @@ fn is_pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_pid_alive(pid: u32) -> bool {
+pub fn is_pid_alive(pid: u32) -> bool {
     // On Unix, signal 0 checks existence
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }

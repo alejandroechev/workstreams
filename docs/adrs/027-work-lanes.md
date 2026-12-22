@@ -8,7 +8,9 @@ date: 2026-09-14
 
 ## Status
 
-Accepted (2026-09-14).
+Accepted (2026-09-14). **Lanes were superseded by topics and tags in
+[ADR 063](063-topics-and-starting-workstreams.md)**; the filters, sorting and
+guarded unarchiving below still hold.
 
 ## Context
 

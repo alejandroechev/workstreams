@@ -7,10 +7,11 @@ import {
   type PhoneSession,
   type PublishedSessionTile,
   type PublishedLane,
+  type PublishedTopic,
   type PublishedWorkstream,
 } from "./protocol";
 import type { CompanionStoredSession } from "../backend/types";
-import { compareNames, groupByLane, type WorkLane } from "../domain/work-lanes";
+import { compareNames, topicRows, type Tag, type Topic } from "../domain/topics";
 import type { Tile, Workstream } from "../domain/types";
 import { linkRevision } from "./link-revision";
 
@@ -20,36 +21,38 @@ export const LAST_SEEN_WRITE_MS = 5 * 60_000;
 export interface LaptopState {
   workstreams: PublishedWorkstream[];
   lanes: PublishedLane[];
+  topics: PublishedTopic[];
 }
 
 /**
- * The laptop half of the companion document (ADR 033): non-archived
- * workstreams in exactly the sidebar's order, flattened (the phone shows lanes
- * as tags, not groups).
+ * The laptop half of the companion document (ADR 033): topics that have
+ * workstreams to show, and those in exactly the sidebar's order. Tags are
+ * published as `lanes`, and each workstream carries its topic's first one, so
+ * a phone app from before topics still groups them (ADR 063).
  */
 export function buildLaptopState(input: {
   workstreams: Workstream[];
-  lanes: WorkLane[];
+  topics: Topic[];
+  tags: Tag[];
   loadedIds: ReadonlySet<string>;
   sessionCounts: ReadonlyMap<string, number>;
 }): LaptopState {
-  const knownLane = new Set(input.lanes.map((lane) => lane.id));
+  const known = new Set(input.tags.map((tag) => tag.id));
   const visible = input.workstreams.filter((workstream) => workstream.status !== "archived");
-  const workstreams = groupByLane(visible, input.lanes)
-    .flatMap((group) => group.workstreams)
-    .map((workstream) => ({
+  const rows = topicRows({ topics: input.topics, workstreams: visible, filter: "all" }).filter((row) => row.workstreams.length > 0);
+  const tagIds = (topic: Topic) => topic.tag_ids.filter((id) => known.has(id));
+  return {
+    workstreams: rows.flatMap((row) => row.workstreams.map((workstream) => ({
       id: workstream.id,
       name: workstream.name,
-      // A lane that no longer exists is shown as no lane, as in the sidebar.
-      laneId: workstream.lane_id && knownLane.has(workstream.lane_id) ? workstream.lane_id : null,
+      laneId: tagIds(row.topic)[0] ?? null,
+      topicId: row.topic.id,
       loaded: input.loadedIds.has(workstream.id),
       sessionCount: input.sessionCounts.get(workstream.id) ?? 0,
-    }));
-  const lanes = input.lanes
-    .slice()
-    .sort((left, right) => compareNames(left.name, right.name))
-    .map((lane) => ({ id: lane.id, name: lane.name }));
-  return { workstreams, lanes };
+    }))),
+    lanes: input.tags.slice().sort((left, right) => compareNames(left.name, right.name)).map((tag) => ({ id: tag.id, name: tag.name })),
+    topics: rows.map(({ topic }) => ({ id: topic.id, name: topic.name, tagIds: tagIds(topic) })),
+  };
 }
 
 /**
@@ -86,7 +89,8 @@ export function publishLaptopState(doc: CompanionDoc, state: LaptopState): boole
   if (!isKnownSchema(snapshot)) return false;
   const current = snapshot.laptop;
   if (stableJson(current.workstreams) === stableJson(state.workstreams)
-    && stableJson(current.lanes) === stableJson(state.lanes)) {
+    && stableJson(current.lanes) === stableJson(state.lanes)
+    && stableJson(current.topics) === stableJson(state.topics)) {
     return false;
   }
   doc.change((draft) => {
@@ -94,6 +98,8 @@ export function publishLaptopState(doc: CompanionDoc, state: LaptopState): boole
     if (!Array.isArray(draft.laptop.lanes)) draft.laptop.lanes = [];
     syncList(draft.laptop.workstreams, state.workstreams, "id");
     syncList(draft.laptop.lanes, state.lanes, "id");
+    if (!Array.isArray(draft.laptop.topics)) draft.laptop.topics = [];
+    syncList(draft.laptop.topics, state.topics, "id");
   });
   return true;
 }

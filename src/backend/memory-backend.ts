@@ -6,7 +6,8 @@ import type { DiagramAddition, DiagramBoard, PromptImagePayload, PromptImageQual
 import { LIMIT_MESSAGE, MAX_RUNNING_PER_TILE, MAX_STORED_SIDE, NOT_AVAILABLE, TIMED_OUT, imageArgv, wrapPrompt } from "../diagram/prompt-image";
 import { downscaleImage } from "../diagram/image-data";
 import { linkedSessionId } from "../domain/linked-sessions";
-import type { WorkLane } from "../domain/work-lanes";
+import { MemoryTopics } from "./memory-topics";
+import { memoryTopicsPort, type TopicsPort } from "./topics-port";
 import { MAX_MESSAGES_PER_SESSION } from "../companion/protocol";
 import { supportsPrInbox, type PrInboxItem, type PrInboxMute, type PrInboxSnapshot, type PrWatchMode } from "../domain/pr-inbox";
 import {
@@ -1951,80 +1952,34 @@ export class MemoryBackend implements Backend {
     return Array.from(this.workstreams.values());
   }
 
-  private workLanes = new Map<string, WorkLane>();
-  /**
-   * Never reset by deletion.
-   *
-   * Sizing ids off the map meant deleting a lane let the next one reuse an
-   * occupied id, silently moving another lane's members into it.
-   */
-  private nextLaneId = 1;
+  /** Public so tests can play the agent's side. */
+  readonly memoryTopics = new MemoryTopics({
+    workstreams: () => [...this.workstreams.values()],
+    projects: () => [...this.projects.values()],
+    tiles: (id) => [...this.tiles.values()].filter((t) => t.workstream_id === id),
+    addWorkstream: (name, directory, over) => this.addWorkstream(name, directory, over),
+    addTile: (id, type, title, config) => this.createTile(id, type, title, config),
+    emit: (event, payload) => {
+      if (typeof window === "undefined") return;
+      (window as unknown as { __WS_EMIT__?: (e: string, p?: unknown) => void }).__WS_EMIT__?.(event, payload);
+    },
+  });
+  private topicsPort = memoryTopicsPort(this.memoryTopics);
 
-  async listWorkLanes(): Promise<WorkLane[]> {
-    return Array.from(this.workLanes.values());
+  topics(): TopicsPort {
+    return this.topicsPort;
   }
 
-  /**
-   * Validation shared by create and rename.
-   *
-   * Guarding only creation let a rename reintroduce everything the guard
-   * existed to prevent — a lane named "none" shadowing the clearing sentinel,
-   * or a case-only duplicate.
-   */
-  private validateLaneName(name: string, allowId?: string): string {
-    const trimmed = name.trim();
-    if (!trimmed) throw new Error("A lane needs a name");
-    // `ws.lane lane=none` means "no lane", so a lane by that name could never
-    // be assigned to. Mirrors the same guard in the Rust backend.
-    if (trimmed.toLowerCase() === "none") {
-      throw new Error(`"${trimmed}" is reserved — it means "no lane". Pick another name.`);
-    }
-    const clash = this.findLaneByName(trimmed);
-    if (clash && clash.id !== allowId) {
-      throw new Error(`A lane named ${clash.name} already exists`);
-    }
-    return trimmed;
+  async createWorkstream(name: string, directory: string, opts?: { projectId?: string; workstreamType?: string; worktreeBranch?: string; topicId?: string }): Promise<Workstream> {
+    return this.addWorkstream(name, directory, {
+      project_id: opts?.projectId || null,
+      workstream_type: opts?.workstreamType || "standalone",
+      worktree_branch: opts?.worktreeBranch || null,
+      ...(opts?.topicId ? { topic_id: opts.topicId } : {}),
+    });
   }
 
-  private findLaneByName(name: string): WorkLane | undefined {
-    const folded = name.trim().toLowerCase();
-    return Array.from(this.workLanes.values()).find(
-      (lane) => lane.name.trim().toLowerCase() === folded,
-    );
-  }
-
-  async createWorkLane(name: string): Promise<WorkLane> {
-    // Idempotent: an existing lane is returned rather than rejected, so the
-    // collision check only bites on rename.
-    const existing = this.findLaneByName(name);
-    if (existing) return existing;
-    const trimmed = this.validateLaneName(name);
-    const lane: WorkLane = { id: `lane-${this.nextLaneId++}`, name: trimmed };
-    this.workLanes.set(lane.id, lane);
-    return lane;
-  }
-
-  async renameWorkLane(id: string, name: string): Promise<void> {
-    const lane = this.workLanes.get(id);
-    if (!lane) return;
-    lane.name = this.validateLaneName(name, id);
-  }
-
-  async deleteWorkLane(id: string): Promise<void> {
-    this.workLanes.delete(id);
-    // Mirrors ON DELETE SET NULL: members survive, re-filed as "No lane".
-    for (const ws of this.workstreams.values()) {
-      if (ws.lane_id === id) ws.lane_id = null;
-    }
-  }
-
-  async assignWorkstreamLane(workstreamId: string, laneId: string | null): Promise<void> {
-    const ws = this.workstreams.get(workstreamId);
-    if (!ws) throw new Error(`No workstream with id ${workstreamId}`);
-    ws.lane_id = laneId;
-  }
-
-  async createWorkstream(name: string, directory: string, opts?: { projectId?: string; workstreamType?: string; worktreeBranch?: string }): Promise<Workstream> {
+  private addWorkstream(name: string, directory: string, over: Partial<Workstream>): Workstream {
     const ws: Workstream = {
       id: generateId(),
       name,
@@ -2033,13 +1988,18 @@ export class MemoryBackend implements Backend {
       git_repo: null,
       git_branch: null,
       status: "active",
-      project_id: opts?.projectId || null,
-      workstream_type: opts?.workstreamType || "standalone",
-      worktree_branch: opts?.worktreeBranch || null,
+      project_id: null,
+      workstream_type: "standalone",
+      worktree_branch: null,
+      topic_id: "",
       created_at: now(),
       updated_at: now(),
+      ...over,
     };
     this.workstreams.set(ws.id, ws);
+    if (!ws.topic_id) ws.topic_id = this.memoryTopics.own(ws.id, name, ws.project_id);
+    else if (ws.project_id) this.memoryTopics.addRepo(ws.topic_id, ws.project_id);
+    this.memoryTopics.settle(ws.topic_id);
     // Auto-create a layout entry
     this.layouts.set(ws.id, {
       workstream_id: ws.id,
@@ -2055,7 +2015,10 @@ export class MemoryBackend implements Backend {
   async updateWorkstream(id: string, updates: Partial<Workstream>): Promise<void> {
     const ws = this.workstreams.get(id);
     if (!ws) throw new Error(`Workstream not found: ${id}`);
+    const before = ws.name;
     Object.assign(ws, updates, { updated_at: now() });
+    if (updates.name) this.memoryTopics.renamed(ws, before);
+    if (updates.status) this.memoryTopics.settle(ws.topic_id);
     // As update_workstream in lib.rs: archiving pauses its schedules (ADR 044).
     if (updates.status === "archived") {
       for (const s of this.schedules.values()) if (s.workstream_id === id) Object.assign(s, { paused: true, revision: s.revision + 1 });
@@ -2132,7 +2095,9 @@ export class MemoryBackend implements Backend {
   }
 
   async deleteWorkstream(id: string): Promise<void> {
+    const topicId = this.workstreams.get(id)?.topic_id;
     this.workstreams.delete(id);
+    if (topicId) this.memoryTopics.settle(topicId);
     this.layouts.delete(id);
     // Remove associated tiles
     for (const [tileId, tile] of this.tiles) {
@@ -2273,6 +2238,8 @@ export class MemoryBackend implements Backend {
       throw new Error("This tile now runs a different Copilot session, so the old one was not started.");
     }
     this.terminals.add(tileId);
+    // As spawn_copilot_session: a first message kept for this session goes with it, once.
+    initialPrompt ??= this.memoryTopics.takeStartPrompt(tileId);
     // A new process gets a new token, which may message the phone again.
     this.phoneBarred.delete(tileId);
     bumpTileGeneration(tileId);
