@@ -33,9 +33,8 @@ const snapshot: PrInboxSnapshot = {
   items: [event()],
   repos: [{
     project_id: "p", repo_name: "Repo", enabled: true, mode: "both",
-    last_checked: null, error: "Run az login",
+    last_checked: null, error: "Run az login", workstream_id: "ws-prs",
   }],
-  mutes: [],
 };
 
 describe("Inbox, pull requests", () => {
@@ -65,7 +64,7 @@ describe("Inbox, pull requests", () => {
   });
 
   it("distinguishes loading, read failure and a genuinely empty inbox", () => {
-    const props = { snapshot: { items: [], repos: [], mutes: [] }, onRead: vi.fn(), onClose: vi.fn() };
+    const props = { snapshot: { items: [], repos: [] }, onRead: vi.fn(), onClose: vi.fn() };
     const { rerender } = render(<PrInboxModal {...props} loading error={null} />);
     expect(screen.getByText("Loading inbox...")).toBeInTheDocument();
     rerender(<PrInboxModal {...props} loading={false} error="Read failed" />);
@@ -121,7 +120,6 @@ describe("Inbox, pull requests", () => {
   describe("grouping a PR's events", () => {
     const busy: PrInboxSnapshot = {
       repos: snapshot.repos,
-      mutes: [],
       items: [
         event({ id: "a", kind: "assigned", discovered_at: "2026-01-01T00:00:00Z", is_read: true }),
         event({ id: "b", kind: "comment", summary: "Dev commented: needs a test", discovered_at: "2026-01-03T00:00:00Z" }),
@@ -186,7 +184,6 @@ describe("Inbox, pull requests", () => {
   describe("hiding read notifications", () => {
     const mixed: PrInboxSnapshot = {
       repos: snapshot.repos,
-      mutes: [],
       items: [
         event({ id: "old", kind: "assigned", is_read: true }),
         event({ id: "new", kind: "comment", summary: "Dev: needs a test" }),
@@ -226,43 +223,36 @@ describe("Inbox, pull requests", () => {
     it("mutes events like one, saying exactly which", async () => {
       const onMute = vi.fn().mockResolvedValue(undefined);
       render(<PrInboxModal snapshot={{ ...snapshot, items: [gate] }} error={null} loading={false}
-        onRead={vi.fn()} onClose={vi.fn()} onMute={onMute} onResetMutes={vi.fn()} />);
+        onRead={vi.fn()} onClose={vi.fn()} onMute={onMute} />);
       fireEvent.click(screen.getByRole("button", { name: 'Stop tracking: Build gate "Comment requirements" passed' }));
       await waitFor(() => expect(onMute).toHaveBeenCalledWith("g"));
     });
 
     it("offers no mute for an event that can't be matched", () => {
       render(<PrInboxModal snapshot={{ ...snapshot, items: [event({ subject: "" })] }} error={null} loading={false}
-        onRead={vi.fn()} onClose={vi.fn()} onMute={vi.fn()} onResetMutes={vi.fn()} />);
+        onRead={vi.fn()} onClose={vi.fn()} onMute={vi.fn()} />);
       expect(screen.queryByRole("button", { name: /^Stop tracking/ })).toBeNull();
     });
 
-    it("lists what is muted and resets it all", async () => {
-      const onResetMutes = vi.fn().mockResolvedValue(2);
-      const mutes = [
-        { kind: "policy" as const, subject: "Comment requirements", outcome: "approved" },
-        { kind: "comment" as const, subject: "Bot", outcome: "" },
-      ];
-      render(<PrInboxModal snapshot={{ ...snapshot, mutes }} error={null} loading={false}
-        onRead={vi.fn()} onClose={vi.fn()} onMute={vi.fn()} onResetMutes={onResetMutes} />);
-      const toggle = screen.getByRole("button", { name: "Muted (2)" });
-      fireEvent.click(toggle);
-      const list = screen.getByTestId("pr-inbox-mutes");
-      expect(within(list).getByText('Build gate "Comment requirements" passed')).toBeInTheDocument();
-      expect(within(list).getByText("Comments by Bot")).toBeInTheDocument();
-      fireEvent.click(within(list).getByRole("button", { name: "Reset all" }));
-      await waitFor(() => expect(onResetMutes).toHaveBeenCalled());
+    it("offers Stop tracking only for a repo a PR reviews thread is configured in", () => {
+      const off = { ...snapshot, items: [gate], repos: [{ ...snapshot.repos[0], workstream_id: null }] };
+      render(<PrInboxModal snapshot={off} error={null} loading={false}
+        onRead={vi.fn()} onClose={vi.fn()} onMute={vi.fn()} />);
+      expect(screen.queryByRole("button", { name: /^Stop tracking/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^Muted/ })).toBeNull();
     });
 
-    it("shows no muted control when nothing is muted", () => {
-      render(<PrInboxModal snapshot={snapshot} error={null} loading={false}
-        onRead={vi.fn()} onClose={vi.fn()} onMute={vi.fn()} onResetMutes={vi.fn()} />);
-      expect(screen.queryByRole("button", { name: /^Muted/ })).toBeNull();
+    it("opens a repo's PR reviews thread, where its mutes are", () => {
+      const onOpenWorkstream = vi.fn();
+      render(<PrInboxModal snapshot={{ ...snapshot, items: [gate] }} error={null} loading={false}
+        onRead={vi.fn()} onClose={vi.fn()} onOpenWorkstream={onOpenWorkstream} />);
+      fireEvent.click(screen.getByTestId("pr-repo-thread-p"));
+      expect(onOpenWorkstream).toHaveBeenCalledWith("ws-prs");
     });
 
     it("reports a failed mute", async () => {
       render(<PrInboxModal snapshot={{ ...snapshot, items: [gate] }} error={null} loading={false}
-        onRead={vi.fn()} onClose={vi.fn()} onMute={vi.fn().mockRejectedValue(new Error("Mute failed"))} onResetMutes={vi.fn()} />);
+        onRead={vi.fn()} onClose={vi.fn()} onMute={vi.fn().mockRejectedValue(new Error("Mute failed"))} />);
       fireEvent.click(screen.getByRole("button", { name: /^Stop tracking/ }));
       await waitFor(() => expect(screen.getByText("Mute failed")).toBeInTheDocument());
     });
@@ -399,13 +389,13 @@ describe("Inbox caught-up message with pipeline runs", () => {
   });
 
   it("doesn't claim everything is read while pipeline runs are unread", () => {
-    render(<PrInboxModal snapshot={{ items: [], repos: [], mutes: [], pipelines: [], pipeline_items: [run("a", false), run("bb", false)] }}
+    render(<PrInboxModal snapshot={{ items: [], repos: [], pipelines: [], pipeline_items: [run("a", false), run("bb", false)] }}
       error={null} loading={false} onRead={vi.fn()} onClose={vi.fn()} />);
     expect(screen.queryByTestId("pr-inbox-caught-up")).not.toBeInTheDocument();
   });
 
   it("counts read runs as hidden when everything is read, and says nothing in the With read view", () => {
-    render(<PrInboxModal snapshot={{ items: [event({ is_read: true })], repos: snapshot.repos, mutes: [], pipelines: [], pipeline_items: [run("a", true)] }}
+    render(<PrInboxModal snapshot={{ items: [event({ is_read: true })], repos: snapshot.repos, pipelines: [], pipeline_items: [run("a", true)] }}
       error={null} loading={false} onRead={vi.fn()} onClose={vi.fn()} />);
     expect(screen.getByTestId("pr-inbox-caught-up")).toHaveTextContent("No unread notifications. 2 read hidden.");
     fireEvent.click(screen.getByRole("button", { name: "With read" }));
@@ -413,7 +403,7 @@ describe("Inbox caught-up message with pipeline runs", () => {
   });
 
   it("counts only the selected kind", () => {
-    render(<PrInboxModal snapshot={{ items: [event({ is_read: false })], repos: snapshot.repos, mutes: [], pipelines: [], pipeline_items: [run("a", true)] }}
+    render(<PrInboxModal snapshot={{ items: [event({ is_read: false })], repos: snapshot.repos, pipelines: [], pipeline_items: [run("a", true)] }}
       error={null} loading={false} onRead={vi.fn()} onClose={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Pipelines" }));
     // The unread PR is in another kind: only the read run is hidden here.
@@ -515,7 +505,7 @@ describe("Inbox, daily digests (ADR 045)", () => {
     runs: [run(12), run(10), run(8, { step: null, step_state: "not_fetched" }), run(5), run(3)],
     is_read: false, created_at: "2026-03-02T12:00:00Z", investigation: null, ...over,
   });
-  const base: PrInboxSnapshot = { items: [], repos: [], mutes: [], pipeline_digests: [
+  const base: PrInboxSnapshot = { items: [], repos: [], pipeline_digests: [
     digest(), digest({ id: "d2", pipeline_id: "p2", pipeline_name: "Deploy-PPE", total: 6, failed: 1, state: "passed_since", runs: [run(22)] }),
   ] };
 
@@ -560,7 +550,7 @@ describe("Inbox, daily digests (ADR 045)", () => {
       automatic: true, started_at: "2026-03-02T12:00:00Z", ended_at: "2026-03-02T12:10:00Z", in_inbox: true, workstream_id: null,
       pipeline_id: "p1", pipeline_name: "CI-Main", session_id: "S", is_read: false, report: digest(), ...over,
     }) as NonNullable<PrInboxSnapshot["pipeline_triages"]>[number];
-    const snapshot: PrInboxSnapshot = { items: [], repos: [], mutes: [], pipeline_triages: [
+    const snapshot: PrInboxSnapshot = { items: [], repos: [], pipeline_triages: [
       entry({}), entry({ id: "t2", status: "inconclusive", verdict: null, summary: null, reason: "The agent needs input to decide", question: "Is FooTest Linux-only?", workstream_id: "ws-2" }),
     ] };
     render(<PrInboxModal snapshot={snapshot} error={null} loading={false} onRead={onRead} onOpenTriage={onOpenTriage} onClose={() => {}} />);
@@ -591,7 +581,7 @@ describe("Inbox, daily digests (ADR 045)", () => {
 });
 
 describe("Inbox, Mute all (ADR 045)", () => {
-  const base: PrInboxSnapshot = { items: [event()], repos: [], mutes: [] };
+  const base: PrInboxSnapshot = { items: [event()], repos: [] };
 
   it("mutes until turned off, or until a chosen time", async () => {
     const onSetMute = vi.fn().mockResolvedValue(undefined);

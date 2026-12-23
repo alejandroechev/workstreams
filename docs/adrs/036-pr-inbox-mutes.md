@@ -10,6 +10,16 @@ date: 2026-10-14
 
 Accepted (2026-10-14). Extends [ADR 031](031-pr-inbox-event-stream.md).
 
+Being superseded by monitors as topics and threads (ADR 067, written at the
+end of that feature): since 2026-12-23 mutes are **per PR reviews thread**,
+in its settings (`config.mutes`, key `kind`, or `kind:subject[:outcome]`
+matched part by part and case-insensitively, until lifted), not global.
+**Stop tracking** writes the rule into the event's repo's threads and reads
+that repo's matching events; **Muted (n)**, **Reset all** and
+`inbox.unmute_all` are gone (the thread's settings list and lift each mute).
+The global rules were copied into every repo's thread on migration, and
+`pr_inbox_mutes` was dropped.
+
 ## Context
 
 The PR inbox reports every settled build gate, vote, comment, assignment and

@@ -749,8 +749,13 @@ export class MemoryPipelines implements PipelinesPort {
       // A step's notice and a run's result can be muted; gates, questions and failures can't.
       const optional = effect.event === "finish" || effect.event === "notice";
       const level = effect.event === "notice" ? ({ failure: "error", "needs-you": "needs-you" } as Record<string, string>)[effect.level ?? ""] ?? "info" : effect.event === "finish" ? "info" : "needs-you";
-      await this.host.postInbox(run.workstreamId, tile, level, clip(headline, 120), body, !optional);
-      this.host.emit("state-changed", { entity: "agent_message", id: "", action: "added" });
+      const def = run.config.template.steps.find((s) => s.id === effect.step);
+      // Its events' source keeps their Inbox entries (the PR inbox).
+      const phoneOnly = effect.event === "notice" && def?.type === "notify" && def.inbox === false;
+      if (!phoneOnly) {
+        await this.host.postInbox(run.workstreamId, tile, level, clip(headline, 120), body, !optional);
+        this.host.emit("state-changed", { entity: "agent_message", id: "", action: "added" });
+      }
       if (phoneWants(run.config.phone, effect.event)) {
         const reply = effect.event === "question" ? "\n\nReply to answer." : effect.event === "gate" ? "\n\nReply “approve” or “stop”." : "";
         const tag = effect.gateId ? ` [${effect.gateId}]` : "";

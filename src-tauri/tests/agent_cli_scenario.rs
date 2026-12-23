@@ -756,42 +756,76 @@ fn repositories_archive_and_restore_through_the_cli() {
 }
 
 // ── Skill drift ────────────────────────────────────────────────────────────
+/// A repo's PR events through its PR reviews thread (monitors as pipelines,
+/// AT-8, AT-14): the thread is made with `pipeline.start`, the poller's events
+/// land in the Inbox, read state survives reconnecting, "Stop tracking"
+/// (`inbox.mute`) is a mute in the thread's settings that `pipeline.get`
+/// shows, a muted event records nothing, pausing the thread stops the
+/// polling, and the old configuration commands point at `pipeline.*`.
 #[test]
-fn inbox_configuration_and_read_state_survive_cli_connections() {
+fn pr_reviews_threads_watch_repos_and_read_state_survives_cli_connections() {
     use workstreams_lib::pr_inbox;
     let dir = scratch_dir("inbox");
     let path = socket_path_in(&dir, 10);
     let db_path = dir.join("ws.db");
     let mut db = workstreams_lib::db::open_db(&db_path).unwrap();
-    db.execute(
+    db.execute_batch(
         "INSERT INTO projects(id,name,directory,git_remote,color,created_at,updated_at)
-        VALUES ('repo','Repo','/repo','https://dev.azure.com/org/proj/_git/repo','#fff','t','t')",
-        [],
+           VALUES ('repo','Repo','/repo','https://dev.azure.com/org/proj/_git/repo','#fff','t','t');
+         INSERT INTO workstreams (id, name, directory, status, created_at, updated_at)
+           VALUES ('ws','Home','/home-ws','active','2026-01-01','2026-01-01');
+         INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at)
+           VALUES ('tile','ws','copilot_session','{}','x','x');
+         INSERT INTO workstreams (id, name, directory, status, mode, created_by_session, created_at, updated_at)
+           VALUES ('ws-prs','Repo PRs','/repo','active','pipeline','tile','2026-01-01','2026-01-01');
+         INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at)
+           VALUES ('tile-prs','ws-prs','pipeline','{}','x','x');",
     )
     .unwrap();
     let identities = std::sync::Arc::new(IdentityRegistry::new());
     let token = identities.issue("tile", "ws");
     let server =
         AgentSocketServer::start(path.clone(), serve_with_db(identities, db_path.clone())).unwrap();
-    let run = |args: &[&str]| {
+    let call = |args: &[&str]| {
         let output = cli()
             .args(args)
             .env(SOCKET_ENV_VAR, &path)
             .env(TOKEN_ENV_VAR, &token)
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["data"].clone()
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
     };
-    run(&["agent", "call", "inbox.configure", "repo=repo", "mode=both"]);
+    let run = |args: &[&str]| {
+        let answer = call(args);
+        assert_eq!(answer["ok"], true, "{answer}");
+        answer["data"].clone()
+    };
+    let gone = call(&["agent", "call", "inbox.configure", "repo=repo", "mode=both"]);
+    assert_eq!(gone["code"], "UNKNOWN_COMMAND");
+    assert!(
+        gone["hint"]
+            .as_str()
+            .unwrap()
+            .contains("template=pr-reviews"),
+        "{gone}"
+    );
+    run(&[
+        "agent",
+        "call",
+        "pipeline.start",
+        "workstream=ws-prs",
+        "template=pr-reviews",
+        r#"inputs={"repository":"repo","watch":"both"}"#,
+    ]);
     let target = pr_inbox::targets(&db).unwrap().remove(0);
-    pr_inbox::apply_snapshot(&mut db, &target, "me", &[]).unwrap();
-    pr_inbox::apply_snapshot(&mut db, &target, "me", &[review(42, "Review")]).unwrap();
+    let root = dir.join("sessions");
+    let poll = |db: &mut rusqlite::Connection, prs: &[pr_inbox::WatchedPr]| {
+        pr_inbox::apply_and_publish(db, &root, &target, "me", prs, &mut vec![]).unwrap()
+    };
+    poll(&mut db, &[]);
+    poll(&mut db, &[review(42, "Review")]);
     let listed = run(&["agent", "call", "inbox.list"]);
+    assert_eq!(listed["repos"][0]["workstream_id"], "ws-prs");
     assert_eq!(listed["items"][0]["pr_id"], 42);
     assert_eq!(listed["items"][0]["kind"], "assigned");
     let id = format!("id={}", listed["items"][0]["id"].as_str().unwrap());
@@ -799,20 +833,49 @@ fn inbox_configuration_and_read_state_survive_cli_connections() {
     drop(db);
     let mut db = workstreams_lib::db::open_db(&db_path).unwrap();
     assert!(pr_inbox::snapshot(&db).unwrap().items[0].is_read);
-    pr_inbox::apply_snapshot(
+    poll(
         &mut db,
-        &target,
-        "me",
         &[review(42, "Review"), review(43, "Since restart")],
-    )
-    .unwrap();
+    );
     assert_eq!(pr_inbox::snapshot(&db).unwrap().items.len(), 2);
     run(&["agent", "call", "inbox.read", &id, "read=false"]);
     let listed = run(&["agent", "call", "inbox.list"]);
     assert_eq!(listed["items"].as_array().unwrap().len(), 2);
     assert_eq!(listed["items"][1]["is_read"], false);
-    run(&["agent", "call", "inbox.configure", "repo=repo", "mode=off"]);
-    assert!(pr_inbox::targets(&db).unwrap().is_empty());
+
+    // Stop tracking: assignments of PRs by this author, in the thread's settings.
+    let muted = run(&["agent", "call", "inbox.mute", &id]);
+    assert_eq!(muted["workstream_ids"][0], "ws-prs", "{muted}");
+    let got = run(&["agent", "call", "pipeline.get", "workstream=ws-prs"]);
+    assert!(
+        got["pipeline"]["config"]["mutes"]["assigned:Author"].is_i64(),
+        "{got}"
+    );
+    poll(
+        &mut db,
+        &[
+            review(42, "Review"),
+            review(43, "Since restart"),
+            review(44, "Muted"),
+        ],
+    );
+    assert_eq!(
+        pr_inbox::snapshot(&db).unwrap().items.len(),
+        2,
+        "a muted event records nothing"
+    );
+
+    run(&[
+        "agent",
+        "call",
+        "pipeline.schedule",
+        "workstream=ws-prs",
+        "paused=true",
+    ]);
+    assert!(
+        pr_inbox::targets(&db).unwrap().is_empty(),
+        "a paused thread is not polled"
+    );
     drop(db);
     drop(server);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -1721,7 +1784,7 @@ fn failure_reports_triage_and_mute_all_through_the_cli() {
     assert_eq!(listed["pipeline_digests"][0]["period"], "last 7 days");
     assert_eq!(listed["triage_cap"], 10);
 
-    // AT-10: mute until a time, unmute; inbox.unmute_all only clears PR mute rules.
+    // AT-10: mute until a time, unmute.
     let muted = run(&[
         "agent",
         "call",
@@ -1729,7 +1792,6 @@ fn failure_reports_triage_and_mute_all_through_the_cli() {
         "until=2999-01-01T08:00:00Z",
     ]);
     assert_eq!(muted["until"], "2999-01-01T08:00:00.000Z");
-    run(&["agent", "call", "inbox.unmute_all"]);
     let listed = run(&["agent", "call", "inbox.list"]);
     assert_eq!(listed["mute"]["muted"], true);
     assert_eq!(listed["mute"]["until"], "2999-01-01T08:00:00.000Z");

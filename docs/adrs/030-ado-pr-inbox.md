@@ -12,6 +12,13 @@ Accepted (2026-09-24). Extended by [ADR 031](031-pr-inbox-event-stream.md),
 which replaces the per-repo opt-in boolean with watch modes and turns the single
 review-assignment notification into a per-pull-request event stream.
 
+Being superseded by monitors as topics and threads (ADR 067, written at the
+end of that feature): since 2026-12-23 which repos are polled is decided by
+**PR reviews** Pipeline threads, not by a per-repo opt-in (`pr_inbox_config`
+is gone; the poller's per-repo state is in `pr_inbox_state`). The polling
+cadence, account scoping, the `az` token path and the ADO host allow-list
+below stay as they are.
+
 ## Context
 
 The PR inbox tells the user when a selected repository needs their review,

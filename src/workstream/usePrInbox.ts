@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import type { Backend } from "../backend/types";
-import type { PrInboxSnapshot, PrWatchMode } from "../domain/pr-inbox";
+import type { PrInboxSnapshot } from "../domain/pr-inbox";
 import type { BranchScope, PipelineMode } from "../domain/pipeline-inbox";
 import type { TriageSetting } from "../domain/pipeline-triage";
 
 export function usePrInbox(backend: Backend) {
-  const [snapshot, setSnapshot] = useState<PrInboxSnapshot>({ items: [], repos: [], mutes: [] });
+  const [snapshot, setSnapshot] = useState<PrInboxSnapshot>({ items: [], repos: [] });
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [revision, setRevision] = useState(0);
@@ -34,11 +34,6 @@ export function usePrInbox(backend: Backend) {
     return () => { disposed = true; clearTimeout(timer); };
   }, [backend, revision]);
 
-  const configure = useCallback(async (projectId: string, mode: PrWatchMode) => {
-    await backend.configurePrInbox(projectId, mode);
-    setRevision((value) => value + 1);
-  }, [backend]);
-
   const setRead = useCallback(async (id: string, isRead: boolean) => {
     await backend.setPrInboxRead(id, isRead);
     setRevision((value) => value + 1);
@@ -47,12 +42,6 @@ export function usePrInbox(backend: Backend) {
   const mute = useCallback(async (id: string) => {
     await backend.mutePrInboxEvent(id);
     setRevision((value) => value + 1);
-  }, [backend]);
-
-  const resetMutes = useCallback(async () => {
-    const cleared = await backend.resetPrInboxMutes();
-    setRevision((value) => value + 1);
-    return cleared;
   }, [backend]);
 
   // Pipelines (ADR 038). Adding asks ADO, so it can take a moment and can fail.
@@ -116,5 +105,5 @@ export function usePrInbox(backend: Backend) {
   /** Re-reads now, e.g. when an agent posted a message (ADR 041). */
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
 
-  return { snapshot, error, loading, refresh, configure, setRead, mute, resetMutes, addPipeline, setPipelineMode, setPipelineBranches, setPipelineRepo, setPipelineTriage, setTriageCap, setPipelineSchedule, setMute, removePipeline, triageNow };
+  return { snapshot, error, loading, refresh, setRead, mute, addPipeline, setPipelineMode, setPipelineBranches, setPipelineRepo, setPipelineTriage, setTriageCap, setPipelineSchedule, setMute, removePipeline, triageNow };
 }

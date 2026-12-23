@@ -25,9 +25,8 @@ interface Props {
   loading: boolean;
   error: string | null;
   onRead: (id: string, isRead: boolean) => Promise<void>;
-  /** Stop tracking events like this one, in every repo (ADR 036). */
+  /** Stop tracking events like this one: a mute in its repo's PR reviews thread (ADR 036). */
   onMute?: (id: string) => Promise<void>;
-  onResetMutes?: () => Promise<unknown>;
   /** Opens the Pipelines manager (ADR 038). */
   onOpenPipelines?: () => void;
   /** Sync server alerts recorded before the Sync server thread (ADR 040), newest first. */
@@ -55,7 +54,7 @@ interface Props {
  * reached from the same sidebar footer, so a different shell read as a
  * different app.
  */
-export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onResetMutes, onOpenPipelines, syncEvents = [], onSyncRead, onTriageNow, onOpenTriage, onSetMute, onOpenWorkstream, onOpenAgentMessage, onClose }: Props) {
+export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onOpenPipelines, syncEvents = [], onSyncRead, onTriageNow, onOpenTriage, onSetMute, onOpenWorkstream, onOpenAgentMessage, onClose }: Props) {
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const toggleExpanded = (id: string) => setExpanded((current) => {
     const next = new Set(current);
@@ -65,8 +64,6 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onReset
   const [starting, setStarting] = useState<ReadonlySet<string>>(new Set());
   const [kind, setKind] = useState<Kind>("all");
   const [actionError, setActionError] = useState<string | null>(null);
-  const [showMutes, setShowMutes] = useState(false);
-  const mutes = snapshot.mutes ?? [];
   const [busy, setBusy] = useState(false);
   const [showRead, setShowRead] = useState(false);
   const [muteMenu, setMuteMenu] = useState(false);
@@ -340,18 +337,6 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onReset
               </button>
             ))}
           </div>
-          {onResetMutes && mutes.length > 0 && (
-            <button
-              aria-expanded={showMutes}
-              data-testid="pr-inbox-muted-toggle"
-              onClick={() => setShowMutes(!showMutes)}
-              title="Events you stopped tracking, in every repo"
-              style={{ ...buttonStyle, display: "inline-flex", alignItems: "center", gap: 4 }}
-            >
-              <BellSlashIcon aria-hidden="true" width={12} height={12} />
-              {`Muted (${mutes.length})`}
-            </button>
-          )}
           <div role="group" aria-label="Show notifications" style={{ display: "flex" }}>
             {([["Unread", false], ["With read", true]] as const).map(([label, value], index) => (
               <button
@@ -378,29 +363,6 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onReset
           <div role="status" data-testid="inbox-muted-banner" style={{ ...noteStyle, display: "flex", alignItems: "center", gap: 8, color: "#f9e2af", background: "#181825" }}>
             <BellSlashIcon aria-hidden="true" width={14} height={14} />
             <span>{banner}</span>
-          </div>
-        )}
-
-        {showMutes && onResetMutes && mutes.length > 0 && (
-          <div data-testid="pr-inbox-mutes" style={{ ...noteStyle, display: "flex", flexDirection: "column", gap: 4 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span style={{ flex: 1 }}>Not tracked in any repo. New events like these are skipped; existing ones were marked read.</span>
-              <button
-                disabled={busy}
-                onClick={() => void act(async () => { await onResetMutes(); setShowMutes(false); })}
-                style={buttonStyle}
-              >
-                Reset all
-              </button>
-            </div>
-            <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "grid", gap: 2 }}>
-              {mutes.map((rule) => (
-                <li key={`${rule.kind}\u0000${rule.subject}\u0000${rule.outcome}`} style={{ color: "#a6adc8" }}>
-                  <span style={kindStyle(rule.kind)}>{PR_EVENT_LABELS[rule.kind] ?? rule.kind}</span>{" "}
-                  {describeMute(rule)}
-                </li>
-              ))}
-            </ul>
           </div>
         )}
 
@@ -542,13 +504,23 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onReset
               <section key={repo.project_id} style={{ borderTop: "1px solid #313244", padding: "10px 12px" }}>
                 <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
                   <h3 style={{ margin: 0, fontSize: 12, fontWeight: 600, color: "#cdd6f4" }}>{repo.repo_name}</h3>
-                  <span style={{ color: "#6c7086", fontSize: 11 }}>
+                  <span style={{ color: "#6c7086", fontSize: 11, flex: 1 }}>
                     {!repo.enabled
                       ? "Notifications off"
                       : `${PR_WATCH_MODE_LABELS[repo.mode]} · ${repo.last_checked
                           ? `last checked ${new Date(repo.last_checked).toLocaleString()}`
                           : "waiting for first successful check"}`}
                   </span>
+                  {repo.workstream_id && onOpenWorkstream && (
+                    <button
+                      data-testid={`pr-repo-thread-${repo.project_id}`}
+                      title="Its PR reviews thread: what it watches, its mutes and its phone notices"
+                      onClick={() => onOpenWorkstream(repo.workstream_id!)}
+                      style={{ ...buttonStyle, padding: "1px 6px", fontSize: 10 }}
+                    >
+                      Open thread
+                    </button>
+                  )}
                 </div>
                 {repo.enabled && repo.error && (
                   <p role="alert" style={{ color: "#f38ba8", fontSize: 11, margin: "6px 0 0" }}>{repo.error}</p>
@@ -623,11 +595,11 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onReset
                           <span style={{ color: "#6c7086", whiteSpace: "nowrap" }}>
                             {new Date(event.discovered_at).toLocaleString()}
                           </span>
-                          {onMute && event.subject && (
+                          {onMute && event.subject && repo.workstream_id && (
                             <button
                               disabled={busy}
                               aria-label={`Stop tracking: ${describeMute(event)}`}
-                              title={`Stop tracking: ${describeMute(event)} (every repo)`}
+                              title={`Stop tracking: ${describeMute(event)} (a mute in ${repo.repo_name}'s PR reviews thread)`}
                               onClick={() => void act(() => onMute(event.id))}
                               style={{ ...buttonStyle, padding: "1px 4px", display: "inline-flex", alignItems: "center" }}
                             >

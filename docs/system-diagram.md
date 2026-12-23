@@ -6,7 +6,7 @@ graph TB
         subgraph Frontend["React Frontend (WebView2)"]
             App["App.tsx<br/>Root shell"]
             Sidebar["WorkstreamSidebar<br/>List/create/switch<br/>loaded set restored at startup (ADR 029)<br/>tiles mount lazily on first visit"]
-            PrInboxUI["Inbox (ADR 030, 031, 038)<br/>per-repo watch mode + one unread badge<br/>PR events grouped per PR<br/>pipeline runs grouped per pipeline + Pipelines manager<br/>read/unread + open ADO<br/>global mutes by kind/subject/outcome (ADR 036)<br/>agent messages grouped per workstream (ADR 041)<br/>failure reports on per-pipeline schedules + triage entries,<br/>Triage now / Open in new workstream (ADR 047), Mute all (ADR 045)<br/>local snapshot refresh every 5s"]
+            PrInboxUI["Inbox (ADR 030, 031, 038)<br/>one unread badge; repos watched by PR reviews threads (Open thread)<br/>PR events grouped per PR<br/>pipeline runs grouped per pipeline + Pipelines manager<br/>read/unread + open ADO<br/>Stop tracking → a mute in the repo's thread (ADR 036)<br/>agent messages grouped per workstream (ADR 041)<br/>failure reports on per-pipeline schedules + triage entries,<br/>Triage now / Open in new workstream (ADR 047), Mute all (ADR 045)<br/>local snapshot refresh every 5s"]
             TileGrid["TileGrid<br/>Adaptive tiling layout"]
             Terminal["TerminalTile<br/>xterm.js + FitAddon + SerializeAddon"]
             RepoExplorer["RepoExplorerTile<br/>Files / Diff / Log / Hooks / Search<br/>opens files other tiles ask for (explorer-nav, ADR 066)"]
@@ -43,7 +43,7 @@ graph TB
             DiffOrderRS["diff_order.rs (ADR 032)<br/>exact-file-set check<br/>file-set + content fingerprints<br/>freshness: current / content / files"]
             TopicsRS["topics.rs (ADR 063)<br/>topics, tags, repos, links, append-only topic_log<br/>triggers: every workstream has one topic<br/>one-time migration from lanes, after a backup"]
             HandoffRS["handoff.rs + session_fork.rs (ADR 063)<br/>plan (locked) → make (unlocked) → record (locked)<br/>start_prompts: first messages, handed over once<br/>agent_asks: briefs, full forks, Finish<br/>full fork: copies ~/.copilot/session-state/&lt;id&gt;, then checks it opens"]
-            PrInboxRS["pr_inbox.rs + pipeline_inbox.rs<br/>one app-lifetime polling worker, 120s<br/>pipelines added by link, checked after PRs (ADR 038)<br/>pipeline_digest.rs: scheduled failure reports + step fetch (ADR 045, 047)<br/>pipeline_triage.rs: headless triage via periodic_runner,<br/>hidden worktrees, verdict, cap, cleanup (ADR 047)<br/>inbox_mute.rs: one gate for every Inbox writer<br/>az token + strict ADO HTTP targets<br/>reviewer/author search + deep poll (cap 25)<br/>diff engine: comments, votes, gates, closure"]
+            PrInboxRS["pr_inbox.rs + pipeline_inbox.rs<br/>one app-lifetime polling worker, 120s<br/>repos = those PR reviews threads watch; each event → pr_event,<br/>recorded only when a thread took it (thread mutes)<br/>pipelines added by link, checked after PRs (ADR 038)<br/>pipeline_digest.rs: scheduled failure reports + step fetch (ADR 045, 047)<br/>pipeline_triage.rs: headless triage via periodic_runner,<br/>hidden worktrees, verdict, cap, cleanup (ADR 047)<br/>inbox_mute.rs: one gate for every Inbox writer<br/>az token + strict ADO HTTP targets<br/>reviewer/author search + deep poll (cap 25)<br/>diff engine: comments, votes, gates, closure"]
             AgentCliRS["agent_cli.rs<br/>workstreams agent ...<br/>JSON stdout / human stderr / exit codes"]
             DbRS["db.rs<br/>SQLite schema + WAL<br/>retires the ADR 066 tables once, after a backup"]
             FileSystemProvider["FileSystemProvider trait<br/>OS / InMemory impls"]
@@ -52,7 +52,7 @@ graph TB
 
     subgraph Storage["Persistence"]
         AppDB["workstreams.db<br/>(SQLite — workstreams, tiles, layouts, scrollback<br/>+ command_log audit/telemetry<br/>+ topics / tags / topic_log (ADR 063)<br/>+ start_prompts / agent_asks<br/>+ diff_orders<br/>+ diagram_boards / diagram_additions<br/>+ pair_boards (ADR 062)<br/>+ pipelines / pipeline_runs / pipeline_run_log<br/>+ pipeline_run_todo_history (ADR 064, 050))"]
-        PrInboxDB["workstreams.db inbox state<br/>pr_inbox_config / baselines / seen / events<br/>pipeline_watches / pipeline_events<br/>pipeline_digests / pipeline_digest_runs (ADR 045)<br/>pipeline_triages / pipeline_triage_starts (ADR 047)<br/>agent_messages / inbox_tombstones (ADR 041)<br/>read entries expire after 5 days, startup + hourly<br/>role-scoped baselines + per-PR sub-state<br/>account-scoped dedup + durable read state"]
+        PrInboxDB["workstreams.db inbox state<br/>pr_inbox_state / baselines / seen / events<br/>pipeline_watches / pipeline_events<br/>pipeline_digests / pipeline_digest_runs (ADR 045)<br/>pipeline_triages / pipeline_triage_starts (ADR 047)<br/>agent_messages / inbox_tombstones (ADR 041)<br/>read entries expire after 5 days, startup + hourly<br/>role-scoped baselines + per-PR sub-state<br/>account-scoped dedup + durable read state"]
         CopilotDB["~/.copilot/session-store.db<br/>(read-only enrichment)"]
         CopilotSessionDB["~/.copilot/session-state/&lt;id&gt;/session.db<br/>(bound session — file_comments, RW)"]
     end
@@ -92,8 +92,9 @@ graph TB
     PhoneApp -- "Automerge sync over WebSocket" --> CompanionDoc
     App --> PrInboxUI
     Sidebar --> PrInboxUI
-    PrInboxUI -- "Tauri: configure / snapshot / read state" --> PrInboxRS
-    AgentRegistryRS -- "inbox.configure / list / read / message / pipeline_* / triage / triage_cap / mute_all_*" --> PrInboxRS
+    PrInboxUI -- "Tauri: snapshot / read state / Stop tracking" --> PrInboxRS
+    AgentRegistryRS -- "inbox.list / read / mute / message / pipeline_* / triage / triage_cap / mute_all_*" --> PrInboxRS
+    PrInboxRS -- "deliver_event (pr_event, repo) · mutes into the repo's thread" --> PipelinesRS
     App --> PlanningUI["Planning view (ADR 039)<br/>Sprint · Features · Plan sprint · Plan feature<br/>draft → Publish to ADO"]
     PlanningUI -- "Tauri: planning_*" --> PlanningRS["ado_planning.rs<br/>team link, WIQL + batch reads<br/>draft in settings; publish with test /rev"]
     AgentRegistryRS -- "planning.*" --> PlanningRS

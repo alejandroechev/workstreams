@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, fireEvent, within, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, within } from "@testing-library/react";
 import { describe, it, expect, vi } from "vitest";
 
 import { RepoManagerModal } from "../RepoManagerModal";
@@ -47,38 +47,11 @@ const baseProps = {
 };
 
 describe("RepoManagerModal", () => {
-  it("offers opt-in for ADO only and reports configuration errors", async () => {
-    const configure = vi.fn().mockRejectedValue(new Error("Could not save notifications"));
+  it("has no PR notification settings: a repo's PRs are watched by its PR reviews thread", () => {
     render(<RepoManagerModal {...baseProps}
-      projects={[project("p1", "ADO", { git_remote: "https://dev.azure.com/o/p/_git/r" }), project("p2", "Local")]}
-      inboxRepos={[]} onConfigureInbox={configure} />);
-    const mode = screen.getByTestId("repo-inbox-mode");
-    expect(mode).toHaveValue("off");
-    fireEvent.change(mode, { target: { value: "both" } });
-    await waitFor(() => expect(configure).toHaveBeenCalledWith("p1", "both"));
-    expect(await screen.findByText("Could not save notifications")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("repo-manager-row-p2"));
-    expect(screen.getByTestId("repo-inbox-mode")).toBeDisabled();
-  });
-
-  /**
-   * The selector is the only place the distinction between "watch my reviews"
-   * and "watch what I opened" is expressed, and picking the wrong one silently
-   * produces the wrong notifications for days.
-   */
-  it("reflects the saved watch mode and offers every choice", async () => {
-    const configure = vi.fn().mockResolvedValue(undefined);
-    render(<RepoManagerModal {...baseProps}
-      projects={[project("p1", "ADO", { git_remote: "https://dev.azure.com/o/p/_git/r" })]}
-      inboxRepos={[{ project_id: "p1", repo_name: "ADO", enabled: true, mode: "author",
-        last_checked: null, error: null }]}
-      onConfigureInbox={configure} />);
-    const mode = screen.getByTestId("repo-inbox-mode");
-    expect(mode).toHaveValue("author");
-    expect(within(mode).getAllByRole("option").map((o) => o.getAttribute("value")))
-      .toEqual(["off", "reviewer", "author", "both"]);
-    fireEvent.change(mode, { target: { value: "off" } });
-    await waitFor(() => expect(configure).toHaveBeenCalledWith("p1", "off"));
+      projects={[project("p1", "ADO", { git_remote: "https://dev.azure.com/o/p/_git/r" })]} />);
+    expect(screen.queryByTestId("repo-inbox-mode")).toBeNull();
+    expect(screen.queryByText("PR notifications")).toBeNull();
   });
 
   it("lists every repo with its active workstream count", () => {

@@ -18,7 +18,8 @@ async function setup() {
   b.seedPipelineDefinition({ organization: "skype", project: "SCC", definition_id: 2, name: "Daily" });
   const ci = await b.addPipelineWatch("https://dev.azure.com/skype/SCC/_build?definitionId=1", "failures");
   const daily = await b.addPipelineWatch("https://dev.azure.com/skype/SCC/_build?definitionId=2", "failure_report");
-  b.recordPrInboxEvent(comment("before", { project_id: repo.id }));
+  await b.startPrReviewsThread(repo.id);
+  await b.recordPrInboxEvent(comment("before", { project_id: repo.id }));
   return { b, repo, ws, tile, ci, daily, setNow: (d: Date) => { now = d; } };
 }
 
@@ -32,7 +33,7 @@ describe("MemoryBackend Mute all", () => {
     const { b, repo, ws, tile, ci, daily, setNow } = await setup();
     expect(await count(b)).toBe(1);
     expect(await b.setInboxMute(true)).toEqual({ muted: true, until: null });
-    b.recordPrInboxEvent(comment("muted-comment", { project_id: repo.id, summary: "Dev commented: muted" }));
+    await b.recordPrInboxEvent(comment("muted-comment", { project_id: repo.id, summary: "Dev commented: muted" }));
     b.finishPipelineRun(ci.id, { id: 1, number: "1", result: "failed", branch: "main", finished_at: new Date(2100, 2, 1, 10).toISOString() });
     b.finishPipelineRun(daily.id, { id: 2, number: "2", result: "failed", branch: "main", finished_at: new Date(2100, 2, 1, 10).toISOString() });
     expect(b.postAgentMessage(ws.id, tile.id, "done", "Finished")).toBeNull();
@@ -45,12 +46,12 @@ describe("MemoryBackend Mute all", () => {
     expect((await b.getPrInbox()).mute).toEqual({ muted: true, until: null });
 
     await b.setInboxMute(false);
-    b.recordPrInboxEvent(comment("muted-comment-again", { project_id: repo.id, summary: "Dev commented: muted" }));
+    await b.recordPrInboxEvent(comment("muted-comment-again", { project_id: repo.id, summary: "Dev commented: muted" }));
     b.finishPipelineRun(ci.id, { id: 1, number: "1", result: "failed", branch: "main", finished_at: new Date(2100, 2, 1, 10).toISOString() });
     setNow(new Date(2100, 2, 3, 9, 0));
     b.runDigestPass();
     expect(await count(b)).toBe(1);
-    b.recordPrInboxEvent(comment("new", { project_id: repo.id, summary: "Dev commented: new", discovered_at: new Date(2100, 2, 3, 9, 30).toISOString() }));
+    await b.recordPrInboxEvent(comment("new", { project_id: repo.id, summary: "Dev commented: new", discovered_at: new Date(2100, 2, 3, 9, 30).toISOString() }));
     expect(await count(b)).toBe(2);
   });
 
@@ -90,8 +91,8 @@ describe("MemoryBackend Mute all", () => {
     await b.setInboxMute(true);
     setNow(new Date(2100, 2, 2, 10, 0));
     await b.setInboxMute(false);
-    b.recordPrInboxEvent(comment("during", { project_id: repo.id, summary: "Dev commented: during", discovered_at: new Date(2100, 2, 1, 12).toISOString() }));
-    b.recordPrInboxEvent(comment("after", { project_id: repo.id, summary: "Dev commented: after", discovered_at: new Date(2100, 2, 2, 11).toISOString() }));
+    await b.recordPrInboxEvent(comment("during", { project_id: repo.id, summary: "Dev commented: during", discovered_at: new Date(2100, 2, 1, 12).toISOString() }));
+    await b.recordPrInboxEvent(comment("after", { project_id: repo.id, summary: "Dev commented: after", discovered_at: new Date(2100, 2, 2, 11).toISOString() }));
     expect((await b.getPrInbox()).items.map((i) => i.id).sort()).toEqual(["after", "before"]);
   });
 });

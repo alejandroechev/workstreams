@@ -68,7 +68,7 @@ test("AT-9: Mute all drops every source, keeps the old entries, and nothing repl
   for (const title of ["One", "Two", "Three"]) await call(page, "postAgentMessage", ws.id, tile.id, "info", title, "");
   await expect(page.getByTestId("pr-inbox-unread")).toHaveText("3", SNAPSHOT);
   const repo = (await call<Array<{ id: string }>>(page, "listProjects"))[0];
-  await call(page, "configurePrInbox", repo.id, "both");
+  await call(page, "startPrReviewsThread", repo.id);
   await call(page, "seedPipelineDefinition", { organization: "skype", project: "SCC", definition_id: 1, name: "CI", default_branch: "main" });
   await call(page, "seedPipelineDefinition", { organization: "skype", project: "SCC", definition_id: 2, name: "Daily", default_branch: "main" });
   const ci = (await call<{ id: string }>(page, "addPipelineWatch", "https://dev.azure.com/skype/SCC/_build?definitionId=1", "failures")).id;

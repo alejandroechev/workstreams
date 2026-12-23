@@ -6,6 +6,8 @@ import {
   isPrWatchMode,
   PR_WATCH_MODES,
   describeMute,
+  describeMuteKey,
+  prMuteKey,
   type PrInboxItem,
 } from "../pr-inbox";
 
@@ -120,6 +122,17 @@ describe("describing a mute rule", () => {
     expect(describeMute({ kind: "assigned", subject: "Bot", outcome: "" })).toBe("Review requests on PRs by Bot");
     expect(describeMute({ kind: "closed", subject: "Bot", outcome: "completed" })).toBe("PRs by Bot completed");
     expect(describeMute({ kind: "closed", subject: "Bot", outcome: "abandoned" })).toBe("PRs by Bot abandoned");
+  });
+
+  it("is a thread's mute key, kind:subject[:outcome], read back in the same words", () => {
+    expect(prMuteKey({ kind: "policy", subject: "Build: CI", outcome: "approved" })).toBe("policy:Build: CI:approved");
+    expect(prMuteKey({ kind: "comment", subject: "Pat", outcome: "" })).toBe("comment:Pat");
+    expect(describeMuteKey("policy:Build: CI:approved")).toBe('Build gate "Build: CI" passed');
+    expect(describeMuteKey("vote:Dev:-5")).toBe("Dev is waiting for the author");
+    expect(describeMuteKey("comment:Pat: the bot")).toBe("Comments by Pat: the bot");
+    expect(describeMuteKey("assigned:Bot")).toBe("Review requests on PRs by Bot");
+    expect(describeMuteKey("unknown:thing")).toBe("unknown:thing");
+    expect(describeMuteKey("vote")).toBe("vote");
   });
 
   it("falls back to the raw rule for anything unexpected", () => {

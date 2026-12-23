@@ -9,7 +9,7 @@ import { TauriPairPilot } from "./tauri-pair-pilot";
 import { TauriPairBoards } from "./tauri-pair-boards";
 import type { PairBoardsPort, PairPilotPort } from "../domain/pair-pilot/types";
 import { tauriTopics, type TopicsPort } from "./topics-port";
-import type { PrInboxSnapshot, PrWatchMode, PrInboxMute } from "../domain/pr-inbox";
+import type { PrInboxSnapshot, PrInboxMute } from "../domain/pr-inbox";
 import type { BranchScope, PipelineMode, PipelineStatus } from "../domain/pipeline-inbox";
 import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem } from "../domain/sync-monitor";
 import type { InboxMuteState } from "../domain/inbox-mute";
@@ -27,10 +27,6 @@ import type {
 export class TauriBackend implements Backend {
   async getPrInbox(): Promise<PrInboxSnapshot> {
     return invoke<PrInboxSnapshot>("get_pr_inbox");
-  }
-
-  async configurePrInbox(projectId: string, mode: PrWatchMode): Promise<void> {
-    await invoke("configure_pr_inbox", { projectId, mode });
   }
 
   async setPrInboxRead(id: string, isRead: boolean): Promise<void> {
@@ -151,10 +147,6 @@ export class TauriBackend implements Backend {
 
   async mutePrInboxEvent(id: string): Promise<PrInboxMute> {
     return invoke<PrInboxMute>("mute_pr_inbox_event", { id });
-  }
-
-  async resetPrInboxMutes(): Promise<number> {
-    return invoke<number>("reset_pr_inbox_mutes");
   }
 
   async listProjects(): Promise<Project[]> {

@@ -5,7 +5,7 @@ import { STATUS_COLORS, type StatusLevel } from "../domain/sync-monitor";
 import { useState, useRef, useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type { Project, Workstream } from "../domain/types";
-import type { PrInboxRepo, PrWatchMode } from "../domain/pr-inbox";
+import type { PrInboxRepo } from "../domain/pr-inbox";
 import {
   isArchived,
   isSingle,
@@ -104,7 +104,6 @@ interface Props {
   inboxMuted?: boolean;
   inboxRepos?: PrInboxRepo[];
   inboxError?: string | null;
-  onConfigureInbox?: (projectId: string, mode: PrWatchMode) => Promise<void>;
   onCreateProject: () => void;
   onImportProject: () => void;
   /** Opens the Start dialog (Conversation, Pairing or Pipeline). */
@@ -233,7 +232,6 @@ export default function WorkstreamSidebar({
   inboxMuted = false,
   inboxRepos,
   inboxError,
-  onConfigureInbox,
   onCreateProject,
   onImportProject,
   onCreateWorkstream,
@@ -1104,9 +1102,6 @@ export default function WorkstreamSidebar({
           onCreateProject={() => { setShowRepoManager(false); onCreateProject(); }}
           onImportProject={() => { setShowRepoManager(false); onImportProject(); }}
           commandPlaceholder={getAppSettings().copilotCommand}
-          inboxRepos={inboxRepos}
-          inboxError={inboxError}
-          onConfigureInbox={onConfigureInbox}
         />
       )}
 

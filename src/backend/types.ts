@@ -7,7 +7,7 @@ import type { TopicsPort } from "./topics-port";
 import type { PipelineRun, PipelineRunDetail } from "../domain/pipeline-engine";
 import type { PipelineConfig, PipelineSettings, PipelineTemplate, StoredMonitorEvent, TemplateEntry } from "../domain/pipelines";
 import type { PairBoardsPort, PairPilotPort } from "../domain/pair-pilot/types";
-import type { PrInboxMute, PrInboxSnapshot, PrWatchMode } from "../domain/pr-inbox";
+import type { PrInboxMute, PrInboxSnapshot } from "../domain/pr-inbox";
 import type { BranchScope, PipelineMode, PipelineStatus } from "../domain/pipeline-inbox";
 import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem } from "../domain/sync-monitor";
 import type { InboxMuteState } from "../domain/inbox-mute";
@@ -44,12 +44,12 @@ export interface TodoCommit { hash: string; short_hash: string; message: string;
 
 export interface Backend {
   getPrInbox(): Promise<PrInboxSnapshot>;
-  configurePrInbox(projectId: string, mode: PrWatchMode): Promise<void>;
   setPrInboxRead(id: string, isRead: boolean): Promise<void>;
-  /** Stops tracking events like this one, in every repo; marks the matching ones read (ADR 036). */
+  /**
+   * Stops tracking events like this one (ADR 036): a mute in its repo's PR
+   * reviews threads' settings; marks the repo's matching ones read.
+   */
   mutePrInboxEvent(id: string): Promise<PrInboxMute>;
-  /** Clears every mute; returns how many there were. */
-  resetPrInboxMutes(): Promise<number>;
   /** Watches the ADO pipeline a pipeline or run link points at (ADR 038). Default mode: failures. */
   addPipelineWatch(url: string, mode?: PipelineMode): Promise<PipelineStatus>;
   /** Changes what a watched pipeline notifies; runs that finished before never replay. `schedule` is for failure_report (ADR 047). */

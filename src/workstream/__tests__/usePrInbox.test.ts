@@ -22,7 +22,7 @@ describe("global inbox snapshot subscription", () => {
     expect(read).toHaveBeenCalledTimes(2);
   });
 
-  it("surfaces read errors, retries and refreshes after configuration", async () => {
+  it("surfaces read errors, retries, and shows a repo once a PR reviews thread watches it", async () => {
     vi.useFakeTimers();
     const backend = new MemoryBackend();
     const project = await backend.createProject("Repo", "/repo");
@@ -33,24 +33,23 @@ describe("global inbox snapshot subscription", () => {
     expect(result.current.error).toBe("Database unavailable");
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
     expect(result.current.error).toBeNull();
-    await act(async () => { await result.current.configure(project.id, "both"); });
-    expect(result.current.snapshot.repos[0].enabled).toBe(true);
-    expect(result.current.snapshot.repos[0].mode).toBe("both");
+    const thread = await backend.startPrReviewsThread(project.id);
+    await act(async () => { result.current.refresh(); });
+    expect(result.current.snapshot.repos[0]).toMatchObject({ enabled: true, mode: "both", workstream_id: thread });
     await expect(result.current.setRead("missing", true)).rejects.toThrow("not found");
     await expect(result.current.mute("missing")).rejects.toThrow("not found");
-    await act(async () => { expect(await result.current.resetMutes()).toBe(0); });
   });
 
   it("does not overlap reads or apply a response after unmount", async () => {
     vi.useFakeTimers();
     const backend = new MemoryBackend();
-    let resolve!: (value: { items: []; repos: []; mutes: [] }) => void;
+    let resolve!: (value: { items: []; repos: [] }) => void;
     const read = vi.spyOn(backend, "getPrInbox").mockImplementation(() => new Promise((r) => { resolve = r; }));
     const { unmount } = renderHook(() => usePrInbox(backend));
     await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
     expect(read).toHaveBeenCalledTimes(1);
     unmount();
-    await act(async () => { resolve({ items: [], repos: [], mutes: [] }); });
+    await act(async () => { resolve({ items: [], repos: [] }); });
     expect(vi.getTimerCount()).toBe(0);
   });
 });

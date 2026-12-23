@@ -177,15 +177,24 @@ test("AT-4: a Notify step posts the event without a Copilot process", async ({ p
   await start(page, { projects: true });
   const prs = await startMonitor(page, "App PRs", "pr-reviews", async (p) => { await p.getByTestId("pipeline-input-repository").selectOption({ label: "Demo" }); });
   const repo = (await backend<Array<{ id: string; name: string }>>(page, "listProjects")).find((p) => p.name === "Demo")!.id;
-  const run = (await pipes<{ started: string[] }>(page, "deliverEvent", {
-    source: "pr_event", subject: repo, dedupKey: "pr-9:c1", title: "Ana commented on PR 9", payload: { detail: "One nit on the README." }, at: Date.now(),
-  })).started[0];
+  // PR threads notify as before (the Inbox only) until the phone is turned on.
+  expect((await pipes<{ config: { phone: string } }>(page, "settings", prs.id)).config.phone).toBe("none");
+  await pipes(page, "setSettings", prs.id, { ...(await pipes<{ config: Json }>(page, "settings", prs.id)).config, phone: "every" });
+  // The PR poller's event: the Inbox's Pull requests section keeps the entry,
+  // and the thread's Notify step tells the phone.
+  await backend(page, "recordPrInboxEvent", {
+    id: "c1", project_id: repo, repo_name: "Demo", pr_id: 9, kind: "comment", title: "Fix the README", author: "Me",
+    summary: "Ana commented: One nit on the README.", url: "https://dev.azure.com/o/p/_git/demo/pullrequest/9", is_read: false,
+    discovered_at: new Date().toISOString(), subject: "Ana", outcome: "",
+  });
   await expect.poll(async () => (await runs(page, prs.id)).map((r) => r.status)).toEqual(["done"]);
-  expect(await spawnLog(page, run)).toEqual([]);
-  const items = await inbox(page, prs.id);
-  expect(items).toHaveLength(1);
-  expect(items[0].body).toContain("1. Ana commented on PR 9\n   One nit on the README.");
-  expect(await phone(page, prs.id)).toHaveLength(1);
+  expect(await spawnLog(page, (await runs(page, prs.id))[0].id)).toEqual([]);
+  const items = (await backend<{ items: Array<{ id: string }> }>(page, "getPrInbox")).items;
+  expect(items.map((i) => i.id)).toEqual(["c1"]);
+  expect(await inbox(page, prs.id)).toEqual([]);
+  const texts = await phone(page, prs.id);
+  expect(texts).toHaveLength(1);
+  expect(texts[0]).toContain("1. PR #9 Fix the README\n   Ana commented: One nit on the README.");
 });
 
 test("AT-5: a thread's 24-hour cap skips the third event with the reason, and a hung step stops at the timeout", async ({ page }) => {

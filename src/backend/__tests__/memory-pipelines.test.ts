@@ -365,13 +365,24 @@ describe("monitor events (mirror of pipeline_events.rs)", () => {
   });
 
   it("runs a Notify-only thread without spawning Copilot", async () => {
-    const { backend, ws, p } = await thread(prs());
-    const run = (await p.deliverEvent({ source: "pr_event", subject: "repo-1", dedupKey: "c1", title: "New comment on PR 9", payload: { detail: "One nit." }, at: Date.now() })).started[0];
+    const { backend, ws, p } = await thread(defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "sync-server")!));
+    const run = (await p.deliverEvent({ source: "sync_problem", subject: "server", dedupKey: "cpu-1", title: "CPU at 95%", payload: { kind: "cpu", detail: "Look at the box." }, at: Date.now() })).started[0];
     await until(() => runOf(p, run), (r) => r.status === "done");
     expect(p.spawnLog(run)).toEqual([]);
     const items = (await inbox(backend)).filter((m) => m.workstream_id === ws.id);
     expect(items).toHaveLength(1);
-    expect(items[0].body).toContain("1. New comment on PR 9\n   One nit.");
+    expect(items[0].body).toContain("1. CPU at 95%\n   Look at the box.");
+  });
+
+  it("sends a PR reviews thread's notice to the phone only, once turned on: the PR inbox keeps the Inbox entry", async () => {
+    expect(prs().phone).toBe("none");
+    const { backend, ws, p } = await thread({ ...prs(), phone: "every" });
+    const run = (await p.deliverEvent({ source: "pr_event", subject: "repo-1", dedupKey: "c1", title: "New comment on PR 9", payload: { detail: "One nit." }, at: Date.now() })).started[0];
+    await until(() => runOf(p, run), (r) => r.status === "done");
+    expect(p.spawnLog(run)).toEqual([]);
+    expect((await inbox(backend)).filter((m) => m.workstream_id === ws.id)).toEqual([]);
+    const phone = (await backend.companionListSessions()).find((t) => t.tileId === `pipeline:${ws.id}`);
+    expect(phone?.messages.map((m) => m.text)).toEqual([expect.stringContaining("1. New comment on PR 9\n   One nit.")]);
   });
 
   it("skips an event over the 24-hour cap with the reason, trims old runs, and stops a step at the timeout", async () => {

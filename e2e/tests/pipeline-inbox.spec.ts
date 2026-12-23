@@ -132,7 +132,7 @@ test("AT-6/AT-8/AT-9: no history replay; one Inbox with PRs and pipelines; openi
   await page.evaluate(async () => {
     const backend = (window as unknown as { __WS_BACKEND__: MemoryBackend }).__WS_BACKEND__;
     const repo = (await backend.listProjects()).find((p) => p.name === "ADO repo")!;
-    await backend.configurePrInbox(repo.id, "both");
+    await backend.startPrReviewsThread(repo.id);
     backend.seedPrInboxItems([{ id: "c1", project_id: repo.id, repo_name: repo.name, pr_id: 412, kind: "comment",
       title: "Add lane toggle", author: "Maria", summary: "Maria: nice", url: "https://dev.azure.com/o/p/_git/r/pullrequest/412",
       is_read: false, discovered_at: new Date().toISOString(), subject: "Maria", outcome: "" }]);

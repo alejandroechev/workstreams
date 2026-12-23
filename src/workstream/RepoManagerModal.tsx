@@ -2,14 +2,6 @@ import { useEffect, useMemo, useState } from "react";
 import { XMarkIcon } from "@heroicons/react/24/outline";
 
 import type { Project, Workstream } from "../domain/types";
-import {
-  supportsPrInbox,
-  isPrWatchMode,
-  PR_WATCH_MODES,
-  PR_WATCH_MODE_LABELS,
-  type PrInboxRepo,
-  type PrWatchMode,
-} from "../domain/pr-inbox";
 import { PROJECT_PRESET_COLORS, isCustomProjectColor } from "../domain/colors";
 import {
   filterRepositories,
@@ -35,9 +27,6 @@ export interface RepoManagerModalProps {
   onImportProject: () => void;
   /** Global Copilot command, shown as the placeholder when a repo inherits it. */
   commandPlaceholder?: string;
-  inboxRepos?: PrInboxRepo[];
-  inboxError?: string | null;
-  onConfigureInbox?: (projectId: string, mode: PrWatchMode) => Promise<void>;
 }
 
 /**
@@ -59,9 +48,6 @@ export function RepoManagerModal({
   onCreateProject,
   onImportProject,
   commandPlaceholder = "inherit global",
-  inboxRepos,
-  inboxError,
-  onConfigureInbox,
 }: RepoManagerModalProps) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<RepositoryFilter>("not_archived");
@@ -70,8 +56,6 @@ export function RepoManagerModal({
   const [name, setName] = useState(initialProject?.name ?? "");
   const [color, setColor] = useState(initialProject?.color ?? "#89b4fa");
   const [command, setCommand] = useState(initialProject?.copilot_command ?? "");
-  const [inboxSaving, setInboxSaving] = useState(false);
-  const [inboxSaveError, setInboxSaveError] = useState<{ projectId: string; message: string } | null>(null);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -110,7 +94,6 @@ export function RepoManagerModal({
   }, [selectedId, visible]);
 
   const selectedProject = projects.find((project) => project.id === selectedId);
-  const inboxRepo = inboxRepos?.find((repo) => repo.project_id === selectedId);
 
   const select = (p: Project) => {
     setSelectedId(p.id);
@@ -360,43 +343,6 @@ export function RepoManagerModal({
                 >
                   {selectedProject.archived ? "Restore repo" : "Archive repo"}
                 </button>
-              )}
-              {selectedProject && onConfigureInbox && (
-                <div style={{ borderTop: "1px solid #313244", marginTop: 16, paddingTop: 12, fontSize: 11, color: "#a6adc8" }}>
-                  <label style={labelStyle} htmlFor="repo-inbox-mode">PR notifications</label>
-                  <select
-                    id="repo-inbox-mode"
-                    data-testid="repo-inbox-mode"
-                    value={inboxRepo?.enabled ? inboxRepo.mode : "off"}
-                    disabled={inboxSaving || !inboxRepos || !!inboxError || (!inboxRepo?.enabled && !supportsPrInbox(selectedProject.git_remote))}
-                    onChange={async (event) => {
-                      const projectId = selectedProject.id;
-                      const next = event.target.value;
-                      if (!isPrWatchMode(next)) return;
-                      setInboxSaving(true);
-                      setInboxSaveError(null);
-                      try { await onConfigureInbox(projectId, next); }
-                      catch (error) { setInboxSaveError({ projectId, message: String(error instanceof Error ? error.message : error) }); }
-                      finally { setInboxSaving(false); }
-                    }}
-                    style={{ ...inputStyle, width: "auto" }}
-                  >
-                    {PR_WATCH_MODES.map((mode) => (
-                      <option key={mode} value={mode}>{PR_WATCH_MODE_LABELS[mode]}</option>
-                    ))}
-                  </select>
-                  <p>ADO only. Uses your Azure CLI account (<code>az login</code>). Saved immediately.</p>
-                  <p>
-                    Watched PRs report new comments from others, vote changes, build-gate outcomes and
-                    closure. The first check of a repo — and of each PR — is silent, so turning this on
-                    never replays history. Archiving a repo does not turn notifications off.
-                  </p>
-                  {(inboxError || inboxRepo?.error || inboxSaveError?.projectId === selectedId) && (
-                    <p role="alert" style={{ color: "#f38ba8" }}>
-                      {inboxError ?? (inboxSaveError?.projectId === selectedId ? inboxSaveError.message : inboxRepo?.error)}
-                    </p>
-                  )}
-                </div>
               )}
             </div>
           </div>

@@ -301,23 +301,34 @@ workstreams agent call inbox.mute_all_on until=2026-12-01T08:00:00Z
 workstreams agent call inbox.mute_all_off
 ```
 
-`inbox.list` reports it as `mute`. `inbox.unmute_all` is different: it clears
-the PR "Stop tracking" rules.
+`inbox.list` reports it as `mute`. A PR reviews thread's own mutes are in its
+settings (below).
 
 ### Pull requests
 
 The PR part of the Inbox collects Azure DevOps pull request activity as a
-stream of events, grouped per pull request. In **Repos**, select an ADO repo and
-pick a **PR notifications** mode. The selector saves immediately, independently of
-**Save changes**. Install Azure CLI and run `az login` with the account that can
-access the repository.
+stream of events, grouped per pull request. A repository is watched by its
+**PR reviews thread** (monitors as pipelines): a Pipeline-mode workstream in the
+**PR reviews** topic, started from the **PR reviews** template with the
+repository and which pull requests to watch. Its settings hold its mutes, its
+phone notices and its limits; pausing it stops the polling of that repo. Each
+repo header in the Inbox has **Open thread**. Install Azure CLI and run
+`az login` with the account that can access the repository.
 
-| Mode | Watches |
+| Pull requests (`watch` input) | Watches |
 | --- | --- |
-| Off | Nothing; polling stops for that repo (default) |
-| Reviews assigned to me | PRs that name the signed-in user directly as reviewer |
-| PRs I opened | PRs authored by the signed-in user, including drafts |
-| Both | Either of the above; the author role wins when a PR matches both |
+| I review | PRs that name the signed-in user directly as reviewer |
+| I opened | PRs authored by the signed-in user, including drafts |
+| I review or opened (default) | Either of the above; the author role wins when a PR matches both |
+
+Each event the poller finds goes to the repo's thread as a `pr_event`. A
+thread whose settings mute it takes nothing and nothing is recorded;
+otherwise the event lands in the Inbox's Pull requests section (below), and
+the thread's **Notify** step runs, with no Copilot turn. As before, PR
+events don't reach the phone: a PR reviews thread's phone setting is
+**None** (the template's default, and what migrated threads get); set it in
+the thread's settings to have the Notify step tell the phone too. Mute all
+on the Inbox still drops everything.
 
 Each watched pull request reports these events:
 
@@ -342,16 +353,16 @@ Each watched pull request reports these events:
 | Read filter | The inbox shows only unread events by default and drops PRs with nothing unread; **All** reveals read history. Reopening the inbox returns to **Unread** |
 | Duplicates | Never report the same comment, vote transition, gate outcome or closure twice |
 | Closed right away | A comment whose thread was resolved (closed, fixed, won't fix, by design) within **1 minute** of being posted, such as an AI reviewer's "no feedback", is kept but arrives **already read**: no badge, no bell, still visible under **All**. If a check lands between the post and the close, the notification is marked read on the next check |
-| Disable | Stop polling that repo; keep its history and baselines |
-| Archive repo | Keep notifications enabled until explicitly switched off |
+| Pause the thread | Stop polling that repo; keep its history and baselines; the repo reads *Notifications off* |
+| Archive repo | Keep notifications enabled until its thread is paused |
 | Connection failure | Show the repo error and keep the last successful snapshot; auth failures include `az login` guidance |
-| Mute | **Stop tracking** (bell icon) on an event stops tracking events like it in **every repo**: same kind, same subject (gate name, reviewer, comment author, or PR author) and same outcome, so muting "Comment requirements passed" keeps "… failed". New matching events are skipped and existing ones are marked read. **Muted (n)** lists the rules; **Reset all** lifts them without replaying what was skipped ([ADR 036](adrs/036-pr-inbox-mutes.md)) |
+| Mute | Per thread. In the thread's settings, **Mutes** turns a whole kind off (review assignments, comments, votes, build gates, closures) until unmuted. **Stop tracking** (bell icon) on an Inbox event adds a narrower mute to its repo's thread: same kind, same subject (gate name, reviewer, comment author, or PR author) and same outcome, so muting "Comment requirements passed" keeps "… failed"; the repo's existing matching events are marked read. The thread's settings list these too, each with **Unmute**; lifting one doesn't replay what was skipped ([ADR 036](adrs/036-pr-inbox-mutes.md)) |
 | Passive signal | Sidebar footer shows an accented pill counting **pull requests** with at least one unread event (capped at `99+`) and brightens the row, so no click is needed to notice new activity |
 
 ADO polling starts with the application, not with the inbox or a workstream.
-A single native worker checks enabled repos every two minutes after the previous
-pass completes. Enabling a repo schedules its first check within two seconds when
-the worker is idle. The UI refreshes the local inbox every five seconds; those
+A single native worker checks the repos PR reviews threads watch every two
+minutes after the previous pass completes. A new or changed thread schedules
+its repo's check within two seconds when the worker is idle. The UI refreshes the local inbox every five seconds; those
 reads do not contact ADO. Closing Workstreams stops polling.
 
 **Limitation:** this is a snapshot-based inbox, not an ADO event feed. Activity
@@ -365,21 +376,32 @@ On platforms with the local agent channel, the same controls are available from
 a Workstreams session:
 
 ```sh
-workstreams agent call inbox.configure repo=<id-or-name> mode=both
+workstreams agent call pipeline.start workstream=<thread> template=pr-reviews inputs='{"repository":"<project id>","watch":"both"}'
 workstreams agent call inbox.list
 workstreams agent call inbox.read id=<notification-id> read=true
 workstreams agent call inbox.read id=<notification-id> read=false
-workstreams agent call inbox.configure repo=<id-or-name> mode=off
-workstreams agent call inbox.mute id=<notification-id>
-workstreams agent call inbox.unmute_all
+workstreams agent call inbox.mute id=<notification-id>       # Stop tracking: a mute in the repo's thread
+workstreams agent call pipeline.get workstream=<thread>     # config.mutes, e.g. {"vote": <until>, "policy:CI:approved": <until>}
+workstreams agent call pipeline.schedule workstream=<thread> paused=true
 ```
 
-`mode` accepts `off`, `reviewer`, `author` or `both`.
+`watch` accepts `reviewer`, `author` or `both`. A mute key is a kind
+(`assigned`, `comment`, `vote`, `policy`, `closed`) or `kind:subject[:outcome]`.
+`inbox.configure` and `inbox.unmute_all` are gone; calling them answers with
+where their job is done now.
 
 `inbox.list` includes each event's kind, summary and mute key (`subject`,
-`outcome`), notification URLs, read state, per-repo connection errors, last
-successful check timestamps and the active `mutes`.
+`outcome`), notification URLs, read state, and per repo its connection error,
+last successful check and PR reviews thread (`workstream_id`).
 See [ADR 030](adrs/030-ado-pr-inbox.md) and [ADR 031](adrs/031-pr-inbox-event-stream.md).
+
+On first start after the PR inbox became PR reviews threads, each repo the
+PR inbox watched became a thread named after the repo, working in the
+repository itself, with the old global mutes in every thread's settings and phone notices off
+(US-10). The poller's state moved to `pr_inbox_state`; what it had seen and
+its baselines stayed, so nothing old is announced again. `pr_inbox_config`
+and `pr_inbox_mutes` were dropped after a backup
+(`<db>.before-monitors.bak`).
 
 ## Adaptive tiling
 

@@ -1,49 +1,83 @@
 import { describe, it, expect } from "vitest";
 import { MemoryBackend } from "../memory-backend";
+import type { PrInboxItem } from "../../domain/pr-inbox";
 
-describe("PR inbox offline backend", () => {
-  it("opts in only ADO repos, keeps read state, and reports missing notifications", async () => {
+const EMPTY = { items: [], repos: [], pipelines: [], pipeline_items: [], agent_messages: [], pipeline_digests: [], pipeline_triages: [], triage_cap: 10, mute: { muted: false, until: null } };
+
+const event = (id: string, projectId: string, over: Partial<PrInboxItem> = {}): PrInboxItem => ({
+  id, project_id: projectId, repo_name: "Repo", pr_id: 3, kind: "comment", title: "Review this", summary: "Ana commented: nit",
+  author: "Author", url: "https://dev.azure.com/org/proj/_git/repo/pullrequest/3",
+  is_read: false, discovered_at: "2026-01-01T00:00:00Z", subject: "Ana", outcome: "", ...over,
+});
+
+async function repo(backend: MemoryBackend, name: string) {
+  const project = await backend.createProject(name, `/${name}`);
+  await backend.updateProject(project.id, { git_remote: `https://dev.azure.com/org/proj/_git/${name}` });
+  return project;
+}
+
+describe("PR inbox offline backend, through PR reviews threads", () => {
+  it("lists the repos threads watch, keeps read state, and lists a repo no thread watches any more as off", async () => {
     const backend = new MemoryBackend();
-    const repo = await backend.createProject("Repo", "/repo");
-    expect(await backend.getPrInbox()).toEqual({ items: [], repos: [], mutes: [], pipelines: [], pipeline_items: [], agent_messages: [], pipeline_digests: [], pipeline_triages: [], triage_cap: 10, mute: { muted: false, until: null } });
-    await expect(backend.configurePrInbox(repo.id, "reviewer")).rejects.toThrow("Azure DevOps");
-    await backend.updateProject(repo.id, { git_remote: "https://dev.azure.com/org/proj/_git/repo" });
-    await backend.configurePrInbox(repo.id, "both");
-    expect((await backend.getPrInbox()).repos[0].enabled).toBe(true);
-    expect((await backend.getPrInbox()).repos[0].mode).toBe("both");
-    backend.seedPrInboxItems([{
-      id: "n", project_id: repo.id, repo_name: "Repo", pr_id: 3, kind: "assigned",
-      title: "Review this", summary: "Assigned to you as reviewer",
-      author: "Author", url: "https://dev.azure.com/org/proj/_git/repo/pullrequest/3",
-      is_read: false, discovered_at: "2026-01-01T00:00:00Z", subject: "Author", outcome: "",
-    }]);
+    const r = await repo(backend, "repo");
+    expect(await backend.getPrInbox()).toEqual(EMPTY);
+    await backend.recordPrInboxEvent(event("ignored", r.id));
+    expect((await backend.getPrInbox()).items).toEqual([]);
+    const thread = await backend.startPrReviewsThread(r.id);
+    expect((await backend.getPrInbox()).repos).toEqual([expect.objectContaining({ project_id: r.id, enabled: true, mode: "both", workstream_id: thread })]);
+    await backend.recordPrInboxEvent(event("n", r.id));
+    await backend.recordPrInboxEvent(event("n-again", r.id));
+    expect((await backend.getPrInbox()).items.map((i) => i.id)).toEqual(["n"]);
     await backend.setPrInboxRead("n", true);
     expect((await backend.getPrInbox()).items[0].is_read).toBe(true);
-    await backend.configurePrInbox(repo.id, "off");
+    await backend.pipelines().pauseSchedule(thread, true);
+    expect((await backend.getPrInbox()).repos[0]).toMatchObject({ enabled: false, mode: "off", workstream_id: thread });
     await backend.setPrInboxRead("n", false);
     expect((await backend.getPrInbox()).items[0].is_read).toBe(false);
     await expect(backend.setPrInboxRead("missing", true)).rejects.toThrow("not found");
-    await expect(backend.configurePrInbox("missing", "off")).rejects.toThrow("not found");
-    await backend.deleteProject(repo.id);
-    expect(await backend.getPrInbox()).toEqual({ items: [], repos: [], mutes: [], pipelines: [], pipeline_items: [], agent_messages: [], pipeline_digests: [], pipeline_triages: [], triage_cap: 10, mute: { muted: false, until: null } });
+    backend.failPrPoll(r.id, "ADO access denied");
+    expect((await backend.getPrInbox()).repos[0].error).toBe("ADO access denied");
+    await backend.deleteProject(r.id);
+    expect((await backend.getPrInbox()).items).toEqual([]);
+    expect((await backend.getPrInbox()).repos).toEqual([]);
   });
 
-  it("mutes events like one notification, reading the matching ones, and resets", async () => {
+  it("AT-8: each repo's thread mutes its own kinds, and Mute all silences every repo, with no Copilot turn", async () => {
     const backend = new MemoryBackend();
-    const repo = await backend.createProject("Repo", "/repo");
-    const gate = (id: string, subject: string, outcome: string) => ({
-      id, project_id: repo.id, repo_name: "Repo", pr_id: 1, kind: "policy" as const, title: "T",
-      summary: `${subject} passed`, author: "A", url: "u", is_read: false,
-      discovered_at: "2026-01-01T00:00:00Z", subject, outcome,
-    });
-    backend.seedPrInboxItems([gate("a", "CI", "approved"), gate("b", "ci", "approved"), gate("c", "CI", "rejected")]);
+    const a = await repo(backend, "alpha");
+    const b = await repo(backend, "beta");
+    const ta = await backend.startPrReviewsThread(a.id);
+    await backend.startPrReviewsThread(b.id);
+    const settings = (await backend.pipelines().settings(ta))!;
+    await backend.pipelines().setSettings(ta, { ...settings.config, mutes: { vote: 253_402_300_799_999 } });
+    const vote = (id: string, project: string) => event(id, project, { kind: "vote", summary: "Dev approved", subject: "Dev", outcome: "10" });
+    await backend.recordPrInboxEvent(vote("a-vote", a.id));
+    await backend.recordPrInboxEvent(event("a-comment", a.id));
+    await backend.recordPrInboxEvent(vote("b-vote", b.id));
+    const ids = (await backend.getPrInbox()).items.map((i) => i.id).sort();
+    expect(ids).toEqual(["a-comment", "b-vote"]);
+    await backend.setInboxMute(true);
+    await backend.recordPrInboxEvent(event("b-comment", b.id, { summary: "Ana commented: while muted" }));
+    expect((await backend.getPrInbox()).items).toHaveLength(2);
+    expect(backend.pipelines().spawnLog()).toEqual([]);
+  });
+
+  it("Stop tracking mutes events like one in its repo's thread, reading the matching ones", async () => {
+    const backend = new MemoryBackend();
+    const r = await repo(backend, "repo");
+    const other = await repo(backend, "other");
+    const gate = (id: string, project: string, subject: string, outcome: string) =>
+      event(id, project, { kind: "policy", summary: `${subject} passed`, subject, outcome });
+    backend.seedPrInboxItems([gate("a", r.id, "CI", "approved"), gate("b", r.id, "ci", "approved"), gate("c", r.id, "CI", "rejected"), gate("d", other.id, "CI", "approved")]);
+    await expect(backend.mutePrInboxEvent("a")).rejects.toThrow("No PR reviews thread");
+    const thread = await backend.startPrReviewsThread(r.id);
     const rule = await backend.mutePrInboxEvent("a");
-    expect(rule).toMatchObject({ kind: "policy", subject: "CI", outcome: "approved" });
+    expect(rule).toEqual({ kind: "policy", subject: "CI", outcome: "approved", key: "policy:CI:approved", workstream_ids: [thread] });
+    expect(Object.keys((await backend.pipelines().settings(thread))!.config.mutes ?? {})).toEqual(["policy:CI:approved"]);
     const after = await backend.getPrInbox();
-    expect(after.mutes).toHaveLength(1);
-    expect(after.items.map((i) => [i.id, i.is_read])).toEqual([["a", true], ["b", true], ["c", false]]);
+    expect(after.items.map((i) => [i.id, i.is_read])).toEqual([["a", true], ["b", true], ["c", false], ["d", false]]);
+    await backend.recordPrInboxEvent(gate("e", r.id, "CI", "approved"));
+    expect((await backend.getPrInbox()).items.some((i) => i.id === "e")).toBe(false);
     await expect(backend.mutePrInboxEvent("missing")).rejects.toThrow("not found");
-    expect(await backend.resetPrInboxMutes()).toBe(1);
-    expect((await backend.getPrInbox()).mutes).toEqual([]);
   });
 });

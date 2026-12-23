@@ -16,18 +16,16 @@ describe("TauriBackend", () => {
     backend = new TauriBackend();
   });
 
-  it("maps inbox configuration, listing and read state", async () => {
+  it("maps inbox listing, read state and Stop tracking", async () => {
     invoke.mockResolvedValue({ items: [], repos: [] });
     expect(await backend.getPrInbox()).toEqual({ items: [], repos: [] });
-    await backend.configurePrInbox("repo", "both");
     await backend.setPrInboxRead("notification", false);
-    expect(invoke).toHaveBeenNthCalledWith(1, "get_pr_inbox");
-    expect(invoke).toHaveBeenNthCalledWith(2, "configure_pr_inbox", { projectId: "repo", mode: "both" });
-    expect(invoke).toHaveBeenNthCalledWith(3, "set_pr_inbox_read", { id: "notification", isRead: false });
     await backend.mutePrInboxEvent("notification");
-    await backend.resetPrInboxMutes();
-    expect(invoke).toHaveBeenNthCalledWith(4, "mute_pr_inbox_event", { id: "notification" });
-    expect(invoke).toHaveBeenNthCalledWith(5, "reset_pr_inbox_mutes");
+    expect(invoke.mock.calls).toEqual([
+      ["get_pr_inbox"],
+      ["set_pr_inbox_read", { id: "notification", isRead: false }],
+      ["mute_pr_inbox_event", { id: "notification" }],
+    ]);
   });
 
   it("maps git_todo_commits", async () => {

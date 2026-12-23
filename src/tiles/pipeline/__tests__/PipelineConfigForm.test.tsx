@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { useState } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { PipelineConfigForm } from "../PipelineConfigForm";
-import { BUILTIN_TEMPLATES, defaultConfig, type PipelineConfig } from "../../../domain/pipelines";
+import { BUILTIN_TEMPLATES, defaultConfig, FOREVER, type PipelineConfig } from "../../../domain/pipelines";
 
 const feature = () => defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "feature")!, { idea: "x" });
 
@@ -103,5 +103,23 @@ describe("PipelineConfigForm for a thread that runs on events", () => {
     expect(current.thresholds).toEqual({ cpuPercent: 90 });
     fireEvent.change(screen.getByTestId("pipeline-config-threshold-cpuPercent"), { target: { value: "" } });
     expect(current.thresholds).toEqual({});
+  });
+
+  it("mutes a PR reviews thread's kinds until unmuted, and lists and lifts a narrower mute (C3)", () => {
+    let current: PipelineConfig = { ...defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "pr-reviews")!, { repository: "p" }), mutes: { "policy:Comment requirements:approved": FOREVER } };
+    function Harness() {
+      const [config, setConfig] = useState(current);
+      return <PipelineConfigForm config={config} onChange={(next) => { current = next; setConfig(next); }} />;
+    }
+    render(<Harness />);
+    expect(screen.queryByTestId("pipeline-config-thresholds")).toBeNull();
+    fireEvent.click(screen.getByTestId("pipeline-config-mute-vote"));
+    expect(current.mutes).toEqual({ "policy:Comment requirements:approved": FOREVER, vote: FOREVER });
+    expect(screen.getByTestId("pipeline-config-muted-vote")).toHaveTextContent(/^muted$/);
+    const rule = screen.getByTestId("pipeline-config-muted-policy:Comment requirements:approved");
+    expect(rule.previousSibling).toHaveTextContent('Build gate "Comment requirements" passed');
+    fireEvent.click(screen.getByTestId("pipeline-config-mute-policy:Comment requirements:approved"));
+    expect(current.mutes).toEqual({ vote: FOREVER });
+    expect(screen.getByTestId("pipeline-config-mute-comment")).toHaveTextContent(/^Mute$/);
   });
 });

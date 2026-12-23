@@ -221,9 +221,13 @@ instead of buried behind tabs.
 
 ### Staying informed
 
-- **Inbox for PRs, pipelines and agents** — opt in per repo to follow reviews
-  assigned to you, PRs you opened, or both, with comment, vote, build-gate and
-  closure events. Paste a link to any ADO pipeline to be told when its runs
+- **Inbox for PRs, pipelines and agents** — a **PR reviews** thread per repo
+  (a Pipeline workstream in the *PR reviews* topic) follows reviews assigned
+  to you, PRs you opened, or both, with comment, vote, build-gate and closure
+  events: they land in the Inbox grouped per PR, with no agent (its Notify
+  step can also tell your phone, once turned on in the thread's settings). Kinds of event are muted in the thread's
+  settings, or one at a time with **Stop tracking**; repos the PR inbox
+  watched before are moved into threads on first start. Paste a link to any ADO pipeline to be told when its runs
   fail or succeed. Agents `/ws-message` you into **Agent messages**, and
   pipelines post there too
   ([ADR 030](docs/adrs/030-ado-pr-inbox.md),
@@ -237,7 +241,7 @@ instead of buried behind tabs.
     by hand ([ADR 047](docs/adrs/047-failure-reports-and-headless-triage.md)).
   - **Mute all** silences every source, until you turn it off or until a date
     ([ADR 045](docs/adrs/045-pipeline-digest-and-inbox-mute.md)); a kind of
-    event you don't care about can be muted on its own.
+    event you don't care about can be muted in its monitor thread.
   - Uses your `az login` account, checks every two minutes while the app is
     open, keeps read state across restarts, and expires read entries after 5
     days.

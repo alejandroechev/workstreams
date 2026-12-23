@@ -110,6 +110,8 @@ export interface NotifyStep extends StepBase {
   type: "notify";
   text: string;
   level?: NotifyLevel;
+  /** false: to the phone only; its events' source keeps their Inbox entries (the PR inbox's Pull requests). */
+  inbox?: boolean;
 }
 
 export type TemplateStep = PromptStep | GateStep | NotifyStep;
@@ -125,6 +127,8 @@ export interface PipelineTemplate {
   topic?: string;
   /** Runs "On an event". */
   trigger?: TemplateTrigger;
+  /** A new thread's phone notices; default every. */
+  phone?: PhoneNotify;
   /** Shipped with the app: not edited in place. */
   builtin?: boolean;
   /** Where a template file lives. */
@@ -257,7 +261,7 @@ export function defaultConfig(template: PipelineTemplate, given: Record<string, 
     stepModels: {},
     skip: {},
     agentMayAsk: true,
-    phone: "every",
+    phone: template.phone ?? "every",
     events: structuredClone(template.events ?? []),
     ...(template.trigger ? { trigger: { source: template.trigger.event, subject: subject ?? "" } } : {}),
   };
@@ -387,6 +391,7 @@ export function validateTemplate(template: PipelineTemplate): string[] {
   if (!SLUG.test(template.id ?? "")) problems.push("id: use lowercase letters, digits and dashes.");
   if (!template.name?.trim()) problems.push("name: give the template a name.");
   if (template.topic !== undefined && !template.topic.trim()) problems.push("topic: give the topic a name, or leave it out.");
+  if (template.phone !== undefined && !(template.phone in PHONE_LABELS)) problems.push("phone: none, finish or every.");
   const inputs = new Set<string>();
   const byId = new Map<string, TemplateInput>();
   for (const input of template.inputs ?? []) {
@@ -427,6 +432,7 @@ export function validateTemplate(template: PipelineTemplate): string[] {
       if (!step.text?.trim()) problems.push(`${where}: say what it posts (text).`);
       for (const key of unknownPlaceholders([step.text], inputs, RUN_KEYS)) problems.push(`${where}: unknown placeholder {{${key}}}.`);
     } else problems.push(`${where}: type must be prompt, gate or notify.`);
+    if (step.type !== "notify" && (step as { inbox?: boolean }).inbox !== undefined) problems.push(`${where}: only a Notify step can stay out of the Inbox (inbox).`);
     if (step.type !== "prompt" && (loose.notify !== undefined || loose.notify_marker !== undefined || loose.quiet_marker !== undefined)) problems.push(`${where}: only a prompt step notifies when its answer says so.`);
     if ((step.type === "prompt" || step.type === "notify") && step.level !== undefined && !NOTIFY_LEVELS.includes(step.level)) problems.push(`${where}: level must be info, needs-you or failure.`);
     if (step.when_input !== undefined) {
@@ -589,6 +595,7 @@ export function templateFromRun(config: PipelineConfig, id: string, name: string
   return {
     id, name, description: config.template.description, inputs: structuredClone(config.template.inputs), steps, events: structuredClone(config.events),
     ...(config.template.topic ? { topic: config.template.topic } : {}),
+    ...(config.template.phone ? { phone: config.template.phone } : {}),
     ...(config.template.trigger ? { trigger: structuredClone(config.template.trigger) } : {}),
   };
 }
@@ -691,13 +698,34 @@ export interface Delivery {
   muted: string[];
 }
 
-/** Whether events of `kind` (`doc_size:abc` counts as `doc_size`) are muted at `at` (`Config::muted`). */
+/** A mute with no end (9999-12-31): `pipeline_templates::FOREVER`. */
+export const FOREVER = 253_402_300_799_999;
+
+/**
+ * Whether events of `kind` are muted at `at` (`Config::muted`). A mute covers
+ * its kind and every kind under it, part by part, whatever the case:
+ * `doc_size` covers `doc_size:abc`, `vote` every vote, `vote:Ana` Ana's votes.
+ */
 export function isMuted(config: Pick<PipelineConfig, "mutes">, kind: string, at: number): boolean {
-  return (config.mutes?.[kind.split(":")[0]] ?? 0) > at;
+  const k = kind.toLowerCase();
+  return Object.entries(config.mutes ?? {}).some(([key, until]) => {
+    const m = key.toLowerCase();
+    return until > at && (k === m || k.startsWith(`${m}:`));
+  });
 }
 
-/** The kinds a monitor thread can mute in its settings, by its event source, and for how long. */
-export const MONITOR_MUTES: Partial<Record<EventSource, { kinds: Array<{ id: string; label: string }>; hours: number }>> = {
+/** The kinds a monitor thread can mute in its settings, by its event source, and for how long (null: until unmuted). */
+export const MONITOR_MUTES: Partial<Record<EventSource, { kinds: Array<{ id: string; label: string }>; hours: number | null }>> = {
+  pr_event: {
+    hours: null,
+    kinds: [
+      { id: "assigned", label: "Review assignments" },
+      { id: "comment", label: "Comments" },
+      { id: "vote", label: "Votes" },
+      { id: "policy", label: "Build gates" },
+      { id: "closed", label: "Closures" },
+    ],
+  },
   sync_problem: {
     hours: 24,
     kinds: [
@@ -712,8 +740,13 @@ export const MONITOR_MUTES: Partial<Record<EventSource, { kinds: Array<{ id: str
   },
 };
 
+function muteEnd(config: PipelineConfig, now: number): number {
+  const hours = MONITOR_MUTES[config.template.trigger?.event ?? "sync_problem"]?.hours;
+  return hours === null ? FOREVER : now + (hours ?? 24) * 3_600_000;
+}
+
 /** Mutes `kind` for its source's time from `now` (null unmutes it); ended mutes go. */
-export function muteFor(config: PipelineConfig, kind: string, now: number, until: number | null = now + (MONITOR_MUTES[config.template.trigger?.event ?? "sync_problem"]?.hours ?? 24) * 3_600_000): PipelineConfig {
+export function muteFor(config: PipelineConfig, kind: string, now: number, until: number | null = muteEnd(config, now)): PipelineConfig {
   const mutes = Object.fromEntries(Object.entries(config.mutes ?? {}).filter(([k, t]) => t > now && k !== kind));
   if (until !== null) mutes[kind] = until;
   return { ...config, mutes };

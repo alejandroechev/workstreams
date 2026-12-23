@@ -24,6 +24,7 @@ import {
   normalizeSubject,
   quietFinish,
   DEFAULT_LIMITS,
+  FOREVER,
   isMuted,
   MONITOR_MUTES,
   muteFor,
@@ -188,17 +189,18 @@ describe("monitor templates: triggers, notify-when, Notify steps and limits", ()
 
   it("names what is wrong with a trigger, a notify rule, a when_input, options and limits", () => {
     const bad = {
-      ...watch, topic: " ",
+      ...watch, topic: " ", phone: "loud",
       inputs: [{ id: "x", label: "X", options: [{ value: "a", label: "A" }], default: "b", kind: "file" }],
       trigger: { event: "mail", subject: "{{inputs.y}}" },
       steps: [
         { id: "a", type: "prompt", label: "A", prompt: "{{events}}", notify: "marker", level: "loud", when_input: "x=c" },
-        { id: "b", type: "gate", label: "B", text: "t", notify: "always", when_input: "nope" },
+        { id: "b", type: "gate", label: "B", text: "t", notify: "always", when_input: "nope", inbox: false },
         { id: "c", type: "notify", label: "C", text: " " },
       ],
     } as unknown as PipelineTemplate;
     expect(validateTemplate(bad)).toEqual([
       "topic: give the topic a name, or leave it out.",
+      "phone: none, finish or every.",
       "inputs.x: kind must be text or project.",
       "inputs.x: the default isn't one of its options.",
       "trigger: unknown event source “mail”: sync_problem, pr_event, ado_run_failed.",
@@ -206,6 +208,7 @@ describe("monitor templates: triggers, notify-when, Notify steps and limits", ()
       "steps.a: say which marker notifies (notify_marker).",
       "steps.a: level must be info, needs-you or failure.",
       "steps.a: “c” isn't one of x's options.",
+      "steps.b: only a Notify step can stay out of the Inbox (inbox).",
       "steps.b: only a prompt step notifies when its answer says so.",
       "steps.b: when_input must be <input id>=<value> with one of the template's inputs.",
       "steps.c: say what it posts (text).",
@@ -254,6 +257,24 @@ describe("monitor mutes and thresholds (C3)", () => {
     expect(isMuted(config, "doc_size:abc", 1_000)).toBe(false);
     expect(isMuted(config, "cpu", 0)).toBe(false);
     expect(isMuted(sync(), "cpu", 0)).toBe(false);
+  });
+
+  it("a mute covers its kind and everything under it, part by part, whatever the case", () => {
+    const config = { ...sync(), mutes: { vote: FOREVER, "policy:Comment requirements:approved": FOREVER, "comment:Bot": FOREVER } };
+    expect(isMuted(config, "vote:Ana:10", 0)).toBe(true);
+    expect(isMuted(config, "policy:comment requirements:approved", 0)).toBe(true);
+    expect(isMuted(config, "policy:Comment requirements:rejected", 0)).toBe(false);
+    expect(isMuted(config, "comment:bot", 0)).toBe(true);
+    expect(isMuted(config, "comment:Bottom", 0)).toBe(false);
+  });
+
+  it("a PR reviews thread's kinds mute until unmuted", () => {
+    const prs = defaultConfig(builtinTemplate("pr-reviews")!, { repository: "p" });
+    expect(prs.phone).toBe("none");
+    expect(BUILTIN_TEMPLATES.map((t) => defaultConfig(t).phone)).toEqual(["every", "every", "every", "none", "every"]);
+    expect(MONITOR_MUTES.pr_event?.kinds.map((k) => k.id)).toEqual(["assigned", "comment", "vote", "policy", "closed"]);
+    expect(muteFor(prs, "vote", 100).mutes).toEqual({ vote: FOREVER });
+    expect(muteFor({ ...prs, mutes: { vote: FOREVER } }, "vote", 100, null).mutes).toEqual({});
   });
 
   it("the sync server's kinds mute for 24 hours, dropping ended mutes", () => {

@@ -96,13 +96,18 @@ impl AdoRepo {
     }
 }
 
-#[derive(Clone, Debug)]
+/// A repository the poller checks: one with a PR reviews thread watching it
+/// (monitors as pipelines). Several threads on one repo widen its mode.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Target {
     pub project_id: String,
     pub remote: String,
     pub mode: WatchMode,
-    revision: i64,
 }
+
+/// The event source PR events are delivered to threads as; the subject is the
+/// repository's project id.
+pub const SOURCE: &str = "pr_event";
 
 /// Which pull requests a repository is watched for.
 ///
@@ -132,7 +137,7 @@ impl WatchMode {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Reviewer => "reviewer",
@@ -280,30 +285,35 @@ pub struct InboxItem {
     pub outcome: String,
 }
 
-/// "Stop telling me about events like this", for every repo (ADR 036).
+/// "Stop telling me about events like this" (ADR 036), now a mute in the
+/// repo's PR reviews threads' settings (`key`, until it is lifted there).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct MuteRule {
     pub kind: String,
     pub subject: String,
     pub outcome: String,
-    pub created_at: String,
+    pub key: String,
+    pub workstream_ids: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct RepoStatus {
     pub project_id: String,
     pub repo_name: String,
+    /// A PR reviews thread watches it now.
     pub enabled: bool,
     pub mode: WatchMode,
     pub last_checked: Option<String>,
     pub error: Option<String>,
+    /// The PR reviews thread it is configured in, if any.
+    #[serde(default)]
+    pub workstream_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct InboxSnapshot {
     pub items: Vec<InboxItem>,
     pub repos: Vec<RepoStatus>,
-    pub mutes: Vec<MuteRule>,
     /// Watched pipelines and their run notifications (ADR 038).
     #[serde(default)]
     pub pipelines: Vec<crate::pipeline_inbox::PipelineStatus>,
@@ -326,54 +336,77 @@ pub struct InboxSnapshot {
     pub mute: crate::inbox_mute::MuteState,
 }
 
-pub fn configure(db: &Connection, project_id: &str, mode: WatchMode) -> Result<(), String> {
-    let remote: Option<String> = db
-        .query_row(
-            "SELECT git_remote FROM projects WHERE id=?1",
-            [project_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| format!("Cannot configure repo: {e}"))?;
-    if mode != WatchMode::Off {
-        AdoRepo::parse(remote.as_deref().ok_or("Repository has no remote URL")?)?;
+/// The PR reviews threads that watch now (On an event of `pr_event`, not
+/// paused, not archived): (thread, repository, watch mode).
+pub fn threads(db: &Connection) -> Result<Vec<(String, String, WatchMode)>, String> {
+    let mut found = vec![];
+    for p in crate::pipelines::pipelines(db)? {
+        let Some(trigger) = p.config.trigger.as_ref().filter(|t| t.source == SOURCE) else {
+            continue;
+        };
+        if p.paused || trigger.subject.trim().is_empty() {
+            continue;
+        }
+        let archived: bool = db
+            .query_row(
+                "SELECT status = 'archived' FROM workstreams WHERE id = ?1",
+                [&p.workstream_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(true);
+        if archived {
+            continue;
+        }
+        let mode = p
+            .config
+            .inputs
+            .get("watch")
+            .map(|m| WatchMode::parse(m).unwrap_or(WatchMode::Both))
+            .unwrap_or(WatchMode::Both);
+        found.push((p.workstream_id, trigger.subject.clone(), mode));
     }
-    db.execute("INSERT INTO pr_inbox_config(project_id,enabled,watch_mode) VALUES (?1,?2,?3)
-        ON CONFLICT(project_id) DO UPDATE SET enabled=excluded.enabled, watch_mode=excluded.watch_mode,
-        revision=revision+1, error=NULL",
-        params![project_id, mode != WatchMode::Off, mode.as_str()]).map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(found)
 }
 
+/// The repositories to poll: each one a PR reviews thread watches, once.
 pub fn targets(db: &Connection) -> Result<Vec<Target>, String> {
-    let mut stmt = db
-        .prepare(
-            "SELECT p.id, COALESCE(p.git_remote,''), c.revision, c.watch_mode FROM projects p
-        JOIN pr_inbox_config c ON c.project_id=p.id WHERE c.enabled=1 ORDER BY p.id",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |r| {
-            let mode: String = r.get(3)?;
-            Ok(Target {
-                project_id: r.get(0)?,
-                remote: r.get(1)?,
-                revision: r.get(2)?,
-                mode: WatchMode::parse(&mode).unwrap_or(WatchMode::Reviewer),
-            })
-        })
-        .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())
+    let mut by_project: std::collections::BTreeMap<String, WatchMode> = Default::default();
+    for (_, project, mode) in threads(db)? {
+        if mode == WatchMode::Off {
+            continue;
+        }
+        let widened = match by_project.get(&project) {
+            Some(old) if *old != mode => WatchMode::Both,
+            _ => mode,
+        };
+        by_project.insert(project, widened);
+    }
+    let mut found = vec![];
+    for (project_id, mode) in by_project {
+        let remote: Option<String> = db
+            .query_row(
+                "SELECT COALESCE(git_remote,'') FROM projects WHERE id=?1",
+                [&project_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(remote) = remote {
+            found.push(Target {
+                project_id,
+                remote,
+                mode,
+            });
+        }
+    }
+    Ok(found)
 }
 
+/// A poll's result is kept only while its repo is still watched as it was.
 fn still_current(db: &Connection, target: &Target) -> Result<bool, String> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projects p JOIN pr_inbox_config c ON c.project_id=p.id
-        WHERE p.id=?1 AND c.enabled=1 AND c.revision=?2 AND COALESCE(p.git_remote,'')=?3)",
-        params![target.project_id, target.revision, target.remote],
-        |r| r.get(0),
-    )
-    .map_err(|e| e.to_string())
+    Ok(targets(db)?.contains(target))
 }
 
 /// Which PRs this repo is already following, for the current account.
@@ -383,7 +416,7 @@ fn still_current(db: &Connection, target: &Target) -> Result<bool, String> {
 pub fn watching(db: &Connection, target: &Target) -> Result<Vec<u64>, String> {
     let mut stmt = db
         .prepare(
-            "SELECT s.pr_id FROM pr_inbox_seen s JOIN pr_inbox_config c ON c.project_id=s.project_id
+            "SELECT s.pr_id FROM pr_inbox_seen s JOIN pr_inbox_state c ON c.project_id=s.project_id
         WHERE s.project_id=?1 AND s.identity=c.current_identity AND s.source=c.current_source
         AND s.pr_status='active' ORDER BY s.pr_id DESC",
         )
@@ -412,9 +445,45 @@ fn decode_map<V: serde::de::DeserializeOwned + Ord>(
     serde_json::from_str(raw).unwrap_or_default()
 }
 
+/// One event a poll found, before its repo's threads decide on it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub project_id: String,
+    pub source: String,
+    pub identity: String,
+    pub pr_id: u64,
+    pub kind: String,
+    pub dedupe_key: String,
+    pub title: String,
+    pub author: String,
+    pub summary: String,
+    pub url: String,
+    pub subject: String,
+    pub outcome: String,
+    pub is_read: bool,
+}
+
+impl Found {
+    /// What a thread's mute matches it on: `kind:subject[:outcome]`.
+    pub fn mute_key(&self) -> String {
+        mute_key(&self.kind, &self.subject, &self.outcome)
+    }
+}
+
+/// A mute rule (ADR 036) as a thread's mute key: `kind:subject`, and
+/// `:outcome` when the kind has one. `vote` alone mutes every vote.
+pub fn mute_key(kind: &str, subject: &str, outcome: &str) -> String {
+    if outcome.is_empty() {
+        format!("{kind}:{subject}")
+    } else {
+        format!("{kind}:{subject}:{outcome}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_event(
     tx: &rusqlite::Transaction<'_>,
+    found: &mut Vec<Found>,
     target: &Target,
     source: &str,
     identity: &str,
@@ -426,7 +495,7 @@ fn record_event(
     rule: (&str, &str),
 ) -> Result<(), String> {
     record_event_read(
-        tx, target, source, identity, pr, url, kind, dedupe_key, summary, rule, false, false,
+        tx, found, target, source, identity, pr, url, kind, dedupe_key, summary, rule, false, false,
     )
 }
 
@@ -434,6 +503,7 @@ fn record_event(
 #[allow(clippy::too_many_arguments)]
 fn record_event_read(
     tx: &rusqlite::Transaction<'_>,
+    found: &mut Vec<Found>,
     target: &Target,
     source: &str,
     identity: &str,
@@ -447,17 +517,8 @@ fn record_event_read(
     all_muted: bool,
 ) -> Result<(), String> {
     let (subject, outcome) = rule;
-    // A muted event is never recorded. Its PR's watermarks still advance (the
-    // caller does that), so lifting the mute later does not replay a backlog.
-    let muted: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pr_inbox_mutes WHERE kind=?1 AND subject=?2 AND outcome=?3)",
-            params![kind, subject, outcome],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
     // Mute all, resolved once per snapshot by the caller (ADR 045).
-    if muted || all_muted {
+    if all_muted {
         return Ok(());
     }
     // An expired event is not reported again (ADR 041).
@@ -472,30 +533,108 @@ fn record_event_read(
     if crate::inbox_retention::tombstoned(tx, &key)? {
         return Ok(());
     }
-    tx.execute(
-        "INSERT INTO pr_inbox_events
-        (id,project_id,source,identity,pr_id,kind,title,author,summary,url,created_at,dedupe_key,subject,outcome,is_read)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,strftime('%Y-%m-%dT%H:%M:%SZ','now'),?11,?12,?13,?14)
-        ON CONFLICT(project_id,source,identity,pr_id,kind,dedupe_key) DO NOTHING",
-        params![
-            uuid::Uuid::new_v4().to_string(),
-            target.project_id,
-            source,
-            identity,
-            pr.id,
-            kind,
-            pr.title,
-            pr.author,
-            summary,
-            url,
-            dedupe_key,
-            subject,
-            outcome,
-            is_read
-        ],
-    )
-    .map_err(|e| e.to_string())?;
+    found.push(Found {
+        project_id: target.project_id.clone(),
+        source: source.to_string(),
+        identity: identity.to_string(),
+        pr_id: pr.id,
+        kind: kind.to_string(),
+        dedupe_key: dedupe_key.to_string(),
+        title: pr.title.clone(),
+        author: pr.author.clone(),
+        summary: summary.to_string(),
+        url: url.to_string(),
+        subject: subject.to_string(),
+        outcome: outcome.to_string(),
+        is_read,
+    });
     Ok(())
+}
+
+/// Hands each event a poll found to its repo's PR reviews threads as a
+/// `pr_event` (the key a thread dedups on is the event's retention key), and
+/// records it in the Inbox's Pull requests section when a thread took it: a
+/// thread whose settings mute it (`kind:subject:outcome`, see [`mute_key`])
+/// takes nothing, and nothing is recorded. The thread's Notify step tells
+/// the phone. Returns the runs started (the caller kicks them).
+pub fn publish(
+    db: &Connection,
+    session_root: &std::path::Path,
+    found: &[Found],
+    notices: &mut Vec<crate::pipelines::Notice>,
+) -> Result<Vec<String>, String> {
+    let mut started = vec![];
+    for f in found {
+        let delivery = crate::pipeline_events::deliver_event(
+            db,
+            session_root,
+            &crate::pipeline_events::Event {
+                source: SOURCE.into(),
+                subject: f.project_id.clone(),
+                dedup_key: crate::inbox_retention::pr_key(
+                    &f.project_id,
+                    &f.source,
+                    &f.identity,
+                    f.pr_id,
+                    &f.kind,
+                    &f.dedupe_key,
+                ),
+                title: format!("PR #{} {}", f.pr_id, f.title),
+                payload: serde_json::json!({
+                    "kind": f.mute_key(),
+                    "event": f.kind,
+                    "pr": f.pr_id,
+                    "detail": f.summary,
+                    "url": f.url,
+                }),
+                at: crate::pipelines::now_ms(),
+            },
+            notices,
+        )?;
+        started.extend(delivery.started);
+        if delivery.queued.is_empty() && delivery.duplicates.is_empty() {
+            continue;
+        }
+        db.execute(
+            "INSERT INTO pr_inbox_events
+            (id,project_id,source,identity,pr_id,kind,title,author,summary,url,created_at,dedupe_key,subject,outcome,is_read)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,strftime('%Y-%m-%dT%H:%M:%SZ','now'),?11,?12,?13,?14)
+            ON CONFLICT(project_id,source,identity,pr_id,kind,dedupe_key) DO NOTHING",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                f.project_id,
+                f.source,
+                f.identity,
+                f.pr_id,
+                f.kind,
+                f.title,
+                f.author,
+                f.summary,
+                f.url,
+                f.dedupe_key,
+                f.subject,
+                f.outcome,
+                f.is_read
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        notices.push(crate::pipelines::Notice::Inbox);
+    }
+    Ok(started)
+}
+
+/// A poll's result, end to end: the state it moves ([`apply_snapshot`]), then
+/// the events it found, through the repo's threads ([`publish`]).
+pub fn apply_and_publish(
+    db: &mut Connection,
+    session_root: &std::path::Path,
+    target: &Target,
+    identity: &str,
+    prs: &[WatchedPr],
+    notices: &mut Vec<crate::pipelines::Notice>,
+) -> Result<Vec<String>, String> {
+    let found = apply_snapshot(db, target, identity, prs)?;
+    publish(db, session_root, &found, notices)
 }
 
 /// Turns one poll's observations into notifications.
@@ -512,16 +651,17 @@ pub fn apply_snapshot(
     target: &Target,
     identity: &str,
     prs: &[WatchedPr],
-) -> Result<(), String> {
+) -> Result<Vec<Found>, String> {
     if identity.trim().is_empty() {
         return Err("ADO did not identify the acting user".into());
     }
     let repo = AdoRepo::parse(&target.remote)?;
     let source = repo.web_url(0).to_lowercase();
     let identity = identity.to_lowercase();
+    let mut found = vec![];
     let tx = db.transaction().map_err(|e| e.to_string())?;
     if !still_current(&tx, target)? {
-        return Ok(());
+        return Ok(found);
     }
     // Mute all (ADR 045), resolved once (a mute past its end lifts here, as
     // of its end) and fixed for the whole snapshot.
@@ -533,7 +673,7 @@ pub fn apply_snapshot(
     // repo's last successful poll.
     let last_checked: Option<String> = tx
         .query_row(
-            "SELECT last_checked FROM pr_inbox_config WHERE project_id=?1",
+            "SELECT last_checked FROM pr_inbox_state WHERE project_id=?1",
             [&target.project_id],
             |r| r.get(0),
         )
@@ -603,6 +743,7 @@ pub fn apply_snapshot(
             if baseline && pr.role == PrRole::Reviewer && !rebaseline_new && !muted {
                 record_event(
                     &tx,
+                    &mut found,
                     target,
                     &source,
                     &identity,
@@ -661,6 +802,7 @@ pub fn apply_snapshot(
             let outcome = pr.status.to_ascii_lowercase();
             record_event(
                 &tx,
+                &mut found,
                 target,
                 &source,
                 &identity,
@@ -715,6 +857,7 @@ pub fn apply_snapshot(
                     );
                     record_event_read(
                         &tx,
+                        &mut found,
                         target,
                         &source,
                         &identity,
@@ -768,6 +911,7 @@ pub fn apply_snapshot(
                 }
                 record_event(
                     &tx,
+                    &mut found,
                     target,
                     &source,
                     &identity,
@@ -793,6 +937,7 @@ pub fn apply_snapshot(
                 }
                 record_event(
                     &tx,
+                    &mut found,
                     target,
                     &source,
                     &identity,
@@ -834,12 +979,15 @@ pub fn apply_snapshot(
         }
     }
     tx.execute(
-        "UPDATE pr_inbox_config SET current_identity=?2,current_source=?3,
-        last_checked=strftime('%Y-%m-%dT%H:%M:%fZ','now'),error=NULL WHERE project_id=?1",
+        "INSERT INTO pr_inbox_state(project_id,current_identity,current_source,last_checked,error)
+        VALUES (?1,?2,?3,strftime('%Y-%m-%dT%H:%M:%fZ','now'),NULL)
+        ON CONFLICT(project_id) DO UPDATE SET current_identity=excluded.current_identity,
+        current_source=excluded.current_source,last_checked=excluded.last_checked,error=NULL",
         params![target.project_id, identity, source],
     )
     .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(found)
 }
 
 fn vote_label(vote: i64) -> &'static str {
@@ -874,7 +1022,8 @@ fn excerpt(text: &str) -> String {
 pub fn record_error(db: &Connection, target: &Target, error: &str) -> Result<(), String> {
     if still_current(db, target)? {
         db.execute(
-            "UPDATE pr_inbox_config SET error=?2 WHERE project_id=?1",
+            "INSERT INTO pr_inbox_state(project_id,error) VALUES (?1,?2)
+            ON CONFLICT(project_id) DO UPDATE SET error=excluded.error",
             params![target.project_id, error],
         )
         .map_err(|e| e.to_string())?;
@@ -900,14 +1049,47 @@ pub fn set_read(db: &Connection, id: &str, is_read: bool) -> Result<(), String> 
     Ok(())
 }
 
-/// Mutes every event like this one, in every repo, from now on, and marks the
-/// ones already in the inbox read.
+/// The PR reviews threads of a repository, paused ones too (not archived).
+fn repo_threads(db: &Connection, project_id: &str) -> Result<Vec<String>, String> {
+    let mut found = vec![];
+    for p in crate::pipelines::pipelines(db)? {
+        let on_repo = p
+            .config
+            .template
+            .trigger
+            .as_ref()
+            .is_some_and(|t| t.event == SOURCE)
+            && p.config
+                .trigger
+                .as_ref()
+                .is_some_and(|t| t.subject == project_id);
+        let archived: bool = db
+            .query_row(
+                "SELECT status = 'archived' FROM workstreams WHERE id = ?1",
+                [&p.workstream_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(true);
+        if on_repo && !archived {
+            found.push(p.workstream_id);
+        }
+    }
+    Ok(found)
+}
+
+pub const NO_THREAD: &str = "No PR reviews thread watches this repository: start one from the PR reviews template (pipeline.start template=pr-reviews).";
+
+/// "Stop tracking" an event: mutes every event like it (ADR 036) in its
+/// repo's PR reviews threads' settings, until lifted there, and marks the
+/// ones like it already in that repo's inbox read.
 pub fn mute(db: &Connection, event_id: &str) -> Result<MuteRule, String> {
-    let (kind, subject, outcome): (String, String, String) = db
+    let (project_id, kind, subject, outcome): (String, String, String, String) = db
         .query_row(
-            "SELECT kind,subject,outcome FROM pr_inbox_events WHERE id=?1",
+            "SELECT project_id,kind,subject,outcome FROM pr_inbox_events WHERE id=?1",
             [event_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .map_err(|_| "Notification not found".to_string())?;
     if subject.is_empty() {
@@ -915,30 +1097,34 @@ pub fn mute(db: &Connection, event_id: &str) -> Result<MuteRule, String> {
             "This notification cannot be muted: it does not say who or what it is about".into(),
         );
     }
-    db.execute(
-        "INSERT INTO pr_inbox_mutes(kind,subject,outcome,created_at)
-        VALUES (?1,?2,?3,strftime('%Y-%m-%dT%H:%M:%SZ','now')) ON CONFLICT DO NOTHING",
-        params![kind, subject, outcome],
-    )
-    .map_err(|e| e.to_string())?;
+    let threads = repo_threads(db, &project_id)?;
+    if threads.is_empty() {
+        return Err(NO_THREAD.into());
+    }
+    let key = mute_key(&kind, &subject, &outcome);
+    for workstream in &threads {
+        let Some(p) = crate::pipelines::pipeline(db, workstream)? else {
+            continue;
+        };
+        let mut config = p.config;
+        config
+            .mutes
+            .insert(key.clone(), crate::pipeline_templates::FOREVER);
+        crate::pipelines::set_config(db, workstream, &config)?;
+    }
     db.execute(
         "UPDATE pr_inbox_events SET is_read=1
-        WHERE kind=?1 AND subject=?2 COLLATE NOCASE AND outcome=?3",
-        params![kind, subject, outcome],
+        WHERE project_id=?1 AND kind=?2 AND subject=?3 COLLATE NOCASE AND outcome=?4",
+        params![project_id, kind, subject, outcome],
     )
     .map_err(|e| e.to_string())?;
-    db.query_row(
-        "SELECT kind,subject,outcome,created_at FROM pr_inbox_mutes WHERE kind=?1 AND subject=?2 AND outcome=?3",
-        params![kind, subject, outcome],
-        |r| Ok(MuteRule { kind: r.get(0)?, subject: r.get(1)?, outcome: r.get(2)?, created_at: r.get(3)? }),
-    )
-    .map_err(|e| e.to_string())
-}
-
-/// Lifts every mute. Returns how many there were.
-pub fn reset_mutes(db: &Connection) -> Result<usize, String> {
-    db.execute("DELETE FROM pr_inbox_mutes", [])
-        .map_err(|e| e.to_string())
+    Ok(MuteRule {
+        kind,
+        subject,
+        outcome,
+        key,
+        workstream_ids: threads,
+    })
 }
 
 /// Fills `subject` and `outcome` for events recorded before muting existed,
@@ -1004,13 +1190,64 @@ fn legacy_mute_key(kind: &str, summary: &str, author: &str) -> Option<(String, S
     .filter(|(subject, _)| !subject.is_empty())
 }
 
+/// Every repo a PR reviews thread watches, and every repo polled before
+/// (its events stay listed, "Notifications off" when no thread watches it).
+pub fn repos(db: &Connection) -> Result<Vec<RepoStatus>, String> {
+    let watched = threads(db)?;
+    let targets = targets(db)?;
+    let mut stmt = db
+        .prepare(
+            "SELECT p.id,p.name,s.last_checked,s.error FROM projects p
+        LEFT JOIN pr_inbox_state s ON s.project_id=p.id ORDER BY p.name",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let polled: std::collections::HashSet<String> = db
+        .prepare("SELECT project_id FROM pr_inbox_state")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .map_err(|e| e.to_string())?;
+    let mut repos = vec![];
+    for (project_id, repo_name, last_checked, error) in rows {
+        let target = targets.iter().find(|t| t.project_id == project_id);
+        if target.is_none() && !polled.contains(&project_id) {
+            continue;
+        }
+        let workstream_id = watched
+            .iter()
+            .find(|(_, project, _)| *project == project_id)
+            .map(|(ws, _, _)| ws.clone())
+            .or_else(|| repo_threads(db, &project_id).ok()?.into_iter().next());
+        repos.push(RepoStatus {
+            enabled: target.is_some(),
+            mode: target.map(|t| t.mode).unwrap_or(WatchMode::Off),
+            project_id,
+            repo_name,
+            last_checked,
+            error,
+            workstream_id,
+        });
+    }
+    Ok(repos)
+}
+
 pub fn snapshot(db: &Connection) -> Result<InboxSnapshot, String> {
     let mut stmt = db
         .prepare(
             "SELECT e.id,e.project_id,p.name,e.pr_id,e.kind,e.title,e.author,e.summary,
         e.url,e.is_read,e.created_at,e.subject,e.outcome
         FROM pr_inbox_events e JOIN projects p ON p.id=e.project_id
-        JOIN pr_inbox_config c ON c.project_id=p.id
+        JOIN pr_inbox_state c ON c.project_id=p.id
         WHERE e.identity=c.current_identity AND e.source=c.current_source
         ORDER BY e.created_at DESC,e.pr_id DESC,e.rowid DESC",
         )
@@ -1036,40 +1273,10 @@ pub fn snapshot(db: &Connection) -> Result<InboxSnapshot, String> {
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    let mut stmt = db
-        .prepare(
-            "SELECT p.id,p.name,c.enabled,c.watch_mode,c.last_checked,c.error
-        FROM pr_inbox_config c JOIN projects p ON p.id=c.project_id ORDER BY p.name",
-        )
-        .map_err(|e| e.to_string())?;
-    let repos = stmt
-        .query_map([], |r| {
-            let mode: String = r.get(3)?;
-            Ok(RepoStatus {
-                project_id: r.get(0)?,
-                repo_name: r.get(1)?,
-                enabled: r.get(2)?,
-                mode: WatchMode::parse(&mode).unwrap_or(WatchMode::Reviewer),
-                last_checked: r.get(4)?,
-                error: r.get(5)?,
-            })
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    let mutes = db
-        .prepare("SELECT kind,subject,outcome,created_at FROM pr_inbox_mutes ORDER BY created_at DESC,kind,subject")
-        .map_err(|e| e.to_string())?
-        .query_map([], |r| {
-            Ok(MuteRule { kind: r.get(0)?, subject: r.get(1)?, outcome: r.get(2)?, created_at: r.get(3)? })
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
+    let repos = repos(db)?;
     Ok(InboxSnapshot {
         items,
         repos,
-        mutes,
         pipelines: crate::pipeline_inbox::list(db)?,
         pipeline_items: crate::pipeline_inbox::items(db)?,
         agent_messages: crate::inbox_messages::list(db)?,
@@ -1651,6 +1858,7 @@ impl InboxPoller {
     pub fn start(db: std::sync::Arc<std::sync::Mutex<Connection>>) -> Self {
         Self::start_with(
             db,
+            crate::pipeline_commands::session_root(),
             AdoTransport::connect,
             std::time::Duration::from_secs(120),
             std::time::Duration::from_secs(2),
@@ -1659,6 +1867,7 @@ impl InboxPoller {
 
     fn start_with<F, T>(
         db: std::sync::Arc<std::sync::Mutex<Connection>>,
+        session_root: std::path::PathBuf,
         mut connect: F,
         poll_interval: std::time::Duration,
         check_interval: std::time::Duration,
@@ -1681,7 +1890,13 @@ impl InboxPoller {
                     Ok((selected, pipelines)) => {
                         let fingerprint: Vec<_> = selected
                             .iter()
-                            .map(|t| (t.project_id.clone(), t.remote.clone(), t.revision))
+                            .map(|t| {
+                                (
+                                    t.project_id.clone(),
+                                    format!("{}|{}", t.remote, t.mode.as_str()),
+                                    0,
+                                )
+                            })
                             .chain(pipelines.iter().map(|p| p.fingerprint()))
                             .collect();
                         if !(selected.is_empty() && pipelines.is_empty())
@@ -1703,17 +1918,35 @@ impl InboxPoller {
                                             fetch_watched(http, &repo, target.mode, &following)
                                         })
                                     });
+                                // Each event goes to the repo's PR reviews threads
+                                // (monitors as pipelines), whose Notify step runs now.
+                                let mut notices = vec![];
                                 let saved =
                                     db.lock().map_err(|e| e.to_string()).and_then(|mut db| {
                                         match result {
-                                            Ok((identity, prs)) => {
-                                                apply_snapshot(&mut db, target, &identity, &prs)
+                                            Ok((identity, prs)) => apply_and_publish(
+                                                &mut db,
+                                                &session_root,
+                                                target,
+                                                &identity,
+                                                &prs,
+                                                &mut notices,
+                                            ),
+                                            Err(error) => {
+                                                record_error(&db, target, &error).map(|_| vec![])
                                             }
-                                            Err(error) => record_error(&db, target, &error),
                                         }
                                     });
-                                if let Err(error) = saved {
-                                    eprintln!("[pr-inbox] Could not save poll: {error}");
+                                crate::pipelines::announce(notices);
+                                match saved {
+                                    Ok(started) => {
+                                        for run in &started {
+                                            crate::pipelines::kick(run);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        eprintln!("[pr-inbox] Could not save poll: {error}")
+                                    }
                                 }
                             }
                             // Pipelines after PRs, each on its own (ADR 038).
@@ -1818,6 +2051,7 @@ mod tests {
         let counter = Arc::clone(&connects);
         let _poller = InboxPoller::start_with(
             Arc::clone(&db),
+            std::path::PathBuf::from("/nonexistent"),
             move || {
                 counter.fetch_add(1, Ordering::SeqCst);
                 Ok(Builds)
@@ -1891,6 +2125,7 @@ mod tests {
         let factory_connects = Arc::clone(&connects);
         let poller = InboxPoller::start_with(
             Arc::clone(&db),
+            std::path::PathBuf::from("/nonexistent"),
             move || {
                 factory_connects.fetch_add(1, Ordering::SeqCst);
                 Ok(UnlockedTransport(Arc::clone(&factory_db)))
@@ -2199,10 +2434,10 @@ mod tests {
             snapshot(&db).unwrap().repos[0].error.as_deref(),
             Some("Run az login")
         );
-        apply_snapshot(&mut db, &target, "me", &[pr(1)]).unwrap();
+        apply(&mut db, &target, "me", &[pr(1)]).unwrap();
         assert!(snapshot(&db).unwrap().items.is_empty());
         // The provider omits draft PR 2 until ready.
-        apply_snapshot(&mut db, &target, "me", &[pr(1), pr(2)]).unwrap();
+        apply(&mut db, &target, "me", &[pr(1), pr(2)]).unwrap();
         let state = snapshot(&db).unwrap();
         assert_eq!(state.items[0].pr_id, 2);
         assert!(state.repos[0].error.is_none());
@@ -2291,6 +2526,65 @@ mod tests {
         db
     }
 
+    /// Watches a repo as its PR reviews thread does (`thread-<project>`), in
+    /// `mode`; `Off` pauses the thread.
+    fn configure(db: &Connection, project: &str, mode: WatchMode) -> Result<(), String> {
+        let id = format!("thread-{project}");
+        db.execute(
+            "INSERT OR IGNORE INTO workstreams (id, name, directory, mode, created_at, updated_at) VALUES (?1, ?1, '/repo', 'pipeline', 'x', 'x')",
+            [&id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR IGNORE INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at) VALUES ('tile-' || ?1, ?1, 'pipeline', '{}', 'x', 'x')",
+            [&id],
+        )
+        .unwrap();
+        let template = crate::pipeline_templates::builtins()
+            .into_iter()
+            .find(|t| t.id == "pr-reviews")
+            .unwrap();
+        let mut config = crate::pipelines::pipeline(db, &id)?
+            .map(|p| p.config)
+            .unwrap_or_else(|| {
+                crate::pipeline_templates::Config::new(
+                    template,
+                    [("repository".to_string(), project.to_string())].into(),
+                )
+            });
+        if mode != WatchMode::Off {
+            config
+                .inputs
+                .insert("watch".into(), mode.as_str().to_string());
+        }
+        crate::pipelines::set_config(db, &id, &config)?;
+        db.execute(
+            "UPDATE pipelines SET paused = ?2 WHERE workstream_id = ?1",
+            params![id, mode == WatchMode::Off],
+        )
+        .unwrap();
+        Ok(())
+    }
+
+    /// One poll's result, through the repo's threads (no runtime: the runs
+    /// it starts wait).
+    fn apply(
+        db: &mut Connection,
+        target: &Target,
+        identity: &str,
+        prs: &[WatchedPr],
+    ) -> Result<(), String> {
+        apply_and_publish(
+            db,
+            std::path::Path::new("/nonexistent"),
+            target,
+            identity,
+            prs,
+            &mut vec![],
+        )
+        .map(|_| ())
+    }
+
     /// A review assignment with no deep state read yet.
     fn pr(id: u64) -> WatchedPr {
         WatchedPr {
@@ -2362,15 +2656,15 @@ mod tests {
         let mut db = db();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let target = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &target, "me", &[pr(1)]).unwrap();
+        apply(&mut db, &target, "me", &[pr(1)]).unwrap();
         assert!(snapshot(&db).unwrap().items.is_empty());
-        apply_snapshot(&mut db, &target, "me", &[pr(1), pr(2)]).unwrap();
+        apply(&mut db, &target, "me", &[pr(1), pr(2)]).unwrap();
         let item = snapshot(&db).unwrap().items.remove(0);
         assert_eq!(item.pr_id, 2);
         assert!(!item.is_read);
         set_read(&db, &item.id, true).unwrap();
-        apply_snapshot(&mut db, &target, "me", &[]).unwrap();
-        apply_snapshot(&mut db, &target, "me", &[pr(2)]).unwrap();
+        apply(&mut db, &target, "me", &[]).unwrap();
+        apply(&mut db, &target, "me", &[pr(2)]).unwrap();
         let items = snapshot(&db).unwrap().items;
         assert_eq!(items.len(), 1);
         assert!(items[0].is_read);
@@ -2379,16 +2673,18 @@ mod tests {
     }
 
     #[test]
-    fn inbox_disabled_or_changed_configuration_rejects_in_flight_results() {
+    fn inbox_paused_or_changed_threads_reject_in_flight_results() {
         let mut db = db();
         assert!(targets(&db).unwrap().is_empty());
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let old = targets(&db).unwrap().remove(0);
         configure(&db, "p", WatchMode::Off).unwrap();
+        apply(&mut db, &old, "me", &[]).unwrap();
+        configure(&db, "p", WatchMode::Both).unwrap();
+        apply(&mut db, &old, "me", &[]).unwrap();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
-        apply_snapshot(&mut db, &old, "me", &[]).unwrap();
         let current = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &current, "me", &[pr(1)]).unwrap();
+        apply(&mut db, &current, "me", &[pr(1)]).unwrap();
         assert!(
             snapshot(&db).unwrap().items.is_empty(),
             "stale result must not establish baseline"
@@ -2400,11 +2696,11 @@ mod tests {
         let mut db = db();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let target = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &target, "me", &[]).unwrap();
-        apply_snapshot(&mut db, &target, "me", &[pr(1)]).unwrap();
-        apply_snapshot(&mut db, &target, "other", &[pr(2)]).unwrap();
+        apply(&mut db, &target, "me", &[]).unwrap();
+        apply(&mut db, &target, "me", &[pr(1)]).unwrap();
+        apply(&mut db, &target, "other", &[pr(2)]).unwrap();
         assert!(snapshot(&db).unwrap().items.is_empty());
-        apply_snapshot(&mut db, &target, "other", &[pr(2), pr(3)]).unwrap();
+        apply(&mut db, &target, "other", &[pr(2), pr(3)]).unwrap();
         assert_eq!(snapshot(&db).unwrap().items[0].pr_id, 3);
     }
 
@@ -2413,8 +2709,8 @@ mod tests {
         let mut db = db();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let target = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &target, "me", &[]).unwrap();
-        apply_snapshot(&mut db, &target, "me", &[pr(1)]).unwrap();
+        apply(&mut db, &target, "me", &[]).unwrap();
+        apply(&mut db, &target, "me", &[pr(1)]).unwrap();
         assert_eq!(kinds(&db), vec![("assigned".into(), 1)]);
         db.execute_batch("UPDATE pr_inbox_events SET is_read=1, created_at='2000-01-01T00:00:00Z'")
             .unwrap();
@@ -2422,8 +2718,8 @@ mod tests {
         assert!(kinds(&db).is_empty());
         // The poller forgets the PR and sees it again: still nothing new.
         db.execute_batch("DELETE FROM pr_inbox_seen").unwrap();
-        apply_snapshot(&mut db, &target, "me", &[]).unwrap();
-        apply_snapshot(&mut db, &target, "me", &[pr(1)]).unwrap();
+        apply(&mut db, &target, "me", &[]).unwrap();
+        apply(&mut db, &target, "me", &[pr(1)]).unwrap();
         assert!(kinds(&db).is_empty());
     }
 
@@ -2432,7 +2728,7 @@ mod tests {
         let mut db = db();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let target = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &target, "me", &[]).unwrap();
+        apply(&mut db, &target, "me", &[]).unwrap();
         // First sight of the PR *and* of its thread: both silent.
         let first = with_detail(
             pr(1),
@@ -2441,7 +2737,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        apply_snapshot(&mut db, &target, "me", std::slice::from_ref(&first)).unwrap();
+        apply(&mut db, &target, "me", std::slice::from_ref(&first)).unwrap();
         assert_eq!(kinds(&db), vec![("assigned".into(), 1)]);
 
         let second = with_detail(
@@ -2459,7 +2755,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        apply_snapshot(&mut db, &target, "me", std::slice::from_ref(&second)).unwrap();
+        apply(&mut db, &target, "me", std::slice::from_ref(&second)).unwrap();
         let items = snapshot(&db).unwrap().items;
         let comments: Vec<_> = items.iter().filter(|i| i.kind == "comment").collect();
         assert_eq!(comments.len(), 1, "own and system entries stay quiet");
@@ -2467,7 +2763,7 @@ mod tests {
 
         // Replaying the same page must not repeat the notification, and the
         // watermark must have cleared the user's own later comment too.
-        apply_snapshot(&mut db, &target, "me", &[second]).unwrap();
+        apply(&mut db, &target, "me", &[second]).unwrap();
         assert_eq!(
             snapshot(&db)
                 .unwrap()
@@ -2484,9 +2780,9 @@ mod tests {
         let mut db = db();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let target = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &target, "me", &[]).unwrap();
+        apply(&mut db, &target, "me", &[]).unwrap();
         let empty = with_detail(pr(1), PrDetail::default());
-        apply_snapshot(&mut db, &target, "me", std::slice::from_ref(&empty)).unwrap();
+        apply(&mut db, &target, "me", std::slice::from_ref(&empty)).unwrap();
 
         let page = with_detail(
             pr(1),
@@ -2508,7 +2804,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        apply_snapshot(&mut db, &target, "me", &[page]).unwrap();
+        apply(&mut db, &target, "me", &[page]).unwrap();
         let mut items = comment_items(&db);
         items.sort();
         assert_eq!(
@@ -2526,8 +2822,8 @@ mod tests {
         let mut db = db();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let target = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &target, "me", &[]).unwrap();
-        apply_snapshot(
+        apply(&mut db, &target, "me", &[]).unwrap();
+        apply(
             &mut db,
             &target,
             "me",
@@ -2537,7 +2833,7 @@ mod tests {
         // The check lands between the bot's post and its close.
         let open = comment(1, 1, "bot", "2026-01-02T10:00:00Z");
         let late = comment(2, 1, "dev", "2026-01-02T10:00:00Z");
-        apply_snapshot(
+        apply(
             &mut db,
             &target,
             "me",
@@ -2552,7 +2848,7 @@ mod tests {
         .unwrap();
         assert!(comment_items(&db).iter().all(|(_, read)| !read));
 
-        apply_snapshot(
+        apply(
             &mut db,
             &target,
             "me",
@@ -2604,7 +2900,7 @@ mod tests {
         let mut db = db();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let target = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &target, "me", &[]).unwrap();
+        apply(&mut db, &target, "me", &[]).unwrap();
         let base = PrDetail {
             votes: vec![PrVote {
                 reviewer_id: "dev".into(),
@@ -2618,8 +2914,8 @@ mod tests {
             }],
             ..Default::default()
         };
-        apply_snapshot(&mut db, &target, "me", &[with_detail(pr(1), base.clone())]).unwrap();
-        apply_snapshot(&mut db, &target, "me", &[with_detail(pr(1), base)]).unwrap();
+        apply(&mut db, &target, "me", &[with_detail(pr(1), base.clone())]).unwrap();
+        apply(&mut db, &target, "me", &[with_detail(pr(1), base)]).unwrap();
         assert_eq!(kinds(&db), vec![("assigned".into(), 1)], "nothing changed");
 
         let moved = PrDetail {
@@ -2642,7 +2938,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        apply_snapshot(&mut db, &target, "me", &[with_detail(pr(1), moved.clone())]).unwrap();
+        apply(&mut db, &target, "me", &[with_detail(pr(1), moved.clone())]).unwrap();
         let items = snapshot(&db).unwrap().items;
         let vote = items.iter().find(|i| i.kind == "vote").unwrap();
         assert_eq!(vote.summary, "Dev approved");
@@ -2650,7 +2946,7 @@ mod tests {
         assert_eq!(gates.len(), 1, "queued and running are not outcomes");
         assert_eq!(gates[0].summary, "CI build failed");
 
-        apply_snapshot(&mut db, &target, "me", &[with_detail(pr(1), moved)]).unwrap();
+        apply(&mut db, &target, "me", &[with_detail(pr(1), moved)]).unwrap();
         assert_eq!(
             snapshot(&db)
                 .unwrap()
@@ -2676,14 +2972,14 @@ mod tests {
     /// Reads a PR's gate as queued first, so the settled outcome that follows
     /// is a reported transition rather than part of the silent first read.
     fn settle_gate(db: &mut Connection, target: &Target, id: u64, name: &str, status: &str) {
-        apply_snapshot(
+        apply(
             db,
             target,
             "me",
             &[with_detail(pr(id), gate(name, "queued"))],
         )
         .unwrap();
-        apply_snapshot(db, target, "me", &[with_detail(pr(id), gate(name, status))]).unwrap();
+        apply(db, target, "me", &[with_detail(pr(id), gate(name, status))]).unwrap();
     }
 
     #[test]
@@ -2691,7 +2987,7 @@ mod tests {
         let mut db = db();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let target = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &target, "me", &[]).unwrap();
+        apply(&mut db, &target, "me", &[]).unwrap();
         settle_gate(&mut db, &target, 1, "Comment requirements", "approved");
         settle_gate(&mut db, &target, 2, "Comment requirements", "approved");
         let items = snapshot(&db).unwrap().items;
@@ -2709,8 +3005,16 @@ mod tests {
             ),
             ("policy", "Comment requirements", "approved")
         );
+        assert_eq!(rule.workstream_ids, ["thread-p"]);
+        let thread = crate::pipelines::pipeline(&db, "thread-p")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            thread.config.mutes.keys().collect::<Vec<_>>(),
+            ["policy:Comment requirements:approved"],
+            "in the repo's thread's settings"
+        );
         let after = snapshot(&db).unwrap();
-        assert_eq!(after.mutes.len(), 1);
         assert!(
             after
                 .items
@@ -2749,8 +3053,8 @@ mod tests {
         let mut db = db();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let target = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &target, "me", &[]).unwrap();
-        apply_snapshot(
+        apply(&mut db, &target, "me", &[]).unwrap();
+        apply(
             &mut db,
             &target,
             "me",
@@ -2763,7 +3067,7 @@ mod tests {
             comments: vec![comment(1, 1, "dev", "2026-01-02T00:00:00Z")],
             ..Default::default()
         };
-        apply_snapshot(
+        apply(
             &mut db,
             &target,
             "me",
@@ -2776,7 +3080,7 @@ mod tests {
             "nothing recorded while muted"
         );
         crate::inbox_mute::unmute(&db).unwrap();
-        apply_snapshot(
+        apply(
             &mut db,
             &target,
             "me",
@@ -2788,7 +3092,7 @@ mod tests {
             before,
             "the muted comment never appears"
         );
-        apply_snapshot(&mut db, &target, "me", &[pr(3), pr(4), pr(5)]).unwrap();
+        apply(&mut db, &target, "me", &[pr(3), pr(4), pr(5)]).unwrap();
         assert_eq!(
             snapshot(&db).unwrap().items.len(),
             before + 1,
@@ -2806,8 +3110,8 @@ mod tests {
         let mut db = db();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let target = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &target, "me", &[]).unwrap();
-        apply_snapshot(
+        apply(&mut db, &target, "me", &[]).unwrap();
+        apply(
             &mut db,
             &target,
             "me",
@@ -2817,7 +3121,7 @@ mod tests {
         let before = snapshot(&db).unwrap().items.len();
         // The last successful poll was before the mute; then the app closed.
         db.execute_batch(
-            "UPDATE pr_inbox_config SET last_checked='2026-03-01T09:00:00Z';
+            "UPDATE pr_inbox_state SET last_checked='2026-03-01T09:00:00Z';
             UPDATE pr_inbox_seen SET last_seen='2026-03-01T09:00:00Z', last_deep='2026-03-01T09:00:00Z';",
         )
         .unwrap();
@@ -2836,7 +3140,7 @@ mod tests {
             votes: vec![vote(10)],
             ..Default::default()
         };
-        apply_snapshot(&mut db, &target, "me", &[with_detail(pr(3), away), pr(4)]).unwrap();
+        apply(&mut db, &target, "me", &[with_detail(pr(3), away), pr(4)]).unwrap();
         let summaries: Vec<String> = snapshot(&db)
             .unwrap()
             .items
@@ -2854,7 +3158,7 @@ mod tests {
             votes: vec![vote(-10)],
             ..Default::default()
         };
-        apply_snapshot(
+        apply(
             &mut db,
             &target,
             "me",
@@ -2884,8 +3188,8 @@ mod tests {
         let mut db = db();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let target = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &target, "me", &[]).unwrap();
-        apply_snapshot(
+        apply(&mut db, &target, "me", &[]).unwrap();
+        apply(
             &mut db,
             &target,
             "me",
@@ -2894,7 +3198,7 @@ mod tests {
         .unwrap();
         let before = snapshot(&db).unwrap().items.len();
         db.execute_batch(
-            "UPDATE pr_inbox_config SET last_checked='2026-03-01T09:00:00Z';
+            "UPDATE pr_inbox_state SET last_checked='2026-03-01T09:00:00Z';
             UPDATE pr_inbox_seen SET last_seen='2026-03-01T09:00:00Z', last_deep='2026-03-01T09:00:00Z';",
         )
         .unwrap();
@@ -2916,7 +3220,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        apply_snapshot(&mut db, &target, "me", &[with_detail(pr(3), away)]).unwrap();
+        apply(&mut db, &target, "me", &[with_detail(pr(3), away)]).unwrap();
         let summaries: Vec<String> = snapshot(&db)
             .unwrap()
             .items
@@ -2935,8 +3239,8 @@ mod tests {
         let mut db = db();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let target = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &target, "me", &[]).unwrap();
-        apply_snapshot(
+        apply(&mut db, &target, "me", &[]).unwrap();
+        apply(
             &mut db,
             &target,
             "me",
@@ -2945,14 +3249,14 @@ mod tests {
         .unwrap();
         let before = snapshot(&db).unwrap().items.len();
         db.execute_batch(
-            "UPDATE pr_inbox_config SET last_checked='2026-03-01T09:00:00Z';
+            "UPDATE pr_inbox_state SET last_checked='2026-03-01T09:00:00Z';
             UPDATE pr_inbox_seen SET last_seen='2026-03-01T09:00:00Z', last_deep='2026-03-01T09:00:00Z';",
         )
         .unwrap();
         crate::inbox_mute::mute_at(&db, None, at("2026-03-01T10:00:00Z")).unwrap();
         crate::inbox_mute::unmute_at(&db, at("2026-03-05T10:00:00Z")).unwrap();
         // First poll after: PR 3 is past the deep-poll cap; its detail isn't read.
-        apply_snapshot(&mut db, &target, "me", &[pr(3)]).unwrap();
+        apply(&mut db, &target, "me", &[pr(3)]).unwrap();
         let voted = PrDetail {
             votes: vec![PrVote {
                 reviewer_id: "dev".into(),
@@ -2961,7 +3265,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        apply_snapshot(&mut db, &target, "me", &[with_detail(pr(3), voted)]).unwrap();
+        apply(&mut db, &target, "me", &[with_detail(pr(3), voted)]).unwrap();
         assert_eq!(
             snapshot(&db).unwrap().items.len(),
             before,
@@ -2975,7 +3279,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        apply_snapshot(&mut db, &target, "me", &[with_detail(pr(3), rejected)]).unwrap();
+        apply(&mut db, &target, "me", &[with_detail(pr(3), rejected)]).unwrap();
         assert_eq!(
             snapshot(&db).unwrap().items.len(),
             before + 1,
@@ -2988,19 +3292,19 @@ mod tests {
         let mut db = db();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let target = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &target, "me", &[]).unwrap();
+        apply(&mut db, &target, "me", &[]).unwrap();
         let bot = |id: u64| WatchedPr {
             author: "Bot".into(),
             ..pr(id)
         };
-        apply_snapshot(&mut db, &target, "me", &[bot(1)]).unwrap();
+        apply(&mut db, &target, "me", &[bot(1)]).unwrap();
         let assigned = snapshot(&db).unwrap().items.remove(0);
         assert_eq!(
             (assigned.kind.as_str(), assigned.subject.as_str()),
             ("assigned", "Bot")
         );
         mute(&db, &assigned.id).unwrap();
-        apply_snapshot(&mut db, &target, "me", &[bot(1), bot(2), pr(3)]).unwrap();
+        apply(&mut db, &target, "me", &[bot(1), bot(2), pr(3)]).unwrap();
         let assigned: Vec<_> = snapshot(&db)
             .unwrap()
             .items
@@ -3028,8 +3332,8 @@ mod tests {
             )],
             ..Default::default()
         };
-        apply_snapshot(&mut db, &target, "me", &[with_detail(pr(3), vote(0))]).unwrap();
-        apply_snapshot(&mut db, &target, "me", &[with_detail(pr(3), vote(10))]).unwrap();
+        apply(&mut db, &target, "me", &[with_detail(pr(3), vote(0))]).unwrap();
+        apply(&mut db, &target, "me", &[with_detail(pr(3), vote(10))]).unwrap();
         let items = snapshot(&db).unwrap().items;
         let approved = items.iter().find(|i| i.kind == "vote").unwrap();
         assert_eq!(
@@ -3043,8 +3347,8 @@ mod tests {
         );
         mute(&db, &approved.id).unwrap();
         mute(&db, &said.id).unwrap();
-        apply_snapshot(&mut db, &target, "me", &[with_detail(pr(3), vote(-5))]).unwrap();
-        apply_snapshot(&mut db, &target, "me", &[with_detail(pr(3), vote(10))]).unwrap();
+        apply(&mut db, &target, "me", &[with_detail(pr(3), vote(-5))]).unwrap();
+        apply(&mut db, &target, "me", &[with_detail(pr(3), vote(10))]).unwrap();
         let items = snapshot(&db).unwrap().items;
         let votes: Vec<_> = items
             .iter()
@@ -3066,7 +3370,7 @@ mod tests {
             status: "completed".into(),
             ..pr(3)
         };
-        apply_snapshot(&mut db, &target, "me", &[done]).unwrap();
+        apply(&mut db, &target, "me", &[done]).unwrap();
         let closed = snapshot(&db)
             .unwrap()
             .items
@@ -3080,11 +3384,11 @@ mod tests {
     }
 
     #[test]
-    fn inbox_resetting_mutes_tracks_again_without_replaying_what_was_skipped() {
+    fn inbox_lifting_a_mute_in_the_thread_tracks_again_without_replaying_what_was_skipped() {
         let mut db = db();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let target = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &target, "me", &[]).unwrap();
+        apply(&mut db, &target, "me", &[]).unwrap();
         settle_gate(&mut db, &target, 1, "CI", "approved");
         let id = snapshot(&db)
             .unwrap()
@@ -3095,9 +3399,14 @@ mod tests {
             .id;
         mute(&db, &id).unwrap();
         settle_gate(&mut db, &target, 2, "CI", "approved");
-        assert_eq!(reset_mutes(&db).unwrap(), 1);
-        assert!(snapshot(&db).unwrap().mutes.is_empty());
-        apply_snapshot(
+        let mut config = crate::pipelines::pipeline(&db, "thread-p")
+            .unwrap()
+            .unwrap()
+            .config;
+        assert_eq!(config.mutes.len(), 1);
+        config.mutes.clear();
+        crate::pipelines::set_config(&db, "thread-p", &config).unwrap();
+        apply(
             &mut db,
             &target,
             "me",
@@ -3117,6 +3426,126 @@ mod tests {
         settle_gate(&mut db, &target, 5, "CI", "approved");
         assert_eq!(gates(&db), vec![5, 1], "new outcomes notify again");
         assert!(mute(&db, "missing").is_err());
+    }
+
+    /// AT-8: each repo's thread mutes its own kinds; Mute all silences
+    /// every repo; a Notify step runs, never a Copilot turn.
+    #[test]
+    fn each_repos_thread_mutes_its_own_kinds_and_mute_all_silences_every_repo() {
+        let mut db = db();
+        db.execute("INSERT INTO projects (id,name,directory,git_remote,color,created_at,updated_at)
+            VALUES ('b','Other','/other','https://dev.azure.com/org/project/_git/other','#fff','t','t')", []).unwrap();
+        configure(&db, "p", WatchMode::Reviewer).unwrap();
+        configure(&db, "b", WatchMode::Reviewer).unwrap();
+        let mut config = crate::pipelines::pipeline(&db, "thread-p")
+            .unwrap()
+            .unwrap()
+            .config;
+        config
+            .mutes
+            .insert("vote".into(), crate::pipeline_templates::FOREVER);
+        crate::pipelines::set_config(&db, "thread-p", &config).unwrap();
+        let all = targets(&db).unwrap();
+        let (a, b) = (&all[1], &all[0]);
+        assert_eq!((a.project_id.as_str(), b.project_id.as_str()), ("p", "b"));
+        let voted = |at: &str| PrDetail {
+            votes: vec![PrVote {
+                reviewer_id: "dev".into(),
+                reviewer: "Dev".into(),
+                vote: 10,
+            }],
+            comments: vec![comment(1, 1, "dev", at)],
+            ..Default::default()
+        };
+        for t in [a, b] {
+            apply(&mut db, t, "me", &[]).unwrap();
+            apply(&mut db, t, "me", &[with_detail(pr(1), PrDetail::default())]).unwrap();
+        }
+        let found = apply_snapshot(
+            &mut db,
+            a,
+            "me",
+            &[with_detail(pr(1), voted("2026-01-02T00:00:00Z"))],
+        )
+        .unwrap();
+        assert_eq!(found.len(), 2, "a vote and a comment");
+        let root = std::path::Path::new("/nonexistent");
+        publish(&db, root, &found, &mut vec![]).unwrap();
+        let mut detail = voted("2026-01-02T00:00:00Z");
+        detail.comments.clear();
+        apply(&mut db, b, "me", &[with_detail(pr(1), detail)]).unwrap();
+        let items = snapshot(&db).unwrap().items;
+        let of = |project: &str| {
+            items
+                .iter()
+                .filter(|i| i.project_id == project && i.kind != "assigned")
+                .map(|i| i.kind.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of("p"), ["comment"], "A: the comment, not the vote");
+        assert_eq!(of("b"), ["vote"], "B: the vote");
+        // What each thread took, for its Notify step (the first run, on the
+        // assignment, holds the rest in its queue: no runtime here).
+        let taken = |ws: &str| {
+            let mut kinds: Vec<String> = crate::pipeline_events::events(&db, ws, 10)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.payload["kind"].as_str().unwrap().to_string())
+                .collect();
+            kinds.sort();
+            kinds
+        };
+        assert_eq!(
+            taken("thread-p"),
+            ["assigned:Author", "comment:dev display"]
+        );
+        assert_eq!(taken("thread-b"), ["assigned:Author", "vote:Dev:10"]);
+        let run = &crate::pipelines::list(&db, Some("thread-p")).unwrap()[0];
+        assert!(
+            run.config.template.steps.iter().all(|s| s.is_notify()),
+            "no Copilot turn"
+        );
+
+        crate::inbox_mute::mute(&db, None).unwrap();
+        let before = snapshot(&db).unwrap().items.len();
+        let later = PrDetail {
+            comments: vec![comment(2, 1, "dev", "2099-01-03T00:00:00Z")],
+            ..voted("2026-01-02T00:00:00Z")
+        };
+        apply(&mut db, b, "me", &[with_detail(pr(1), later)]).unwrap();
+        assert_eq!(
+            snapshot(&db).unwrap().items.len(),
+            before,
+            "Mute all: nothing"
+        );
+    }
+
+    #[test]
+    fn a_repo_no_thread_watches_is_not_polled_and_cant_be_muted_from_the_inbox() {
+        let mut db = db();
+        configure(&db, "p", WatchMode::Reviewer).unwrap();
+        let target = targets(&db).unwrap().remove(0);
+        apply(&mut db, &target, "me", &[]).unwrap();
+        apply(&mut db, &target, "me", &[pr(1)]).unwrap();
+        let id = snapshot(&db).unwrap().items[0].id.clone();
+        configure(&db, "p", WatchMode::Off).unwrap();
+        assert!(
+            targets(&db).unwrap().is_empty(),
+            "a paused thread polls nothing"
+        );
+        let repo = &snapshot(&db).unwrap().repos[0];
+        assert_eq!(
+            (repo.enabled, repo.workstream_id.as_deref()),
+            (false, Some("thread-p")),
+            "its events stay listed, the thread still says where it's configured"
+        );
+        db.execute("DELETE FROM pipelines", []).unwrap();
+        assert_eq!(mute(&db, &id).unwrap_err(), NO_THREAD);
+        // In-flight results of a poll no thread wants any more are dropped.
+        assert_eq!(
+            apply_snapshot(&mut db, &target, "me", &[pr(2)]).unwrap(),
+            Vec::<Found>::new()
+        );
     }
 
     #[test]
@@ -3166,16 +3595,16 @@ mod tests {
         let mut db = db();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let target = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &target, "me", &[]).unwrap();
-        apply_snapshot(&mut db, &target, "me", &[pr(1)]).unwrap();
+        apply(&mut db, &target, "me", &[]).unwrap();
+        apply(&mut db, &target, "me", &[pr(1)]).unwrap();
         assert_eq!(watching(&db, &target).unwrap(), vec![1]);
 
         let completed = WatchedPr {
             status: "completed".into(),
             ..pr(1)
         };
-        apply_snapshot(&mut db, &target, "me", std::slice::from_ref(&completed)).unwrap();
-        apply_snapshot(&mut db, &target, "me", &[completed]).unwrap();
+        apply(&mut db, &target, "me", std::slice::from_ref(&completed)).unwrap();
+        apply(&mut db, &target, "me", &[completed]).unwrap();
         let closed: Vec<_> = snapshot(&db)
             .unwrap()
             .items
@@ -3195,20 +3624,20 @@ mod tests {
         let mut db = db();
         configure(&db, "p", WatchMode::Reviewer).unwrap();
         let reviewer_only = targets(&db).unwrap().remove(0);
-        apply_snapshot(&mut db, &reviewer_only, "me", &[]).unwrap();
-        apply_snapshot(&mut db, &reviewer_only, "me", &[pr(1)]).unwrap();
+        apply(&mut db, &reviewer_only, "me", &[]).unwrap();
+        apply(&mut db, &reviewer_only, "me", &[pr(1)]).unwrap();
         assert_eq!(kinds(&db), vec![("assigned".into(), 1)]);
 
         // Turning on authored PRs must not announce the back catalogue.
         configure(&db, "p", WatchMode::Both).unwrap();
         let both = targets(&db).unwrap().remove(0);
         assert_eq!(both.mode, WatchMode::Both);
-        apply_snapshot(&mut db, &both, "me", &[pr(1), mine(2), mine(3)]).unwrap();
+        apply(&mut db, &both, "me", &[pr(1), mine(2), mine(3)]).unwrap();
         assert_eq!(kinds(&db), vec![("assigned".into(), 1)]);
 
         // Authored PRs never produce an arrival event -- the user opened them --
         // but they are watched from here on.
-        apply_snapshot(&mut db, &both, "me", &[pr(1), mine(2), mine(3), mine(4)]).unwrap();
+        apply(&mut db, &both, "me", &[pr(1), mine(2), mine(3), mine(4)]).unwrap();
         assert_eq!(kinds(&db), vec![("assigned".into(), 1)]);
         assert_eq!(watching(&db, &both).unwrap(), vec![4, 3, 2, 1]);
     }
@@ -3245,16 +3674,20 @@ mod tests {
     }
 
     #[test]
-    fn inbox_configuration_rejects_unknown_or_non_ado_repositories() {
-        let db = db();
-        assert!(configure(&db, "missing", WatchMode::Reviewer).is_err());
+    fn a_thread_on_an_unknown_or_non_ado_repository_gets_nothing_polled() {
+        let mut db = db();
+        configure(&db, "missing", WatchMode::Reviewer).unwrap();
+        assert!(targets(&db).unwrap().is_empty(), "no such repository");
         db.execute(
             "UPDATE projects SET git_remote='https://github.com/org/repo'",
             [],
         )
         .unwrap();
-        assert!(configure(&db, "p", WatchMode::Reviewer).is_err());
-        assert!(targets(&db).unwrap().is_empty());
+        configure(&db, "p", WatchMode::Reviewer).unwrap();
+        let target = targets(&db).unwrap().remove(0);
+        assert!(apply(&mut db, &target, "me", &[])
+            .unwrap_err()
+            .contains("Azure DevOps"));
     }
 
     #[test]

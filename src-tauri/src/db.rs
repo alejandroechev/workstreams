@@ -267,15 +267,16 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY (tile_id, process_key)
         );
 
-        CREATE TABLE IF NOT EXISTS pr_inbox_config (
+        -- The PR poller's state per repository: which account and ADO source
+        -- it last polled as (events are listed for those), when, and its last
+        -- error. Which repos are polled is the PR reviews threads' business
+        -- (monitors as pipelines); pr_inbox_config held it before.
+        CREATE TABLE IF NOT EXISTS pr_inbox_state (
             project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
-            enabled INTEGER NOT NULL DEFAULT 0,
-            revision INTEGER NOT NULL DEFAULT 0,
             current_identity TEXT,
             current_source TEXT,
             last_checked TEXT,
-            error TEXT,
-            watch_mode TEXT NOT NULL DEFAULT 'reviewer'
+            error TEXT
         );
         CREATE TABLE IF NOT EXISTS pr_inbox_baselines (
             project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -325,16 +326,6 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             UNIQUE(project_id, source, identity, pr_id, kind, dedupe_key)
         );
         CREATE INDEX IF NOT EXISTS pr_inbox_events_unread_idx ON pr_inbox_events (is_read);
-        -- Global, not per repo: an event that is noise to the user is noise
-        -- wherever it happens. A rule matches events by kind, subject (gate
-        -- name, reviewer, comment author, or PR author) and outcome.
-        CREATE TABLE IF NOT EXISTS pr_inbox_mutes (
-            kind TEXT NOT NULL,
-            subject TEXT NOT NULL COLLATE NOCASE,
-            outcome TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL,
-            PRIMARY KEY (kind, subject, outcome)
-        );
         -- Pipelines watched for notifications (ADR 038). Not tied to a repo:
         -- identified by organization, ADO project id and definition id.
         -- `notify_after` moves to the current time on add and on every mode change, so
@@ -684,6 +675,7 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         "ALTER TABLE workstreams ADD COLUMN outcome TEXT",
         // The PR inbox grew from "notify me when I am assigned a review" into a
         // per-PR event stream. Older databases predate every column below.
+        // (pr_inbox_config is only there until monitor_migration moves it.)
         "ALTER TABLE pr_inbox_config ADD COLUMN watch_mode TEXT NOT NULL DEFAULT 'reviewer'",
         "ALTER TABLE pr_inbox_seen ADD COLUMN role TEXT NOT NULL DEFAULT 'reviewer'",
         "ALTER TABLE pr_inbox_seen ADD COLUMN pr_status TEXT NOT NULL DEFAULT 'active'",
@@ -809,8 +801,31 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         Ok(None) => {}
         Err(error) => eprintln!("[db] kept the retired features' tables: {error}"),
     }
+    // A database cleaned before the lane column went with its table.
+    if let Err(error) = drop_dangling_lane_column(conn) {
+        eprintln!("[db] couldn't drop workstreams.lane_id: {error}");
+    }
 
     Ok(())
+}
+
+/// Drops `workstreams.lane_id` once `work_lanes` is gone: a foreign key to a
+/// table that doesn't exist makes every insert into `workstreams` fail
+/// ("no such table: main.work_lanes") while foreign keys are enforced.
+pub fn drop_dangling_lane_column(conn: &Connection) -> Result<bool, String> {
+    let has_column: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('workstreams') WHERE name = 'lane_id'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !has_column || table_exists(conn, "work_lanes") {
+        return Ok(false);
+    }
+    conn.execute_batch("ALTER TABLE workstreams DROP COLUMN lane_id;")
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 /// Tables only the features removed in ADR 066 used, children first.
@@ -848,7 +863,7 @@ fn table_exists(conn: &Connection, table: &str) -> bool {
 /// itself first (`<db>.before-cleanup.bak`, numbered when that exists) and
 /// nothing is dropped if that fails. Their tiles go too, out of every layout,
 /// and so do their settings (the devlog folder, the learning pairing).
-/// `workstreams.lane_id` stays as an unused column. Returns the backup's path,
+/// `workstreams.lane_id` goes with `work_lanes`. Returns the backup's path,
 /// when one was made.
 pub fn retire_unused_features(conn: &Connection) -> Result<Option<String>, String> {
     let present: Vec<&str> = RETIRED_TABLES
@@ -907,6 +922,7 @@ pub fn retire_unused_features(conn: &Connection) -> Result<Option<String>, Strin
             .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
+    drop_dangling_lane_column(conn)?;
     Ok(backup)
 }
 
@@ -1328,13 +1344,24 @@ mod tests {
         assert_eq!(focused, None, "a removed tile is not focused");
         assert_eq!(fullscreen.as_deref(), Some("t-term"));
 
-        let (workstreams, lane): (i64, Option<String>) = conn
-            .query_row("SELECT COUNT(*), MAX(lane_id) FROM workstreams", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .unwrap();
-        assert_eq!(workstreams, 1, "the workstream outlives its lane");
-        assert_eq!(lane, None);
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM workstreams"),
+            1,
+            "the workstream outlives its lane"
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM pragma_table_info('workstreams') WHERE name = 'lane_id'"
+            ),
+            0,
+            "the lane column goes with its table"
+        );
+        conn.execute(
+            "INSERT INTO workstreams (id, name, created_at, updated_at) VALUES ('w2', 'New', 'x', 'x')",
+            [],
+        )
+        .expect("a workstream can still be made");
         let settings: Vec<String> = conn
             .prepare("SELECT key FROM settings WHERE key LIKE 'app.%' OR key LIKE 'learning.%' ORDER BY key")
             .unwrap()
@@ -1367,6 +1394,40 @@ mod tests {
             std::fs::read_to_string(dir.join("ws.db.before-cleanup.bak")).unwrap(),
             "older"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A database cleaned while the lane column stayed (its foreign key then
+    /// pointed at nothing, and no workstream could be made) is repaired.
+    #[test]
+    fn a_lane_column_left_pointing_at_a_dropped_table_is_dropped() {
+        let dir = scratch_dir("dangling-lane");
+        let path = dir.join("ws.db");
+        let conn = open_db(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE work_lanes (id TEXT PRIMARY KEY);
+             ALTER TABLE workstreams ADD COLUMN lane_id TEXT REFERENCES work_lanes(id) ON DELETE SET NULL;
+             DROP TABLE work_lanes;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO workstreams (id, name, created_at, updated_at) VALUES ('w', 'W', 'x', 'x')",
+                [],
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("work_lanes"));
+        drop(conn);
+        let conn = open_db(&path).unwrap();
+        conn.execute(
+            "INSERT INTO workstreams (id, name, created_at, updated_at) VALUES ('w', 'W', 'x', 'x')",
+            [],
+        )
+        .unwrap();
+        assert!(!drop_dangling_lane_column(&conn).unwrap(), "once");
         std::fs::remove_dir_all(&dir).ok();
     }
 

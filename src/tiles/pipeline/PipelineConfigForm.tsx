@@ -8,6 +8,7 @@ import {
   eventSubject,
   isSkipped,
   MODEL_SUGGESTIONS,
+  FOREVER,
   MONITOR_MUTES,
   muteFor,
   PHONE_LABELS,
@@ -26,6 +27,7 @@ import {
 } from "../../domain/pipelines";
 import { buttonStyle, inputStyle } from "../../schedules/styles";
 import { DEFAULT_THRESHOLDS, THRESHOLD_LABELS, type SyncThresholds } from "../../domain/sync-monitor";
+import { describeMuteKey } from "../../domain/pr-inbox";
 
 const sectionLabel: CSSProperties = { display: "block", color: "#a6adc8", fontSize: 10, textTransform: "uppercase", letterSpacing: "0.05em", margin: "12px 0 4px" };
 const hintStyle: CSSProperties = { color: "#6c7086", fontSize: 11 };
@@ -134,20 +136,28 @@ export function PipelineConfigForm({ config, onChange, stepStates = {} }: Props)
       {mutes && (
         <>
           <span style={sectionLabel}>Mutes</span>
-          <div style={{ ...hintStyle, marginBottom: 6 }}>A muted kind posts nothing for {mutes.hours} hours. Mute all on the Inbox still silences everything.</div>
+          <div style={{ ...hintStyle, marginBottom: 6 }}>
+            {mutes.hours === null ? "A muted kind posts nothing until you unmute it." : `A muted kind posts nothing for ${mutes.hours} hours.`} Mute all on the Inbox still silences everything.
+          </div>
           <div data-testid="pipeline-config-mutes" style={{ ...cardStyle, display: "grid", gridTemplateColumns: "1fr auto auto", gap: "4px 10px", alignItems: "center" }}>
-            {mutes.kinds.map((kind) => {
+            {[
+              ...mutes.kinds,
+              // Narrower mutes (Stop tracking in the Inbox): one gate outcome, one reviewer's vote…
+              ...Object.entries(config.mutes ?? {})
+                .filter(([key, until]) => until > now && !mutes.kinds.some((k) => k.id === key))
+                .map(([key]) => ({ id: key, label: describeMuteKey(key) })),
+            ].map((kind) => {
               const until = config.mutes?.[kind.id] ?? 0;
               const on = until > now;
               return (
                 <div key={kind.id} style={{ display: "contents" }}>
                   <span>{kind.label}</span>
                   {on
-                    ? <span data-testid={`pipeline-config-muted-${kind.id}`} style={hintStyle}>muted until {new Date(until).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</span>
+                    ? <span data-testid={`pipeline-config-muted-${kind.id}`} style={hintStyle}>{until >= FOREVER ? "muted" : `muted until ${new Date(until).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}`}</span>
                     : <span />}
                   <button type="button" data-testid={`pipeline-config-mute-${kind.id}`} style={{ ...buttonStyle, padding: "1px 6px" }}
                     onClick={() => onChange(on ? muteFor(config, kind.id, Date.now(), null) : muteFor(config, kind.id, Date.now()))}>
-                    {on ? "Unmute" : `Mute ${mutes.hours} h`}
+                    {on ? "Unmute" : mutes.hours === null ? "Mute" : `Mute ${mutes.hours} h`}
                   </button>
                 </div>
               );

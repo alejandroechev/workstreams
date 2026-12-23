@@ -447,18 +447,10 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "inbox.list",
         log_params: &[],
-        summary: "List PR notifications, read state and repo connection status",
+        summary: "List the Inbox: PR notifications with read state, the repos PR reviews threads watch (repos[].workstream_id) and their connection status, pipelines, agent messages, Mute all",
         requires_identity: true,
         destructive: false,
         handler: inbox_list,
-    },
-    Command {
-        id: "inbox.configure",
-        log_params: &["repo", "enabled"],
-        summary: "Enable or disable ADO reviewer notifications (params: repo, enabled=true|false)",
-        requires_identity: true,
-        destructive: false,
-        handler: inbox_configure,
     },
     Command {
         id: "inbox.read",
@@ -471,18 +463,10 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "inbox.mute",
         log_params: &["id"],
-        summary: "Stop tracking events like this notification, in every repo; marks existing ones read (params: id)",
+        summary: "Stop tracking PR events like this notification: a mute in its repo's PR reviews threads' settings (see them with pipeline.get; lift one by saving config.mutes without it); marks the repo's existing ones read (params: id)",
         requires_identity: true,
         destructive: false,
         handler: inbox_mute,
-    },
-    Command {
-        id: "inbox.unmute_all",
-        log_params: &[],
-        summary: "Track every kind of PR event again (clears all mutes)",
-        requires_identity: true,
-        destructive: false,
-        handler: inbox_unmute_all,
     },
     Command {
         id: "planning.sprint",
@@ -711,7 +695,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "inbox.mute_all_off",
         log_params: &[],
-        summary: "Turn Mute all off: the Inbox records new events again; nothing from the muted time replays. Not inbox.unmute_all, which clears PR mute rules",
+        summary: "Turn Mute all off: the Inbox records new events again; nothing from the muted time replays. A PR reviews thread's own mutes are in its settings",
         requires_identity: true,
         destructive: false,
         handler: inbox_mute_all_off,
@@ -1117,7 +1101,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pipeline.start",
         log_params: &["workstream", "template", "when", "start_at"],
-        summary: "Choose a workstream's pipeline and start it (params: workstream = id or name, default yours; template = id, default one-task (monitors: ado-pipeline-watch, pr-reviews, sync-server, which move the workstream to their topic); input = its main input (the prompt, the idea; input=@- reads stdin); inputs = JSON of the others; start_at = a step id, earlier steps skipped; when = now (default) | manual (waits for pipeline.run_now) | schedule | event (default for a template with an event trigger: runs on each batch of events it watches); frequency = every:30m | hourly | daily:09:00 | weekly:mon:09:00 (at least every 5 minutes); config = JSON of settings: skip {step: true}, stepModels, model, agentMayAsk, phone none|finish|every, events [{id, when, text}], limits {cap24h, timeoutMinutes, keepRuns}, stepNotify {step: {when: always|never|marker, marker, quiet}}). Runs on the workstream's own session; returns the run or the saved pipeline",
+        summary: "Choose a workstream's pipeline and start it (params: workstream = id or name, default yours; template = id, default one-task (monitors: ado-pipeline-watch, pr-reviews, sync-server, which move the workstream to their topic); input = its main input (the prompt, the idea; input=@- reads stdin); inputs = JSON of the others; start_at = a step id, earlier steps skipped; when = now (default) | manual (waits for pipeline.run_now) | schedule | event (default for a template with an event trigger: runs on each batch of events it watches); frequency = every:30m | hourly | daily:09:00 | weekly:mon:09:00 (at least every 5 minutes); config = JSON of settings: skip {step: true}, stepModels, model, agentMayAsk, phone none|finish|every, events [{id, when, text}], limits {cap24h, timeoutMinutes, keepRuns}, stepNotify {step: {when: always|never|marker, marker, quiet}}, mutes {kind: until ms} for a monitor (a PR reviews thread's kinds: assigned, comment, vote, policy, closed, or kind:subject[:outcome])). Runs on the workstream's own session; returns the run or the saved pipeline",
         requires_identity: true,
         destructive: false,
         handler: crate::pipeline_agent::pipeline_start,
@@ -1261,7 +1245,7 @@ pub(crate) fn optional_str(params: &serde_json::Value, key: &str) -> Option<Stri
 }
 
 fn inbox_error(error: String) -> AgentError {
-    AgentError::new("INBOX_ERROR", error, "Use inbox.list to inspect connection status. Configure an ADO repo and run az login if authentication fails.")
+    AgentError::new("INBOX_ERROR", error, "Use inbox.list to inspect connection status. A repo is watched by its PR reviews thread (pipeline.start template=pr-reviews); run az login if authentication fails.")
 }
 
 fn inbox_bool(params: &serde_json::Value, key: &str) -> Result<bool, AgentError> {
@@ -1283,33 +1267,6 @@ fn inbox_list(
 ) -> Result<CommandOutcome, AgentError> {
     let snapshot = crate::pr_inbox::snapshot(context.db).map_err(inbox_error)?;
     Ok(CommandOutcome::read(serde_json::json!(snapshot)))
-}
-
-fn inbox_configure(
-    context: &CommandContext,
-    params: &serde_json::Value,
-) -> Result<CommandOutcome, AgentError> {
-    let repo = required_str(params, "repo")?;
-    let id: String = context
-        .db
-        .query_row(
-            "SELECT id FROM projects WHERE id=?1 OR name=?1 ORDER BY id=?1 DESC LIMIT 1",
-            [&repo],
-            |r| r.get(0),
-        )
-        .map_err(db_error)?;
-    let mode = crate::pr_inbox::WatchMode::parse(&required_str(params, "mode")?).map_err(|e| {
-        AgentError::new(
-            "INVALID_PARAM",
-            e,
-            "Pass mode=off, mode=reviewer, mode=author or mode=both.",
-        )
-    })?;
-    crate::pr_inbox::configure(context.db, &id, mode).map_err(inbox_error)?;
-    Ok(CommandOutcome::changed(
-        serde_json::json!({"project_id":id,"mode":mode}),
-        StateChange::new("pr_inbox", id, "configured"),
-    ))
 }
 
 fn pipeline_mode_param(
@@ -2266,17 +2223,6 @@ fn inbox_mute(
     Ok(CommandOutcome::changed(
         serde_json::json!(rule),
         StateChange::new("pr_inbox", id, "muted"),
-    ))
-}
-
-fn inbox_unmute_all(
-    context: &CommandContext,
-    _: &serde_json::Value,
-) -> Result<CommandOutcome, AgentError> {
-    let cleared = crate::pr_inbox::reset_mutes(context.db).map_err(inbox_error)?;
-    Ok(CommandOutcome::changed(
-        serde_json::json!({"cleared": cleared}),
-        StateChange::new("pr_inbox", "mutes", "reset"),
     ))
 }
 
@@ -4594,11 +4540,30 @@ pub fn dispatch(
     (command.handler)(context, &request.params)
 }
 
+/// Commands that went with a screen, and where their job is done now.
+const MOVED: &[(&str, &str)] = &[
+    (
+        "inbox.configure",
+        "A repository's PRs are watched by a PR reviews thread now: pipeline.start template=pr-reviews inputs='{\"repository\":\"<project id>\",\"watch\":\"both\"}'; pause it with pipeline.schedule paused=true.",
+    ),
+    (
+        "inbox.unmute_all",
+        "PR mutes live in each PR reviews thread's settings now (config.mutes): read them with pipeline.get workstream=<thread>, and save them with pipeline.start workstream=<thread> template=pr-reviews when=event config='{\"mutes\":{}}'.",
+    ),
+];
+
 /// The error an agent sees when it names a command that does not exist.
 ///
 /// Lists what *is* available, because an agent given only "unknown command"
 /// guesses, and guessing is how a session burns its turns.
 pub fn unknown_command(attempted: &str) -> AgentError {
+    if let Some((_, hint)) = MOVED.iter().find(|(id, _)| *id == attempted) {
+        return AgentError::new(
+            "UNKNOWN_COMMAND",
+            format!("No such command: {attempted}"),
+            *hint,
+        );
+    }
     let available = COMMANDS
         .iter()
         .map(|command| command.id)
@@ -6813,8 +6778,30 @@ mod tests {
         assert_eq!(listed["repos"][0]["directory"], "/code/waimea");
     }
 
+    /// A PR reviews thread on `project`, made the way pipeline.start makes one.
+    fn pr_thread(db: &Connection, id: &str, project: &str) {
+        db.execute(
+            "INSERT INTO workstreams (id, name, directory, mode, created_at, updated_at) VALUES (?1, ?1, '/repo', 'pipeline', 'x', 'x')",
+            [id],
+        )
+        .unwrap();
+        let template = crate::pipeline_templates::builtins()
+            .into_iter()
+            .find(|t| t.id == "pr-reviews")
+            .unwrap();
+        crate::pipelines::set_config(
+            db,
+            id,
+            &crate::pipeline_templates::Config::new(
+                template,
+                [("repository".to_string(), project.to_string())].into(),
+            ),
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn inbox_commands_configure_list_and_validate_read_updates() {
+    fn inbox_lists_the_repos_pr_reviews_threads_watch_and_the_old_config_commands_redirect() {
         let db = memory_db();
         seed_repo(&db, "repo-1", "/repo");
         db.execute(
@@ -6823,16 +6810,12 @@ mod tests {
         )
         .unwrap();
         let caller = agent("tile-1", "ws-own");
-        call(
-            &db,
-            &caller,
-            "inbox.configure",
-            serde_json::json!({"repo":"repo-1","mode":"both"}),
-        )
-        .unwrap();
+        pr_thread(&db, "ws-prs", "repo-1");
         let listed = call(&db, &caller, "inbox.list", serde_json::Value::Null).unwrap();
         assert_eq!(listed.data["repos"][0]["enabled"], true);
         assert_eq!(listed.data["repos"][0]["mode"], "both");
+        assert_eq!(listed.data["repos"][0]["workstream_id"], "ws-prs");
+        assert!(listed.data.get("mutes").is_none());
         assert!(call(
             &db,
             &caller,
@@ -6840,25 +6823,15 @@ mod tests {
             serde_json::json!({"id":"missing","read":true})
         )
         .is_err());
-        assert!(call(
-            &db,
-            &caller,
-            "inbox.configure",
-            serde_json::json!({"repo":"repo-1","mode":"sometimes"})
-        )
-        .is_err());
-        call(
-            &db,
-            &caller,
-            "inbox.configure",
-            serde_json::json!({"repo":"repo-1","mode":"off"}),
-        )
-        .unwrap();
-        assert!(crate::pr_inbox::targets(&db).unwrap().is_empty());
+        for gone in ["inbox.configure", "inbox.unmute_all"] {
+            let error = call(&db, &caller, gone, serde_json::Value::Null).unwrap_err();
+            assert_eq!(error.code, "UNKNOWN_COMMAND");
+            assert!(error.hint.contains("pipeline."), "{gone}: {}", error.hint);
+        }
     }
 
     #[test]
-    fn inbox_mute_and_unmute_all_round_trip_through_the_agent_channel() {
+    fn inbox_mute_writes_the_mute_into_the_repos_pr_reviews_thread() {
         let db = memory_db();
         seed_repo(&db, "repo-1", "/repo");
         db.execute(
@@ -6868,11 +6841,20 @@ mod tests {
         )
         .unwrap();
         let caller = agent("tile-1", "ws-own");
+        let none = call(&db, &caller, "inbox.mute", serde_json::json!({"id":"ev"})).unwrap_err();
+        assert!(
+            none.message.contains("No PR reviews thread"),
+            "{}",
+            none.message
+        );
+        pr_thread(&db, "ws-prs", "repo-1");
         let muted = call(&db, &caller, "inbox.mute", serde_json::json!({"id":"ev"})).unwrap();
         assert_eq!(muted.data["subject"], "CI");
         assert_eq!(muted.data["outcome"], "approved");
-        let listed = call(&db, &caller, "inbox.list", serde_json::Value::Null).unwrap();
-        assert_eq!(listed.data["mutes"].as_array().unwrap().len(), 1);
+        assert_eq!(muted.data["key"], "policy:CI:approved");
+        assert_eq!(muted.data["workstream_ids"][0], "ws-prs");
+        let saved = crate::pipelines::pipeline(&db, "ws-prs").unwrap().unwrap();
+        assert!(saved.config.muted("policy:ci:approved", 0));
         assert!(call(
             &db,
             &caller,
@@ -6880,8 +6862,6 @@ mod tests {
             serde_json::json!({"id":"missing"})
         )
         .is_err());
-        let reset = call(&db, &caller, "inbox.unmute_all", serde_json::Value::Null).unwrap();
-        assert_eq!(reset.data["cleared"], 1);
     }
 
     /// US-9: failure_report takes its schedule with every=, validated; the
@@ -7094,8 +7074,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(bad.code, "INVALID_PARAM");
-        // inbox.unmute_all clears PR mute rules only.
-        call(&db, &caller, "inbox.unmute_all", serde_json::Value::Null).unwrap();
         let listed = call(&db, &caller, "inbox.list", serde_json::Value::Null).unwrap();
         assert_eq!(listed.data["mute"]["muted"], true);
         let dropped = call(

@@ -164,14 +164,34 @@
     {
       "id": "pr-reviews",
       "name": "PR reviews",
-      "description": "Tells you about comments, votes, gates and closures on your pull requests in a repository, in the Inbox and on your phone, without an agent.",
+      "description": "Tells you about comments, votes, gates and closures on your pull requests in a repository: in the Inbox's Pull requests section, without an agent (turn on phone notices in the thread's settings).",
       "topic": "PR reviews",
+      "phone": "none",
       "inputs": [
         {
           "id": "repository",
           "label": "Repository",
           "main": false,
           "kind": "project"
+        },
+        {
+          "id": "watch",
+          "label": "Pull requests",
+          "options": [
+            {
+              "value": "both",
+              "label": "I review or opened"
+            },
+            {
+              "value": "reviewer",
+              "label": "I review"
+            },
+            {
+              "value": "author",
+              "label": "I opened"
+            }
+          ],
+          "default": "both"
         }
       ],
       "trigger": {
@@ -183,6 +203,7 @@
           "id": "notify",
           "type": "notify",
           "label": "Pull request activity",
+          "inbox": false,
           "text": "{{events}}"
         }
       ]

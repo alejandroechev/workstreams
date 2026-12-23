@@ -669,6 +669,30 @@ pub fn start_in_own_folder(
     })
 }
 
+/// Starts a workstream that works in a repository's own folder (the Start
+/// dialog's "The repository itself"), with no parent: what a migration makes
+/// a PR reviews thread with. Nothing is made on disk.
+pub fn start_in_repository(
+    db: &Connection,
+    options: &StartOptions,
+    project_id: &str,
+) -> Result<Started, String> {
+    let mut options = options.clone();
+    options.place = Some("repo".into());
+    options.project_id = Some(project_id.to_string());
+    options.parent_workstream_id = None;
+    let plan = plan(db, &options)?;
+    let made = Made {
+        directory: plan
+            .repo
+            .as_ref()
+            .map(|r| r.directory.clone())
+            .ok_or("No repository to work in.")?,
+        ..Made::default()
+    };
+    record(db, &plan, &made, None)
+}
+
 /// Takes back what [`make`] made, except a worktree something was changed in
 /// meanwhile: its folder is returned, and it keeps its branch.
 pub fn undo(made: &Made, provisioner: &dyn Provisioner, sessions_root: &Path) -> Option<String> {

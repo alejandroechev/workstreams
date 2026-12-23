@@ -580,7 +580,11 @@ fn store_effects(
                     run.config.label(step),
                     run.config.template.name
                 );
-                if *event == "notice" {
+                let phone_only = *event == "notice"
+                    && run.config.template.step(step).and_then(|d| d.inbox) == Some(false);
+                if phone_only {
+                    // Its events' source keeps their Inbox entries (the PR inbox).
+                } else if *event == "notice" {
                     // A step's own notice (notify-when, a Notify step); muting silences it.
                     let level = match level.as_deref() {
                         Some("failure") => "error",
@@ -615,7 +619,9 @@ fn store_effects(
                         &body,
                     )?;
                 }
-                notices.push(Notice::Inbox);
+                if !phone_only {
+                    notices.push(Notice::Inbox);
+                }
                 if engine::phone_wants(&run.config.phone, event) {
                     let reply = match *event {
                         "question" => "\n\nReply to answer.",

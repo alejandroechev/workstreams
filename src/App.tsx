@@ -2324,7 +2324,7 @@ export default function App() {
     >
       {showInbox && (
         <PrInboxModal snapshot={inbox.snapshot} error={inbox.error} loading={inbox.loading}
-          onRead={inbox.setRead} onMute={inbox.mute} onResetMutes={inbox.resetMutes}
+          onRead={inbox.setRead} onMute={inbox.mute}
           onOpenPipelines={() => setShowPipelines(true)}
           syncEvents={syncMonitor.state?.events ?? []}
           onSyncRead={syncMonitor.setRead}
@@ -2367,7 +2367,6 @@ export default function App() {
         pipelinesError={(inbox.snapshot.pipelines ?? []).some((pipeline) => !!pipeline.error)}
         inboxRepos={inbox.loading ? undefined : inbox.snapshot.repos}
         inboxError={inbox.error}
-        onConfigureInbox={inbox.configure}
         projects={projects}
         workstreams={workstreams}
         activeWsId={activeWsId}

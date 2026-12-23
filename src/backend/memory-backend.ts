@@ -9,7 +9,7 @@ import { linkedSessionId } from "../domain/linked-sessions";
 import { MemoryTopics } from "./memory-topics";
 import { memoryTopicsPort, type TopicsPort } from "./topics-port";
 import { MAX_MESSAGES_PER_SESSION } from "../companion/protocol";
-import { supportsPrInbox, type PrInboxItem, type PrInboxMute, type PrInboxSnapshot, type PrWatchMode } from "../domain/pr-inbox";
+import { isPrWatchMode, prMuteKey, type PrInboxItem, type PrInboxMute, type PrInboxRepo, type PrInboxSnapshot, type PrWatchMode } from "../domain/pr-inbox";
 import {
   compareTimes,
   parsePipelineLink,
@@ -53,7 +53,7 @@ import {
 import { getAppSettings, resolveCopilotCommand } from "../domain/app-settings";
 
 import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem, SyncVitals } from "../domain/sync-monitor";
-import type { PipelineSettings } from "../domain/pipelines";
+import { FOREVER, type PipelineSettings } from "../domain/pipelines";
 import {
   addChange as addPlanningChange,
   SETTABLE_STATES,
@@ -152,7 +152,8 @@ function pathJoin(parent: string, child: string): string {
 const PLANNING_CHANGED_MEANWHILE = "The draft changed meanwhile (an agent or another view) — it has been reloaded; try again";
 
 export class MemoryBackend implements Backend {
-  private prInbox: PrInboxSnapshot = { items: [], repos: [], mutes: [] };
+  /** The PR inbox's events, and the poller's state per repo it polled (`pr_inbox_state`). */
+  private prInbox: { items: PrInboxItem[]; polled: Map<string, { last_checked: string | null; error: string | null }> } = { items: [], polled: new Map() };
 
   // ── Pipelines and modes (mirror of src-tauri/src/pipelines.rs, ADR 064) ──
   private memoryPipelines = new MemoryPipelines({
@@ -221,17 +222,74 @@ export class MemoryBackend implements Backend {
     return tile.config_json;
   }
 
+  /** Inbox entries the PR poller recorded before (their repos count as polled). */
   seedPrInboxItems(items: PrInboxItem[]): void {
     this.prInbox.items = structuredClone(items);
+    for (const item of items) this.markPolled(item.project_id);
+  }
+
+  private markPolled(projectId: string): void {
+    if (!this.prInbox.polled.has(projectId)) this.prInbox.polled.set(projectId, { last_checked: null, error: null });
+  }
+
+  /** A failed poll of a repo, as `pr_inbox::record_error` keeps it. */
+  failPrPoll(projectId: string, error: string): void {
+    this.markPolled(projectId);
+    this.prInbox.polled.get(projectId)!.error = error;
+  }
+
+  /** The PR reviews threads of a repo, paused ones too (`pr_inbox::repo_threads`). */
+  private prRepoThreads(projectId: string): PipelineSettings[] {
+    return this.memoryPipelines.allSettings()
+      .filter((p) => p.config.template.trigger?.event === "pr_event" && p.config.trigger?.subject === projectId)
+      .filter((p) => { const ws = this.workstreams.get(p.workstreamId); return !!ws && ws.status !== "archived"; });
+  }
+
+  /** The PR reviews threads that watch now, and the mode each watches in (`pr_inbox::threads`). */
+  private prThreads(): Array<{ workstreamId: string; projectId: string; mode: PrWatchMode }> {
+    return this.memoryPipelines.allSettings()
+      .filter((p) => p.config.trigger?.source === "pr_event" && !p.paused && !!p.config.trigger.subject.trim())
+      .filter((p) => { const ws = this.workstreams.get(p.workstreamId); return !!ws && ws.status !== "archived"; })
+      .map((p) => {
+        const watch = p.config.inputs.watch ?? "both";
+        return { workstreamId: p.workstreamId, projectId: p.config.trigger!.subject, mode: isPrWatchMode(watch) ? watch : "both" };
+      });
+  }
+
+  /** Starts a PR reviews thread on a repo, as the migration makes one (in the repository itself). */
+  async startPrReviewsThread(projectId: string, watch: PrWatchMode = "both"): Promise<string> {
+    const project = this.projects.get(projectId);
+    if (!project) throw new Error("Repository not found");
+    const started = await this.topics().start({
+      goal: `Watch the pull requests in ${project.name}`, name: project.name, workMode: "pipeline", place: "repo", projectId,
+      pipeline: { templateId: "pr-reviews", inputs: { repository: projectId, watch }, when: "event" },
+    });
+    return started.workstreamId;
+  }
+
+  /** Every repo a PR reviews thread watches, and every repo polled before (`pr_inbox::repos`). */
+  private prRepos(): PrInboxRepo[] {
+    const threads = this.prThreads();
+    const ids = new Set([...threads.map((t) => t.projectId), ...this.prInbox.polled.keys()]);
+    return [...ids].filter((id) => this.projects.has(id))
+      .map((id) => {
+        const mine = threads.filter((t) => t.projectId === id && t.mode !== "off");
+        const mode: PrWatchMode = mine.length === 0 ? "off" : mine.every((t) => t.mode === mine[0].mode) ? mine[0].mode : "both";
+        const state = this.prInbox.polled.get(id);
+        return {
+          project_id: id, repo_name: this.projects.get(id)!.name, enabled: mine.length > 0, mode,
+          last_checked: state?.last_checked ?? null, error: state?.error ?? null,
+          workstream_id: mine[0]?.workstreamId ?? this.prRepoThreads(id)[0]?.workstreamId ?? null,
+        };
+      })
+      .sort((a, b) => a.repo_name.localeCompare(b.repo_name));
   }
 
   async getPrInbox(): Promise<PrInboxSnapshot> {
     return structuredClone({
       items: this.prInbox.items.filter((item) => this.projects.has(item.project_id))
         .map((item) => ({ ...item, repo_name: this.projects.get(item.project_id)!.name })),
-      repos: this.prInbox.repos.filter((repo) => this.projects.has(repo.project_id))
-        .map((repo) => ({ ...repo, repo_name: this.projects.get(repo.project_id)!.name })),
-      mutes: this.prInbox.mutes,
+      repos: this.prRepos(),
       pipelines: this.pipelineWatches.map((watch) => this.pipelineWithRepo(watch)),
       pipeline_items: [...this.pipelineItems]
         .map((item) => {
@@ -882,18 +940,29 @@ export class MemoryBackend implements Backend {
   private mutedSince: number | null = null;
   private muteIntervals: Array<{ start: number; end: number }> = [];
   /**
-   * What a PR poll does with one observed event (E2E seam): recorded once per
-   * (PR, kind, summary), and dropped (still marked seen) while the Inbox is muted.
+   * What a PR poll does with one observed event (E2E seam, `pr_inbox::publish`):
+   * found once per (PR, kind, summary), and dropped (still marked seen) while
+   * the Inbox is muted; otherwise delivered to the repo's PR reviews threads
+   * as a `pr_event`, and recorded in the Inbox when one took it (a thread
+   * whose settings mute it takes nothing). Its Notify step tells the phone.
    */
-  recordPrInboxEvent(item: PrInboxItem): void {
+  async recordPrInboxEvent(item: PrInboxItem): Promise<void> {
     const key = `${item.project_id}|${item.pr_id}|${item.kind}|${item.summary}`;
+    if (!this.prThreads().some((t) => t.projectId === item.project_id)) return;
+    this.markPolled(item.project_id);
+    this.prInbox.polled.get(item.project_id)!.last_checked = new Date().toISOString();
     if (this.prEventsSeen.has(key)) return;
     this.prEventsSeen.add(key);
     if (this.isInboxMuted()) return;
     // As was_muted_at: an event timed inside a past mute is dropped whenever it is seen.
     const at = Date.parse(item.discovered_at);
     if (this.muteIntervals.some((m) => at >= m.start && at <= m.end)) return;
-    this.prInbox.items.unshift(structuredClone(item));
+    const delivery = await this.memoryPipelines.deliverEvent({
+      source: "pr_event", subject: item.project_id, dedupKey: key, title: `PR #${item.pr_id} ${item.title}`,
+      payload: { kind: prMuteKey(item), event: item.kind, pr: item.pr_id, detail: item.summary, url: item.url }, at: Date.now(),
+    });
+    if (delivery.queued.length === 0 && delivery.duplicates.length === 0) return;
+    if (!this.prInbox.items.some((i) => i.id === item.id)) this.prInbox.items.unshift(structuredClone(item));
   }
   private unmuteInboxNow(effective: Date = this.digestClock()): void {
     const was = this.inboxMute.muted;
@@ -1434,21 +1503,6 @@ export class MemoryBackend implements Backend {
     if (watch) watch.status.error = error;
   }
 
-  async configurePrInbox(projectId: string, mode: PrWatchMode): Promise<void> {
-    const project = this.projects.get(projectId);
-    if (!project) throw new Error("Repository not found");
-    const enabled = mode !== "off";
-    if (enabled && !supportsPrInbox(project.git_remote)) throw new Error("Select an Azure DevOps repository");
-    const status = this.prInbox.repos.find((repo) => repo.project_id === projectId);
-    if (status) {
-      status.enabled = enabled;
-      status.mode = mode;
-      status.error = null;
-    } else {
-      this.prInbox.repos.push({ project_id: projectId, repo_name: project.name, enabled, mode, last_checked: null, error: null });
-    }
-  }
-
   async setPrInboxRead(id: string, isRead: boolean): Promise<void> {
     const run = this.pipelineItems.find((item) => item.id === id) ?? this.agentMessages.find((m) => m.id === id)
       ?? this.digests.find((d) => d.id === id) ?? this.triages.find((t) => t.id === id && t.in_inbox);
@@ -1461,25 +1515,21 @@ export class MemoryBackend implements Backend {
     item.is_read = isRead;
   }
 
+  /** "Stop tracking" (`pr_inbox::mute`): a mute in the repo's PR reviews threads' settings; the repo's matching events read. */
   async mutePrInboxEvent(id: string): Promise<PrInboxMute> {
     const item = this.prInbox.items.find((item) => item.id === id && this.projects.has(item.project_id));
     if (!item) throw new Error("Notification not found");
     if (!item.subject) throw new Error("This notification cannot be muted");
-    const same = (a: { kind: string; subject: string; outcome: string }) =>
-      a.kind === item.kind && a.subject.toLowerCase() === item.subject.toLowerCase() && a.outcome === item.outcome;
-    let rule = this.prInbox.mutes.find(same);
-    if (!rule) {
-      rule = { kind: item.kind, subject: item.subject, outcome: item.outcome, created_at: new Date().toISOString() };
-      this.prInbox.mutes.unshift(rule);
+    const threads = this.prRepoThreads(item.project_id);
+    if (threads.length === 0) throw new Error("No PR reviews thread watches this repository: start one from the PR reviews template.");
+    const key = prMuteKey(item);
+    for (const thread of threads) {
+      await this.memoryPipelines.setSettings(thread.workstreamId, { ...thread.config, mutes: { ...(thread.config.mutes ?? {}), [key]: FOREVER } });
     }
+    const same = (a: { kind: string; subject: string; outcome: string; project_id: string }) =>
+      a.project_id === item.project_id && a.kind === item.kind && a.subject.toLowerCase() === item.subject.toLowerCase() && a.outcome === item.outcome;
     for (const other of this.prInbox.items) if (same(other)) other.is_read = true;
-    return structuredClone(rule);
-  }
-
-  async resetPrInboxMutes(): Promise<number> {
-    const cleared = this.prInbox.mutes.length;
-    this.prInbox.mutes = [];
-    return cleared;
+    return { kind: item.kind, subject: item.subject, outcome: item.outcome, key, workstream_ids: threads.map((t) => t.workstreamId) };
   }
 
   private projects = new Map<string, Project>();

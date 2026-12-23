@@ -38,14 +38,36 @@ export interface PrInboxItem {
 }
 
 /**
- * "Stop tracking events like this", across every repo (ADR 036). Events are
- * matched by kind, subject and outcome, so muting "CI passed" keeps "CI failed".
+ * "Stop tracking events like this" (ADR 036): a mute in the repo's PR reviews
+ * threads' settings, under `key`. Events are matched by kind, subject and
+ * outcome, so muting "CI passed" keeps "CI failed".
  */
 export interface PrInboxMute {
   kind: PrEventKind;
   subject: string;
   outcome: string;
-  created_at?: string;
+  /** The thread's mute key (`prMuteKey`). */
+  key: string;
+  /** The PR reviews threads it was muted in. */
+  workstream_ids: string[];
+}
+
+/** A rule as a thread's mute key (`pr_inbox::mute_key`): `kind:subject`, and `:outcome` when there is one. */
+export function prMuteKey(rule: Pick<PrInboxMute, "kind" | "subject" | "outcome">): string {
+  return rule.outcome ? `${rule.kind}:${rule.subject}:${rule.outcome}` : `${rule.kind}:${rule.subject}`;
+}
+
+const WITH_OUTCOME: readonly string[] = ["policy", "vote", "closed"];
+
+/** A thread's PR mute key in words; the key itself when it isn't a rule. */
+export function describeMuteKey(key: string): string {
+  const at = key.indexOf(":");
+  const kind = key.slice(0, at);
+  if (at < 0 || !(kind in PR_EVENT_LABELS)) return key;
+  const rest = key.slice(at + 1);
+  const last = rest.lastIndexOf(":");
+  const [subject, outcome] = WITH_OUTCOME.includes(kind) && last > 0 ? [rest.slice(0, last), rest.slice(last + 1)] : [rest, ""];
+  return describeMute({ kind: kind as PrEventKind, subject, outcome });
 }
 
 const GATE_OUTCOMES: Record<string, string> = { approved: "passed", rejected: "failed", broken: "errored" };
@@ -79,6 +101,8 @@ export interface PrInboxRepo {
   mode: PrWatchMode;
   last_checked: string | null;
   error: string | null;
+  /** The PR reviews thread it is configured in, if any. */
+  workstream_id?: string | null;
 }
 
 export const PR_WATCH_MODE_LABELS: Record<PrWatchMode, string> = {
@@ -154,8 +178,8 @@ export interface PrInboxGroup {
 
 export interface PrInboxSnapshot {
   items: PrInboxItem[];
+  /** Repos a PR reviews thread watches, and ones polled before. */
   repos: PrInboxRepo[];
-  mutes: PrInboxMute[];
   /** Watched pipelines and their run notifications (ADR 038). */
   pipelines?: PipelineStatus[];
   pipeline_items?: PipelineItem[];

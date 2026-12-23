@@ -18,6 +18,9 @@ pub struct EventPrompt {
 }
 
 /// Where an event comes from (the native pollers).
+/// A mute with no end (9999-12-31): safe as a JavaScript number, unlike `i64::MAX`.
+pub const FOREVER: i64 = 253_402_300_799_999;
+
 pub const EVENT_SOURCES: [&str; 3] = ["sync_problem", "pr_event", "ado_run_failed"];
 pub const NOTIFY_WHENS: [&str; 3] = ["always", "never", "marker"];
 pub const NOTIFY_LEVELS: [&str; 3] = ["info", "needs-you", "failure"];
@@ -116,6 +119,10 @@ pub struct TemplateStep {
     /// info, needs-you or failure: the Inbox level of its notices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<String>,
+    /// A Notify step with `inbox: false` goes to the phone only: its events'
+    /// source keeps their Inbox entries itself (the PR inbox's Pull requests).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox: Option<bool>,
 }
 
 impl TemplateStep {
@@ -148,6 +155,9 @@ pub struct PipelineTemplate {
     pub topic: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<TemplateTrigger>,
+    /// A new thread's phone notices (none, finish or every); default every.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,6 +301,7 @@ impl Config {
             source: t.event.clone(),
             subject: event_subject(&template, &inputs).unwrap_or_default(),
         });
+        let phone = template.phone.clone().unwrap_or_else(|| "every".into());
         Config {
             events: template.events.clone(),
             name: derive_name(&main),
@@ -300,7 +311,7 @@ impl Config {
             step_models: BTreeMap::new(),
             skip: BTreeMap::new(),
             agent_may_ask: true,
-            phone: "every".into(),
+            phone,
             trigger,
             limits: None,
             step_notify: BTreeMap::new(),
@@ -310,10 +321,19 @@ impl Config {
         }
     }
 
-    /// Whether events of `kind` (`doc_size:abc` counts as `doc_size`) are muted at `at`.
+    /// Whether events of `kind` are muted at `at`. A mute covers its kind and
+    /// every kind under it, part by part, whatever the case: `doc_size` covers
+    /// `doc_size:abc`, `vote` every vote, `vote:Ana` Ana's votes.
     pub fn muted(&self, kind: &str, at: i64) -> bool {
-        let base = kind.split(':').next().unwrap_or(kind);
-        self.mutes.get(base).is_some_and(|until| *until > at)
+        let kind = kind.to_lowercase();
+        self.mutes.iter().any(|(key, until)| {
+            let key = key.to_lowercase();
+            *until > at
+                && (kind == key
+                    || kind
+                        .strip_prefix(&key)
+                        .is_some_and(|rest| rest.starts_with(':')))
+        })
     }
 
     /// Takes back a secret input's value where it came back masked (an agent
@@ -749,6 +769,13 @@ pub fn validate_template(template: &PipelineTemplate) -> Vec<String> {
     {
         problems.push("topic: give the topic a name, or leave it out.".to_string());
     }
+    if template
+        .phone
+        .as_deref()
+        .is_some_and(|p| !["none", "finish", "every"].contains(&p))
+    {
+        problems.push("phone: none, finish or every.".to_string());
+    }
     let mut inputs = BTreeSet::new();
     for input in &template.inputs {
         if !slug_ok(&input.id) {
@@ -877,6 +904,11 @@ pub fn validate_template(template: &PipelineTemplate) -> Vec<String> {
                 }
             }
             _ => problems.push(format!("{at}: type must be prompt, gate or notify.")),
+        }
+        if step.inbox.is_some() && !step.is_notify() {
+            problems.push(format!(
+                "{at}: only a Notify step can stay out of the Inbox (inbox)."
+            ));
         }
         if !step.is_prompt()
             && (step.notify.is_some()
@@ -1368,6 +1400,15 @@ mod tests {
         for t in &all {
             assert_eq!(validate_template(t), Vec::<String>::new(), "{}", t.id);
         }
+        let phones: Vec<String> = all
+            .iter()
+            .map(|t| Config::new(t.clone(), BTreeMap::new()).phone)
+            .collect();
+        assert_eq!(
+            phones,
+            ["every", "every", "every", "none", "every"],
+            "PR reviews notify as before: the Inbox only"
+        );
         let feature = &all[1];
         assert_eq!(feature.main_input().unwrap().id, "idea");
         assert_eq!(feature.step("ship-gate").unwrap().optional, Some(false));
@@ -1539,12 +1580,12 @@ mod tests {
     #[test]
     fn a_monitor_templates_mistakes_are_named_as_in_typescript() {
         let bad: PipelineTemplate = serde_json::from_value(serde_json::json!({
-            "id": "watch", "name": "Watch", "topic": " ",
+            "id": "watch", "name": "Watch", "topic": " ", "phone": "loud",
             "inputs": [{ "id": "x", "label": "X", "options": [{ "value": "a", "label": "A" }], "default": "b", "kind": "file" }],
             "trigger": { "event": "mail", "subject": "{{inputs.y}}" },
             "steps": [
                 { "id": "a", "type": "prompt", "label": "A", "prompt": "{{events}}", "notify": "marker", "level": "loud", "when_input": "x=c" },
-                { "id": "b", "type": "gate", "label": "B", "text": "t", "notify": "always", "when_input": "nope" },
+                { "id": "b", "type": "gate", "label": "B", "text": "t", "notify": "always", "when_input": "nope", "inbox": false },
                 { "id": "c", "type": "notify", "label": "C", "text": " " }
             ]
         }))
@@ -1553,6 +1594,7 @@ mod tests {
             validate_template(&bad),
             [
                 "topic: give the topic a name, or leave it out.",
+                "phone: none, finish or every.",
                 "inputs.x: kind must be text or project.",
                 "inputs.x: the default isn't one of its options.",
                 "trigger: unknown event source “mail”: sync_problem, pr_event, ado_run_failed.",
@@ -1560,6 +1602,7 @@ mod tests {
                 "steps.a: say which marker notifies (notify_marker).",
                 "steps.a: level must be info, needs-you or failure.",
                 "steps.a: “c” isn't one of x's options.",
+                "steps.b: only a Notify step can stay out of the Inbox (inbox).",
                 "steps.b: only a prompt step notifies when its answer says so.",
                 "steps.b: when_input must be <input id>=<value> with one of the template's inputs.",
                 "steps.c: say what it posts (text).",
@@ -1656,6 +1699,25 @@ mod tests {
             validate_config(&plain),
             ["Mutes and thresholds are for a template that runs on events."]
         );
+    }
+
+    #[test]
+    fn a_mute_covers_its_kind_and_everything_under_it_whatever_the_case() {
+        let mut config = Config::new(sync_server(), BTreeMap::new());
+        config.mutes.insert("vote".into(), FOREVER);
+        config
+            .mutes
+            .insert("policy:Comment requirements:approved".into(), FOREVER);
+        config.mutes.insert("comment:Bot".into(), FOREVER);
+        assert!(config.muted("vote:Ana:10", 0));
+        assert!(config.muted("policy:comment requirements:approved", 0));
+        assert!(!config.muted("policy:Comment requirements:rejected", 0));
+        assert!(config.muted("comment:bot", 0));
+        assert!(
+            !config.muted("comment:Bottom", 0),
+            "a whole part, not a prefix of it"
+        );
+        assert!(!config.muted("closed:Ana:completed", 0));
     }
 
     #[test]

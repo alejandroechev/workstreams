@@ -375,12 +375,22 @@ impl Launcher for Counting {
     }
 }
 
-#[test]
-fn a_notify_step_posts_to_the_inbox_and_phone_without_a_copilot_process() {
+/// Delivers one event to a Notify-only thread and runs it: (Inbox posts, phone
+/// messages, the body posted, Copilot processes launched).
+fn notify_only(
+    template_id: &str,
+    inputs: &[(&str, &str)],
+    phone: Option<&str>,
+    event: Event,
+) -> (i64, i64, String, usize) {
     let conn = db();
     let root = temp_root();
-    thread(&conn, "x", "pr-reviews", &[("repository", "repo-1")]);
-    let run = deliver_event(&conn, &root, &pr_event("repo-1", "c1", T0), &mut vec![])
+    let mut config = thread(&conn, "x", template_id, inputs);
+    if let Some(phone) = phone {
+        config.phone = phone.into();
+        pipelines::set_config(&conn, "x", &config).unwrap();
+    }
+    let run = deliver_event(&conn, &root, &event, &mut vec![])
         .unwrap()
         .started
         .remove(0);
@@ -393,39 +403,78 @@ fn a_notify_step_posts_to_the_inbox_and_phone_without_a_copilot_process() {
     );
     runtime.kick(&run);
     assert_eq!(wait_until(&db, &runtime, &run, "done"), "done");
-    assert_eq!(
-        launcher.0.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "no Copilot process ran"
-    );
     let conn = db.lock().unwrap();
-    assert_eq!(
-        count(
-            &conn,
-            "SELECT COUNT(*) FROM agent_messages WHERE workstream_id = 'x'"
-        ),
-        1
+    let posted = count(
+        &conn,
+        "SELECT COUNT(*) FROM agent_messages WHERE workstream_id = 'x'",
+    );
+    let phone = count(
+        &conn,
+        "SELECT COUNT(*) FROM companion_messages WHERE tile_id = 'pipeline:x'",
     );
     let body: String = conn
         .query_row(
-            "SELECT body FROM agent_messages WHERE workstream_id = 'x'",
+            "SELECT COALESCE((SELECT body FROM agent_messages WHERE workstream_id = 'x'), (SELECT text FROM companion_messages WHERE tile_id = 'pipeline:x'), '')",
             [],
             |r| r.get(0),
         )
         .unwrap();
+    drop(conn);
+    std::fs::remove_dir_all(&root).ok();
+    (
+        posted,
+        phone,
+        body,
+        launcher.0.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+#[test]
+fn a_notify_step_posts_to_the_inbox_and_phone_without_a_copilot_process() {
+    let problem = Event {
+        source: "sync_problem".into(),
+        subject: "server".into(),
+        dedup_key: "cpu-1-started".into(),
+        title: "CPU at 95%".into(),
+        payload: serde_json::json!({ "kind": "cpu", "detail": "Look at the box." }),
+        at: T0,
+    };
+    let (posted, phone, body, launched) = notify_only("sync-server", &[], None, problem);
+    assert_eq!(
+        (posted, phone, launched),
+        (1, 1, 0),
+        "no Copilot process ran"
+    );
+    assert!(
+        body.contains("1. CPU at 95%\n   Look at the box."),
+        "{body}"
+    );
+}
+
+#[test]
+fn the_pr_reviews_notify_step_goes_to_the_phone_only_and_only_once_turned_on() {
+    let quiet = notify_only(
+        "pr-reviews",
+        &[("repository", "repo-1")],
+        None,
+        pr_event("repo-1", "c1", T0),
+    );
+    assert_eq!(
+        (quiet.0, quiet.1, quiet.3),
+        (0, 0, 0),
+        "by default the PR inbox's entry is all, as before"
+    );
+    let (posted, phone, body, launched) = notify_only(
+        "pr-reviews",
+        &[("repository", "repo-1")],
+        Some("every"),
+        pr_event("repo-1", "c1", T0),
+    );
+    assert_eq!((posted, phone, launched), (0, 1, 0));
     assert!(
         body.contains("1. New comment on PR c1\n   Looks good, one nit."),
         "{body}"
     );
-    assert_eq!(
-        count(
-            &conn,
-            "SELECT COUNT(*) FROM companion_messages WHERE tile_id = 'pipeline:x'"
-        ),
-        1
-    );
-    drop(conn);
-    std::fs::remove_dir_all(&root).ok();
 }
 
 #[cfg(unix)]

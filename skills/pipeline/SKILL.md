@@ -86,15 +86,26 @@ workstreams agent call pipeline.event source=pr_event subject=<project id> title
   marker set, an answer with neither notifies too). A run whose steps notify
   nothing ends quietly.
 - `config.mutes`: `{"doc_size": <until, ms since the epoch>}` — an event
-  whose `payload.kind` (up to a `:`) is muted isn't delivered to that thread.
-  The Sync server thread's mutes are also set with
+  whose `payload.kind` is the key, or under it part by part (`doc_size`
+  covers `doc_size:abc`), isn't delivered to that thread. A PR reviews
+  thread's keys are `assigned`, `comment`, `vote`, `policy`, `closed`, or
+  `kind:subject[:outcome]` (`policy:CI:approved`, `vote:Ana:10`); its mutes
+  last until lifted (`253402300799999`), and `inbox.mute id=<notification>`
+  (Stop tracking) adds one. The Sync server thread's mutes are also set with
   `sync.mute kind=<kind> hours=24`; its `config.thresholds` (e.g.
   `{"cpuPercent":90}`) replace the rules' defaults.
+- A PR reviews thread (`inputs`: `repository` = project id, `watch` =
+  `both` | `reviewer` | `author`) is what makes the app poll that repo's pull
+  requests; its events land in the Inbox's Pull requests section and its
+  Notify step tells the phone only once its `config.phone` is turned on
+  (the template's default is `none`, as PR events never went to the phone).
+  Pausing it stops the polling.
 - A `secret` input (the Sync server's `key`) reads `••••••` in the output;
   passing that value back keeps the saved key.
 - `pipeline.event` sources: `sync_problem` (subject `server`), `pr_event`
-  (subject: the repository's project id), `ado_run_failed` (subject: the
-  pipeline's link or `org/project/definitionId`).
+  (subject: the repository's project id; a PR reviews thread's Notify step
+  only tells the phone, since the Inbox lists what the PR poller records),
+  `ado_run_failed` (subject: the pipeline's link or `org/project/definitionId`).
 
 ## Follow it
 

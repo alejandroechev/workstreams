@@ -12,6 +12,16 @@ Accepted (2026-10-02). Extends [ADR 030](030-ado-pr-inbox.md), which stays in
 force for polling cadence, account scoping, the `az` token path and the strict
 ADO host allow-list.
 
+Being superseded by monitors as topics and threads (ADR 067, written at the
+end of that feature): since 2026-12-23 a repo's watch mode is its **PR
+reviews** thread's `watch` input, and each event the diff engine finds is
+delivered to that thread as a `pr_event` (keyed by its retention key). It is
+recorded in `pr_inbox_events`, and shown in the Inbox as below, only when a
+thread took it; the thread's Notify step tells the phone, with no agent,
+only when its phone setting is turned on (default None, as before).
+Baselines, per-PR sub-state, dedup, "closed right away" and the event kinds
+below are unchanged.
+
 ## Context
 
 ADR 030 delivered one notification per pull request: *you were added as a

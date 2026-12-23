@@ -212,3 +212,15 @@ One task and Feature run:
   monitor's settings are migrated into a Sync server thread on first start,
   after a `<db>.before-monitors.bak` backup shared by the later sources
   (`monitor_migration.rs`).
+- Phase 3 (PR reviews): a mute key covers its kind and every kind under it,
+  part by part, whatever the case (`vote` covers `vote:Ana:10`); a mute with
+  no end is `FOREVER` (9999-12-31, safe in JavaScript). A Notify step can say
+  `inbox: false`: it tells the phone only, because its events' source keeps
+  their Inbox entries (the PR reviews template, whose events stay in the
+  Inbox's Pull requests view). A template can set a new thread's `phone`
+  (none, finish or every; default every): PR reviews says `none`, since PR
+  events never went to the phone. The PR reviews template gains a `watch`
+  input (reviewer, author, both). `pr_inbox` polls the repos PR reviews threads
+  watch and records an event only when a thread took it; the PR inbox's repos
+  are migrated into threads working in the repository itself, with the old
+  global mutes in each and phone notices off.

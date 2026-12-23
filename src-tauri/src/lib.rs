@@ -714,29 +714,24 @@ fn get_diff_order(
 }
 
 #[tauri::command]
-fn configure_pr_inbox(
-    state: State<'_, AppState>,
-    project_id: String,
-    mode: String,
-) -> Result<(), String> {
-    let mode = pr_inbox::WatchMode::parse(&mode)?;
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    pr_inbox::configure(&db, &project_id, mode)
-}
-
-#[tauri::command]
 fn set_pr_inbox_read(state: State<'_, AppState>, id: String, is_read: bool) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     pr_inbox::set_read(&db, &id, is_read)
 }
 
+/// "Stop tracking": a mute in the repo's PR reviews threads' settings.
 #[tauri::command]
 fn mute_pr_inbox_event(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<pr_inbox::MuteRule, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    pr_inbox::mute(&db, &id)
+    let rule = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        pr_inbox::mute(&db, &id)?
+    };
+    pipeline_commands::announce(&app, vec![pipelines::Notice::Workstreams]);
+    Ok(rule)
 }
 
 // ── Planning (ADR 039) ─────────────────────────────────────────────────
@@ -1177,12 +1172,6 @@ fn set_pipeline_report_schedule(
 fn remove_pipeline_watch(state: State<'_, AppState>, id: String) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     pipeline_inbox::remove(&db, &id)
-}
-
-#[tauri::command]
-fn reset_pr_inbox_mutes(state: State<'_, AppState>) -> Result<usize, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    pr_inbox::reset_mutes(&db)
 }
 
 #[tauri::command]
@@ -6904,7 +6893,6 @@ pub fn run() {
             native_speech::speech_pause,
             native_speech::speech_resume,
             get_pr_inbox,
-            configure_pr_inbox,
             add_pipeline_watch,
             planning_state,
             planning_connect,
@@ -6935,7 +6923,6 @@ pub fn run() {
             set_inbox_mute,
             set_pr_inbox_read,
             mute_pr_inbox_event,
-            reset_pr_inbox_mutes,
             // Projects
             create_project,
             list_projects,
