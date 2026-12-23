@@ -755,3 +755,167 @@ fn a_child_knows_its_parents_conversation_even_after_the_parent_is_deleted() {
         .unwrap();
     assert!(parent_session(&w.db, &one_off.workstream_id).is_err());
 }
+
+fn tile_of(db: &Connection, tile: &str) -> (String, Value) {
+    let (kind, config): (String, String) = db
+        .query_row(
+            "SELECT tile_type, config_json FROM tiles WHERE id = ?1",
+            [tile],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    (kind, serde_json::from_str(&config).unwrap())
+}
+
+fn mode_of(db: &Connection, ws: &str) -> String {
+    db.query_row("SELECT mode FROM workstreams WHERE id = ?1", [ws], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_pairing_workstream_opens_pair_pilot_on_its_goal_with_no_terminal() {
+    let w = world();
+    let started = w
+        .start(&StartOptions {
+            work_mode: Some("pairing".into()),
+            place: Some("folder".into()),
+            ..from_parent("Sketch the board")
+        })
+        .unwrap();
+    let (kind, config) = tile_of(&w.db, &started.tile_id);
+    assert_eq!(kind, "pair_pilot");
+    assert!(config["pair"]["task"]
+        .as_str()
+        .unwrap()
+        .contains("Sketch the board"));
+    assert_eq!(mode_of(&w.db, &started.workstream_id), "pairing");
+    assert_eq!(
+        take(&w.db, &started.tile_id),
+        None,
+        "Pair Pilot has no terminal to give a first message to"
+    );
+    let tiles: i64 =
+        w.db.query_row(
+            "SELECT COUNT(*) FROM tiles WHERE workstream_id = ?1",
+            [&started.workstream_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tiles, 1);
+}
+
+#[test]
+fn a_pipeline_workstream_takes_the_brief_as_its_main_input_and_waits_or_schedules() {
+    let w = world();
+    let manual = StartOptions {
+        work_mode: Some("pipeline".into()),
+        brief: Some("Use the dark palette from the design board.".into()),
+        pipeline: Some(PipelineStart {
+            template_id: "feature".into(),
+            when: "manual".into(),
+            ..Default::default()
+        }),
+        place: Some("folder".into()),
+        ..from_parent("Dark mode")
+    };
+    let started = w.start(&manual).unwrap();
+    assert_eq!(tile_of(&w.db, &started.tile_id).0, "pipeline");
+    assert_eq!(mode_of(&w.db, &started.workstream_id), "pipeline");
+    let saved = crate::pipelines::pipeline(&w.db, &started.workstream_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.config.template.id, "feature");
+    assert_eq!(
+        saved.config.inputs["idea"],
+        "Dark mode\n\nUse the dark palette from the design board."
+    );
+    assert!(crate::pipelines::list(&w.db, Some(&started.workstream_id))
+        .unwrap()
+        .is_empty());
+    let scheduled = StartOptions {
+        work_mode: Some("pipeline".into()),
+        pipeline: Some(PipelineStart {
+            when: "schedule".into(),
+            frequency: Some(json!({ "kind": "interval", "minutes": 30 })),
+            ..Default::default()
+        }),
+        place: Some("folder".into()),
+        ..from_parent("Summarise my PRs")
+    };
+    let started = w.start(&scheduled).unwrap();
+    let saved = crate::pipelines::pipeline(&w.db, &started.workstream_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            saved.config.template.id.as_str(),
+            saved.config.inputs["prompt"].as_str()
+        ),
+        ("one-task", "Summarise my PRs")
+    );
+    assert_eq!(
+        saved.frequency,
+        Some(json!({ "kind": "interval", "minutes": 30 }))
+    );
+    assert!(saved.next_run_at.is_some());
+}
+
+#[test]
+fn a_bad_mode_template_step_or_schedule_is_refused_before_anything_is_made() {
+    let w = world();
+    let with = |work_mode: &str, pipeline: PipelineStart| StartOptions {
+        work_mode: Some(work_mode.into()),
+        pipeline: Some(pipeline),
+        place: Some("folder".into()),
+        ..from_parent("x")
+    };
+    assert!(w
+        .start(&with("drawing", PipelineStart::default()))
+        .unwrap_err()
+        .contains("Unknown mode"));
+    assert!(w
+        .start(&with(
+            "pipeline",
+            PipelineStart {
+                template_id: "nope".into(),
+                ..Default::default()
+            }
+        ))
+        .unwrap_err()
+        .contains("nope"));
+    assert!(w
+        .start(&with(
+            "pipeline",
+            PipelineStart {
+                start_at: Some("nope".into()),
+                ..Default::default()
+            }
+        ))
+        .unwrap_err()
+        .contains("nope"));
+    let fast = PipelineStart {
+        when: "schedule".into(),
+        frequency: Some(json!({ "kind": "interval", "minutes": 1 })),
+        ..Default::default()
+    };
+    assert_eq!(
+        w.start(&with("pipeline", fast)).unwrap_err(),
+        "A schedule can't run more often than every 5 minutes."
+    );
+    assert!(w
+        .start(&with(
+            "pipeline",
+            PipelineStart {
+                when: "later".into(),
+                ..Default::default()
+            }
+        ))
+        .unwrap_err()
+        .contains("later"));
+    let count: i64 =
+        w.db.query_row("SELECT COUNT(*) FROM workstreams", [], |r| r.get(0))
+            .unwrap();
+    assert_eq!(count, 1, "only the parent");
+}

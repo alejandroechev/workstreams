@@ -7,6 +7,7 @@ import { isArchived, type LogEntry, type Tag, type Topic, type TopicLink } from 
 import type { AgentAsk, FinishProposal, StartedWorkstream, StartOptions, StartPreview } from "../domain/start-workstream";
 import { folderSlug } from "../companion/folders";
 import type { Project, Tile, TileType, Workstream } from "../domain/types";
+import type { PipelineConfig } from "../domain/pipelines";
 
 const LOG_WORDS = 2000;
 
@@ -17,6 +18,10 @@ export interface TopicsHost {
   addWorkstream(name: string, directory: string, over: Partial<Workstream>): Workstream;
   addTile(workstreamId: string, type: TileType, title: string, config: string): Promise<Tile>;
   emit(event: string, payload?: unknown): void;
+  /** Checks a start's pipeline, before anything is made (ADR 064). */
+  pipelineFor?(options: StartOptions): Promise<PipelineConfig | null>;
+  /** Stores a new workstream's pipeline, then starts or schedules it. */
+  applyPipeline?(workstreamId: string, config: PipelineConfig, options: StartOptions): Promise<void>;
 }
 
 export class MemoryTopics {
@@ -249,6 +254,9 @@ export class MemoryTopics {
         throw new Error(error);
       }
     }
+    const workMode = options.workMode ?? "conversation";
+    if (!["conversation", "pairing", "pipeline"].includes(workMode)) throw new Error(`Unknown mode “${workMode}”: conversation, pairing or pipeline.`);
+    const pipeline = (await this.host.pipelineFor?.(options)) ?? null;
     const name = options.name?.trim() || autoName(options.goal);
     const slug = folderSlug(name);
     const branch = place === "worktree" ? `alejandroe/${slug}` : null;
@@ -260,10 +268,14 @@ export class MemoryTopics {
       ...(topicId ? { topic_id: topicId } : {}),
     });
     const copy = options.mode === "fork" ? `${session}-fork-${this.next++}` : null;
-    const tile = await this.host.addTile(ws.id, "copilot_session", name, JSON.stringify({
-      session_name: name, cwd: directory, pinned: true, is_resumed: !!copy, ...(copy ? { copilot_session_id: copy, resume_by_id: copy } : {}),
-    }));
-    this.startPrompts.set(tile.id, this.firstPrompt(options, ws, parent));
+    // The main tile of the mode it starts in (ADR 064), on the one session.
+    const sessionConfig = { session_name: name, cwd: directory, pinned: true, is_resumed: !!copy, ...(copy ? { copilot_session_id: copy, resume_by_id: copy } : {}) };
+    const tile = workMode === "pairing"
+      ? await this.host.addTile(ws.id, "pair_pilot", name, JSON.stringify({ pair: { task: this.firstPrompt(options, ws, parent), ...(copy ? { sessionId: copy } : {}) } }))
+      : await this.host.addTile(ws.id, workMode === "pipeline" ? "pipeline" : "copilot_session", name, JSON.stringify(sessionConfig));
+    ws.mode = workMode;
+    if (workMode === "conversation") this.startPrompts.set(tile.id, this.firstPrompt(options, ws, parent));
+    if (pipeline) await this.host.applyPipeline?.(ws.id, pipeline, options);
     this.host.emit("state-changed", { entity: "workstream", id: ws.id, action: "started" });
     return { workstreamId: ws.id, tileId: tile.id, topicId: ws.topic_id, name, topic: this.topic(ws.topic_id).name, directory, branch };
   }

@@ -160,3 +160,25 @@ it("names from the first words", () => {
   expect(autoName("...")).toBe("New workstream");
   expect(autoName("x".repeat(90))).toHaveLength(48);
 });
+
+describe("starting in a mode (ADR 064)", () => {
+  it("opens Pair Pilot for a pairing, and a pipeline that runs now, waits or is scheduled", async () => {
+    const pairing = await topics.start({ goal: "Sketch the board", workMode: "pairing" });
+    const [pairTile] = await backend.listTiles(pairing.workstreamId);
+    expect(pairTile.tile_type).toBe("pair_pilot");
+    expect(JSON.parse(pairTile.config_json).pair.task).toBe("Sketch the board");
+    expect((await backend.listWorkstreams()).find((w) => w.id === pairing.workstreamId)!.mode).toBe("pairing");
+    const p = backend.pipelines();
+    p.delayMs = 1;
+    const now = await topics.start({ goal: "Summarise", workMode: "pipeline" });
+    expect((await backend.listTiles(now.workstreamId))[0].tile_type).toBe("pipeline");
+    expect(await p.runs(now.workstreamId)).toHaveLength(1);
+    const manual = await topics.start({ goal: "Later", workMode: "pipeline", pipeline: { templateId: "feature", when: "manual" } });
+    expect(await p.runs(manual.workstreamId)).toHaveLength(0);
+    expect((await p.settings(manual.workstreamId))!.config.inputs).toEqual({ idea: "Later" });
+    const scheduled = await topics.start({ goal: "Daily", workMode: "pipeline", pipeline: { templateId: "one-task", when: "schedule", frequency: { kind: "daily", time: "09:00" } } });
+    expect((await p.settings(scheduled.workstreamId))!.frequency).toEqual({ kind: "daily", time: "09:00" });
+    await expect(topics.start({ goal: "x", workMode: "drawing" as never })).rejects.toThrow(/Unknown mode/);
+    await expect(topics.start({ goal: "x", workMode: "pipeline", pipeline: { templateId: "nope" } })).rejects.toThrow(/nope/);
+  });
+});

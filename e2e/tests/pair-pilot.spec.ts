@@ -60,31 +60,7 @@ test("AT-1: Pair Pilot can be added next to a Copilot session tile, with no warn
   await expect(page.locator('[role="alert"], [data-testid*="warning"]')).toHaveCount(0);
 });
 
-for (const kind of ["folder", "worktree"] as const) {
-  test(`AT-2: New pairing workstream (${kind}) has only a Pair Pilot tile, working in its ${kind}`, async ({ page }) => {
-    await start(page, { tiles: [], projects: true });
-    await page.getByTestId("new-pairing-workstream-button").click();
-    await expect(page.getByTestId("ws-create-title")).toHaveText("New pairing workstream");
-    await page.getByTestId("ws-create-project").selectOption({ label: "Demo" });
-    await page.locator(`[data-testid="ws-create-repo-${kind === "folder" ? "base_repo" : "worktree"}"] input`).click();
-    await page.getByTestId("ws-create-name").fill(`Pairing ${kind}`);
-    await page.getByTestId("ws-create-submit").click();
-    const item = page.getByTestId("workstream-item").filter({ hasText: `Pairing ${kind}` });
-    await expect(item).toHaveAttribute("data-active", "true", { timeout: 10_000 });
-    await expect(page.getByTestId("pp-start-screen")).toBeVisible();
-    const created = await page.evaluate(async (name) => {
-      type B = { listWorkstreams(): Promise<Array<{ id: string; name: string; directory: string }>>; listTiles(id: string): Promise<Array<{ tile_type: string }>> };
-      const b = (window as unknown as { __WS_BACKEND__: B }).__WS_BACKEND__;
-      const ws = (await b.listWorkstreams()).find((w) => w.name === name)!;
-      return { directory: ws.directory, tiles: (await b.listTiles(ws.id)).map((t) => t.tile_type) };
-    }, `Pairing ${kind}`);
-    expect(created.tiles).toEqual(["pair_pilot"]);
-    expect(created.directory).toBe(kind === "folder" ? ROOT : "/work/worktrees/alejandroe-pairing-worktree");
-    await expect(page.getByTestId("pp-workspace")).toHaveText(created.directory);
-    const spawns = await page.evaluate(() => ((window as unknown as { __WS_INVOKE_LOG__?: Array<{ cmd: string }> }).__WS_INVOKE_LOG__ ?? []).filter((e) => e.cmd === "spawn_copilot_session").length);
-    expect(spawns).toBe(0);
-  });
-}
+// AT-2 (a pairing workstream with only Pair Pilot) moved to the Start dialog's Pairing mode: modes.spec.ts (ADR 064).
 
 test("AT-3: the model picker lists the backend's models, defaults to claude-opus-5.5, and remembers the choice for every tile (ADR 056)", async ({ page }) => {
   await start(page, { tiles: [pairTile({}, "Pair A")] });

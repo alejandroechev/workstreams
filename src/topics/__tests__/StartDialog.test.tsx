@@ -5,6 +5,7 @@ import { StartDialog } from "../StartDialog";
 import type { StartOptions, StartPreview } from "../../domain/start-workstream";
 import type { Topic } from "../../domain/topics";
 import type { Project } from "../../domain/types";
+import { BUILTIN_TEMPLATES, type TemplateEntry } from "../../domain/pipelines";
 
 afterEach(cleanup);
 
@@ -19,12 +20,12 @@ const submit = async () => {
 };
 
 describe("StartDialog", () => {
-  const open = (over: { parent?: boolean; preview?: StartPreview; onStart?: (o: StartOptions) => Promise<void> } = {}) => {
+  const open = (over: { parent?: boolean; preview?: StartPreview; onStart?: (o: StartOptions) => Promise<void>; templates?: () => Promise<TemplateEntry[]> } = {}) => {
     const preview = vi.fn(async () => over.preview ?? { place: "worktree" as const, projectId: "p1", topicId: "t1", leftBehind: 3 });
     const onStart = vi.fn(over.onStart ?? (async () => {}));
     render(
       <StartDialog parent={over.parent === false ? undefined : { workstreamId: "w", tileId: "s", name: "Parent" }} topicId="t1" topics={[topic("t1", "App"), topic("t2", "Kaksin"), topic("t3", "Gone", { status: "archived" })]}
-        projects={[repo("p1", "app"), repo("p2", "kaksin")]} preview={preview} onStart={onStart} onCancel={vi.fn()} />,
+        projects={[repo("p1", "app"), repo("p2", "kaksin")]} preview={preview} onStart={onStart} onCancel={vi.fn()} templates={over.templates} />,
     );
     return { preview, onStart };
   };
@@ -87,5 +88,50 @@ describe("StartDialog", () => {
     open({ parent: false });
     expect(screen.queryByTestId("start-mode-brief")).toBeNull();
     expect(screen.queryByTestId("start-left-behind")).toBeNull();
+  });
+});
+
+describe("StartDialog modes (ADR 064)", () => {
+  const entries: TemplateEntry[] = BUILTIN_TEMPLATES.map((t) => ({ id: t.id, name: t.name, builtin: true, path: null, template: t, errors: [] }));
+  const show = (onStart = vi.fn(async (_o: StartOptions) => {})) => {
+    render(
+      <StartDialog topicId="t1" topics={[topic("t1", "App")]} projects={[]} onCancel={vi.fn()} onStart={onStart}
+        preview={vi.fn(async () => ({ place: "folder" as const, projectId: null, topicId: "t1", leftBehind: 0 }))} templates={async () => entries} />,
+    );
+    return onStart;
+  };
+
+  it("offers Conversation, Pairing and Pipeline in that order, Conversation pressed", () => {
+    show();
+    const options = screen.getAllByRole("radio").filter((r) => r.getAttribute("data-testid")?.startsWith("start-work-mode-"));
+    expect(options.map((o) => o.textContent)).toEqual(["Conversation", "Pairing", "Pipeline"]);
+    expect(screen.getByTestId("start-work-mode-conversation")).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("starts a pairing with its mode", async () => {
+    const onStart = show();
+    fireEvent.click(screen.getByTestId("start-work-mode-pairing"));
+    type("start-goal", "Sketch the board");
+    await submit();
+    await waitFor(() => expect(onStart).toHaveBeenCalledWith({ goal: "Sketch the board", workMode: "pairing", topicId: "t1" }));
+  });
+
+  it("asks a pipeline for its template and when, the goal being its main input", async () => {
+    const onStart = show();
+    fireEvent.click(screen.getByTestId("start-work-mode-pipeline"));
+    expect(await screen.findByTestId("pipeline-template")).toHaveValue("one-task");
+    expect(screen.queryByTestId("pipeline-input-prompt")).toBeNull();
+    type("start-goal", "Summarise my PRs");
+    fireEvent.click(screen.getByTestId("pipeline-when-schedule"));
+    type("schedule-frequency", "minutes");
+    type("schedule-every", "2");
+    expect(await screen.findByTestId("start-pipeline-problem")).toHaveTextContent("5 minutes");
+    expect(screen.getByTestId("start-submit")).toBeDisabled();
+    type("schedule-every", "30");
+    await submit();
+    await waitFor(() => expect(onStart).toHaveBeenCalledWith(expect.objectContaining({
+      goal: "Summarise my PRs", workMode: "pipeline",
+      pipeline: { templateId: "one-task", inputs: {}, startAt: null, when: "schedule", frequency: { kind: "interval", minutes: 30 } },
+    })));
   });
 });

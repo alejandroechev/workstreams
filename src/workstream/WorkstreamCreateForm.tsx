@@ -44,8 +44,6 @@ interface Props {
   standaloneRoot?: string;
   /** Topics the new workstream can join. */
   topics?: Topic[];
-  /** "New pairing workstream" (ADR 051): its only tile is Pair Pilot, so there is no session to choose. */
-  pairing?: boolean;
 }
 
 const NEW_TOPIC = "__new__";
@@ -54,7 +52,7 @@ function slugify(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
 }
 
-export default function WorkstreamCreateForm({ project: initialProject, projects, onSubmit, onCancel, standaloneRoot = "~/Workstreams", topics = [], pairing = false }: Props) {
+export default function WorkstreamCreateForm({ project: initialProject, projects, onSubmit, onCancel, standaloneRoot = "~/Workstreams", topics = [] }: Props) {
   const [topicChoice, setTopicChoice] = useState<string>("");
   const [newTopicName, setNewTopicName] = useState("");
   const topic = topicChoice === NEW_TOPIC
@@ -200,7 +198,7 @@ export default function WorkstreamCreateForm({ project: initialProject, projects
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
           <div data-testid="ws-create-title" style={{ color: "#cdd6f4", fontWeight: 600, fontSize: 14 }}>
-            {pairing ? "New pairing workstream" : "New Workstream"}
+            New Workstream
           </div>
           <button
             onClick={onCancel}
@@ -484,8 +482,7 @@ export default function WorkstreamCreateForm({ project: initialProject, projects
           </div>
         )}
 
-        {/* Session choice (a pairing workstream starts with Pair Pilot instead) */}
-        {!pairing && (<>
+        {/* Session choice */}
         <label style={{ fontSize: 11, color: "#a6adc8", display: "block", marginBottom: 6 }}>Session</label>
         <div style={{ display: "flex", flexDirection: "column", gap: 4, marginBottom: 14 }}>
           {sessionOptions.map((opt) => {
@@ -522,7 +519,6 @@ export default function WorkstreamCreateForm({ project: initialProject, projects
           })}
         </div>
 
-        </>)}
 
         {/* Actions */}
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>

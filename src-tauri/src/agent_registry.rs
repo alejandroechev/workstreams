@@ -3431,8 +3431,50 @@ fn branch_off_options(
             None => None,
         },
         place: optional_str(params, "place"),
+        work_mode: optional_str(params, "work_mode"),
+        pipeline: pipeline_start_params(params)?,
         ask: None,
     })
+}
+
+/// `template=`, `start_at=`, `when=` and `frequency=` (ADR 064): what a new
+/// Pipeline workstream runs; absent when none is given.
+fn pipeline_start_params(
+    params: &serde_json::Value,
+) -> Result<Option<crate::handoff::PipelineStart>, AgentError> {
+    let template = optional_str(params, "template");
+    let when = optional_str(params, "when");
+    let frequency = optional_str(params, "frequency");
+    let start_at = optional_str(params, "start_at");
+    if template.is_none() && when.is_none() && frequency.is_none() && start_at.is_none() {
+        return Ok(None);
+    }
+    let frequency = match frequency {
+        Some(text) => Some(
+            crate::pipeline_schedule::parse_frequency(&text).map_err(|e| {
+                AgentError::new(
+                    "BAD_PARAMS",
+                    e,
+                    "Use frequency=every:30m, hourly, daily:09:00 or weekly:mon:09:00.",
+                )
+            })?,
+        ),
+        None => None,
+    };
+    let when = when.unwrap_or_else(|| {
+        if frequency.is_some() {
+            "schedule".into()
+        } else {
+            "now".into()
+        }
+    });
+    Ok(Some(crate::handoff::PipelineStart {
+        template_id: template.unwrap_or_else(|| "one-task".into()),
+        inputs: Default::default(),
+        start_at,
+        when,
+        frequency,
+    }))
 }
 
 fn branch_off(
@@ -3517,9 +3559,38 @@ pub fn start_workstream(
         handoff::undo(&made, provisioner, &sessions);
         return Err(error.message);
     }
-    started
-        .map(|s| (s, left_behind))
-        .ok_or_else(|| "Nothing was saved.".into())
+    let started = started.ok_or("Nothing was saved.")?;
+    // A pipeline chosen to run now starts on the new workstream's session (ADR 064).
+    let chosen = options.pipeline.clone().unwrap_or_default();
+    if options.work_mode() == "pipeline" && chosen.starts_now() {
+        let mut run = None;
+        let mut notices = vec![];
+        with_db(&mut |db| {
+            let config = crate::pipelines::pipeline(db, &started.workstream_id)
+                .map_err(as_agent)?
+                .ok_or_else(|| as_agent("The pipeline wasn't saved.".into()))?
+                .config;
+            run = Some(
+                crate::pipelines::start(
+                    db,
+                    &crate::pipeline_commands::session_root(),
+                    &started.workstream_id,
+                    config,
+                    chosen.start_at.as_deref().filter(|s| !s.is_empty()),
+                    "manual",
+                    &mut notices,
+                )
+                .map_err(as_agent)?,
+            );
+            Ok(())
+        })
+        .map_err(|e| e.message)?;
+        crate::pipelines::announce(notices);
+        if let Some(run) = run {
+            crate::pipelines::kick(&run.id);
+        }
+    }
+    Ok((started, left_behind))
 }
 
 fn read_parent(

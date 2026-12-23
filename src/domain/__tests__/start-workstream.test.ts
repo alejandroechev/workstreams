@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { askLabel, asksToSend, type AgentAsk, type AgentState } from "../start-workstream";
+import { askLabel, asksToSend, pipelineStartConfig, type AgentAsk, type AgentState } from "../start-workstream";
+import { BUILTIN_TEMPLATES, type TemplateEntry } from "../pipelines";
 
 const ask = (id: string, over: Partial<AgentAsk> = {}): AgentAsk => ({
   id, kind: "brief", workstreamId: "w", tileId: "t1", status: "waiting", data: {}, error: null, ...over,
@@ -29,4 +30,28 @@ it("says what each ask is waiting for", () => {
   expect(askLabel(ask("a", { kind: "fork", status: "opening" }))).toBe("Copying the conversation");
   expect(askLabel(ask("a", { kind: "finish", status: "ready" }))).toBe("Ready to finish");
   expect(askLabel(ask("a", { status: "failed", error: "git said no" }))).toBe("git said no");
+});
+
+describe("pipelineStartConfig (mirror of handoff::pipeline_config)", () => {
+  const entries: TemplateEntry[] = [
+    ...BUILTIN_TEMPLATES.map((t) => ({ id: t.id, name: t.name, builtin: true, path: null, template: t, errors: [] })),
+    { id: "broken", name: "broken", builtin: false, path: "x", template: null, errors: ["steps: required"] },
+  ];
+
+  it("is null outside Pipeline, and fills the main input from the goal and brief", () => {
+    expect(pipelineStartConfig({ goal: "x" }, entries)).toBeNull();
+    expect(pipelineStartConfig({ goal: " Summarise ", workMode: "pipeline" }, entries)!.inputs).toEqual({ prompt: "Summarise" });
+    const feature = pipelineStartConfig({ goal: "Dark mode", brief: "Use the board.", workMode: "pipeline", pipeline: { templateId: "feature" } }, entries)!;
+    expect(feature.inputs.idea).toBe("Dark mode\n\nUse the board.");
+    expect(pipelineStartConfig({ goal: "x", workMode: "pipeline", pipeline: { templateId: "one-task", inputs: { prompt: "own" } } }, entries)!.inputs.prompt).toBe("own");
+  });
+
+  it("refuses an unknown or broken template, a missing step and a bad schedule", () => {
+    const start = (pipeline: Record<string, unknown>) => () => pipelineStartConfig({ goal: "x", workMode: "pipeline", pipeline: { templateId: "one-task", ...pipeline } }, entries);
+    expect(start({ templateId: "nope" })).toThrow(/nope/);
+    expect(start({ templateId: "broken" })).toThrow(/can't be used/);
+    expect(start({ startAt: "nope" })).toThrow(/nope/);
+    expect(start({ when: "schedule" })).toThrow("Choose how often it runs.");
+    expect(start({ when: "schedule", frequency: { kind: "interval", minutes: 1 } })).toThrow(/5 minutes/);
+  });
 });

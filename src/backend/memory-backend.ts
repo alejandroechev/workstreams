@@ -131,6 +131,7 @@ import { isGeneratedByUs } from "../domain/devlog-render";
 import { parseTraceFile, type TraceFile } from "../domain/trace-format";
 import { rewriteTileCwd } from "../domain/worktree-change";
 import { MemoryPipelines, MODE_LABELS } from "./memory-pipelines";
+import { pipelineStartConfig } from "../domain/start-workstream";
 import { MemoryFeatureRuns, type FakeCopilotRule, type FeatureRunSpawn } from "./memory-feature-runs";
 import { MemoryPairPilot } from "./memory-pair-pilot";
 import { MemoryPairBoards } from "./memory-pair-boards";
@@ -2022,6 +2023,13 @@ export class MemoryBackend implements Backend {
     emit: (event, payload) => {
       if (typeof window === "undefined") return;
       (window as unknown as { __WS_EMIT__?: (e: string, p?: unknown) => void }).__WS_EMIT__?.(event, payload);
+    },
+    pipelineFor: async (options) => pipelineStartConfig(options, await this.memoryPipelines.templates()),
+    applyPipeline: async (wsId, config, options) => {
+      const chosen = options.pipeline ?? { templateId: config.template.id };
+      await this.memoryPipelines.setSettings(wsId, config);
+      if (chosen.when === "schedule" && chosen.frequency) await this.memoryPipelines.setSchedule(wsId, chosen.frequency);
+      if ((chosen.when ?? "now") === "now") await this.memoryPipelines.start(wsId, config, chosen.startAt ?? null);
     },
   });
   private topicsPort = memoryTopicsPort(this.memoryTopics);

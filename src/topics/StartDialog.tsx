@@ -1,4 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
+import type { TemplateEntry } from "../domain/pipelines";
+import { defaultSetup, setupProblem, withMainInput, type PipelineSetup } from "../domain/pipeline-setup";
+import { MODE_LABELS } from "../domain/session-switch";
+import type { WorkstreamMode } from "../domain/types";
+import { PipelineSetupForm } from "../tiles/pipeline/PipelineSetupForm";
+import { MODE_ICONS, MODE_ORDER } from "../workstream/mode-icons";
 import { compareNames, type Topic } from "../domain/topics";
 import { selectableRepositories } from "../domain/repository-visibility";
 import type { Place, StartMode, StartOptions, StartPreview } from "../domain/start-workstream";
@@ -14,14 +20,29 @@ interface Props {
   preview: (options: StartOptions) => Promise<StartPreview>;
   /** Resolves once it is under way. */
   onStart: (options: StartOptions) => Promise<void>;
+  /** The pipeline templates, read when Pipeline is chosen (ADR 064). */
+  templates?: () => Promise<TemplateEntry[]>;
   onCancel: () => void;
 }
 
 const NEW = "__new__";
 const PLACE_LABELS: Record<Place, string> = { worktree: "A new worktree", repo: "The repository itself", folder: "Its own folder" };
 
-/** New workstream from here (ADR 063): a goal, a brief or the whole conversation, and where it goes. */
-export function StartDialog({ parent, topicId, topics, projects, preview, onStart, onCancel }: Props) {
+const MODE_HELP: Record<WorkstreamMode, string> = {
+  conversation: "Chat with the agent in the Copilot CLI",
+  pairing: "Build together in Pair Pilot",
+  pipeline: "Run a template's steps in the background",
+};
+
+/**
+ * Starting a workstream (ADR 063, ADR 064): the mode it starts in (always
+ * Conversation first), a goal, a brief or the whole conversation, and where it
+ * goes. A pipeline also asks for its template, inputs and when it runs.
+ */
+export function StartDialog({ parent, topicId, topics, projects, preview, onStart, onCancel, templates }: Props) {
+  const [workMode, setWorkMode] = useState<WorkstreamMode>("conversation");
+  const [entries, setEntries] = useState<TemplateEntry[]>([]);
+  const [setup, setSetup] = useState<PipelineSetup>(defaultSetup());
   const [goal, setGoal] = useState("");
   const [mode, setMode] = useState<StartMode>("brief");
   const [topic, setTopic] = useState(topicId);
@@ -32,16 +53,27 @@ export function StartDialog({ parent, topicId, topics, projects, preview, onStar
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ text: string; fork: boolean } | null>(null);
 
+  useEffect(() => {
+    if (workMode !== "pipeline" || !templates) return;
+    let live = true;
+    templates().then((list) => live && setEntries(list)).catch(() => live && setEntries([]));
+    return () => { live = false; };
+  }, [workMode, templates]);
+  // The goal is the pipeline's main input (B2); a brief joins it when it arrives.
+  const pipelineProblem = workMode === "pipeline" ? setupProblem(withMainInput(setup, entries, goal.trim() || "goal"), entries) : null;
+
   const options = useMemo<StartOptions>(() => ({
     goal: goal.trim(),
+    ...(workMode !== "conversation" ? { workMode } : {}),
+    ...(workMode === "pipeline" ? { pipeline: { templateId: setup.templateId, inputs: setup.inputs, startAt: setup.startAt, when: setup.when, frequency: setup.when === "schedule" ? setup.frequency : null } } : {}),
     ...(parent ? { mode, parentWorkstreamId: parent.workstreamId, parentTileId: parent.tileId } : {}),
     ...(topic === NEW ? { newTopic: newTopic.trim() } : { topicId: topic }),
     ...(projectId && place !== "folder" ? { projectId } : {}),
     ...(place ? { place } : {}),
-  }), [goal, mode, parent, topic, newTopic, projectId, place]);
+  }), [goal, mode, parent, topic, newTopic, projectId, place, workMode, setup]);
 
   // The goal doesn't change where it works, so typing it asks nothing.
-  const { goal: _goal, mode: _mode, ...where } = options;
+  const { goal: _goal, mode: _mode, workMode: _workMode, pipeline: _pipeline, ...where } = options;
   const whereKey = JSON.stringify(where);
   useEffect(() => {
     let current = true;
@@ -56,7 +88,7 @@ export function StartDialog({ parent, topicId, topics, projects, preview, onStar
   const shown = previewed?.preview;
   // What stays behind must be on screen before you can start.
   const settled = !!shown && previewed?.key === whereKey;
-  const ready = settled && !!goal.trim() && (topic !== NEW || !!newTopic.trim()) && !busy;
+  const ready = settled && !!goal.trim() && (topic !== NEW || !!newTopic.trim()) && !busy && !pipelineProblem;
   const start = async (chosen: StartOptions) => {
     setBusy(true);
     setError(null);
@@ -72,7 +104,22 @@ export function StartDialog({ parent, topicId, topics, projects, preview, onStar
   return (
     <Dialog title={parent ? "New workstream from here" : "New workstream"} testId="start-dialog" onCancel={busy ? () => {} : onCancel}>
       <form onSubmit={(e) => { e.preventDefault(); if (ready) void start(options); }}>
-        <label style={labelStyle} htmlFor="start-goal">Goal</label>
+        <div role="radiogroup" aria-label="Mode" data-testid="start-work-mode" style={{ display: "flex", gap: 4, marginBottom: 4 }}>
+          {MODE_ORDER.map((m) => {
+            const Icon = MODE_ICONS[m];
+            const on = workMode === m;
+            return (
+              <button key={m} type="button" role="radio" aria-checked={on} aria-pressed={on} data-testid={`start-work-mode-${m}`} title={MODE_HELP[m]}
+                onClick={() => setWorkMode(m)}
+                style={{ flex: 1, display: "inline-flex", gap: 6, alignItems: "center", justifyContent: "center", padding: "6px 8px", borderRadius: 6, cursor: "pointer", fontSize: 12, fontFamily: "inherit",
+                  border: `1px solid ${on ? colors.blue : colors.edge}`, background: on ? `${colors.blue}22` : "transparent", color: on ? colors.text : colors.faint }}>
+                <Icon style={{ width: 14, height: 14 }} />
+                {MODE_LABELS[m]}
+              </button>
+            );
+          })}
+        </div>
+        <label style={labelStyle} htmlFor="start-goal">{workMode === "pipeline" ? "Goal (its template's main input)" : "Goal"}</label>
         <textarea
           id="start-goal" data-testid="start-goal" autoFocus rows={3} value={goal} placeholder="What is it for?" style={{ ...fieldStyle, resize: "vertical" }}
           onChange={(e) => setGoal(e.target.value)}
@@ -89,6 +136,12 @@ export function StartDialog({ parent, topicId, topics, projects, preview, onStar
               </label>
             ))}
           </fieldset>
+        )}
+        {workMode === "pipeline" && (
+          <div style={{ marginTop: 12 }}>
+            <PipelineSetupForm templates={entries} value={setup} onChange={setSetup} mainFromGoal />
+            {pipelineProblem && goal.trim() && <div data-testid="start-pipeline-problem" style={{ marginTop: 6, fontSize: 11, color: colors.yellow }}>{pipelineProblem}</div>}
+          </div>
         )}
         <label style={labelStyle} htmlFor="start-topic">Topic</label>
         <select id="start-topic" data-testid="start-topic" value={topic} onChange={(e) => { setTopic(e.target.value); }} style={fieldStyle}>

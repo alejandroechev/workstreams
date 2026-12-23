@@ -34,6 +34,10 @@ pub struct StartOptions {
     pub project_id: Option<String>,
     /// `worktree`, `repo` or `folder`, when chosen by hand.
     pub place: Option<String>,
+    /// `conversation` (default), `pairing` or `pipeline` (ADR 064).
+    pub work_mode: Option<String>,
+    /// What a Pipeline workstream runs, and when.
+    pub pipeline: Option<PipelineStart>,
     /// The request this answers; it goes when the workstream is saved.
     #[serde(skip)]
     pub ask: Option<String>,
@@ -43,6 +47,91 @@ impl StartOptions {
     pub fn is_fork(&self) -> bool {
         self.mode.as_deref() == Some("fork")
     }
+
+    pub fn work_mode(&self) -> &str {
+        self.work_mode.as_deref().unwrap_or("conversation")
+    }
+}
+
+/// A pipeline chosen when a workstream starts (B2): its template, the inputs
+/// it declares (the main one defaults to the goal and brief), where to start,
+/// and `now`, `manual` or `schedule`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PipelineStart {
+    pub template_id: String,
+    pub inputs: std::collections::BTreeMap<String, String>,
+    pub start_at: Option<String>,
+    pub when: String,
+    pub frequency: Option<serde_json::Value>,
+}
+
+impl PipelineStart {
+    pub fn starts_now(&self) -> bool {
+        self.when.is_empty() || self.when == "now"
+    }
+}
+
+/// The pipeline a start chose, its main input filled from the goal and brief.
+pub fn pipeline_config(
+    options: &StartOptions,
+) -> Result<Option<crate::pipeline_templates::Config>, String> {
+    if options.work_mode() != "pipeline" {
+        return Ok(None);
+    }
+    let chosen = options.pipeline.clone().unwrap_or_default();
+    let id = if chosen.template_id.trim().is_empty() {
+        "one-task"
+    } else {
+        chosen.template_id.trim()
+    };
+    let template =
+        crate::pipeline_templates::find(crate::pipeline_templates::templates_dir().as_deref(), id)?;
+    let mut inputs = chosen.inputs.clone();
+    if let Some(main) = template.main_input() {
+        let given = inputs
+            .get(&main.id)
+            .map(|t| t.trim().to_string())
+            .unwrap_or_default();
+        if given.is_empty() {
+            let goal = options.goal.trim();
+            let text = match options
+                .brief
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+            {
+                Some(brief) => format!("{goal}\n\n{brief}"),
+                None => goal.to_string(),
+            };
+            inputs.insert(main.id.clone(), text);
+        }
+    }
+    let config = crate::pipeline_templates::Config::new(template, inputs);
+    let problems = crate::pipeline_templates::validate_config(&config);
+    if !problems.is_empty() {
+        return Err(problems.join(" "));
+    }
+    if let Some(step) = chosen.start_at.as_deref().filter(|s| !s.is_empty()) {
+        if config.step(step).is_none() {
+            return Err(format!("The template has no step “{step}”."));
+        }
+    }
+    match chosen.when.as_str() {
+        "" | "now" | "manual" => {}
+        "schedule" => crate::pipeline_schedule::validate_frequency(
+            chosen
+                .frequency
+                .as_ref()
+                .ok_or("Choose how often it runs.")?,
+        )?,
+        other => {
+            return Err(format!(
+                "Unknown time to run: {other}. Use now, manual or schedule."
+            ))
+        }
+    }
+    Ok(Some(config))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -241,6 +330,13 @@ pub fn plan(db: &Connection, options: &StartOptions) -> Result<Plan, String> {
     if options.goal.trim().is_empty() {
         return Err("Say what the new workstream is for.".into());
     }
+    if !crate::pipelines::MODES.contains(&options.work_mode()) {
+        return Err(format!(
+            "Unknown mode “{}”: conversation, pairing or pipeline.",
+            options.work_mode()
+        ));
+    }
+    pipeline_config(options)?;
     let parent = load_parent(db, options)?;
     if options.is_fork()
         && parent
@@ -663,15 +759,48 @@ pub fn record(
         config["copilot_session_id"] = json!(session);
         config["resume_by_id"] = json!(session);
     }
+    // The main tile of the mode it starts in (ADR 064), on the one session.
+    let mode = plan.options.work_mode();
+    let pipeline = pipeline_config(&plan.options)?;
+    let (tile_type, tile_config) = match mode {
+        "pairing" => {
+            let mut pair = json!({ "task": first_prompt(&tx, plan, &workstream.topic_id, made)? });
+            if let Some(session) = &made.session_id {
+                pair["sessionId"] = json!(session);
+            }
+            ("pair_pilot", json!({ "pair": pair }))
+        }
+        "pipeline" => ("pipeline", config),
+        _ => ("copilot_session", config),
+    };
     let tile = crate::insert_tile(
         &tx,
         &workstream.id,
-        "copilot_session",
+        tile_type,
         Some(plan.name.clone()),
-        Some(config.to_string()),
+        Some(tile_config.to_string()),
     )?;
-    let prompt = first_prompt(&tx, plan, &workstream.topic_id, made)?;
-    set_start_prompt(&tx, &tile.id, &prompt)?;
+    tx.execute(
+        "UPDATE workstreams SET mode = ?2 WHERE id = ?1",
+        params![workstream.id, mode],
+    )
+    .map_err(err)?;
+    if mode == "conversation" {
+        let prompt = first_prompt(&tx, plan, &workstream.topic_id, made)?;
+        set_start_prompt(&tx, &tile.id, &prompt)?;
+    }
+    if let Some(config) = &pipeline {
+        crate::pipelines::set_config(&tx, &workstream.id, config)?;
+        let chosen = plan.options.pipeline.clone().unwrap_or_default();
+        if chosen.when == "schedule" {
+            crate::pipeline_schedule::set_schedule(
+                &tx,
+                &workstream.id,
+                chosen.frequency.as_ref(),
+                crate::pipelines::now_ms(),
+            )?;
+        }
+    }
     let started = Started {
         topic: topics::get_topic(&tx, &workstream.topic_id)?.name,
         topic_id: workstream.topic_id,
@@ -681,7 +810,7 @@ pub fn record(
         directory: made.directory.clone(),
         branch: made.branch.clone(),
     };
-    if plan.options.is_fork() {
+    if plan.options.is_fork() && mode == "conversation" {
         add_ask(
             &tx,
             "fork",

@@ -135,8 +135,6 @@ interface Props {
   onCreateProject: () => void;
   onImportProject: () => void;
   onCreateWorkstream: (projectId?: string) => void;
-  /** "New pairing workstream" (ADR 051): the usual flow, starting with a Pair Pilot tile. */
-  onCreatePairingWorkstream?: () => void;
   onArchiveWorkstream: (id: string) => void;
   /** Stop a loaded workstream's tiles/processes without archiving it. */
   onCloseWorkstream?: (id: string) => void;
@@ -273,7 +271,6 @@ export default function WorkstreamSidebar({
   onCreateProject,
   onImportProject,
   onCreateWorkstream,
-  onCreatePairingWorkstream,
   onArchiveWorkstream,
   onCloseWorkstream,
   onRenameWorkstream,
@@ -939,19 +936,6 @@ export default function WorkstreamSidebar({
           >
             {pendingApprovalCount} {pendingApprovalCount === 1 ? "approval" : "approvals"}
           </span>
-        )}
-        {onCreatePairingWorkstream && (
-          <button
-            data-testid="new-pairing-workstream-button"
-            onClick={() => onCreatePairingWorkstream()}
-            style={addButtonStyle}
-            onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.background = "#313244"; (e.currentTarget as HTMLElement).style.color = "#cdd6f4"; }}
-            onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.background = "transparent"; (e.currentTarget as HTMLElement).style.color = "#a6adc8"; }}
-            title="New pairing workstream"
-            aria-label="New pairing workstream"
-          >
-            <UserGroupIcon style={{ width: 16, height: 16 }} />
-          </button>
         )}
         <button
           data-testid="new-workstream-button"

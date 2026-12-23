@@ -443,8 +443,6 @@ export default function App() {
   const [showWsCreate, setShowWsCreate] = useState<{
     show: boolean;
     projectId?: string;
-    /** "New pairing workstream" (ADR 051): its only tile is Pair Pilot. */
-    pairing?: boolean;
   }>({ show: false });
   useEffect(() => {
     if (!showWsCreate.show) return;
@@ -1589,7 +1587,6 @@ export default function App() {
         parentFolder?: string;
         topicId?: string;
         newTopicName?: string;
-        pairing?: boolean;
       },
     ) => {
       // No repo: the workstream gets a new empty folder of its own, like one
@@ -1622,10 +1619,9 @@ export default function App() {
         pullBaseFirst: opts.pullBaseFirst,
         topicId: opts.topicId,
         newTopicName: opts.newTopicName,
-        firstTile: opts.pairing ? "pair_pilot" : undefined,
       };
 
-      if (opts.sessionChoice === "existing" && !opts.pairing) {
+      if (opts.sessionChoice === "existing") {
         // Defer WS creation until the user actually picks a session. This
         // avoids registering a no-session tile with the poller and prevents
         // the wrong-link race.
@@ -1641,8 +1637,6 @@ export default function App() {
       // A pending worktree provisions in the background and is not selected; its
       // session spawns when the user opens the ready workstream. Skip immediate spawn.
       if (created.pendingProvision) return;
-      // A pairing workstream's Pair Pilot tile needs no process.
-      if (opts.pairing) return;
 
       // New session — spawn agency.exe and register PID correlation with the poller.
       spawnedPtys.current.add(created.tile.id);
@@ -1948,6 +1942,7 @@ export default function App() {
   }, [sessionTileOf]);
 
   const refreshAsks = agentAsks.refresh;
+  const pipelineTemplates = useCallback(() => backend.pipelines().templates(), [backend]);
   const startFromDialog = useCallback(async (options: StartOptions) => {
     if (options.parentWorkstreamId && options.mode !== "fork") await topicsPort.askForBrief(options);
     else openStarted(await topicsPort.start(options), !options.parentWorkstreamId);
@@ -2979,7 +2974,6 @@ export default function App() {
         onCreateWorkstream={(projectId) =>
           setShowWsCreate({ show: true, projectId })
         }
-        onCreatePairingWorkstream={() => setShowWsCreate({ show: true, pairing: true })}
         onArchiveWorkstream={handleArchiveWorkstream}
         onCloseWorkstream={handleCloseWorkstream}
         onRenameWorkstream={handleRenameWorkstream}
@@ -3455,8 +3449,7 @@ export default function App() {
           projects={projects}
           standaloneRoot={standaloneRoot}
           topics={topics}
-          pairing={showWsCreate.pairing}
-          onSubmit={(name, directory, opts) => handleCreateWorkstream(name, directory, { ...opts, pairing: showWsCreate.pairing })}
+          onSubmit={(name, directory, opts) => handleCreateWorkstream(name, directory, opts)}
           onCancel={() => setShowWsCreate({ show: false })}
         />
       )}
@@ -3500,6 +3493,7 @@ export default function App() {
           projects={projects}
           preview={topicsPort.preview}
           onStart={startFromDialog}
+          templates={pipelineTemplates}
           onCancel={() => setStartDialog(null)}
         />
       )}

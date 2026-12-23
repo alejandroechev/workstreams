@@ -1,6 +1,20 @@
 /** Starting a workstream from a goal, a brief or a whole conversation (ADR 063). */
+import { defaultConfig, mainInput, validateConfig, type PipelineConfig, type TemplateEntry } from "./pipelines";
+import type { PipelineWhen } from "./pipeline-setup";
+import { validateFrequency, type ScheduleFrequency } from "./schedules";
+import type { WorkstreamMode } from "./types";
 
 export type StartMode = "brief" | "fork";
+
+/** What a new Pipeline workstream runs, and when (ADR 064, B2; `PipelineStart` in Rust). */
+export interface PipelineStart {
+  templateId: string;
+  /** The main input defaults to the goal and brief. */
+  inputs?: Record<string, string>;
+  startAt?: string | null;
+  when?: PipelineWhen;
+  frequency?: ScheduleFrequency | null;
+}
 export type Place = "worktree" | "repo" | "folder";
 
 export interface StartOptions {
@@ -16,6 +30,35 @@ export interface StartOptions {
   projectId?: string;
   /** Only when chosen by hand. */
   place?: Place;
+  /** Conversation (default), Pairing or Pipeline (ADR 064). */
+  workMode?: WorkstreamMode;
+  pipeline?: PipelineStart;
+}
+
+/** The pipeline a start chose, its main input filled from the goal and brief (`pipeline_config` in Rust). */
+export function pipelineStartConfig(options: StartOptions, entries: TemplateEntry[]): PipelineConfig | null {
+  if ((options.workMode ?? "conversation") !== "pipeline") return null;
+  const chosen = options.pipeline ?? { templateId: "one-task" };
+  const id = chosen.templateId.trim() || "one-task";
+  const entry = entries.find((e) => e.id === id);
+  if (!entry) throw new Error(`There is no pipeline template “${id}”.`);
+  if (!entry.template) throw new Error(`The template “${id}” can't be used: ${entry.errors.join(" ")}`);
+  const inputs = { ...(chosen.inputs ?? {}) };
+  const main = mainInput(entry.template);
+  if (main && !(inputs[main.id] ?? "").trim()) {
+    const brief = options.brief?.trim();
+    inputs[main.id] = brief ? `${options.goal.trim()}\n\n${brief}` : options.goal.trim();
+  }
+  const config = defaultConfig(entry.template, inputs);
+  const problems = validateConfig(config);
+  if (problems.length > 0) throw new Error(problems.join(" "));
+  if (chosen.startAt && !entry.template.steps.some((s) => s.id === chosen.startAt)) throw new Error(`The template has no step “${chosen.startAt}”.`);
+  const when = chosen.when ?? "now";
+  if (when === "schedule") {
+    const problem = chosen.frequency ? validateFrequency(chosen.frequency) : "Choose how often it runs.";
+    if (problem) throw new Error(problem);
+  }
+  return config;
 }
 
 /** Where a workstream would work. */

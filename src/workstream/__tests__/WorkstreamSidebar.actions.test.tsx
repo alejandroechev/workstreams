@@ -107,18 +107,10 @@ describe("WorkstreamSidebar workstreams collapse", () => {
   });
 });
 
-describe("WorkstreamSidebar pairing shortcut (ADR 051)", () => {
-  it("offers New pairing workstream next to New workstream", () => {
-    const onCreatePairingWorkstream = vi.fn();
-    const { getByTestId } = renderWith({ onCreatePairingWorkstream });
-    fireEvent.click(getByTestId("new-pairing-workstream-button"));
-    expect(onCreatePairingWorkstream).toHaveBeenCalledTimes(1);
-    cleanup();
-  });
-
-  it("hides it when the app does not offer it", () => {
-    const { queryByTestId } = renderWith();
+describe("WorkstreamSidebar without a pairing shortcut (ADR 064)", () => {
+  it("offers only New workstream: Pairing is a mode of the Start dialog", () => {
+    const { queryByTestId, getByTestId } = renderWith({});
     expect(queryByTestId("new-pairing-workstream-button")).toBeNull();
-    cleanup();
+    expect(getByTestId("new-workstream-button")).toBeTruthy();
   });
 });
