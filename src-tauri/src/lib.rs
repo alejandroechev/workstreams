@@ -8213,6 +8213,7 @@ pub fn run() {
             pipeline_commands::pipeline_stop,
             pipeline_commands::pipeline_retry,
             pipeline_commands::pipeline_resume,
+            pipeline_commands::pipeline_continue,
             pipeline_commands::pipeline_update_config,
             pipeline_commands::pipeline_kill_step,
             pipeline_commands::workstream_set_mode,

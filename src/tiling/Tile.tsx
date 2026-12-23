@@ -2,6 +2,7 @@
 import { ReactNode, createElement, memo, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowTopRightOnSquareIcon } from "@heroicons/react/24/outline";
 import { MODE_ICONS, MODE_ORDER } from "../workstream/mode-icons";
+import { PipelineTile } from "../tiles/pipeline/PipelineTile";
 import { MODE_LABELS, modeOfTile } from "../domain/session-switch";
 import TerminalTile from "../tiles/TerminalTile";
 import { sideBySideForClick, type SideBySideOrientation } from "../domain/tile-layout-mode";
@@ -394,6 +395,11 @@ function TileWrapperImpl({
           onConfigChange={(c) => onUpdateTileConfig?.(tile.id, c)}
         />
       );
+      break;
+    case "pipeline":
+      content = workstreamId
+        ? <PipelineTile tileId={tile.id} workstreamId={workstreamId} />
+        : <div style={{ padding: 16, color: "#f38ba8" }}>A Pipeline tile requires a workstream.</div>;
       break;
     default:
       content = <div>Unknown tile type: {tile.tile_type}</div>;

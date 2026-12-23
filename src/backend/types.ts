@@ -820,6 +820,8 @@ export interface PipelinesPort {
   retry(id: string, gateId: string): Promise<PipelineRun>;
   resume(id: string, text: string, gateId: string): Promise<PipelineRun>;
   stop(id: string): Promise<PipelineRun>;
+  /** Goes on with a paused run (paused because its session was open elsewhere). */
+  continueRun(id: string): Promise<PipelineRun>;
   updateConfig(id: string, config: PipelineConfig): Promise<PipelineRun>;
   /** Kills the running step (named by `engine.execution`); the run stops at a failure gate. */
   killStep(id: string, execution: number): Promise<PipelineRun>;

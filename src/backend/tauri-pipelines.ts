@@ -48,6 +48,9 @@ export class TauriPipelines implements PipelinesPort {
   stop(id: string): Promise<PipelineRun> {
     return invoke<PipelineRun>("pipeline_stop", { id });
   }
+  continueRun(id: string): Promise<PipelineRun> {
+    return invoke<PipelineRun>("pipeline_continue", { id });
+  }
   updateConfig(id: string, config: PipelineConfig): Promise<PipelineRun> {
     return invoke<PipelineRun>("pipeline_update_config", { id, config });
   }

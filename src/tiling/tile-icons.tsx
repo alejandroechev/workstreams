@@ -23,6 +23,7 @@ import {
   PencilSquareIcon,
   ClockIcon,
   UserGroupIcon,
+  QueueListIcon,
 } from "@heroicons/react/24/outline";
 import type { ComponentType, SVGProps } from "react";
 import type { TileType } from "../domain/types";
@@ -44,7 +45,8 @@ export type TileIconKey =
   | "loop"
   | "diagram"
   | "clock"
-  | "pair";
+  | "pair"
+  | "pipeline";
 
 type IconComponent = ComponentType<SVGProps<SVGSVGElement>>;
 
@@ -66,6 +68,7 @@ export const TILE_ICONS: Record<TileIconKey, IconComponent> = {
   diagram: PencilSquareIcon,
   clock: ClockIcon,
   pair: UserGroupIcon,
+  pipeline: QueueListIcon,
 };
 
 export const TILE_ICON_LABELS: Record<TileIconKey, string> = {
@@ -86,6 +89,7 @@ export const TILE_ICON_LABELS: Record<TileIconKey, string> = {
   diagram: "Diagram",
   clock: "Clock",
   pair: "Pair",
+  pipeline: "Pipeline",
 };
 
 export function defaultIconForType(tileType: TileType): TileIconKey {
@@ -117,6 +121,8 @@ export function defaultIconForType(tileType: TileType): TileIconKey {
       return "clock";
     case "pair_pilot":
       return "pair";
+    case "pipeline":
+      return "pipeline";
     default:
       return "puzzle";
   }

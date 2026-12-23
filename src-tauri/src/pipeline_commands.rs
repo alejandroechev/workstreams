@@ -210,6 +210,15 @@ pub(crate) fn pipeline_resume(
 }
 
 #[tauri::command]
+pub(crate) fn pipeline_continue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<PipelineRun, String> {
+    action(&app, &state, &id, Action::Continue, None)
+}
+
+#[tauri::command]
 pub(crate) fn pipeline_update_config(
     app: AppHandle,
     state: State<'_, AppState>,

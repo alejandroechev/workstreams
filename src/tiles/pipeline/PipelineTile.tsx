@@ -1,0 +1,265 @@
+/**
+ * The Pipeline view (ADR 064): a Pipeline workstream's main tile. It shows the
+ * template's steps and their status, the current step's agent messages, the
+ * gate waiting for you, the schedule and the past runs, with the plan graph
+ * when a step made a plan. With no pipeline chosen yet, it asks for one: a
+ * template, its inputs, where to start (earlier steps' files shown) and when.
+ */
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { ArrowPathIcon, BookmarkSquareIcon, PauseIcon, PlayIcon, StopIcon, PencilSquareIcon } from "@heroicons/react/24/outline";
+import { useBackend } from "../../backend/context";
+import type { SessionTodo, SessionTodoDep } from "../../backend/types";
+import { runHeadline, type PipelineRun, type PipelineRunDetail } from "../../domain/pipeline-engine";
+import { defaultConfig, STEP_STATE_LABELS, templateFromRun, type PipelineSettings, type TemplateEntry } from "../../domain/pipelines";
+import { applySetup, defaultSetup, setupProblem, type PipelineSetup } from "../../domain/pipeline-setup";
+import { describeFrequency, formatNextRun } from "../../domain/schedules";
+import { buttonStyle } from "../../schedules/styles";
+import { PipelineGateBanner } from "./PipelineGateBanner";
+import { PipelineRunLog } from "./PipelineRunLog";
+import { PipelineSetupForm } from "./PipelineSetupForm";
+
+const FeatureGraph = lazy(() => import("../feature-run/FeatureGraph"));
+
+interface Props {
+  tileId: string;
+  workstreamId: string;
+  /** Opens the Plan tile on what a gate reviews. */
+  onOpenReview?: (review: string, sessionId: string) => void;
+}
+
+const STATE_COLORS: Record<string, string> = {
+  not_started: "#6c7086",
+  running: "#89b4fa",
+  waiting: "#f9e2af",
+  done: "#a6e3a1",
+  failed: "#f38ba8",
+  skipped: "#585b70",
+};
+
+const toolbarButton = { ...buttonStyle, padding: "3px 7px" };
+const icon = { width: 13, height: 13 };
+
+export function PipelineTile({ tileId, workstreamId, onOpenReview }: Props) {
+  const backend = useBackend();
+  const port = backend.pipelines();
+  const [templates, setTemplates] = useState<TemplateEntry[]>([]);
+  const [settings, setSettings] = useState<PipelineSettings | null | undefined>(undefined);
+  const [runs, setRuns] = useState<PipelineRun[]>([]);
+  const [shown, setShown] = useState<string | null>(null);
+  const [detail, setDetail] = useState<PipelineRunDetail | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [setup, setSetup] = useState<PipelineSetup>(defaultSetup());
+  const [existing, setExisting] = useState<Record<string, string[]>>({});
+  const [todos, setTodos] = useState<{ todos: SessionTodo[]; deps: SessionTodoDep[] }>({ todos: [], deps: [] });
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  const load = useCallback(async () => {
+    const [list, s, r] = await Promise.all([port.templates(), port.settings(workstreamId), port.runs(workstreamId)]);
+    setNow(Date.now());
+    setTemplates(list);
+    setSettings(s);
+    setRuns(r);
+  }, [port, workstreamId]);
+
+  useEffect(() => {
+    void load().catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)));
+    let off: (() => void) | null = null;
+    let gone = false;
+    void listen<{ id: string }>("pipeline-run", () => void load().catch(() => undefined)).then((u) => (gone ? u() : (off = u)));
+    const unlistenState = listen("state-changed", () => void load().catch(() => undefined));
+    return () => {
+      gone = true;
+      off?.();
+      void unlistenState.then((u) => u());
+    };
+  }, [load]);
+
+  const current = runs.find((r) => r.status !== "done" && r.status !== "stopped") ?? null;
+  const viewing = runs.find((r) => r.id === shown) ?? current ?? runs[0] ?? null;
+
+  useEffect(() => {
+    if (!viewing) {
+      setDetail(null);
+      return;
+    }
+    let live = true;
+    void port.run(viewing.id).then((d) => live && setDetail(d)).catch(() => undefined);
+    void Promise.all([backend.listSessionTodos(viewing.sessionId), backend.listSessionTodoDeps(viewing.sessionId)])
+      .then(([t, d]) => live && setTodos({ todos: t, deps: d }))
+      .catch(() => live && setTodos({ todos: [], deps: [] }));
+    return () => {
+      live = false;
+    };
+  }, [port, backend, viewing?.id, viewing?.updatedAt]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const choosing = settings === null || editing;
+  useEffect(() => {
+    if (!choosing) return;
+    const template = templates.find((t) => t.id === setup.templateId)?.template;
+    if (!template) return;
+    void port.existingFiles(workstreamId, defaultConfig(template, setup.inputs))
+      .then(setExisting).catch(() => setExisting({}));
+  }, [choosing, port, workstreamId, templates, setup.templateId, setup.inputs]);
+
+  const act = async (action: () => Promise<unknown>) => {
+    setError(null);
+    try {
+      await action();
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const startEditing = () => {
+    if (settings) {
+      setSetup({
+        templateId: settings.config.template.id,
+        inputs: settings.config.inputs,
+        startAt: null,
+        when: settings.frequency ? "schedule" : "manual",
+        frequency: settings.frequency ?? defaultSetup().frequency,
+      });
+    }
+    setEditing(true);
+  };
+
+  const run = detail?.run ?? viewing;
+  const steps = useMemo(() => run?.config.template.steps ?? settings?.config.template.steps ?? [], [run, settings]);
+  const working = !!run?.engine.running;
+
+  if (settings === undefined) return <div style={{ padding: 16, color: "#6c7086", fontSize: 12 }}>Loading…</div>;
+
+  if (choosing) {
+    const problem = setupProblem(setup, templates);
+    return (
+      <div data-testid={`pipeline-tile-${tileId}`} style={{ height: "100%", overflow: "auto", padding: 14, color: "#cdd6f4", boxSizing: "border-box" }}>
+        <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 10 }}>{settings ? "Change the pipeline" : "Choose a pipeline"}</div>
+        <PipelineSetupForm templates={templates} value={setup} onChange={setSetup} startFrom existing={existing} />
+        {error && <div role="alert" style={{ color: "#f38ba8", fontSize: 12, marginTop: 8 }}>{error}</div>}
+        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
+          {settings && <button type="button" onClick={() => setEditing(false)} style={buttonStyle}>Cancel</button>}
+          <button type="button" data-testid="pipeline-setup-save" disabled={!!problem || !!current} title={current ? "Stop the current run first." : problem ?? ""}
+            onClick={() => void act(async () => {
+              await applySetup(port, workstreamId, setup, templates);
+              setEditing(false);
+            })}
+            style={{ ...buttonStyle, background: "#89b4fa", color: "#11111b", opacity: problem || current ? 0.5 : 1 }}>
+            {setup.when === "now" ? "Start" : "Save"}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const headline = run ? runHeadline(run) : "Not run yet";
+  return (
+    <div data-testid={`pipeline-tile-${tileId}`} style={{ height: "100%", display: "flex", flexDirection: "column", color: "#cdd6f4", overflow: "hidden" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 10px", borderBottom: "1px solid #313244", flexWrap: "wrap" }}>
+        <b style={{ fontSize: 13 }} data-testid="pipeline-template-name">{settings!.config.template.name}</b>
+        <span data-testid="pipeline-headline" style={{ fontSize: 11, color: run?.status === "waiting" ? "#f9e2af" : "#a6adc8" }}>{headline}</span>
+        <span data-testid="pipeline-schedule" style={{ fontSize: 11, color: "#7f849c" }}>
+          {settings!.frequency
+            ? `${describeFrequency(settings!.frequency)} · ${settings!.paused ? "paused" : `next ${formatNextRun(settings!.nextRunAt, now)}`}${settings!.lastResult === "skipped" && settings!.lastError ? ` · ${settings!.lastError}` : ""}`
+            : "Runs when you press Run"}
+        </span>
+        <span style={{ flex: 1 }} />
+        {!current && (
+          <button type="button" data-testid="pipeline-run-now" onClick={() => void act(() => port.runNow(workstreamId))} style={toolbarButton}>
+            <PlayIcon style={icon} /> Run now
+          </button>
+        )}
+        {current?.engine.paused && current.status === "running" && (
+          <button type="button" data-testid="pipeline-continue" onClick={() => void act(() => port.continueRun(current.id))} style={toolbarButton}>
+            <ArrowPathIcon style={icon} /> Go on
+          </button>
+        )}
+        {current && !current.engine.gate && (
+          <button type="button" data-testid="pipeline-stop-run" onClick={() => void act(() => port.stop(current.id))} style={{ ...toolbarButton, color: "#f38ba8" }}>
+            <StopIcon style={icon} /> Stop run
+          </button>
+        )}
+        {settings!.frequency && (
+          <button type="button" data-testid="pipeline-pause-schedule" onClick={() => void act(() => port.pauseSchedule(workstreamId, !settings!.paused))} style={toolbarButton}>
+            {settings!.paused ? <PlayIcon style={icon} /> : <PauseIcon style={icon} />} {settings!.paused ? "Resume schedule" : "Pause schedule"}
+          </button>
+        )}
+        <button type="button" data-testid="pipeline-edit" disabled={!!current} title={current ? "Stop the current run first." : "Change the template, inputs or schedule"} onClick={startEditing} style={{ ...toolbarButton, opacity: current ? 0.5 : 1 }}>
+          <PencilSquareIcon style={icon} /> Change
+        </button>
+        {run && (
+          <button type="button" data-testid="pipeline-save-template" title="Save these steps as a reusable template" style={toolbarButton}
+            onClick={() => {
+              const name = window.prompt("Template name", `${run.config.template.name} (copy)`);
+              if (!name?.trim()) return;
+              const id = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+              void act(async () => setNotice(`Saved ${await port.saveTemplate(templateFromRun(run.config, id, name.trim()))}`));
+            }}>
+            <BookmarkSquareIcon style={icon} /> Save as template
+          </button>
+        )}
+      </div>
+      {error && <div role="alert" style={{ color: "#f38ba8", fontSize: 12, padding: "6px 10px" }}>{error}</div>}
+      {notice && <div data-testid="pipeline-notice" style={{ color: "#a6e3a1", fontSize: 12, padding: "6px 10px" }}>{notice}</div>}
+      {run?.engine.gate && run.id === current?.id && (
+        <PipelineGateBanner
+          gate={run.engine.gate}
+          onApprove={() => act(() => port.approve(run.id, run.engine.gate!.id))}
+          onRequestChanges={(text) => act(() => port.requestChanges(run.id, text, run.engine.gate!.id))}
+          onAnswer={(text) => act(() => port.answer(run.id, text, run.engine.gate!.id))}
+          onRetry={() => act(() => port.retry(run.id, run.engine.gate!.id))}
+          onResume={(text) => act(() => port.resume(run.id, text, run.engine.gate!.id))}
+          onStop={() => act(() => port.stop(run.id))}
+          onOpenReview={onOpenReview ? (review) => onOpenReview(review, run.sessionId) : undefined}
+        />
+      )}
+      <div style={{ flex: 1, display: "flex", minHeight: 0 }}>
+        <div style={{ width: 220, borderRight: "1px solid #313244", overflow: "auto", padding: "8px 0", flexShrink: 0 }}>
+          <ol data-testid="pipeline-steps" style={{ listStyle: "none", margin: 0, padding: 0 }}>
+            {steps.map((step, i) => {
+              const state = run?.engine.steps[step.id] ?? "not_started";
+              return (
+                <li key={step.id} data-testid={`pipeline-step-${step.id}`} data-state={state}
+                  style={{ display: "flex", gap: 6, alignItems: "center", padding: "3px 10px", fontSize: 12 }}>
+                  <span style={{ color: "#585b70", width: 16, textAlign: "right" }}>{i + 1}</span>
+                  <span style={{ flex: 1, color: state === "skipped" ? "#6c7086" : "#cdd6f4" }}>{step.label}{step.type === "gate" ? " ◆" : ""}</span>
+                  <span style={{ fontSize: 10, color: STATE_COLORS[state] }}>{STEP_STATE_LABELS[state]}</span>
+                </li>
+              );
+            })}
+          </ol>
+          {runs.length > 0 && (
+            <div data-testid="pipeline-runs" style={{ marginTop: 12, borderTop: "1px solid #313244", padding: "8px 10px 0" }}>
+              <div style={{ fontSize: 10, color: "#a6adc8", textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 4 }}>Runs</div>
+              {runs.map((r) => (
+                <button key={r.id} type="button" data-testid={`pipeline-run-${r.id}`} data-status={r.status} onClick={() => setShown(r.id)}
+                  style={{ display: "flex", width: "100%", gap: 6, background: r.id === viewing?.id ? "#313244" : "none", border: "none", color: "#cdd6f4", fontSize: 11, padding: "2px 4px", cursor: "pointer", textAlign: "left", borderRadius: 3 }}>
+                  <span style={{ flex: 1 }}>{new Date(r.createdAt).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}{r.trigger === "schedule" ? " · scheduled" : ""}</span>
+                  <span style={{ color: r.status === "done" ? "#a6e3a1" : r.status === "stopped" || r.status === "failed" ? "#f38ba8" : "#f9e2af" }}>{r.status}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        <div style={{ flex: 1, overflow: "auto", minWidth: 0 }}>
+          {run?.engine.answer && run.status === "done" && (
+            <div data-testid="pipeline-answer-shown" style={{ margin: 10, padding: 10, border: "1px solid #313244", borderRadius: 6, fontSize: 12, whiteSpace: "pre-wrap" }}>{run.engine.answer}</div>
+          )}
+          {run && detail ? <PipelineRunLog entries={detail.log} config={run.config} working={working} /> : <div style={{ padding: 12, fontSize: 12, color: "#6c7086" }}>Press Run now to start it.</div>}
+          {todos.todos.length > 0 && (
+            <div data-testid="pipeline-plan-graph" style={{ height: 320, borderTop: "1px solid #313244" }}>
+              <Suspense fallback={<div style={{ padding: 12, fontSize: 12, color: "#6c7086" }}>Loading the plan…</div>}>
+                <FeatureGraph todos={todos.todos} deps={todos.deps} hint="This run's session" />
+              </Suspense>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default PipelineTile;

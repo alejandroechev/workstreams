@@ -441,6 +441,9 @@ export class MemoryPipelines implements PipelinesPort {
       return effects;
     });
   }
+  continueRun(id: string) {
+    return this.act(id, (run) => this.take(run, resume(run.engine, run.config)));
+  }
   updateConfig(id: string, next: PipelineConfig) {
     return this.act(id, (run) => {
       const config = { ...structuredClone(next), template: run.config.template, inputs: run.config.inputs, name: run.config.name };

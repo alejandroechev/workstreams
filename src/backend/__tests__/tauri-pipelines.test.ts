@@ -31,6 +31,7 @@ describe("TauriPipelines (ADR 064)", () => {
     await port.retry("r", "g");
     await port.resume("r", "go", "g");
     await port.stop("r");
+    await port.continueRun("r");
     await port.updateConfig("r", config);
     await port.killStep("r", 3);
     await port.setSchedule("w", frequency);
@@ -53,6 +54,7 @@ describe("TauriPipelines (ADR 064)", () => {
       ["pipeline_retry", { id: "r", gateId: "g" }],
       ["pipeline_resume", { id: "r", text: "go", gateId: "g" }],
       ["pipeline_stop", { id: "r" }],
+      ["pipeline_continue", { id: "r" }],
       ["pipeline_update_config", { id: "r", config }],
       ["pipeline_kill_step", { id: "r", execution: 3 }],
       ["pipeline_set_schedule", { workstreamId: "w", frequency }],
