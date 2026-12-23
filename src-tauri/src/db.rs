@@ -994,6 +994,7 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     crate::loops::init_loop_schema(conn)?;
     crate::topics::migrate(conn)?;
     crate::feature_runs::init_schema(conn)?;
+    crate::pipelines::init_schema(conn)?;
 
     Ok(())
 }
@@ -1072,20 +1073,22 @@ pub fn switch_tile_type(
     config_json: &str,
     now: &str,
 ) -> Result<(), String> {
-    let from = match to {
-        "pair_pilot" => "copilot_session",
-        "copilot_session" => "pair_pilot",
-        other => return Err(format!("A tile can't be switched to {other}")),
-    };
+    // A mode's main tile (ADR 064): any of the three becomes another.
+    const MAIN: [&str; 3] = ["copilot_session", "pair_pilot", "pipeline"];
+    if !MAIN.contains(&to) {
+        return Err(format!("A tile can't be switched to {to}"));
+    }
     let changed = conn
         .execute(
             "UPDATE tiles SET tile_type = ?1, config_json = ?2, updated_at = ?3
-             WHERE id = ?4 AND tile_type = ?5",
-            (to, config_json, now, tile_id, from),
+             WHERE id = ?4 AND tile_type IN ('copilot_session', 'pair_pilot', 'pipeline') AND tile_type <> ?1",
+            (to, config_json, now, tile_id),
         )
         .map_err(|e| format!("DB error: {e}"))?;
     if changed == 0 {
-        return Err(format!("No {from} tile {tile_id} to switch"));
+        return Err(format!(
+            "No Copilot session, Pair Pilot or Pipeline tile {tile_id} to switch to {to}"
+        ));
     }
     Ok(())
 }

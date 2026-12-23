@@ -1,0 +1,1713 @@
+//! Pipelines (ADR 064): a workstream in Pipeline mode, its runs, the actions
+//! on a run, its notifications, and the step runner. Each step is a headless
+//! turn on the workstream's own Copilot session (the one Conversation and
+//! Pairing use too), on the ADR 046 runner. Generalised from feature runs
+//! (ADR 049); the rules are `pipeline_engine`.
+
+use crate::periodic_runner::{self, Clock, LaunchSpec, Launcher, Progress};
+use crate::pipeline_engine::{self as engine, Effect, EngineState, Outcome};
+use crate::pipeline_templates::{self as templates, Config};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub const MODES: [&str; 3] = ["conversation", "pairing", "pipeline"];
+
+/// Adds `workstreams.mode` once (ADR 064). Only then is it backfilled: a
+/// workstream whose only Copilot tile is Pair Pilot is pairing, the rest are
+/// conversations; a later switch is never overwritten.
+pub fn migrate_mode(conn: &Connection) -> rusqlite::Result<bool> {
+    let has: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('workstreams') WHERE name = 'mode'")?
+        .exists([])?;
+    if has {
+        return Ok(false);
+    }
+    conn.execute_batch(
+        "ALTER TABLE workstreams ADD COLUMN mode TEXT NOT NULL DEFAULT 'conversation';
+         UPDATE workstreams SET mode = 'pairing'
+          WHERE EXISTS (SELECT 1 FROM tiles t WHERE t.workstream_id = workstreams.id AND t.tile_type = 'pair_pilot')
+            AND NOT EXISTS (SELECT 1 FROM tiles t WHERE t.workstream_id = workstreams.id AND t.tile_type = 'copilot_session');",
+    )?;
+    Ok(true)
+}
+
+pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
+    migrate_mode(conn)?;
+    conn.execute_batch(
+        "-- A workstream's pipeline: the settings its next run starts with, and its schedule.
+        CREATE TABLE IF NOT EXISTS pipelines (
+            workstream_id TEXT PRIMARY KEY REFERENCES workstreams(id) ON DELETE CASCADE,
+            config_json TEXT NOT NULL,
+            frequency_json TEXT,
+            paused INTEGER NOT NULL DEFAULT 0,
+            next_run_at INTEGER,
+            last_run_at INTEGER,
+            last_result TEXT,
+            last_error TEXT,
+            failures INTEGER NOT NULL DEFAULT 0,
+            revision INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pipeline_runs (
+            id TEXT PRIMARY KEY,
+            workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
+            directory TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            command TEXT,
+            trigger TEXT NOT NULL,
+            config_json TEXT NOT NULL,
+            engine_json TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS pipeline_runs_ws_idx ON pipeline_runs (workstream_id, created_at);
+        CREATE TABLE IF NOT EXISTS pipeline_run_log (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES pipeline_runs(id) ON DELETE CASCADE,
+            step TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            text TEXT NOT NULL,
+            tools_json TEXT NOT NULL DEFAULT '[]',
+            at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS pipeline_run_log_run_idx ON pipeline_run_log (run_id, seq);
+        CREATE TABLE IF NOT EXISTS pipeline_run_todo_history (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES pipeline_runs(id) ON DELETE CASCADE,
+            todo_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS pipeline_run_todo_history_run_idx ON pipeline_run_todo_history (run_id, seq);",
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineRun {
+    pub id: String,
+    pub workstream_id: String,
+    pub directory: String,
+    pub session_id: String,
+    #[serde(skip)]
+    pub command: Option<String>,
+    /// manual or schedule.
+    pub trigger: String,
+    pub config: Config,
+    pub engine: EngineState,
+    pub status: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogEntry {
+    pub seq: i64,
+    pub step: String,
+    pub kind: String,
+    pub text: String,
+    pub tools: Vec<String>,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoTransition {
+    pub todo_id: String,
+    pub status: String,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunDetail {
+    pub run: PipelineRun,
+    pub log: Vec<LogEntry>,
+    pub todo_history: Vec<TodoTransition>,
+}
+
+/// A workstream's pipeline as the UI shows it: its settings, schedule and runs.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pipeline {
+    pub workstream_id: String,
+    pub config: Config,
+    pub frequency: Option<serde_json::Value>,
+    pub paused: bool,
+    pub next_run_at: Option<i64>,
+    pub last_run_at: Option<i64>,
+    pub last_result: Option<String>,
+    pub last_error: Option<String>,
+    pub failures: i64,
+    pub revision: i64,
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+const COLUMNS: &str = "id, workstream_id, directory, session_id, command, trigger, config_json, engine_json, status, created_at, updated_at";
+
+fn bad(e: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+}
+
+fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PipelineRun> {
+    let config: String = row.get(6)?;
+    let engine_json: String = row.get(7)?;
+    Ok(PipelineRun {
+        id: row.get(0)?,
+        workstream_id: row.get(1)?,
+        directory: row.get(2)?,
+        session_id: row.get(3)?,
+        command: row.get(4)?,
+        trigger: row.get(5)?,
+        config: serde_json::from_str(&config).map_err(bad)?,
+        engine: serde_json::from_str(&engine_json).map_err(bad)?,
+        status: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
+pub fn insert(conn: &Connection, run: &PipelineRun) -> Result<(), String> {
+    conn.execute(
+        &format!("INSERT INTO pipeline_runs ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"),
+        params![
+            run.id,
+            run.workstream_id,
+            run.directory,
+            run.session_id,
+            run.command,
+            run.trigger,
+            serde_json::to_string(&run.config).map_err(|e| e.to_string())?,
+            serde_json::to_string(&run.engine).map_err(|e| e.to_string())?,
+            run.engine.status,
+            run.created_at,
+            run.updated_at,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn get(conn: &Connection, id: &str) -> Result<Option<PipelineRun>, String> {
+    conn.query_row(
+        &format!("SELECT {COLUMNS} FROM pipeline_runs WHERE id = ?1"),
+        [id],
+        from_row,
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+fn require(conn: &Connection, id: &str) -> Result<PipelineRun, String> {
+    get(conn, id)?.ok_or_else(|| format!("No pipeline run {id}"))
+}
+
+/// Runs, newest first; only a workstream's when given.
+pub fn list(conn: &Connection, workstream: Option<&str>) -> Result<Vec<PipelineRun>, String> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM pipeline_runs WHERE (?1 IS NULL OR workstream_id = ?1)
+         ORDER BY created_at DESC, rowid DESC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![workstream], from_row)
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())
+}
+
+/// The run a workstream is on: one not done or stopped, if any.
+pub fn current(conn: &Connection, workstream: &str) -> Result<Option<PipelineRun>, String> {
+    Ok(list(conn, Some(workstream))?
+        .into_iter()
+        .find(|r| r.status != "done" && r.status != "stopped"))
+}
+
+pub fn save(conn: &Connection, run: &mut PipelineRun) -> Result<(), String> {
+    run.status = run.engine.status.clone();
+    conn.execute(
+        "UPDATE pipeline_runs SET config_json = ?2, engine_json = ?3, status = ?4, updated_at = ?5 WHERE id = ?1",
+        params![
+            run.id,
+            serde_json::to_string(&run.config).map_err(|e| e.to_string())?,
+            serde_json::to_string(&run.engine).map_err(|e| e.to_string())?,
+            run.engine.status,
+            now_ms(),
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn append_log(
+    conn: &Connection,
+    run_id: &str,
+    step: &str,
+    kind: &str,
+    text: &str,
+    tools: &[String],
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO pipeline_run_log (run_id, step, kind, text, tools_json, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![run_id, step, kind, text, serde_json::to_string(tools).map_err(|e| e.to_string())?, now_ms()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn read_log(conn: &Connection, run_id: &str) -> Result<Vec<LogEntry>, String> {
+    let mut stmt = conn
+        .prepare("SELECT seq, step, kind, text, tools_json, at FROM pipeline_run_log WHERE run_id = ?1 ORDER BY seq")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([run_id], |row| {
+            let tools: String = row.get(4)?;
+            Ok(LogEntry {
+                seq: row.get(0)?,
+                step: row.get(1)?,
+                kind: row.get(2)?,
+                text: row.get(3)?,
+                tools: serde_json::from_str(&tools).unwrap_or_default(),
+                at: row.get(5)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())
+}
+
+pub fn detail(conn: &Connection, id: &str) -> Result<RunDetail, String> {
+    Ok(RunDetail {
+        run: require(conn, id)?,
+        log: read_log(conn, id)?,
+        todo_history: read_todo_history(conn, id)?,
+    })
+}
+
+pub fn record_todo_statuses(
+    conn: &Connection,
+    run_id: &str,
+    todos: &[(String, String)],
+) -> Result<bool, String> {
+    let mut last: HashMap<String, String> = HashMap::new();
+    for t in read_todo_history(conn, run_id)? {
+        last.insert(t.todo_id, t.status);
+    }
+    let at = now_ms();
+    let mut changed = false;
+    for (id, status) in todos {
+        if last.get(id) == Some(status) {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO pipeline_run_todo_history (run_id, todo_id, status, at) VALUES (?1, ?2, ?3, ?4)",
+            params![run_id, id, status, at],
+        )
+        .map_err(|e| e.to_string())?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+pub fn read_todo_history(conn: &Connection, run_id: &str) -> Result<Vec<TodoTransition>, String> {
+    let mut stmt = conn
+        .prepare("SELECT todo_id, status, at FROM pipeline_run_todo_history WHERE run_id = ?1 ORDER BY seq")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([run_id], |row| {
+            Ok(TodoTransition {
+                todo_id: row.get(0)?,
+                status: row.get(1)?,
+                at: row.get(2)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())
+}
+
+// ── A workstream's pipeline ──────────────────────────────────────────
+
+fn pipeline_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Pipeline> {
+    let config: String = row.get(1)?;
+    let frequency: Option<String> = row.get(2)?;
+    Ok(Pipeline {
+        workstream_id: row.get(0)?,
+        config: serde_json::from_str(&config).map_err(bad)?,
+        frequency: frequency.and_then(|f| serde_json::from_str(&f).ok()),
+        paused: row.get::<_, i64>(3)? != 0,
+        next_run_at: row.get(4)?,
+        last_run_at: row.get(5)?,
+        last_result: row.get(6)?,
+        last_error: row.get(7)?,
+        failures: row.get(8)?,
+        revision: row.get(9)?,
+    })
+}
+
+const PIPELINE_COLUMNS: &str = "workstream_id, config_json, frequency_json, paused, next_run_at, last_run_at, last_result, last_error, failures, revision";
+
+pub fn pipeline(conn: &Connection, workstream: &str) -> Result<Option<Pipeline>, String> {
+    conn.query_row(
+        &format!("SELECT {PIPELINE_COLUMNS} FROM pipelines WHERE workstream_id = ?1"),
+        [workstream],
+        pipeline_from_row,
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+pub fn pipelines(conn: &Connection) -> Result<Vec<Pipeline>, String> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {PIPELINE_COLUMNS} FROM pipelines ORDER BY created_at"
+        ))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], pipeline_from_row)
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())
+}
+
+/// Saves the settings a workstream's next run starts with.
+pub fn set_config(conn: &Connection, workstream: &str, config: &Config) -> Result<(), String> {
+    let problems = templates::validate_config(config);
+    if !problems.is_empty() {
+        return Err(problems.join(" "));
+    }
+    let json = serde_json::to_string(config).map_err(|e| e.to_string())?;
+    let now = now_ms();
+    conn.execute(
+        "INSERT INTO pipelines (workstream_id, config_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(workstream_id) DO UPDATE SET config_json = ?2, updated_at = ?3, revision = revision + 1",
+        params![workstream, json, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// ── Notifications ────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Notice {
+    Run(String),
+    Inbox,
+    Phone,
+    Workstreams,
+}
+
+/// A run's phone thread and agent identity (a companion session without a tile).
+pub fn phone_thread(run_id: &str) -> String {
+    format!("pipeline:{run_id}")
+}
+
+pub const NOTIFY_MAX: usize = 4000;
+
+pub fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn workstream_name(conn: &Connection, id: &str) -> String {
+    conn.query_row("SELECT name FROM workstreams WHERE id = ?1", [id], |r| {
+        r.get(0)
+    })
+    .unwrap_or_else(|_| "pipeline".into())
+}
+
+fn post_phone(conn: &Connection, run: &PipelineRun, text: &str) -> Result<(), String> {
+    let thread = phone_thread(&run.id);
+    crate::companion_messages::post_app_message(
+        conn,
+        &thread,
+        &run.workstream_id,
+        "result",
+        &clip(text, NOTIFY_MAX),
+        now_ms(),
+    )?;
+    conn.execute(
+        "UPDATE companion_sessions SET prompt = ?2 WHERE tile_id = ?1",
+        params![
+            thread,
+            format!("Pipeline: {}", workstream_name(conn, &run.workstream_id))
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The workstream's main tile, where an Inbox item opens.
+pub fn main_tile(
+    conn: &Connection,
+    workstream: &str,
+) -> Result<Option<(String, String, String)>, String> {
+    conn.query_row(
+        "SELECT id, tile_type, config_json FROM tiles WHERE workstream_id = ?1
+           AND tile_type IN ('pipeline', 'copilot_session', 'pair_pilot')
+         ORDER BY tile_type = 'pipeline' DESC, created_at, rowid LIMIT 1",
+        [workstream],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+fn store_effects(
+    conn: &Connection,
+    run: &PipelineRun,
+    effects: &[Effect],
+    notices: &mut Vec<Notice>,
+    phone: &mut Vec<String>,
+) -> Result<(), String> {
+    for effect in effects {
+        match effect {
+            Effect::Log { step, entry, text } => append_log(conn, &run.id, step, entry, text, &[])?,
+            Effect::Notify {
+                event,
+                step,
+                title,
+                text,
+                gate_id,
+            } => {
+                let name = workstream_name(conn, &run.workstream_id);
+                let headline = match *event {
+                    "finish" => format!("“{name}” finished"),
+                    "failure" => format!("“{name}”: {title}"),
+                    _ => format!("“{name}” is waiting: {title}"),
+                };
+                let text = clip(text, NOTIFY_MAX);
+                let tile = main_tile(conn, &run.workstream_id)?
+                    .map(|t| t.0)
+                    .unwrap_or_else(|| phone_thread(&run.id));
+                let body = format!(
+                    "{} · {}\n\n{text}",
+                    run.config.label(step),
+                    run.config.template.name
+                );
+                if *event == "finish" {
+                    // A run's result is always in the Inbox (One task); muting silences it.
+                    crate::inbox_messages::post_from_app(
+                        conn,
+                        &run.workstream_id,
+                        &tile,
+                        "info",
+                        &clip(&headline, 120),
+                        &body,
+                    )?;
+                } else {
+                    crate::inbox_messages::post_mandatory(
+                        conn,
+                        &run.workstream_id,
+                        &tile,
+                        "needs-you",
+                        &clip(&headline, 120),
+                        &body,
+                    )?;
+                }
+                notices.push(Notice::Inbox);
+                if engine::phone_wants(&run.config.phone, event) {
+                    let reply = match *event {
+                        "question" => "\n\nReply to answer.",
+                        "gate" => "\n\nReply “approve” or “stop”.",
+                        _ => "",
+                    };
+                    let tag = gate_id
+                        .as_deref()
+                        .map(|id| format!(" [{id}]"))
+                        .unwrap_or_default();
+                    phone.push(format!("{headline}{tag}\n{text}{reply}"));
+                    notices.push(Notice::Phone);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Applies effects and stores the run in one transaction.
+pub fn commit(
+    conn: &Connection,
+    run: &mut PipelineRun,
+    effects: &[Effect],
+    notices: &mut Vec<Notice>,
+) -> Result<(), String> {
+    let mut phone = vec![];
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    store_effects(&tx, run, effects, notices, &mut phone)?;
+    save(&tx, run)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    for text in phone {
+        if let Err(error) = post_phone(conn, run, &text) {
+            eprintln!(
+                "[pipeline] couldn't post to the phone thread of {}: {error}",
+                run.id
+            );
+        }
+    }
+    Ok(())
+}
+
+// ── Starting a run ───────────────────────────────────────────────────
+
+fn copilot_command(conn: &Connection, workstream: &str) -> Result<Option<String>, String> {
+    let own: Option<String> = conn
+        .query_row(
+            "SELECT p.copilot_command FROM workstreams w LEFT JOIN projects p ON p.id = w.project_id WHERE w.id = ?1",
+            [workstream],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten();
+    let global: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'app.copilot_command'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(own
+        .filter(|c| !c.trim().is_empty())
+        .or(global.filter(|c| !c.trim().is_empty())))
+}
+
+/// The Copilot session the workstream's main tile holds, giving it one when
+/// it has none yet: every mode drives this session (A2).
+pub fn session_of(conn: &Connection, workstream: &str) -> Result<String, String> {
+    let (tile, kind, config) = main_tile(conn, workstream)?
+        .ok_or("This workstream has no Conversation, Pairing or Pipeline tile.")?;
+    let mut value: serde_json::Value =
+        serde_json::from_str(&config).unwrap_or_else(|_| serde_json::json!({}));
+    let found = value["copilot_session_id"]
+        .as_str()
+        .or_else(|| value["resume_by_id"].as_str())
+        .or_else(|| value["pair"]["sessionId"].as_str())
+        .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+        .map(str::to_string);
+    if let Some(session) = found {
+        return Ok(session);
+    }
+    let session = uuid::Uuid::new_v4().to_string();
+    if kind == "pair_pilot" {
+        value["pair"]["sessionId"] = serde_json::json!(session);
+    } else {
+        value["copilot_session_id"] = serde_json::json!(session);
+        value["resume_by_id"] = serde_json::json!(session);
+    }
+    conn.execute(
+        "UPDATE tiles SET config_json = ?2 WHERE id = ?1",
+        params![tile, value.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(session)
+}
+
+/// Whether a session has a history (so a turn resumes it instead of creating it).
+pub fn session_exists(session_root: &Path, session: &str) -> bool {
+    session_root.join(session).join("events.jsonl").is_file()
+}
+
+pub fn existing_files(
+    session_root: &Path,
+    session: &str,
+    config: &Config,
+    before: &str,
+) -> BTreeMap<String, Vec<String>> {
+    let mut found = BTreeMap::new();
+    for step in &config.template.steps {
+        if step.id == before {
+            break;
+        }
+        let present: Vec<String> = step
+            .produces
+            .clone()
+            .unwrap_or_default()
+            .iter()
+            .map(|f| templates::render(f, config, None))
+            .filter(|f| session_root.join(session).join(f).is_file())
+            .collect();
+        if !present.is_empty() {
+            found.insert(step.id.clone(), present);
+        }
+    }
+    found
+}
+
+/// Starts a run on the workstream's session. Refused while another run of
+/// the workstream is under way (one at a time, on one session).
+pub fn start(
+    conn: &Connection,
+    session_root: &Path,
+    workstream: &str,
+    config: Config,
+    start_at: Option<&str>,
+    trigger: &str,
+    notices: &mut Vec<Notice>,
+) -> Result<PipelineRun, String> {
+    let problems = templates::validate_config(&config);
+    if !problems.is_empty() {
+        return Err(problems.join(" "));
+    }
+    if current(conn, workstream)?.is_some() {
+        return Err("This workstream's pipeline is already running. Stop that run first.".into());
+    }
+    let directory: Option<String> = conn
+        .query_row(
+            "SELECT directory FROM workstreams WHERE id = ?1",
+            [workstream],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("No workstream {workstream}"))?;
+    let directory = directory
+        .filter(|d| !d.trim().is_empty())
+        .ok_or("This workstream has no folder to work in.")?;
+    if let Some(step) = start_at {
+        if config.step(step).is_none() {
+            return Err(format!("The template has no step “{step}”."));
+        }
+    }
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let session = session_of(&tx, workstream)?;
+    let started = session_exists(session_root, &session);
+    let first = start_at
+        .map(str::to_string)
+        .or_else(|| config.order().first().cloned())
+        .unwrap_or_default();
+    let existing = existing_files(session_root, &session, &config, &first);
+    let (state, effects) = engine::new_engine(&config, start_at, started, &existing);
+    let now = now_ms();
+    let mut run = PipelineRun {
+        id: uuid::Uuid::new_v4().to_string(),
+        workstream_id: workstream.into(),
+        directory,
+        session_id: session,
+        command: copilot_command(&tx, workstream)?,
+        trigger: trigger.into(),
+        config: config.clone(),
+        engine: state,
+        status: "running".into(),
+        created_at: now,
+        updated_at: now,
+    };
+    insert(&tx, &run)?;
+    let start_text = format!(
+        "Started “{}” in {}{}.",
+        config.template.name,
+        run.directory,
+        if trigger == "schedule" {
+            " on its schedule"
+        } else {
+            ""
+        }
+    );
+    append_log(&tx, &run.id, &first, "config", &start_text, &[])?;
+    store_effects(&tx, &run, &effects, notices, &mut vec![])?;
+    save(&tx, &mut run)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    set_config(conn, workstream, &config)?;
+    notices.push(Notice::Run(run.id.clone()));
+    Ok(run)
+}
+
+// ── Actions ──────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Approve,
+    RequestChanges(String),
+    Answer(String),
+    Stop,
+    Retry,
+    Resume(String),
+    UpdateConfig(Box<Config>),
+    /// Stepped into from another mode: no new step starts.
+    Pause,
+    /// Back to Pipeline mode: the run goes on at its next step.
+    Continue,
+}
+
+pub const GATE_REQUIRED: &str =
+    "Say which gate you are acting on: pass its id (engine.gate.id in pipeline.get).";
+
+pub fn act(
+    conn: &Connection,
+    id: &str,
+    action: Action,
+    expected_gate: Option<&str>,
+    notices: &mut Vec<Notice>,
+) -> Result<PipelineRun, String> {
+    let mut run = require(conn, id)?;
+    let expected = expected_gate.filter(|g| !g.is_empty());
+    let gate_bound = !matches!(
+        action,
+        Action::Stop | Action::UpdateConfig(_) | Action::Pause | Action::Continue
+    );
+    if gate_bound && expected.is_none() {
+        return Err(GATE_REQUIRED.into());
+    }
+    let stopping = action == Action::Stop;
+    let effects = match action {
+        Action::Approve => engine::approve_gate(&mut run.engine, &run.config, expected)?,
+        Action::RequestChanges(text) => {
+            engine::request_changes(&mut run.engine, &run.config, &text, expected)?
+        }
+        Action::Answer(text) => {
+            engine::answer_question(&mut run.engine, &run.config, &text, expected)?
+        }
+        Action::Retry => engine::retry_step(&mut run.engine, expected)?,
+        Action::Resume(text) => {
+            engine::resume_with_instructions(&mut run.engine, &run.config, &text, expected)?
+        }
+        Action::Stop => engine::stop_run(&mut run.engine, &run.config, None)?,
+        Action::Pause => engine::pause(&mut run.engine, &run.config)?,
+        Action::Continue => engine::resume(&mut run.engine, &run.config),
+        Action::UpdateConfig(config) => {
+            let mut next = *config;
+            // What a run is, and its name, are fixed once it started.
+            next.template = run.config.template.clone();
+            next.inputs = run.config.inputs.clone();
+            next.name = run.config.name.clone();
+            let problems = templates::validate_config(&next);
+            if !problems.is_empty() {
+                return Err(problems.join(" "));
+            }
+            let at = run
+                .engine
+                .running
+                .as_ref()
+                .and_then(|s| s.step_id().map(str::to_string))
+                .or(run.engine.gate.as_ref().map(|g| g.step.clone()))
+                .unwrap_or_default();
+            let changes = config_changes(&run.config, &next);
+            run.config = next;
+            changes
+                .into_iter()
+                .map(|text| Effect::Log {
+                    step: at.clone(),
+                    entry: "config",
+                    text,
+                })
+                .collect()
+        }
+    };
+    commit(conn, &mut run, &effects, notices)?;
+    if stopping {
+        if let Some(runtime) = runtime() {
+            runtime.kill_process(id, None);
+        }
+    }
+    notices.push(Notice::Run(id.to_string()));
+    Ok(run)
+}
+
+/// One log line per change between two configs (`configChanges` in TS).
+pub fn config_changes(before: &Config, after: &Config) -> Vec<String> {
+    let mut out = vec![];
+    if before.agent_may_ask != after.agent_may_ask {
+        out.push(format!(
+            "“Let the agent stop and ask me” turned {}.",
+            if after.agent_may_ask { "on" } else { "off" }
+        ));
+    }
+    if before.phone != after.phone {
+        out.push(format!(
+            "Phone notifications set to {}.",
+            phone_label(&after.phone)
+        ));
+    }
+    for step in &after.template.steps {
+        if before.is_skipped(step) != after.is_skipped(step) {
+            out.push(format!(
+                "{} {}.",
+                step.label,
+                if after.is_skipped(step) {
+                    "set to Skip"
+                } else {
+                    "turned on"
+                }
+            ));
+        }
+        let b = before
+            .step_models
+            .get(&step.id)
+            .cloned()
+            .unwrap_or_default();
+        let a = after.step_models.get(&step.id).cloned().unwrap_or_default();
+        if a != b {
+            out.push(format!(
+                "Model for {} set to {}.",
+                step.label,
+                if a.is_empty() {
+                    "the run's model".to_string()
+                } else {
+                    a
+                }
+            ));
+        }
+    }
+    if before.model.clone().unwrap_or_default() != after.model.clone().unwrap_or_default() {
+        out.push(format!(
+            "Model set to {}.",
+            after
+                .model
+                .clone()
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| "the project default".into())
+        ));
+    }
+    for event in &after.events {
+        match before.events.iter().find(|e| e.id == event.id) {
+            None => out.push(format!(
+                "Event prompt {} added ({}).",
+                event.id,
+                templates::when_label(&event.when, &after.template.steps)
+            )),
+            Some(old) if old.when != event.when || old.text != event.text => {
+                out.push(format!("Event prompt {} changed.", event.id))
+            }
+            _ => {}
+        }
+    }
+    for event in &before.events {
+        if !after.events.iter().any(|e| e.id == event.id) {
+            out.push(format!("Event prompt {} removed.", event.id));
+        }
+    }
+    out
+}
+
+pub fn phone_label(setting: &str) -> &'static str {
+    match setting {
+        "none" => "None",
+        "finish" => "Only when the run finishes or fails",
+        _ => "Every gate, question and failure, and when it finishes",
+    }
+}
+
+/// A phone reply to a run's notification: "approve" or "stop" at a gate,
+/// otherwise the answer to the agent's question.
+pub fn phone_reply(
+    conn: &Connection,
+    id: &str,
+    text: &str,
+    gate: Option<&str>,
+    notices: &mut Vec<Notice>,
+) -> Result<PipelineRun, String> {
+    let run = require(conn, id)?;
+    let Some(gate) = gate.filter(|g| !g.is_empty()) else {
+        return Err(
+            "This reply doesn't say which gate it answers: reply to the run's latest message."
+                .into(),
+        );
+    };
+    let word = text.trim().trim_end_matches(['.', '!']).to_lowercase();
+    if word == "stop" {
+        if run.engine.gate.as_ref().map(|g| g.id.as_str()) != Some(gate) {
+            return Err(engine::STALE_GATE.into());
+        }
+        return act(conn, id, Action::Stop, None, notices);
+    }
+    match run.engine.gate.as_ref().map(|g| g.kind.as_str()) {
+        Some("question") => act(
+            conn,
+            id,
+            Action::Answer(text.trim().to_string()),
+            Some(gate),
+            notices,
+        ),
+        Some("approve") if word == "approve" => act(conn, id, Action::Approve, Some(gate), notices),
+        Some("approve") => Err("This run is waiting at a gate: reply “approve” or “stop”.".into()),
+        _ => Err("This run isn't waiting for a reply.".into()),
+    }
+}
+
+/// Kills the running step's process group (by PID); with no runner driving
+/// the run, the kill is recorded at once.
+pub fn kill_step(
+    conn: &Connection,
+    id: &str,
+    execution: u64,
+    notices: &mut Vec<Notice>,
+) -> Result<PipelineRun, String> {
+    let mut run = require(conn, id)?;
+    if run.engine.running.is_none() {
+        return Err("No step is running.".into());
+    }
+    engine::check_execution(&run.engine, execution)?;
+    if runtime().is_some_and(|r| r.kill_process(id, Some(execution))) {
+        return Ok(run);
+    }
+    let effects = engine::complete_step(
+        &mut run.engine,
+        &run.config,
+        Outcome::Killed {
+            session_started: false,
+        },
+    );
+    commit(conn, &mut run, &effects, notices)?;
+    notices.push(Notice::Run(id.to_string()));
+    Ok(run)
+}
+
+/// At app start: a run left mid-turn (or between turns) stops at a
+/// recoverable failure gate. Returns the runs changed.
+pub fn interrupt_stale(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut changed = vec![];
+    for mut run in list(conn, None)? {
+        if run.engine.running.is_none() && run.engine.status != "running" {
+            continue;
+        }
+        let effects = engine::interrupt(&mut run.engine, &run.config);
+        if effects.is_empty() {
+            continue;
+        }
+        commit(conn, &mut run, &effects, &mut vec![])?;
+        changed.push(run.id.clone());
+    }
+    Ok(changed)
+}
+
+/// The workstream's run, paused for another mode (C2). Refused mid-turn.
+pub fn pause_for_switch(
+    conn: &Connection,
+    workstream: &str,
+    notices: &mut Vec<Notice>,
+) -> Result<(), String> {
+    if let Some(run) = current(conn, workstream)? {
+        act(conn, &run.id, Action::Pause, None, notices)?;
+    }
+    Ok(())
+}
+
+/// Back in Pipeline mode: the paused run goes on.
+pub fn continue_after_switch(
+    conn: &Connection,
+    workstream: &str,
+    notices: &mut Vec<Notice>,
+) -> Result<Option<String>, String> {
+    match current(conn, workstream)? {
+        Some(run) if run.engine.paused => {
+            act(conn, &run.id, Action::Continue, None, notices)?;
+            Ok(Some(run.id))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub fn tile_type_of(mode: &str) -> Option<&'static str> {
+    match mode {
+        "conversation" => Some("copilot_session"),
+        "pairing" => Some("pair_pilot"),
+        "pipeline" => Some("pipeline"),
+        _ => None,
+    }
+}
+
+pub fn mode_of(workstream: &Connection, id: &str) -> Result<String, String> {
+    workstream
+        .query_row("SELECT mode FROM workstreams WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("No workstream {id}"))
+}
+
+/// Records a mode switch (ADR 064), after the UI handed the session over: a
+/// pipeline run pauses (refused mid-turn, so nothing changes), the main tile
+/// takes the new type and config, and entering Pipeline lets a paused run go
+/// on. The tile is marked so the agent's next turn opens with a note naming
+/// the mode. Returns the run to kick, if any.
+pub fn set_mode(
+    conn: &Connection,
+    workstream: &str,
+    tile: &str,
+    mode: &str,
+    config_json: &str,
+    notices: &mut Vec<Notice>,
+) -> Result<Option<String>, String> {
+    let tile_type = tile_type_of(mode)
+        .ok_or_else(|| format!("Unknown mode “{mode}”: conversation, pairing or pipeline."))?;
+    let from = mode_of(conn, workstream)?;
+    if from == mode {
+        return Err(format!(
+            "This workstream is already in {} mode.",
+            mode_label(mode)
+        ));
+    }
+    let owner: Option<String> = conn
+        .query_row(
+            "SELECT workstream_id FROM tiles WHERE id = ?1",
+            [tile],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if owner.as_deref() != Some(workstream) {
+        return Err(format!("Tile {tile} isn't in this workstream."));
+    }
+    let mut config: serde_json::Value = serde_json::from_str(config_json)
+        .map_err(|e| format!("The tile config isn't JSON: {e}"))?;
+    if mode == "pipeline" {
+        config["switch_note"] = serde_json::json!(true);
+    }
+    let mut inner = vec![];
+    // Paused first (refused mid-turn), then switched; a failed switch undoes the pause.
+    let paused = from == "pipeline" && current(conn, workstream)?.is_some_and(|r| !r.engine.paused);
+    if paused {
+        pause_for_switch(conn, workstream, &mut inner)?;
+    }
+    let switched = (|| {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        crate::db::switch_tile_type(
+            &tx,
+            tile,
+            tile_type,
+            &config.to_string(),
+            &chrono::Utc::now().to_rfc3339(),
+        )?;
+        tx.execute(
+            "UPDATE workstreams SET mode = ?2 WHERE id = ?1",
+            params![workstream, mode],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    })();
+    if let Err(error) = switched {
+        if paused {
+            let _ = continue_after_switch(conn, workstream, &mut inner);
+        }
+        return Err(error);
+    }
+    let kick = if mode == "pipeline" {
+        continue_after_switch(conn, workstream, &mut inner)?
+    } else {
+        None
+    };
+    notices.extend(inner);
+    notices.push(Notice::Workstreams);
+    Ok(kick)
+}
+
+pub fn mode_label(mode: &str) -> &'static str {
+    match mode {
+        "pairing" => "Pairing",
+        "pipeline" => "Pipeline",
+        _ => "Conversation",
+    }
+}
+
+/// The note a step's prompt opens with after a switch into Pipeline (C4).
+pub fn pipeline_note(config: &Config, step: &str) -> String {
+    let order = config.order();
+    let n = order
+        .iter()
+        .position(|s| s == step)
+        .map(|i| i + 1)
+        .unwrap_or(1);
+    format!(
+        "[Workstreams: this workstream just switched to Pipeline mode. You are running unattended as step {n} of {} of the {} pipeline: {}. The interactive CLI's and Pair Pilot's tools are not available here.]",
+        order.len(),
+        config.template.name,
+        config.label(step)
+    )
+}
+
+/// Takes the main tile's switch mark, if set.
+fn take_switch_note(conn: &Connection, workstream: &str) -> Result<bool, String> {
+    let Some((tile, _, config)) = main_tile(conn, workstream)? else {
+        return Ok(false);
+    };
+    let mut value: serde_json::Value =
+        serde_json::from_str(&config).unwrap_or_else(|_| serde_json::json!({}));
+    if value.get("switch_note").and_then(|v| v.as_bool()) != Some(true) {
+        return Ok(false);
+    }
+    value.as_object_mut().map(|o| o.remove("switch_note"));
+    conn.execute(
+        "UPDATE tiles SET config_json = ?2 WHERE id = ?1",
+        params![tile, value.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// The session files of `files` that aren't there.
+pub fn missing_files(session_root: &Path, session: &str, files: &[String]) -> Vec<String> {
+    files
+        .iter()
+        .filter(|f| !session_root.join(session).join(f).is_file())
+        .cloned()
+        .collect()
+}
+
+pub fn run_env(
+    run: &PipelineRun,
+    identities: &crate::agent_registry::IdentityRegistry,
+    socket: Option<String>,
+) -> Vec<(String, String)> {
+    let tile = phone_thread(&run.id);
+    let mut env = vec![
+        (
+            "WORKSTREAMS_ACTIVE_WS".to_string(),
+            run.workstream_id.clone(),
+        ),
+        ("WORKSTREAMS_ACTIVE_TILE".to_string(), tile.clone()),
+        (
+            crate::agent_registry::TOKEN_ENV_VAR.to_string(),
+            identities.issue(&tile, &run.workstream_id),
+        ),
+    ];
+    if let Some(socket) = socket {
+        env.push((crate::agent_socket::SOCKET_ENV_VAR.to_string(), socket));
+    }
+    env
+}
+
+// ── The step runner ──────────────────────────────────────────────────
+
+#[derive(Default)]
+struct Active {
+    executing: Option<u64>,
+    pid: Option<u32>,
+    killed: Option<u64>,
+    dirty: bool,
+}
+
+pub type EnvFn = dyn Fn(&Connection, &PipelineRun) -> Vec<(String, String)> + Send + Sync;
+pub type ReleaseFn = dyn Fn(&str) + Send + Sync;
+pub type NotifyFn = dyn Fn(Notice) + Send + Sync;
+pub type TodosFn = dyn Fn(&str) -> Vec<(String, String)> + Send + Sync;
+/// Whether a live process other than the runner holds a session open.
+pub type BusyFn = dyn Fn(&str) -> bool + Send + Sync;
+
+pub struct RuntimeHooks {
+    pub events_root: PathBuf,
+    pub session_root: PathBuf,
+    pub notify: Arc<NotifyFn>,
+    pub env: Arc<EnvFn>,
+    pub release: Arc<ReleaseFn>,
+    pub todos: Arc<TodosFn>,
+    pub busy: Arc<BusyFn>,
+}
+
+pub struct Runtime {
+    pub db: Arc<Mutex<Connection>>,
+    pub launcher: Arc<dyn Launcher>,
+    pub clock: Arc<dyn Clock>,
+    hooks: RuntimeHooks,
+    active: Mutex<HashMap<String, Active>>,
+    shutting_down: std::sync::atomic::AtomicBool,
+}
+
+static RUNTIME: OnceLock<Arc<Runtime>> = OnceLock::new();
+
+pub fn runtime() -> Option<Arc<Runtime>> {
+    RUNTIME.get().cloned()
+}
+
+pub fn install(runtime: Arc<Runtime>) {
+    let _ = RUNTIME.set(runtime);
+}
+
+pub fn announce(notices: Vec<Notice>) {
+    if let Some(runtime) = runtime() {
+        runtime.emit(notices);
+    }
+}
+
+pub fn kick(id: &str) {
+    if let Some(runtime) = runtime() {
+        runtime.kick(id);
+    }
+}
+
+fn sets_model(command: Option<&str>) -> bool {
+    command
+        .unwrap_or_default()
+        .split_whitespace()
+        .any(|part| part == "--model" || part.starts_with("--model="))
+}
+
+pub fn turn_argv(
+    command: Option<&str>,
+    spawn: &engine::Spawn,
+    session_id: &str,
+) -> Result<(String, Vec<String>), String> {
+    let (program, mut args) =
+        periodic_runner::headless_argv(command, &spawn.prompt, session_id, spawn.first)?;
+    if let Some(model) = &spawn.model {
+        if !sets_model(command) {
+            args.push("--model".into());
+            args.push(model.clone());
+        }
+    }
+    Ok((program, args))
+}
+
+pub const SESSION_BUSY: &str = "Paused: the session is open in another tile. Switch the workstream to Pipeline, or close that tile, to go on.";
+
+struct Turn {
+    id: u64,
+    run: PipelineRun,
+    spawn: engine::Spawn,
+    launch: LaunchSpec,
+}
+
+impl Runtime {
+    pub fn new(
+        db: Arc<Mutex<Connection>>,
+        launcher: Arc<dyn Launcher>,
+        clock: Arc<dyn Clock>,
+        hooks: RuntimeHooks,
+    ) -> Arc<Self> {
+        Arc::new(Runtime {
+            db,
+            launcher,
+            clock,
+            hooks,
+            active: Mutex::new(HashMap::new()),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn quitting(&self) -> bool {
+        self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn observe_todos(&self, id: &str, session_id: &str) -> bool {
+        let todos = (self.hooks.todos)(session_id);
+        match self.db.lock() {
+            Ok(db) => record_todo_statuses(&db, id, &todos).unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
+    pub fn kick(self: &Arc<Self>, id: &str) {
+        if self.quitting() {
+            return;
+        }
+        let mut active = self.active.lock().unwrap();
+        if let Some(entry) = active.get_mut(id) {
+            entry.dirty = true;
+            return;
+        }
+        active.insert(id.to_string(), Active::default());
+        drop(active);
+        let me = Arc::clone(self);
+        let id = id.to_string();
+        std::thread::spawn(move || me.drive(&id));
+    }
+
+    pub fn kill_process(&self, id: &str, execution: Option<u64>) -> bool {
+        let mut active = self.active.lock().unwrap();
+        let Some(entry) = active.get_mut(id) else {
+            return false;
+        };
+        let Some(turn) = entry.executing else {
+            return false;
+        };
+        if execution.is_some_and(|e| e != turn) {
+            return false;
+        }
+        entry.killed = Some(turn);
+        if let Some(pid) = entry.pid {
+            periodic_runner::kill_tree(pid);
+        }
+        true
+    }
+
+    pub fn is_driving(&self, id: &str) -> bool {
+        self.active.lock().unwrap().contains_key(id)
+    }
+
+    pub fn kill_all(&self, wait: std::time::Duration) {
+        {
+            let active = self.active.lock().unwrap();
+            self.shutting_down
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            for entry in active.values() {
+                if let Some(pid) = entry.pid {
+                    periodic_runner::kill_tree(pid);
+                }
+            }
+        }
+        let deadline = std::time::Instant::now() + wait;
+        while std::time::Instant::now() < deadline && !self.active.lock().unwrap().is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn emit(&self, notices: Vec<Notice>) {
+        let mut seen: Vec<Notice> = vec![];
+        for notice in notices {
+            if !seen.contains(&notice) {
+                (self.hooks.notify)(notice.clone());
+                seen.push(notice);
+            }
+        }
+    }
+
+    /// Takes the run's next turn, under the lock; None when it waits, is
+    /// paused, ended, the app is quitting, or its state couldn't be stored.
+    fn next_turn(&self, id: &str) -> Option<Turn> {
+        if self.quitting() {
+            return None;
+        }
+        let db = self.db.lock().ok()?;
+        let mut run = get(&db, id).ok()??;
+        if run.engine.running.is_some() {
+            eprintln!("[pipeline] run {id} has an unresolved turn; not going on");
+            return None;
+        }
+        let mut notices = vec![];
+        let mut effects = engine::advance(&mut run.engine, &run.config);
+        while let Some((_, files)) = engine::pending_check(&run.engine, &run.config) {
+            let missing = missing_files(&self.hooks.session_root, &run.session_id, &files);
+            effects.extend(engine::resolve_check(
+                &mut run.engine,
+                &run.config,
+                &missing,
+            ));
+            effects.extend(engine::advance(&mut run.engine, &run.config));
+        }
+        // Never two processes on one session: another tile holding it pauses the run.
+        let would_spawn = !run.engine.paused
+            && run.engine.gate.is_none()
+            && matches!(
+                run.engine.queue.first(),
+                Some(engine::Step::Turn { .. } | engine::Step::Event { .. })
+            );
+        if would_spawn && (self.hooks.busy)(&run.session_id) {
+            if let Ok(more) = engine::pause(&mut run.engine, &run.config) {
+                effects.extend(more);
+                let at = run.config.order().first().cloned().unwrap_or_default();
+                effects.push(Effect::Log {
+                    step: at,
+                    entry: "error",
+                    text: SESSION_BUSY.into(),
+                });
+            }
+        }
+        let mut spawn = engine::begin_step(&mut run.engine, &run.config);
+        if let Some(spawn) = spawn.as_mut() {
+            if take_switch_note(&db, &run.workstream_id).unwrap_or(false) {
+                spawn.prompt = format!(
+                    "{}\n\n{}",
+                    pipeline_note(&run.config, &spawn.step),
+                    spawn.prompt
+                );
+            }
+        }
+        if let Some(spawn) = &spawn {
+            effects.push(Effect::Log {
+                step: spawn.step.clone(),
+                entry: if spawn.kind == "event" {
+                    "event"
+                } else {
+                    "step"
+                },
+                text: match &spawn.event_id {
+                    Some(event) => engine::event_start_text(&run.config, event, ""),
+                    None => format!(
+                        "{} started{}.",
+                        run.config.label(&spawn.step),
+                        spawn
+                            .model
+                            .as_deref()
+                            .map(|m| format!(" (model {m})"))
+                            .unwrap_or_default()
+                    ),
+                },
+            });
+        }
+        if let Err(error) = commit(&db, &mut run, &effects, &mut notices) {
+            eprintln!("[pipeline] couldn't store run {id}; nothing spawns: {error}");
+            return None;
+        }
+        let turn = spawn.map(|spawn| {
+            let launch = turn_argv(run.command.as_deref(), &spawn, &run.session_id).map(
+                |(program, args)| LaunchSpec {
+                    program,
+                    args,
+                    cwd: run.directory.clone(),
+                    env: (self.hooks.env)(&db, &run),
+                },
+            );
+            let mut active = self.active.lock().unwrap();
+            let entry = active.entry(id.to_string()).or_default();
+            entry.executing = Some(run.engine.execution);
+            entry.pid = None;
+            entry.killed = None;
+            (run.engine.execution, spawn, launch)
+        });
+        notices.push(Notice::Run(id.to_string()));
+        drop(db);
+        self.observe_todos(id, &run.session_id);
+        self.emit(notices);
+        match turn {
+            Some((turn_id, spawn, Ok(launch))) => Some(Turn {
+                id: turn_id,
+                run,
+                spawn,
+                launch,
+            }),
+            Some((turn_id, _, Err(error))) => {
+                if !self.finish_turn(
+                    id,
+                    turn_id,
+                    Outcome::Failed {
+                        error,
+                        no_retry: true,
+                        session_started: false,
+                    },
+                    false,
+                ) {
+                    return None;
+                }
+                self.next_turn(id)
+            }
+            None => None,
+        }
+    }
+
+    fn finish_turn(&self, id: &str, turn: u64, outcome: Outcome, evidence: bool) -> bool {
+        let mut notices = vec![];
+        let mut session = None;
+        let mut stored = true;
+        if let Ok(db) = self.db.lock() {
+            let killed = match self.active.lock().unwrap().get_mut(id) {
+                Some(entry) => {
+                    let killed = entry.killed == Some(turn);
+                    entry.executing = None;
+                    entry.pid = None;
+                    entry.killed = None;
+                    killed
+                }
+                None => false,
+            };
+            (self.hooks.release)(id);
+            if self.quitting() {
+                return false;
+            }
+            if let Ok(Some(mut run)) = get(&db, id) {
+                if evidence {
+                    run.engine.session_started = true;
+                }
+                let outcome = if killed {
+                    Outcome::Killed {
+                        session_started: matches!(
+                            outcome,
+                            Outcome::Failed {
+                                session_started: true,
+                                ..
+                            }
+                        ),
+                    }
+                } else {
+                    let wanted = engine::running_requires(&run.engine, &run.config);
+                    let missing = missing_files(&self.hooks.session_root, &run.session_id, &wanted);
+                    engine::requires_guard(&run.engine, &run.config, outcome, &missing)
+                };
+                let effects = engine::complete_step(&mut run.engine, &run.config, outcome);
+                if let Err(error) = commit(&db, &mut run, &effects, &mut notices) {
+                    eprintln!("[pipeline] couldn't store the end of a turn of {id}; the run stops here: {error}");
+                    notices.clear();
+                    stored = false;
+                }
+                session = Some(run.session_id);
+            }
+        } else {
+            stored = false;
+        }
+        if let Some(session) = session {
+            self.observe_todos(id, &session);
+        }
+        notices.push(Notice::Run(id.to_string()));
+        self.emit(notices);
+        stored
+    }
+
+    fn launch_turn(&self, id: &str, turn: u64, spec: &LaunchSpec) -> std::io::Result<Child> {
+        let mut active = self.active.lock().unwrap();
+        let may_run = !self.quitting()
+            && active
+                .get(id)
+                .is_some_and(|e| e.executing == Some(turn) && e.killed != Some(turn));
+        if !may_run {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "the turn was stopped before it started",
+            ));
+        }
+        let child = self.launcher.launch(spec)?;
+        if let Some(entry) = active.get_mut(id) {
+            entry.pid = Some(child.id());
+        }
+        Ok(child)
+    }
+
+    fn mark_session_started(&self, id: &str) {
+        if let Ok(db) = self.db.lock() {
+            if let Ok(Some(mut run)) = get(&db, id) {
+                if !run.engine.session_started {
+                    run.engine.session_started = true;
+                    let _ = save(&db, &mut run);
+                }
+            }
+        }
+    }
+
+    fn drive(self: Arc<Self>, id: &str) {
+        loop {
+            let Some(Turn {
+                id: turn,
+                run,
+                spawn,
+                launch,
+            }) = self.next_turn(id)
+            else {
+                let mut active = self.active.lock().unwrap();
+                match active.get_mut(id) {
+                    Some(entry) if entry.dirty && !self.quitting() => {
+                        entry.dirty = false;
+                        continue;
+                    }
+                    _ => {
+                        active.remove(id);
+                        return;
+                    }
+                }
+            };
+            let events = self.hooks.events_root.join(format!("{}.jsonl", run.id));
+            let mut logged_messages = 0usize;
+            let mut logged_tools = 0usize;
+            let mut finished_tools = 0usize;
+            let mut pending_tools: Vec<String> = vec![];
+            let mut evidence = run.engine.session_started;
+            let step = spawn.step.clone();
+            let guarded = TurnLauncher {
+                runtime: self.as_ref(),
+                id,
+                turn,
+            };
+            let result = periodic_runner::execute(
+                &guarded,
+                self.clock.as_ref(),
+                &launch,
+                u64::MAX,
+                Some(&events),
+                &mut |progress| match progress {
+                    Progress::Spawned(pid) => {
+                        if let Some(entry) = self.active.lock().unwrap().get_mut(id) {
+                            entry.pid = Some(pid);
+                            if entry.killed == Some(turn) || self.quitting() {
+                                periodic_runner::kill_tree(pid);
+                            }
+                        }
+                    }
+                    Progress::SessionStarted => {
+                        if !evidence {
+                            evidence = true;
+                            self.mark_session_started(id);
+                        }
+                    }
+                    Progress::Changed {
+                        tools, messages, ..
+                    } => {
+                        for tool in tools.iter().skip(logged_tools) {
+                            pending_tools.push(tool.name.clone());
+                        }
+                        logged_tools = tools.len();
+                        let finished = tools.iter().filter(|t| t.status != "running").count();
+                        if finished > finished_tools {
+                            finished_tools = finished;
+                            if self.observe_todos(id, &run.session_id) {
+                                (self.hooks.notify)(Notice::Run(id.to_string()));
+                            }
+                        }
+                        if messages.len() > logged_messages {
+                            if let Ok(db) = self.db.lock() {
+                                for message in &messages[logged_messages..] {
+                                    let _ = append_log(
+                                        &db,
+                                        id,
+                                        &step,
+                                        "message",
+                                        message,
+                                        &std::mem::take(&mut pending_tools),
+                                    );
+                                }
+                            }
+                            logged_messages = messages.len();
+                            (self.hooks.notify)(Notice::Run(id.to_string()));
+                        }
+                    }
+                },
+            );
+            if !pending_tools.is_empty() {
+                if let Ok(db) = self.db.lock() {
+                    let _ = append_log(&db, id, &step, "message", "Tool calls", &pending_tools);
+                }
+            }
+            let outcome = match result.status.as_str() {
+                "ok" => Outcome::Ok {
+                    answer: result.answer.clone(),
+                },
+                "needs_input" => Outcome::NeedsInput {
+                    answer: result.answer.clone().unwrap_or_default(),
+                    question: result.question.clone().unwrap_or_default(),
+                },
+                _ => Outcome::Failed {
+                    error: result
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "The turn failed".into()),
+                    no_retry: false,
+                    session_started: result.session_started || evidence,
+                },
+            };
+            if !self.finish_turn(id, turn, outcome, result.session_started || evidence) {
+                self.active.lock().unwrap().remove(id);
+                return;
+            }
+        }
+    }
+}
+
+struct TurnLauncher<'a> {
+    runtime: &'a Runtime,
+    id: &'a str,
+    turn: u64,
+}
+
+impl Launcher for TurnLauncher<'_> {
+    fn launch(&self, spec: &LaunchSpec) -> std::io::Result<Child> {
+        self.runtime.launch_turn(self.id, self.turn, spec)
+    }
+}
+
+#[cfg(test)]
+#[path = "pipelines_tests.rs"]
+mod tests;

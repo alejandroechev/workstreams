@@ -42,12 +42,14 @@ pub mod pair_pilot;
 pub mod periodic_runner;
 pub mod periodic_runs;
 pub mod periodic_schedules;
+mod pipeline_commands;
 pub mod pipeline_digest;
 pub mod pipeline_engine;
 mod pipeline_inbox;
 mod pipeline_investigate;
 pub mod pipeline_templates;
 mod pipeline_triage;
+pub mod pipelines;
 mod pty;
 mod repo_create;
 mod session_fork;
@@ -119,6 +121,8 @@ pub struct Workstream {
     pub parent_id: Option<String>,
     /// What it achieved, kept when it is finished.
     pub outcome: Option<String>,
+    /// How it is worked on: conversation, pairing or pipeline (ADR 064).
+    pub mode: String,
     /// Whether this workstream was open when the app last closed.
     ///
     /// The set is restored at startup; the tiles are not. A restored row shows
@@ -262,6 +266,7 @@ fn workstream_from_row(row: &Row<'_>) -> rusqlite::Result<Workstream> {
         is_loaded: row.get::<_, i64>(13)? != 0,
         parent_id: row.get(14)?,
         outcome: row.get(15)?,
+        mode: row.get(16)?,
     })
 }
 
@@ -269,7 +274,7 @@ fn get_workstream_by_id(db: &Connection, id: &str) -> Result<Workstream, String>
     db.query_row(
         "SELECT id, name, description, directory, git_repo, git_branch, status,
                 project_id, workstream_type, worktree_branch, created_at, updated_at,
-                topic_id, is_loaded, parent_id, outcome
+                topic_id, is_loaded, parent_id, outcome, mode
          FROM workstreams WHERE id = ?1",
         [id],
         workstream_from_row,
@@ -1959,7 +1964,7 @@ fn list_workstreams(state: State<'_, AppState>) -> Result<Vec<Workstream>, Strin
         .prepare(
             "SELECT id, name, description, directory, git_repo, git_branch, status,
                     project_id, workstream_type, worktree_branch, created_at, updated_at,
-                    topic_id, is_loaded, parent_id, outcome
+                    topic_id, is_loaded, parent_id, outcome, mode
              FROM workstreams ORDER BY created_at ASC",
         )
         .map_err(|e| format!("DB error: {e}"))?;
@@ -7819,6 +7824,10 @@ pub fn run() {
                 if let Err(error) = feature_runs::interrupt_stale(&conn) {
                     eprintln!("[feature-run] Startup reconciliation failed: {error}");
                 }
+                // A pipeline run left mid-step stops at a failure gate (ADR 064).
+                if let Err(error) = pipelines::interrupt_stale(&conn) {
+                    eprintln!("[pipeline] Startup reconciliation failed: {error}");
+                }
                 // Prompt image runs die with the app too (ADR 048).
                 if let Err(error) = diagrams::interrupt_running_images(&conn) {
                     eprintln!("[diagram] Startup reconciliation failed: {error}");
@@ -7868,6 +7877,55 @@ pub fn run() {
                             open_session_db_ro(session_id)
                                 .map(|conn| session_todo_statuses(&conn))
                                 .unwrap_or_default()
+                        }),
+                    },
+                ));
+            }
+            // The pipeline step runner (ADR 064).
+            {
+                let state = app.state::<AppState>();
+                let handle = app.handle().clone();
+                let identities = Arc::clone(&state.agent_identities);
+                let events_root = db::resolve_db_path()
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| std::path::PathBuf::from("."))
+                    .join("pipeline-runs");
+                let release_ids = Arc::clone(&identities);
+                pipelines::install(pipelines::Runtime::new(
+                    Arc::clone(&state.db),
+                    Arc::new(periodic_runner::SystemLauncher),
+                    Arc::new(periodic_runner::SystemClock),
+                    pipelines::RuntimeHooks {
+                        events_root,
+                        session_root: pipeline_commands::session_root(),
+                        notify: Arc::new(move |notice| {
+                            pipeline_commands::emit_notice(&handle, notice)
+                        }),
+                        env: Arc::new(move |_db, run| {
+                            #[cfg(unix)]
+                            let socket = Some(
+                                agent_socket::resolve_socket_path()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                            );
+                            #[cfg(not(unix))]
+                            let socket = None;
+                            pipelines::run_env(run, &identities, socket)
+                        }),
+                        release: Arc::new(move |run_id| {
+                            release_ids.forget_tile(&pipelines::phone_thread(run_id))
+                        }),
+                        todos: Arc::new(|session_id| {
+                            open_session_db_ro(session_id)
+                                .map(|conn| session_todo_statuses(&conn))
+                                .unwrap_or_default()
+                        }),
+                        // Never two processes on one session (ADR 053).
+                        busy: Arc::new(|session_id| {
+                            session_poller::session_state_dir(session_id)
+                                .map(|dir| session_poller::check_process_alive(&dir))
+                                .unwrap_or(false)
                         }),
                     },
                 ));
@@ -8136,6 +8194,23 @@ pub fn run() {
             feature_run_kill_stage,
             feature_run_phone_reply,
             feature_run_workspace,
+            pipeline_commands::pipeline_templates,
+            pipeline_commands::pipeline_template_save,
+            pipeline_commands::pipeline_settings,
+            pipeline_commands::pipeline_set_settings,
+            pipeline_commands::pipeline_existing_files,
+            pipeline_commands::pipeline_start,
+            pipeline_commands::pipeline_runs,
+            pipeline_commands::pipeline_run,
+            pipeline_commands::pipeline_approve,
+            pipeline_commands::pipeline_request_changes,
+            pipeline_commands::pipeline_answer,
+            pipeline_commands::pipeline_stop,
+            pipeline_commands::pipeline_retry,
+            pipeline_commands::pipeline_resume,
+            pipeline_commands::pipeline_update_config,
+            pipeline_commands::pipeline_kill_step,
+            pipeline_commands::workstream_set_mode,
             periodic_run_list,
             periodic_run_get,
             periodic_run_skip,
@@ -8240,6 +8315,9 @@ pub fn run() {
                     pair.commands.kill_all();
                 }
                 if let Some(runtime) = feature_runs::runtime() {
+                    runtime.kill_all(std::time::Duration::from_secs(2));
+                }
+                if let Some(runtime) = pipelines::runtime() {
                     runtime.kill_all(std::time::Duration::from_secs(2));
                 }
                 // Nothing new starts, every generation is cancelled, and their

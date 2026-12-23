@@ -1,0 +1,272 @@
+//! Tauri commands for pipelines and modes (ADR 064).
+// @test-skip: thin Tauri wrappers; the logic and its tests are in pipelines.rs
+
+use crate::pipeline_templates::{self as templates, Config, PipelineTemplate, TemplateEntry};
+use crate::pipelines::{self, Action, Notice, Pipeline, PipelineRun, RunDetail};
+use crate::AppState;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use tauri::{AppHandle, Emitter, State};
+
+pub fn session_root() -> PathBuf {
+    crate::diagram_image::default_state_root().unwrap_or_else(|| PathBuf::from(".copilot-state"))
+}
+
+/// Turns what a pipeline changed into the events the UI listens for.
+pub fn emit_notice(app: &AppHandle, notice: Notice) {
+    let _ = match notice {
+        Notice::Run(id) => app.emit("pipeline-run", serde_json::json!({ "id": id })),
+        Notice::Inbox => app.emit(
+            "state-changed",
+            serde_json::json!({"entity": "agent_message", "id": "", "action": "added"}),
+        ),
+        Notice::Phone => app.emit(
+            "state-changed",
+            serde_json::json!({"entity": "companion_message", "id": "", "action": "added"}),
+        ),
+        Notice::Workstreams => app.emit(
+            "state-changed",
+            serde_json::json!({"entity": "workstream", "id": "", "action": "updated"}),
+        ),
+    };
+}
+
+pub fn announce(app: &AppHandle, notices: Vec<Notice>) {
+    let mut seen = vec![];
+    for notice in notices {
+        if !seen.contains(&notice) {
+            emit_notice(app, notice.clone());
+            seen.push(notice);
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) fn pipeline_templates() -> Vec<TemplateEntry> {
+    templates::list(templates::templates_dir().as_deref())
+}
+
+/// Save as template: writes `<id>.yaml` in the templates folder.
+#[tauri::command]
+pub(crate) fn pipeline_template_save(template: PipelineTemplate) -> Result<String, String> {
+    let dir = templates::templates_dir().ok_or("No home folder to keep templates in.")?;
+    templates::save(&dir, &template).map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub(crate) fn pipeline_settings(
+    state: State<'_, AppState>,
+    workstream_id: String,
+) -> Result<Option<Pipeline>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    pipelines::pipeline(&db, &workstream_id)
+}
+
+#[tauri::command]
+pub(crate) fn pipeline_set_settings(
+    state: State<'_, AppState>,
+    workstream_id: String,
+    config: Config,
+) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    pipelines::set_config(&db, &workstream_id, &config)
+}
+
+/// Which earlier steps' files already exist in the workstream's session (C3).
+#[tauri::command]
+pub(crate) fn pipeline_existing_files(
+    state: State<'_, AppState>,
+    workstream_id: String,
+    config: Config,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let session = pipelines::session_of(&db, &workstream_id)?;
+    Ok(pipelines::existing_files(
+        &session_root(),
+        &session,
+        &config,
+        "",
+    ))
+}
+
+#[tauri::command]
+pub(crate) fn pipeline_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workstream_id: String,
+    config: Config,
+    start_at: Option<String>,
+) -> Result<PipelineRun, String> {
+    let mut notices = vec![];
+    let run = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        pipelines::start(
+            &db,
+            &session_root(),
+            &workstream_id,
+            config,
+            start_at.as_deref(),
+            "manual",
+            &mut notices,
+        )?
+    };
+    announce(&app, notices);
+    pipelines::kick(&run.id);
+    Ok(run)
+}
+
+#[tauri::command]
+pub(crate) fn pipeline_runs(
+    state: State<'_, AppState>,
+    workstream_id: Option<String>,
+) -> Result<Vec<PipelineRun>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    pipelines::list(&db, workstream_id.as_deref())
+}
+
+#[tauri::command]
+pub(crate) fn pipeline_run(state: State<'_, AppState>, id: String) -> Result<RunDetail, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    pipelines::detail(&db, &id)
+}
+
+fn action(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    id: &str,
+    action: Action,
+    gate_id: Option<String>,
+) -> Result<PipelineRun, String> {
+    let mut notices = vec![];
+    let run = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        pipelines::act(&db, id, action, gate_id.as_deref(), &mut notices)?
+    };
+    announce(app, notices);
+    pipelines::kick(id);
+    Ok(run)
+}
+
+#[tauri::command]
+pub(crate) fn pipeline_approve(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    gate_id: Option<String>,
+) -> Result<PipelineRun, String> {
+    action(&app, &state, &id, Action::Approve, gate_id)
+}
+
+#[tauri::command]
+pub(crate) fn pipeline_request_changes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    text: String,
+    gate_id: Option<String>,
+) -> Result<PipelineRun, String> {
+    action(&app, &state, &id, Action::RequestChanges(text), gate_id)
+}
+
+#[tauri::command]
+pub(crate) fn pipeline_answer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    text: String,
+    gate_id: Option<String>,
+) -> Result<PipelineRun, String> {
+    action(&app, &state, &id, Action::Answer(text), gate_id)
+}
+
+#[tauri::command]
+pub(crate) fn pipeline_stop(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<PipelineRun, String> {
+    action(&app, &state, &id, Action::Stop, None)
+}
+
+#[tauri::command]
+pub(crate) fn pipeline_retry(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    gate_id: Option<String>,
+) -> Result<PipelineRun, String> {
+    action(&app, &state, &id, Action::Retry, gate_id)
+}
+
+#[tauri::command]
+pub(crate) fn pipeline_resume(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    text: String,
+    gate_id: Option<String>,
+) -> Result<PipelineRun, String> {
+    action(&app, &state, &id, Action::Resume(text), gate_id)
+}
+
+#[tauri::command]
+pub(crate) fn pipeline_update_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    config: Config,
+) -> Result<PipelineRun, String> {
+    action(
+        &app,
+        &state,
+        &id,
+        Action::UpdateConfig(Box::new(config)),
+        None,
+    )
+}
+
+#[tauri::command]
+pub(crate) fn pipeline_kill_step(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    execution: u64,
+) -> Result<PipelineRun, String> {
+    let mut notices = vec![];
+    let run = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        pipelines::kill_step(&db, &id, execution, &mut notices)?
+    };
+    announce(&app, notices);
+    pipelines::kick(&id);
+    Ok(run)
+}
+
+/// Records a mode switch once the UI handed the session over (ADR 064).
+#[tauri::command]
+pub(crate) fn workstream_set_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workstream_id: String,
+    tile_id: String,
+    mode: String,
+    config_json: String,
+) -> Result<(), String> {
+    let mut notices = vec![];
+    let kick = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        pipelines::set_mode(
+            &db,
+            &workstream_id,
+            &tile_id,
+            &mode,
+            &config_json,
+            &mut notices,
+        )?
+    };
+    announce(&app, notices);
+    if let Some(run) = kick {
+        pipelines::kick(&run);
+    }
+    Ok(())
+}
