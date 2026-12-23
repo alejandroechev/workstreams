@@ -100,19 +100,10 @@ export function defaultIconForType(tileType: TileType): TileIconKey {
       return "terminal";
     case "file_explorer":
       return "folder";
-    case "file_viewer":
-    case "doc_viewer":
-      return "document";
-    case "code_viewer":
-      return "code";
     case "session_meta":
       return "info";
-    case "workbench":
-      return "beaker";
     case "plan":
       return "plan";
-    case "code_review":
-      return "code";
     case "diagram":
       return "diagram";
     case "pair_pilot":

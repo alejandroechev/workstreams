@@ -14,10 +14,7 @@ export type StatusBarMenuKey =
   | "wsl"
   | "explorer"
   | "meta"
-  | "workbench"
   | "plan"
-  | "code-review"
-  | "walkthrough"
   | "diagram";
 
 export type KeyAction =
@@ -110,12 +107,6 @@ export interface KeyBinding {
    * tile-creation binding so the menu can read its label from here.
    */
   menuKey?: StatusBarMenuKey;
-  /**
-   * Feature flag gating the equivalent menu entry. Per ADR 010 the keyboard
-   * key is still parsed when the flag is off, but `addTile` refuses a hidden
-   * tile type, so the shortcut does nothing. Here it documents the gate.
-   */
-  featureFlag?: string;
 }
 
 /**
@@ -211,15 +202,6 @@ export const APP_KEY_BINDINGS: readonly KeyBinding[] = [
     menuKey: "meta",
   },
   {
-    key: "b",
-    altKey: true,
-    combo: "Alt+B",
-    description: "Add a workbench tile for scratch notes and quick actions",
-    action: { type: "addTile", tileType: "workbench" },
-    tileCreation: true,
-    menuKey: "workbench",
-  },
-  {
     key: "p",
     altKey: true,
     combo: "Alt+P",
@@ -227,26 +209,6 @@ export const APP_KEY_BINDINGS: readonly KeyBinding[] = [
     action: { type: "addTile", tileType: "plan" },
     tileCreation: true,
     menuKey: "plan",
-  },
-  {
-    key: "a",
-    altKey: true,
-    combo: "Alt+A",
-    description: "Add a code review tile to inspect pending changes",
-    action: { type: "addTile", tileType: "code_review" },
-    tileCreation: true,
-    menuKey: "code-review",
-    featureFlag: "code-review",
-  },
-  {
-    key: "d",
-    altKey: true,
-    combo: "Alt+D",
-    description: "Add a debug walkthrough tile to step through a recorded trace",
-    action: { type: "addTile", tileType: "debug_walkthrough" },
-    tileCreation: true,
-    menuKey: "walkthrough",
-    featureFlag: "debug-walkthrough",
   },
   {
     key: "g",
@@ -291,10 +253,7 @@ export const STATUS_BAR_MENU_KEYS: readonly StatusBarMenuKey[] = [
   "wsl",
   "explorer",
   "meta",
-  "workbench",
   "plan",
-  "code-review",
-  "walkthrough",
 ];
 
 const bindingsByMenuKey = new Map<StatusBarMenuKey, KeyBinding>(

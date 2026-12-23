@@ -144,15 +144,6 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             saved_at TEXT NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS copilot_session_links (
-            tile_id TEXT PRIMARY KEY REFERENCES tiles(id) ON DELETE CASCADE,
-            copilot_session_id TEXT,
-            context_percent REAL,
-            turn_count INTEGER,
-            summary TEXT,
-            linked_at TEXT NOT NULL
-        );
-
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT
@@ -164,90 +155,6 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             screenshot_path TEXT NOT NULL,
             console_error_count INTEGER NOT NULL DEFAULT 0,
             captured_at TEXT NOT NULL
-        );
-
-        -- Index of recorded code-walkthrough traces. The JSON file at
-        -- `trace_path` is the source of truth; this table exists only so the
-        -- UI can list traces without parsing every file on disk, and so a
-        -- trace recorded by the CLI (which knows nothing about this database)
-        -- can be adopted later.
-        CREATE TABLE IF NOT EXISTS code_traces (
-            id TEXT PRIMARY KEY,
-            workstream_id TEXT,
-            test_name TEXT NOT NULL,
-            trace_path TEXT NOT NULL,
-            commit_sha TEXT NOT NULL,
-            step_count INTEGER NOT NULL DEFAULT 0,
-            truncated INTEGER NOT NULL DEFAULT 0,
-            recorded_at TEXT NOT NULL
-        );
-
-        -- Project tracking. `labels` is deliberately NOT the `projects` table
-        -- above: `projects` means *repository* here, while a label is the lean
-        -- grouping that replaces the devlog's `## section`, its category
-        -- bullets and its group bullets all at once. A task carries several.
-        CREATE TABLE IF NOT EXISTS labels (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            color TEXT NOT NULL DEFAULT '#89b4fa',
-            created_at TEXT NOT NULL
-        );
-
-        -- Case-insensitive uniqueness is what stops `ai crew` from forking
-        -- `AI Crew` into a second label and silently splitting the archive.
-        CREATE UNIQUE INDEX IF NOT EXISTS labels_name_unique
-            ON labels (lower(trim(name)));
-
-        -- `workstream_id` is nullable and unconstrained in both directions:
-        -- most tasks have no workstream, and workstreams exist with no task.
-        -- There is deliberately no repo column -- repos are derived from the
-        -- attached workstream, because a task can span several or none.
-        CREATE TABLE IF NOT EXISTS tasks (
-            id TEXT PRIMARY KEY,
-            title TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'todo',
-            flags_json TEXT NOT NULL DEFAULT '[]',
-            links_json TEXT NOT NULL DEFAULT '[]',
-            workstream_id TEXT REFERENCES workstreams(id) ON DELETE SET NULL,
-            -- Free-form scratchpad. A third concept alongside subtasks (units
-            -- of work) and events (things that happened): mutable standing
-            -- context with no status and no timestamp. 74% of the nested
-            -- bullets in the real devlog are exactly this, and had nowhere to
-            -- live before it existed.
-            notes TEXT NOT NULL DEFAULT '',
-            position INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            completed_at TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS subtasks (
-            id TEXT PRIMARY KEY,
-            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-            title TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'todo',
-            position INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS task_labels (
-            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-            label_id TEXT NOT NULL REFERENCES labels(id) ON DELETE CASCADE,
-            position INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (task_id, label_id)
-        );
-
-        -- Append-only. There is no update path for `text` anywhere in the
-        -- backend: an event may be deleted (it never happened) but never
-        -- rewritten, so the log cannot quietly disagree with the archive.
-        CREATE TABLE IF NOT EXISTS task_events (
-            id TEXT PRIMARY KEY,
-            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-            kind TEXT NOT NULL,
-            text TEXT NOT NULL,
-            source TEXT NOT NULL DEFAULT 'manual',
-            created_at TEXT NOT NULL
         );
 
         -- Every named command that ran, whoever ran it. One table, because the
@@ -267,50 +174,6 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             duration_ms INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL
         );
-
-        -- Work lanes: a named container for related workstreams. One lane per
-        -- workstream, optional. Deliberately not a repository -- project_id
-        -- already carries that -- so a lane can span repos or split one.
-        CREATE TABLE IF NOT EXISTS work_lanes (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-
-        -- Two lanes with the same name would make the folder list unreadable
-        -- and a drop target ambiguous, so names are unique regardless of case.
-        CREATE UNIQUE INDEX IF NOT EXISTS work_lanes_name_unique
-            ON work_lanes (lower(name));
-
-        -- Pull requests linked to workstreams, many-to-many: a workstream often
-        -- carries several PRs, and one PR is frequently relevant to more than
-        -- one workstream (the branch that produced it, and the one reviewing
-        -- it). Stores the link only -- nothing here talks to Azure DevOps.
-        CREATE TABLE IF NOT EXISTS workstream_pull_requests (
-            id TEXT PRIMARY KEY,
-            workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
-            url TEXT NOT NULL,
-            organization TEXT NOT NULL,
-            project TEXT NOT NULL,
-            repository TEXT NOT NULL,
-            number INTEGER NOT NULL,
-            -- Canonical form, so the same PR pasted from either Azure DevOps
-            -- host shape (or with different casing) links once, not twice.
-            identity TEXT NOT NULL,
-            note TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-
-        -- Makes re-linking idempotent at the storage layer rather than relying
-        -- on a check-then-insert, which two concurrent agents could interleave.
-        CREATE UNIQUE INDEX IF NOT EXISTS workstream_pull_requests_unique
-            ON workstream_pull_requests (workstream_id, identity);
-        CREATE INDEX IF NOT EXISTS workstream_pull_requests_ws_idx
-            ON workstream_pull_requests (workstream_id);
-        CREATE INDEX IF NOT EXISTS workstream_pull_requests_identity_idx
-            ON workstream_pull_requests (identity);
 
         -- An agent-recommended reading order for one diff of a workstream
         -- (ADR 032). Latest only: one row per (workstream, mode, target).
@@ -772,9 +635,6 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
 
         CREATE INDEX IF NOT EXISTS command_log_created_idx ON command_log (created_at);
         CREATE INDEX IF NOT EXISTS command_log_command_idx ON command_log (command);
-        CREATE INDEX IF NOT EXISTS task_events_task_idx ON task_events (task_id);
-        CREATE INDEX IF NOT EXISTS task_events_date_idx ON task_events (created_at);
-        CREATE INDEX IF NOT EXISTS tasks_completed_idx ON tasks (completed_at);
         ",
     )?;
 
@@ -793,14 +653,6 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         // means "a human made this in the UI", which is the common case and not
         // an error.
         "ALTER TABLE workstreams ADD COLUMN created_by_session TEXT",
-        // Which work lane this workstream belongs to. NULL means "No lane",
-        // which is a real state rather than an absence: it is the section
-        // workstreams are dragged into to leave a lane.
-        //
-        // ON DELETE SET NULL, so deleting a lane re-files its members instead
-        // of destroying them -- reorganising should never lose work.
-        "ALTER TABLE workstreams ADD COLUMN lane_id TEXT REFERENCES work_lanes(id) ON DELETE SET NULL",
-        "ALTER TABLE tasks ADD COLUMN notes TEXT NOT NULL DEFAULT ''",
         // Diagram additions beyond Mermaid (ADR 048): `prompt_image` (a
         // generation the tile runs) and `image` (a picture an agent placed),
         // with their details as JSON.
@@ -810,12 +662,6 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         // Cleared when the tile is re-linked to another Copilot session, which
         // must not inherit the phone's permission; its history stays.
         "ALTER TABLE companion_sessions ADD COLUMN can_send INTEGER NOT NULL DEFAULT 1",
-        // Defence in depth for the 1:1 task↔workstream relation. Partial, so
-        // the many tasks with no workstream are unaffected. On a database that
-        // already contains duplicates this create fails and is ignored (as all
-        // migrations here are) -- the command-level check in tasks.rs is the
-        // authoritative guard and still holds the line.
-        "CREATE UNIQUE INDEX IF NOT EXISTS tasks_workstream_unique          ON tasks (workstream_id) WHERE workstream_id IS NOT NULL",
         // Whether this workstream was open when the app last closed.
         //
         // "Loaded" was runtime-only state (a key in React's wsStates map), so
@@ -925,7 +771,6 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         }
         Err(error) => eprintln!("[pipeline-digest] couldn't migrate Daily failures: {error}"),
     }
-    crate::learning_jobs::init_schema(conn)?;
     crate::pr_inbox::backfill_mute_keys(conn)?;
 
     crate::topics::migrate(conn)?;
@@ -936,8 +781,115 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         Ok(None) => {}
         Err(error) => eprintln!("[pipeline] kept the old run tables: {error}"),
     }
+    // Tasks, Code Review, Code Walkthrough, Learning packs, Workbench and the
+    // old viewer tiles were removed (ADR 066). After the topics migration,
+    // which still reads `work_lanes` on a database it has not migrated yet.
+    match retire_unused_features(conn) {
+        Ok(Some(backup)) => {
+            eprintln!("[db] removed the retired features' tables; backup at {backup}")
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!("[db] kept the retired features' tables: {error}"),
+    }
 
     Ok(())
+}
+
+/// Tables only the features removed in ADR 066 used, children first.
+pub const RETIRED_TABLES: [&str; 10] = [
+    "task_events",
+    "task_labels",
+    "subtasks",
+    "tasks",
+    "labels",
+    "learning_jobs",
+    "code_traces",
+    "copilot_session_links",
+    "workstream_pull_requests",
+    "work_lanes",
+];
+
+/// Tile types removed in ADR 066.
+pub const RETIRED_TILE_TYPES: [&str; 6] = [
+    "code_review",
+    "debug_walkthrough",
+    "workbench",
+    "code_viewer",
+    "doc_viewer",
+    "file_viewer",
+];
+
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")
+        .and_then(|mut s| s.exists([table]))
+        .unwrap_or(false)
+}
+
+/// Removes what the features retired in ADR 066 left in the database: once,
+/// when any of their tables is still there. A file database is copied next to
+/// itself first (`<db>.before-cleanup.bak`, numbered when that exists) and
+/// nothing is dropped if that fails. Their tiles go too, out of every layout,
+/// and so do their settings (the devlog folder, the learning pairing).
+/// `workstreams.lane_id` stays as an unused column. Returns the backup's path,
+/// when one was made.
+pub fn retire_unused_features(conn: &Connection) -> Result<Option<String>, String> {
+    let present: Vec<&str> = RETIRED_TABLES
+        .iter()
+        .copied()
+        .filter(|t| table_exists(conn, t))
+        .collect();
+    if present.is_empty() {
+        return Ok(None);
+    }
+    let file: String = conn
+        .query_row(
+            "SELECT file FROM pragma_database_list WHERE name = 'main'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let backup = if file.is_empty() {
+        None
+    } else {
+        let mut path = format!("{file}.before-cleanup.bak");
+        let mut n = 1;
+        while Path::new(&path).exists() {
+            n += 1;
+            path = format!("{file}.before-cleanup-{n}.bak");
+        }
+        conn.execute("VACUUM INTO ?1", [&path])
+            .map_err(|e| format!("couldn't back up the database to {path}: {e}"))?;
+        Some(path)
+    };
+    let retired_types = RETIRED_TILE_TYPES
+        .iter()
+        .map(|t| format!("'{t}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute_batch(&format!(
+        "UPDATE workstream_layouts SET tile_order_json = (
+             SELECT json_group_array(value) FROM (
+                 SELECT j.value FROM json_each(workstream_layouts.tile_order_json) j
+                 WHERE j.value NOT IN (SELECT id FROM tiles WHERE tile_type IN ({retired_types}))
+                 ORDER BY j.key))
+         WHERE json_valid(tile_order_json);
+         UPDATE workstream_layouts SET focused_tile_id = NULL
+         WHERE focused_tile_id IN (SELECT id FROM tiles WHERE tile_type IN ({retired_types}));
+         UPDATE workstream_layouts SET fullscreen_tile_id = NULL
+         WHERE fullscreen_tile_id IN (SELECT id FROM tiles WHERE tile_type IN ({retired_types}));
+         DELETE FROM tiles WHERE tile_type IN ({retired_types});
+         DELETE FROM settings WHERE key = 'app.devlog_directory' OR key LIKE 'learning.%';"
+    ))
+    .map_err(|e| e.to_string())?;
+    for table in present {
+        // Dropping `work_lanes` sets `workstreams.lane_id` to NULL (ON DELETE
+        // SET NULL), which is what an unused column should hold.
+        tx.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(backup)
 }
 
 /// Carries a pre-event-stream inbox forward.
@@ -1132,16 +1084,8 @@ mod tests {
             "workstream_layouts",
             "tiles",
             "terminal_scrollback",
-            "copilot_session_links",
             "settings",
             "visual_proofs",
-            "labels",
-            "tasks",
-            "subtasks",
-            "task_labels",
-            "task_events",
-            "workstream_pull_requests",
-            "work_lanes",
             "topics",
             "tags",
             "topic_tags",
@@ -1217,38 +1161,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tasks_notes_default_to_empty_rather_than_null() {
-        // The column is added by migration on existing databases, so rows that
-        // predate it must read as "" and not NULL -- a NULL would surface as a
-        // crash or a literal "null" in the exported page.
-        let conn = open_in_memory();
-        conn.execute(
-            "INSERT INTO tasks (id, title, created_at, updated_at)
-             VALUES ('t1', 'x', '2026-08-20', '2026-08-20')",
-            [],
-        )
-        .unwrap();
-        let notes: String = conn
-            .query_row("SELECT notes FROM tasks WHERE id='t1'", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(notes, "");
-    }
-
-    #[test]
-    fn notes_migration_is_safe_to_rerun_on_an_existing_database() {
-        let conn = open_in_memory();
-        init_db(&conn).unwrap();
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name='notes'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 1, "notes column duplicated or missing");
-    }
-
     /// Scope enforcement lets an agent act on workstreams it created, which is
     /// unenforceable without recording who created each one.
     #[test]
@@ -1288,198 +1200,172 @@ mod tests {
         );
     }
 
-    /// Reorganising must never destroy work: deleting a lane re-files its
-    /// members as "No lane" rather than deleting them.
-    #[test]
-    fn deleting_a_lane_reassigns_its_workstreams_instead_of_removing_them() {
-        let conn = open_in_memory();
+    /// A scratch folder inside the crate's own `target/`, so the test never
+    /// writes to a system temp directory.
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-scratch")
+            .join(format!("{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The tables and data a database had while the ADR 066 features existed.
+    fn with_retired_features(conn: &Connection) {
         conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             INSERT INTO work_lanes (id, name, created_at, updated_at)
-                VALUES ('lane-1','Media Store','2026-01-01','2026-01-01');
+            "CREATE TABLE labels (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL,
+                workstream_id TEXT REFERENCES workstreams(id) ON DELETE SET NULL);
+             CREATE TABLE subtasks (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE);
+             CREATE TABLE task_labels (task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                label_id TEXT NOT NULL REFERENCES labels(id) ON DELETE CASCADE);
+             CREATE TABLE task_events (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE);
+             CREATE TABLE learning_jobs (id TEXT PRIMARY KEY);
+             CREATE TABLE code_traces (id TEXT PRIMARY KEY);
+             CREATE TABLE copilot_session_links (tile_id TEXT PRIMARY KEY REFERENCES tiles(id) ON DELETE CASCADE);
+             CREATE TABLE workstream_pull_requests (id TEXT PRIMARY KEY,
+                workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE);
+             CREATE TABLE work_lanes (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+             ALTER TABLE workstreams ADD COLUMN lane_id TEXT REFERENCES work_lanes(id) ON DELETE SET NULL;
+             INSERT INTO work_lanes VALUES ('lane-1', 'Media');
              INSERT INTO workstreams (id, name, status, lane_id, created_at, updated_at)
-                VALUES ('ws-1','Read chunks','active','lane-1','2026-01-01','2026-01-01');",
+                VALUES ('w1', 'Kept', 'active', 'lane-1', 'x', 'x');
+             INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at) VALUES
+                ('t-term', 'w1', 'terminal', '{}', 'x', 'x'),
+                ('t-review', 'w1', 'code_review', '{}', 'x', 'x'),
+                ('t-walk', 'w1', 'debug_walkthrough', '{}', 'x', 'x'),
+                ('t-bench', 'w1', 'workbench', '{}', 'x', 'x'),
+                ('t-code', 'w1', 'code_viewer', '{}', 'x', 'x'),
+                ('t-doc', 'w1', 'doc_viewer', '{}', 'x', 'x'),
+                ('t-file', 'w1', 'file_viewer', '{}', 'x', 'x'),
+                ('t-repo', 'w1', 'file_explorer', '{}', 'x', 'x');
+             INSERT INTO workstream_layouts (workstream_id, focused_tile_id, fullscreen_tile_id, tile_order_json, updated_at)
+                VALUES ('w1', 't-bench', 't-term',
+                    '[\"t-review\",\"t-term\",\"t-walk\",\"t-bench\",\"t-code\",\"t-doc\",\"t-file\",\"t-repo\"]', 'x');
+             INSERT INTO copilot_session_links VALUES ('t-term');
+             INSERT INTO tasks VALUES ('task-1', 'Ship it', 'w1');
+             INSERT INTO subtasks VALUES ('sub-1', 'task-1');
+             INSERT INTO labels VALUES ('label-1', 'AI');
+             INSERT INTO task_labels VALUES ('task-1', 'label-1');
+             INSERT INTO task_events VALUES ('event-1', 'task-1');
+             INSERT INTO workstream_pull_requests VALUES ('pr-1', 'w1');
+             INSERT INTO settings (key, value) VALUES
+                ('app.devlog_directory', '/wiki/devlog'), ('learning.secret', 's'),
+                ('learning.doc_url', 'automerge:x'), ('app.font.text', '13');",
         )
         .unwrap();
-
-        conn.execute("DELETE FROM work_lanes WHERE id = 'lane-1'", [])
-            .unwrap();
-
-        let (surviving, lane): (i64, Option<String>) = conn
-            .query_row(
-                "SELECT COUNT(*), MAX(lane_id) FROM workstreams WHERE id = 'ws-1'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(surviving, 1, "the workstream must outlive its lane");
-        assert_eq!(lane, None, "it should fall back to No lane");
     }
 
-    /// Duplicate folder names make the list unreadable and a drop target
-    /// ambiguous, so case alone cannot distinguish two lanes.
-    #[test]
-    fn lane_names_are_unique_regardless_of_case() {
-        let conn = open_in_memory();
-        conn.execute(
-            "INSERT INTO work_lanes (id, name, created_at, updated_at)
-             VALUES ('lane-1','Media Store','2026-01-01','2026-01-01')",
-            [],
-        )
-        .unwrap();
-        for duplicate in ["Media Store", "media store", "MEDIA STORE"] {
-            let attempt = conn.execute(
-                "INSERT INTO work_lanes (id, name, created_at, updated_at)
-                 VALUES ('lane-2', ?1, '2026-01-01','2026-01-01')",
-                [duplicate],
-            );
-            assert!(attempt.is_err(), "{duplicate:?} should collide");
-        }
-        // A genuinely different name is fine.
-        conn.execute(
-            "INSERT INTO work_lanes (id, name, created_at, updated_at)
-             VALUES ('lane-2','Tooling','2026-01-01','2026-01-01')",
-            [],
-        )
-        .expect("a distinct name must be accepted");
+    fn count(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
     }
 
+    /// ADR 066: the removed features' tables, tiles and settings go once,
+    /// after a backup, and nothing else changes.
     #[test]
-    fn the_lane_column_is_added_once_and_defaults_to_no_lane() {
-        let conn = open_in_memory();
-        conn.execute(
-            "INSERT INTO workstreams (id, name, status, created_at, updated_at)
-             VALUES ('ws-old','Made before lanes','active','2026-01-01','2026-01-01')",
-            [],
-        )
-        .unwrap();
-        init_db(&conn).unwrap();
-        init_db(&conn).unwrap();
+    fn the_retired_features_are_backed_up_then_removed_once() {
+        let dir = scratch_dir("retire");
+        let path = dir.join("ws.db");
+        let conn = open_db(&path).unwrap();
+        with_retired_features(&conn);
 
-        let columns: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('workstreams') WHERE name='lane_id'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(columns, 1, "lane_id duplicated or missing");
-        let lane: Option<String> = conn
-            .query_row(
-                "SELECT lane_id FROM workstreams WHERE id='ws-old'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(lane, None, "a workstream that predates lanes has none");
-    }
-
-    /// The link table is many-to-many and idempotent, and a deleted workstream
-    /// must not leave its links behind.
-    #[test]
-    fn pull_request_links_are_many_to_many_and_deduplicated() {
-        let conn = open_in_memory();
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             INSERT INTO workstreams (id, name, status, created_at, updated_at)
-                VALUES ('ws-1','One','active','2026-01-01','2026-01-01');
-             INSERT INTO workstreams (id, name, status, created_at, updated_at)
-                VALUES ('ws-2','Two','active','2026-01-01','2026-01-01');",
-        )
-        .unwrap();
-        let link = |id: &str, ws: &str, identity: &str| {
-            conn.execute(
-                "INSERT INTO workstream_pull_requests
-                    (id, workstream_id, url, organization, project, repository, number,
-                     identity, created_at, updated_at)
-                 VALUES (?1, ?2, 'https://example', 'org', 'proj', 'repo', 1, ?3,
-                         '2026-01-01', '2026-01-01')",
-                rusqlite::params![id, ws, identity],
-            )
-        };
-
-        // One workstream, several PRs.
-        link("l1", "ws-1", "org/proj/repo#1").unwrap();
-        link("l2", "ws-1", "org/proj/repo#2").unwrap();
-        // One PR, several workstreams.
-        link("l3", "ws-2", "org/proj/repo#1").unwrap();
-
-        // The same PR twice on one workstream is refused by the index, so
-        // linking can be idempotent without a check-then-insert race.
-        assert!(link("l4", "ws-1", "org/proj/repo#1").is_err());
-
-        conn.execute("DELETE FROM workstreams WHERE id = 'ws-1'", [])
-            .unwrap();
-        let remaining: i64 = conn
-            .query_row("SELECT COUNT(*) FROM workstream_pull_requests", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(remaining, 1, "links must not outlive their workstream");
-    }
-
-    #[test]
-    fn labels_are_unique_case_insensitively() {
-        // Free-form labels with no seed and no merge tool mean the database
-        // itself has to refuse the duplicate; a UI-only guard would be
-        // bypassed by the CLI.
-        let conn = open_in_memory();
-        conn.execute(
-            "INSERT INTO labels (id, name, created_at) VALUES ('l1', 'AI Crew', '2026-08-19')",
-            [],
-        )
-        .unwrap();
-        let dup = conn.execute(
-            "INSERT INTO labels (id, name, created_at) VALUES ('l2', ' ai crew ', '2026-08-19')",
-            [],
+        let backup = retire_unused_features(&conn).unwrap().expect("a backup");
+        assert!(backup.ends_with("ws.db.before-cleanup.bak"), "{backup}");
+        let kept = Connection::open(&backup).unwrap();
+        assert_eq!(
+            count(&kept, "SELECT COUNT(*) FROM tasks"),
+            1,
+            "the backup has the tasks"
         );
-        assert!(dup.is_err(), "case/whitespace variant should be rejected");
-    }
+        assert_eq!(count(&kept, "SELECT COUNT(*) FROM tiles"), 8);
 
-    #[test]
-    fn deleting_a_task_cascades_to_its_children() {
-        let conn = open_in_memory();
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             INSERT INTO tasks (id, title, created_at, updated_at)
-                VALUES ('t1', 'x', '2026-08-19', '2026-08-19');
-             INSERT INTO subtasks (id, task_id, title, created_at, updated_at)
-                VALUES ('s1', 't1', 'sub', '2026-08-19', '2026-08-19');
-             INSERT INTO task_events (id, task_id, kind, text, created_at)
-                VALUES ('e1', 't1', 'note', 'hi', '2026-08-19');
-             DELETE FROM tasks WHERE id = 't1';",
-        )
-        .unwrap();
+        let left = count(
+            &conn,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN
+                ('task_events', 'task_labels', 'subtasks', 'tasks', 'labels', 'learning_jobs',
+                 'code_traces', 'copilot_session_links', 'workstream_pull_requests', 'work_lanes')",
+        );
+        assert_eq!(left, 0, "every retired table is dropped");
 
-        for table in ["subtasks", "task_events"] {
-            let count: i64 = conn
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(count, 0, "{table} rows outlived their task");
-        }
-    }
+        let tiles: Vec<String> = conn
+            .prepare("SELECT id FROM tiles ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(tiles, ["t-repo", "t-term"]);
+        let (order, focused, fullscreen): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT tile_order_json, focused_tile_id, fullscreen_tile_id FROM workstream_layouts WHERE workstream_id = 'w1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            order, r#"["t-term","t-repo"]"#,
+            "the layout keeps its order"
+        );
+        assert_eq!(focused, None, "a removed tile is not focused");
+        assert_eq!(fullscreen.as_deref(), Some("t-term"));
 
-    #[test]
-    fn archiving_a_workstream_leaves_its_task_alive() {
-        // A task must survive losing its workstream -- the link is optional in
-        // both directions, and archiving a workstream is routine cleanup.
-        let conn = open_in_memory();
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             INSERT INTO workstreams (id, name, created_at, updated_at)
-                VALUES ('w1', 'ws', '2026-08-19', '2026-08-19');
-             INSERT INTO tasks (id, title, workstream_id, created_at, updated_at)
-                VALUES ('t1', 'x', 'w1', '2026-08-19', '2026-08-19');
-             DELETE FROM workstreams WHERE id = 'w1';",
-        )
-        .unwrap();
-
-        let ws: Option<String> = conn
-            .query_row("SELECT workstream_id FROM tasks WHERE id = 't1'", [], |r| {
-                r.get(0)
+        let (workstreams, lane): (i64, Option<String>) = conn
+            .query_row("SELECT COUNT(*), MAX(lane_id) FROM workstreams", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
             })
             .unwrap();
-        assert_eq!(ws, None, "task should be detached, not deleted");
+        assert_eq!(workstreams, 1, "the workstream outlives its lane");
+        assert_eq!(lane, None);
+        let settings: Vec<String> = conn
+            .prepare("SELECT key FROM settings WHERE key LIKE 'app.%' OR key LIKE 'learning.%' ORDER BY key")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(settings, ["app.font.text"]);
+
+        assert_eq!(retire_unused_features(&conn).unwrap(), None, "once");
+        drop(conn);
+        // Reopening runs it again through init_db, still as a no-op.
+        drop(open_db(&path).unwrap());
+        assert!(!dir.join("ws.db.before-cleanup-2.bak").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_existing_backup_is_never_overwritten() {
+        let dir = scratch_dir("retire-numbered");
+        let path = dir.join("ws.db");
+        std::fs::write(dir.join("ws.db.before-cleanup.bak"), "older").unwrap();
+        let conn = open_db(&path).unwrap();
+        conn.execute_batch("CREATE TABLE code_traces (id TEXT PRIMARY KEY);")
+            .unwrap();
+
+        let backup = retire_unused_features(&conn).unwrap().expect("a backup");
+        assert!(backup.ends_with("ws.db.before-cleanup-2.bak"), "{backup}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ws.db.before-cleanup.bak")).unwrap(),
+            "older"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_new_database_has_none_of_the_retired_tables_or_the_lane_column() {
+        let conn = open_in_memory();
+        assert_eq!(retire_unused_features(&conn).unwrap(), None);
+        for table in RETIRED_TABLES {
+            assert!(!table_exists(&conn, table), "{table} is created");
+        }
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM pragma_table_info('workstreams') WHERE name = 'lane_id'"
+            ),
+            0
+        );
     }
 
     #[test]

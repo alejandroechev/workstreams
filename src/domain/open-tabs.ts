@@ -3,7 +3,7 @@
  * the tab rules are tested without rendering the explorer.
  *
  * - At most one **preview** tab: casual opens (tree single-click, links,
- *   Ctrl+P, search, walkthroughs) replace it; editing, double-clicking or
+ *   Ctrl+P, search, other tiles) replace it; editing, double-clicking or
  *   pinning keeps it.
  * - `recent` is most-recently-used first, for the Ctrl+Tab switcher and for
  *   choosing the next tab when one closes.

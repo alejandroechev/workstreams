@@ -1,12 +1,15 @@
 ---
 id: "020"
-status: Accepted
+status: Superseded
 date: 2026-08-19
+superseded_by: "066"
 ---
 
 # ADR 020: Task board, labels, event log, and devlog export
 
 ## Status
+
+**Superseded** by [ADR 066](066-remove-unused-features.md) (2026-12-23): Tasks and the devlog export were removed, with their tables.
 
 Accepted.
 

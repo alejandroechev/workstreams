@@ -40,12 +40,6 @@ const CASES = {
     // Clicking Edit must open the composer.
     expectVisible: '[data-testid="comment-composer"]',
   },
-  "review-thread": {
-    describe: "Code Review thread Resolve button flips the status to Resolved",
-    button: '[data-testid="resolve"]',
-    // Clicking Resolve must flip the thread status.
-    expectText: { selector: '[data-testid="thread-status"]', text: "Resolved" },
-  },
   "comments-tab": {
     describe: "Comments tab Resolve button survives the tile's own re-renders",
     // The tab opens on the list, so the thread has to be selected before the

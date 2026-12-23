@@ -1,12 +1,10 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { render, screen, cleanup, fireEvent } from "@testing-library/react";
 import StatusBar from "../StatusBar";
-import { _setFeatureFlagOverrideForTests } from "../../domain/feature-flags";
 import { shortcutLabel, supportsWsl } from "../../domain/platform";
 
 afterEach(() => {
   cleanup();
-  _setFeatureFlagOverrideForTests(null);
 });
 
 function commonProps() {
@@ -21,10 +19,8 @@ function commonProps() {
     onAddWslTerminal: vi.fn(),
     onAddExplorer: vi.fn(),
     onAddSessionMeta: vi.fn(),
-    onAddWorkbench: vi.fn(),
     onAddPlan: vi.fn(),
-    onAddCodeReview: vi.fn(),
-    onAddWalkthrough: vi.fn(),
+    onAddDiagram: vi.fn(),
     onToggleFullscreen: vi.fn(),
     onToggleSideBySide: vi.fn(),
     onOpenSettings: vi.fn(),
@@ -37,7 +33,6 @@ function openAddTileMenu() {
 
 describe("StatusBar add-tile shortcut labels", () => {
   it("renders the same shortcut label for every visible entry", () => {
-    _setFeatureFlagOverrideForTests(true);
     render(<StatusBar {...commonProps()} />);
     openAddTileMenu();
 
@@ -46,10 +41,8 @@ describe("StatusBar add-tile shortcut labels", () => {
       ["terminal", "T"],
       ["explorer", "R"],
       ["meta", "M"],
-      ["workbench", "B"],
       ["plan", "P"],
-      ["code-review", "A"],
-      ["walkthrough", "D"],
+      ["diagram", "G"],
     ];
     if (supportsWsl()) expected.splice(2, 0, ["wsl", "W"]);
 
@@ -61,11 +54,10 @@ describe("StatusBar add-tile shortcut labels", () => {
   });
 
   it("keeps the menu entries in their original order", () => {
-    _setFeatureFlagOverrideForTests(true);
     render(<StatusBar {...commonProps()} />);
     openAddTileMenu();
 
-    const order = ["session", "terminal", "wsl", "explorer", "meta", "workbench", "plan", "code-review", "walkthrough"]
+    const order = ["session", "terminal", "wsl", "explorer", "meta", "plan", "diagram"]
       .filter((key) => key !== "wsl" || supportsWsl());
     const rendered = order.map((key) => screen.getByTestId(`add-tile-item-${key}`));
     const sorted = [...rendered].sort((a, b) =>
@@ -75,14 +67,12 @@ describe("StatusBar add-tile shortcut labels", () => {
   });
 
   it("drops entries with no onSelect handler", () => {
-    _setFeatureFlagOverrideForTests(true);
-    render(<StatusBar {...commonProps()} onAddWalkthrough={undefined} />);
+    render(<StatusBar {...commonProps()} onAddDiagram={undefined} />);
     openAddTileMenu();
-    expect(screen.queryByTestId("add-tile-item-walkthrough")).toBeNull();
+    expect(screen.queryByTestId("add-tile-item-diagram")).toBeNull();
   });
 
   it("hides WSL when the platform does not support it", () => {
-    _setFeatureFlagOverrideForTests(true);
     render(<StatusBar {...commonProps()} />);
     openAddTileMenu();
     if (supportsWsl()) {

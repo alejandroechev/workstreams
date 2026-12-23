@@ -21,7 +21,7 @@ export interface OpenOptions {
   initial?: object;
   /**
    * Write every string as one immutable value in a schema 2 document (the
-   * companion). Off for other documents sharing this adapter (learning).
+   * companion). Off by default.
    */
   immutableStrings?: boolean;
 }

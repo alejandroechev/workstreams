@@ -52,9 +52,8 @@ describe("useTileViewStatePersist", () => {
   });
 
   it("still fires when caller passes a fresh object literal on every render but contents are stable", () => {
-    // Regression for the Workbench tile bug: parent re-renders constantly
-    // (activity polling, focus changes), and the tile passes a fresh
-    // { viewingPath } literal each time. The hook must dep on the
+    // Regression: parent re-renders constantly (activity polling, focus
+    // changes), and the tile passes a fresh { filePath } literal each time. The hook must dep on the
     // serialized contents, not the object identity, so the debounce can
     // actually elapse instead of being reset on every parent re-render.
     const onConfigChange = vi.fn();
@@ -62,8 +61,8 @@ describe("useTileViewStatePersist", () => {
       ({ value }) =>
         useTileViewStatePersist(
           "{}",
-          "workbench",
-          { viewingPath: value },
+          "session_meta",
+          { filePath: value },
           onConfigChange,
           { debounceMs: 100 },
         ),
@@ -79,7 +78,7 @@ describe("useTileViewStatePersist", () => {
     vi.advanceTimersByTime(150);
     expect(onConfigChange).toHaveBeenCalledTimes(1);
     expect(JSON.parse(onConfigChange.mock.calls[0][0]).viewState).toEqual({
-      viewingPath: "C:\\repo\\a.md",
+      filePath: "C:\\repo\\a.md",
     });
   });
 

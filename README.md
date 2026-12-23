@@ -262,16 +262,10 @@ instead of buried behind tabs.
 
 - **Agents that can drive the app** — every session Workstreams spawns gets
   the `workstreams agent` CLI over a local socket: it can create and update
-  its own workstreams, link PRs, post to the Inbox or the phone, create
+  its own workstreams, post to the Inbox or the phone, create
   run and schedule pipelines, switch modes, draw on boards and drive Pair Pilot. It acts
   only on what it owns, and asks before destroying anything. No MCP, no
   network ([ADR 026](docs/adrs/026-agent-driven-workstreams.md)).
-- **Rust Pocket learning service** *(opt-in)* — pair the Rust Pocket phone
-  app from Settings → Phone with a key of its own, and Workstreams compiles and
-  tests its Rust answers with the real compiler, validates generated card
-  packs, and answers hint requests with a tool-less `copilot -p`. Requests
-  travel through a learning document on your SyncEngine server, signed and run
-  at most once ([ADR 042](docs/adrs/042-rust-pocket-learning-service.md)).
 
 ![A four-tile adaptive grid: Copilot session, Repo Explorer, Session Meta and Terminal.](docs/assets/feature-tiling-grid.png)
 
@@ -317,7 +311,7 @@ startup. See [macOS environment](docs/features-detailed.md#macos-environment).
    work runs in the background, so the app stays responsive.
 2. The workstream opens with an empty canvas. Add tiles from the `+ Add tile`
    menu or with a shortcut — `Alt+C` Copilot session, `Alt+R` Repo Explorer,
-   `Alt+T` Terminal, `Alt+P` Plan, `Alt+B` Workbench, `Alt+G` Diagram. **Pair
+   `Alt+T` Terminal, `Alt+P` Plan, `Alt+G` Diagram. **Pair
    Pilot** is in the same menu.
 3. Move between tiles with `Alt+Arrows`, and fullscreen the focused one with
    `Alt+F`.

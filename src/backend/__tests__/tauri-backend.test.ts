@@ -45,11 +45,6 @@ describe("TauriBackend", () => {
     await backend.gitDiffFileSides("/r", "f.ts", "custom_branch", "main");
     await backend.companionRevokeSession("t");
     await backend.relinkTileSession("t", "{}");
-    await backend.indexCodeTrace("/trace.json", "w1");
-    await backend.listRustTests("/m");
-    await backend.exportDevlogDay("/d", "2026-12-23", "x", { commit: false, push: true });
-    await backend.updateTask("k1", { title: "T", flags: ["priority"], links: ["https://x"], notes: "n" });
-    await backend.createTask("New", { workstreamId: "w1" });
     await backend.setSessionAcceptanceStatus("s1", "t1", "pass", "looks fine");
     invoke.mockResolvedValueOnce({ workstream: { id: "w1" }, affected_tile_ids: ["t"] });
     await backend.changeWorkstreamWorktree("w1", "create_new", { directory: "/d", branchName: "b", folderName: "f", pullBaseFirst: true });
@@ -60,11 +55,6 @@ describe("TauriBackend", () => {
       ["git_diff_file_sides", { directory: "/r", filePath: "f.ts", mode: "custom_branch", baseRef: "main" }],
       ["companion_revoke_session", { tileId: "t", requestId: null }],
       ["relink_tile_session", { tileId: "t", configJson: "{}", title: null }],
-      ["index_code_trace", { tracePath: "/trace.json", workstreamId: "w1" }],
-      ["list_rust_tests", expect.objectContaining({ manifestDir: "/m", package: null, filter: null })],
-      ["export_devlog_day", expect.objectContaining({ directory: "/d", date: "2026-12-23", content: "x", commit: false, push: true })],
-      ["update_task", { id: "k1", title: "T", flags: ["priority"], links: ["https://x"], notes: "n" }],
-      ["create_task", expect.objectContaining({ title: "New", workstreamId: "w1" })],
       ["set_session_acceptance_status", { sessionId: "s1", testId: "t1", status: "pass", notes: "looks fine" }],
       ["change_workstream_worktree", { wsId: "w1", mode: "create_new", directory: "/d", branchName: "b", folderName: "f", pullBaseFirst: true }],
     ]);
@@ -541,104 +531,10 @@ describe("TauriBackend", () => {
     });
   });
 
-  it("code review commands map to snake_case Tauri commands (with tuple mapping)", async () => {
+  it("resolves the workstream's bound session", async () => {
     invoke.mockResolvedValueOnce("sess-1");
     expect(await backend.resolveWorkstreamSession("ws-1")).toBe("sess-1");
     expect(invoke).toHaveBeenCalledWith("resolve_workstream_session", { workstreamId: "ws-1" });
-
-    // Rust returns Vec<(path,status)>; backend maps to ChangedFile[].
-    invoke.mockResolvedValueOnce([["a.js", "M"], ["b.js", "A"]]);
-    const files = await backend.codeReviewDiffFiles("/repo", "branch", "master");
-    expect(invoke).toHaveBeenCalledWith("code_review_diff_files", {
-      directory: "/repo",
-      diffSource: "branch",
-      baseRef: "master",
-    });
-    expect(files).toEqual([{ path: "a.js", status: "M" }, { path: "b.js", status: "A" }]);
-
-    // Rust returns (before, after) tuple; backend maps to DiffSides.
-    invoke.mockResolvedValueOnce(["BEFORE", "AFTER"]);
-    const sides = await backend.codeReviewDiffFileSides("/repo", "a.js", "working_tree");
-    expect(invoke).toHaveBeenCalledWith("code_review_diff_file_sides", {
-      directory: "/repo",
-      filePath: "a.js",
-      diffSource: "working_tree",
-      baseRef: null,
-    });
-    expect(sides).toEqual({ before: "BEFORE", after: "AFTER" });
-
-    invoke.mockResolvedValueOnce({ id: "rv1" });
-    await backend.createReview("ws-1", "branch", "master", "T");
-    expect(invoke).toHaveBeenCalledWith("create_review", {
-      workstreamId: "ws-1",
-      diffSource: "branch",
-      baseRef: "master",
-      title: "T",
-    });
-
-    invoke.mockResolvedValueOnce(null);
-    await backend.getActiveReview("ws-1");
-    expect(invoke).toHaveBeenCalledWith("get_active_review", { workstreamId: "ws-1" });
-
-    invoke.mockResolvedValueOnce([]);
-    await backend.listReviews("ws-1");
-    expect(invoke).toHaveBeenCalledWith("list_reviews", { workstreamId: "ws-1" });
-
-    invoke.mockResolvedValueOnce({ id: "c1" });
-    await backend.addReviewComment("ws-1", "rv1", "a.js", 4, "new", "code", "@@", "note");
-    expect(invoke).toHaveBeenCalledWith("add_review_comment", {
-      workstreamId: "ws-1",
-      reviewId: "rv1",
-      file: "a.js",
-      line: 4,
-      side: "new",
-      code: "code",
-      hunkHeader: "@@",
-      body: "note",
-    });
-
-    invoke.mockResolvedValueOnce([]);
-    await backend.listReviewComments("ws-1", "rv1");
-    expect(invoke).toHaveBeenCalledWith("list_review_comments", { workstreamId: "ws-1", reviewId: "rv1" });
-
-    invoke.mockResolvedValueOnce(undefined);
-    await backend.setReviewCommentStatus("ws-1", "c1", "resolved");
-    expect(invoke).toHaveBeenCalledWith("set_review_comment_status", {
-      workstreamId: "ws-1",
-      commentId: "c1",
-      status: "resolved",
-    });
-
-    invoke.mockResolvedValueOnce(undefined);
-    await backend.completeCodeReview("ws-1", "rv1");
-    expect(invoke).toHaveBeenCalledWith("complete_code_review", { workstreamId: "ws-1", reviewId: "rv1" });
-
-    // Cover the baseRef/title fallback branches: omitted → null, provided → passed.
-    invoke.mockResolvedValueOnce([]);
-    await backend.codeReviewDiffFiles("/repo", "working_tree");
-    expect(invoke).toHaveBeenCalledWith("code_review_diff_files", {
-      directory: "/repo",
-      diffSource: "working_tree",
-      baseRef: null,
-    });
-
-    invoke.mockResolvedValueOnce(["B", "A"]);
-    await backend.codeReviewDiffFileSides("/repo", "a.js", "branch", "develop");
-    expect(invoke).toHaveBeenCalledWith("code_review_diff_file_sides", {
-      directory: "/repo",
-      filePath: "a.js",
-      diffSource: "branch",
-      baseRef: "develop",
-    });
-
-    invoke.mockResolvedValueOnce({ id: "rv2" });
-    await backend.createReview("ws-1", "working_tree");
-    expect(invoke).toHaveBeenCalledWith("create_review", {
-      workstreamId: "ws-1",
-      diffSource: "working_tree",
-      baseRef: null,
-      title: null,
-    });
   });
 
   it("thin command wrappers forward their arguments", async () => {
@@ -659,105 +555,6 @@ describe("TauriBackend", () => {
       if (args === undefined) expect(invoke).toHaveBeenCalledWith(command);
       else expect(invoke).toHaveBeenCalledWith(command, args);
     }
-  });
-
-  describe("code traces", () => {
-    it("listCodeTraces passes a null workstream when unscoped", async () => {
-      invoke.mockResolvedValueOnce([]);
-      await backend.listCodeTraces();
-      expect(invoke).toHaveBeenCalledWith("list_code_traces", { workstreamId: null });
-    });
-
-    it("listCodeTraces forwards the workstream when scoped", async () => {
-      invoke.mockResolvedValueOnce([]);
-      await backend.listCodeTraces("ws-1");
-      expect(invoke).toHaveBeenCalledWith("list_code_traces", { workstreamId: "ws-1" });
-    });
-
-    it("getCodeTrace and deleteCodeTrace pass the id", async () => {
-      invoke.mockResolvedValueOnce(null);
-      await backend.getCodeTrace("t1");
-      expect(invoke).toHaveBeenCalledWith("get_code_trace", { id: "t1" });
-
-      invoke.mockResolvedValueOnce(undefined);
-      await backend.deleteCodeTrace("t1");
-      expect(invoke).toHaveBeenCalledWith("delete_code_trace", { id: "t1" });
-    });
-
-    it("indexCodeTrace forwards the path", async () => {
-      invoke.mockResolvedValueOnce({ id: "/t.json" });
-      await backend.indexCodeTrace("/t.json", "ws-1");
-      expect(invoke).toHaveBeenCalledWith("index_code_trace", {
-        tracePath: "/t.json",
-        workstreamId: "ws-1",
-      });
-    });
-
-    it("readCodeTraceFile validates through the shared parser", async () => {
-      // The app and the CLI must agree on what a well-formed trace is, so the
-      // read path goes through the same parser rather than casting.
-      invoke.mockResolvedValueOnce({
-        content: JSON.stringify({
-          version: 1,
-          test: "a::b",
-          repoRoot: "/r",
-          commitSha: "abc",
-          recordedAt: "2026-01-01T00:00:00Z",
-          truncated: false,
-          steps: [{ file: "a.rs", line: 1, function: "f" }],
-        }),
-      });
-      const trace = await backend.readCodeTraceFile("/t.json");
-      expect(trace.steps).toHaveLength(1);
-      expect(invoke).toHaveBeenCalledWith("read_text_file", { path: "/t.json" });
-    });
-
-    it("traceStaleness and listRustTests forward their arguments", async () => {
-      invoke.mockResolvedValueOnce("fresh");
-      await backend.traceStaleness("/repo", "abc123");
-      expect(invoke).toHaveBeenCalledWith("trace_staleness", { repoDir: "/repo", recordedSha: "abc123" });
-
-      invoke.mockResolvedValueOnce([]);
-      await backend.listRustTests("/repo", { package: "core-lib", filter: "shell path" });
-      expect(invoke).toHaveBeenCalledWith("list_rust_tests", {
-        manifestDir: "/repo",
-        package: "core-lib",
-        filter: "shell path",
-      });
-    });
-
-    it("recordCodeTrace passes the owning session so traces stay out of the repo", async () => {
-      invoke.mockResolvedValueOnce("/traces/t.json");
-      await backend.recordCodeTrace("a::b", "/repo", "/repo", "sess-1", 500, "core-lib");
-      expect(invoke).toHaveBeenCalledWith("record_code_trace", {
-        testName: "a::b",
-        manifestDir: "/repo",
-        repoRoot: "/repo",
-        sessionId: "sess-1",
-        maxSteps: 500,
-        package: "core-lib",
-      });
-    });
-
-    it("recordCodeTrace sends explicit nulls when session and cap are omitted", async () => {
-      // Tauri distinguishes a missing argument from null; sending undefined
-      // would fail deserialisation on the Rust side.
-      invoke.mockResolvedValueOnce("/traces/t.json");
-      await backend.recordCodeTrace("a::b", "/repo", "/repo");
-      expect(invoke).toHaveBeenCalledWith("record_code_trace", {
-        testName: "a::b",
-        manifestDir: "/repo",
-        repoRoot: "/repo",
-        sessionId: null,
-        maxSteps: null,
-        package: null,
-      });
-    });
-
-    it("readCodeTraceFile rejects a malformed trace instead of returning it", async () => {
-      invoke.mockResolvedValueOnce({ content: JSON.stringify({ version: 42 }) });
-      await expect(backend.readCodeTraceFile("/bad.json")).rejects.toThrow(/version/i);
-    });
   });
 }); 
 

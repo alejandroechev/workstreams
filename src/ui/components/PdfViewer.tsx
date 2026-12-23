@@ -23,7 +23,7 @@ const containerStyle = (background: string): CSSProperties => ({
 /**
  * PdfViewer — embeds a PDF via an `<iframe>` pointed at a blob URL. WebView2
  * (Edge/Chromium) ships a built-in PDF renderer, so no pdf.js dependency is
- * needed. Used by the Repo Explorer, Session Meta, and Workbench tiles.
+ * needed. Used by the Repo Explorer and Session Meta tiles.
  *
  * The caller owns the blob URL lifecycle (create via `makePdfBlobUrl`, revoke
  * on unmount / next swap).

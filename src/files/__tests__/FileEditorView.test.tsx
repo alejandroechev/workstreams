@@ -647,32 +647,6 @@ describe("FileEditorView", () => {
       false,
     );
   });
-
-  it("highlights the walkthrough's current line", async () => {
-    // The controller tile drives navigation; the editor marks where the trace
-    // currently is so the reader can see it without hunting.
-    renderEditor(undefined, { highlightLine: 7 });
-    await waitFor(() => expect(fakeEditors).toHaveLength(1));
-    await waitFor(() => expect(fakeEditors[0].decorations.length).toBe(1));
-    const decoration = fakeEditors[0].decorations[0] as {
-      range: { startLineNumber: number };
-      options: { isWholeLine: boolean };
-    };
-    expect(decoration.range.startLineNumber).toBe(7);
-    expect(decoration.options.isWholeLine).toBe(true);
-  });
-
-  it("clears the highlight when the walkthrough line goes away", async () => {
-    const harness = createRegistryHarness();
-    const { rerender } = render(
-      <FileEditorView path="input-path" onBack={vi.fn()} registry={harness.registry} highlightLine={7} />,
-    );
-    await waitFor(() => expect(fakeEditors[0].decorations.length).toBe(1));
-    rerender(
-      <FileEditorView path="input-path" onBack={vi.fn()} registry={harness.registry} highlightLine={null} />,
-    );
-    await waitFor(() => expect(fakeEditors[0].decorations.length).toBe(0));
-  });
 });
 
 describe("stale comment cleanup in the load-failure view", () => {

@@ -132,7 +132,7 @@ describe("MarkdownView", () => {
         return Promise.resolve("");
       });
 
-      // Reproduces the preview-tile scenario: tiles (RepoExplorer / Workbench /
+      // Reproduces the preview-tile scenario: tiles (RepoExplorer /
       // SessionMeta) render MarkdownView with an inline onLinkClick whose
       // identity changes every render. A naive handleLinkClick dependency on
       // onLinkClick would rebuild componentMap and remount ResolvedImg in a

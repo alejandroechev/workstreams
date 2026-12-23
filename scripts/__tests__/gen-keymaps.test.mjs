@@ -11,14 +11,12 @@ import {
   generate,
   parseAppBindings,
   parseExternalBindings,
-  parseWalkthroughBindings,
 } from "../gen-keymaps.mjs";
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const read = (...p) => readFileSync(join(REPO, ...p), "utf8");
 
 const keyboardSrc = read("src", "domain", "keyboard.ts");
-const walkthroughSrc = read("src", "domain", "walkthrough-keys.ts");
 const externalSrc = read("src", "domain", "external-keys.ts");
 
 /** Count occurrences of a field inside the named registry literal only. */
@@ -27,7 +25,7 @@ function countField(src, name, field) {
   return (literal.match(new RegExp(`^\\s*${field}:`, "gm")) ?? []).length;
 }
 
-const fresh = generate({ keyboardSrc, walkthroughSrc, externalSrc, existing: null });
+const fresh = generate({ keyboardSrc, externalSrc, existing: null });
 
 describe("registry parsing", () => {
   it("reads every app binding with combo, description and action", () => {
@@ -41,10 +39,7 @@ describe("registry parsing", () => {
     }
   });
 
-  it("reads every walkthrough and external binding", () => {
-    expect(parseWalkthroughBindings(walkthroughSrc).length).toBe(
-      countField(walkthroughSrc, "WALKTHROUGH_KEY_BINDINGS", "combo"),
-    );
+  it("reads every external binding", () => {
     const external = parseExternalBindings(externalSrc);
     expect(external.length).toBe(countField(externalSrc, "EXTERNAL_KEY_BINDINGS", "id"));
     for (const b of external) expect(b.surface).toBeTruthy();
@@ -52,10 +47,9 @@ describe("registry parsing", () => {
 });
 
 describe("generated keymaps document", () => {
-  it("contains every combo and description from all three registries", () => {
+  it("contains every combo and description from both registries", () => {
     const all = [
       ...parseAppBindings(keyboardSrc),
-      ...parseWalkthroughBindings(walkthroughSrc),
       ...parseExternalBindings(externalSrc),
     ];
     expect(all.length).toBeGreaterThan(20);
@@ -63,15 +57,6 @@ describe("generated keymaps document", () => {
       expect(fresh, `missing combo ${b.combo}`).toContain(b.combo);
       expect(fresh, `missing description for ${b.combo}`).toContain(b.description);
     }
-  });
-
-  it("marks the flagged walkthrough binding with its flag name, and the unflagged plan one without", () => {
-    const planRow = fresh.split("\n").find((l) => l.includes("`Alt+P`"));
-    const debugRow = fresh.split("\n").find((l) => l.includes("`Alt+D`"));
-    expect(planRow).toBeDefined();
-    expect(planRow).not.toMatch(/feature-flagged/i);
-    expect(debugRow).toContain("debug-walkthrough");
-    expect(debugRow).toMatch(/feature-flagged/i);
   });
 
   it("groups external shortcuts with their owning surface", () => {
@@ -82,7 +67,7 @@ describe("generated keymaps document", () => {
 
   it("preserves hand-written prose outside the sentinel markers", () => {
     const existing = `# Title\n\nIntro prose kept by hand.\n\n${BEGIN_MARKER}\nstale body\n${END_MARKER}\n\nTrailing prose kept by hand.\n`;
-    const regenerated = generate({ keyboardSrc, walkthroughSrc, externalSrc, existing });
+    const regenerated = generate({ keyboardSrc, externalSrc, existing });
     expect(regenerated).toContain("Intro prose kept by hand.");
     expect(regenerated).toContain("Trailing prose kept by hand.");
     expect(regenerated).not.toContain("stale body");
@@ -90,7 +75,7 @@ describe("generated keymaps document", () => {
   });
 
   it("is idempotent", () => {
-    expect(generate({ keyboardSrc, walkthroughSrc, externalSrc, existing: fresh })).toBe(fresh);
+    expect(generate({ keyboardSrc, externalSrc, existing: fresh })).toBe(fresh);
   });
 
   it("rebuilds a full document when the markers are absent", () => {
@@ -175,11 +160,8 @@ describe("docs link to the generated reference instead of restating it", () => {
     }
   });
 
-  it("still explains the feature-flagged behaviour the table cannot show", () => {
+  it("still explains what the table cannot show", () => {
     const section = detailed.split("## Keyboard and mouse reference")[1].split("\n## ")[0];
-    expect(section).toContain("Alt+D");
-    expect(section).toContain("debug-walkthrough");
-    expect(section).toContain("ADR 010");
     expect(section).toMatch(/Monaco/);
   });
 });

@@ -13,10 +13,9 @@
  * | `custom_branch` | `git show <target>` | `git show HEAD` |
  * | `exact_base` | `git show <run base commit>` | `git show HEAD` |
  *
- * Only `unstaged` reads the working tree, so only it is editable. This mirrors
- * `modifiedEditable` in `code-review-view.ts`, which encodes the same rule for
- * the Code Review tile (ADR 014 §4) — the constraint is about where the
- * content came from, not which tile is showing it.
+ * Only `unstaged` reads the working tree, so only it is editable — the
+ * constraint is about where the content came from, not which tile is showing
+ * it.
  */
 
 /** The one diff mode whose modified side is the on-disk working file. */

@@ -1,7 +1,6 @@
 <!--
   AUTO-GENERATED — do not edit by hand.
-  Sources of truth: src/domain/keyboard.ts, src/domain/walkthrough-keys.ts,
-  src/domain/external-keys.ts
+  Sources of truth: src/domain/keyboard.ts, src/domain/external-keys.ts
   Regenerate: node scripts/gen-keymaps.mjs
 -->
 
@@ -30,29 +29,11 @@ combos are typed with Option.
 | `Alt+C` | Add a Copilot session tile to chat with the agent | `addTile (copilot_session)` |
 | `Alt+R` | Add a Repo Explorer tile to browse and open project files | `addTile (file_explorer)` |
 | `Alt+M` | Add a session metadata tile showing details of the active session | `addTile (session_meta)` |
-| `Alt+B` | Add a workbench tile for scratch notes and quick actions | `addTile (workbench)` |
 | `Alt+P` | Add a plan tile to track the steps of the current piece of work | `addTile (plan)` |
-| `Alt+A` | Add a code review tile to inspect pending changes _(feature-flagged: `code-review`)_ | `addTile (code_review)` |
-| `Alt+D` | Add a debug walkthrough tile to step through a recorded trace _(feature-flagged: `debug-walkthrough`)_ | `addTile (debug_walkthrough)` |
 | `Alt+G` | Add a Diagram tile to sketch boxes, arrows and software diagrams | `addTile (diagram)` |
 | `Alt+Q` | Close the focused tile | `closeTile` |
 | `Alt+F` | Expand the focused tile to fill the workspace, or restore it | `toggleFullscreen` |
 | `Alt+S` | Show the two selected tiles side by side, or restore the layout | `toggleSideBySide` |
-
-## Walkthrough navigation
-
-Unmodified keys, active only while a debug walkthrough tile has focus.
-
-| Keys | Description | Action |
-| --- | --- | --- |
-| `ArrowDown / ArrowRight / Space` | Advance to the next step of the walkthrough | `next` |
-| `J / N` | Advance to the next step without leaving the home row | `next` |
-| `ArrowUp / ArrowLeft` | Go back to the previous step of the walkthrough | `prev` |
-| `K / P` | Go back to the previous step without leaving the home row | `prev` |
-| `Home` | Jump back to the first step of the walkthrough | `first` |
-| `End` | Jump ahead to the last step of the walkthrough | `last` |
-| `O` | Step out of the current function, as a debugger would | `out` |
-| `R` | Re-sync the editor with the step you are currently on | `resync` |
 
 ## Externally-owned shortcuts
 

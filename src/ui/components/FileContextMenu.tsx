@@ -3,26 +3,20 @@ import { createPortal } from "react-dom";
 import {
   ClipboardDocumentIcon,
   FolderOpenIcon,
-  BeakerIcon,
   DocumentPlusIcon,
   FolderPlusIcon,
 } from "@heroicons/react/24/outline";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { writeTextToClipboard } from "../../domain/clipboard";
-import { dispatchAddToWorkbench } from "../../domain/workbench-events";
 
 interface Props {
   x: number;
   y: number;
   /** Absolute file or directory path the menu acts on. */
   path: string;
-  /** True for directories; affects label wording + hides "Add to Workbench". */
+  /** True for directories; affects label wording. */
   isDir?: boolean;
-  workstreamId: string | null;
   onClose: () => void;
-  /** Hide "Add to Workbench" even for files (e.g. when invoked from the
-   * Workbench tile itself, where it's a no-op). */
-  hideAddToWorkbench?: boolean;
   /** When provided, a "New file" item is shown that invokes this callback. */
   onNewFile?: (name: string) => Promise<unknown> | unknown;
   /** When provided, a "New folder" item is shown that invokes this callback. */
@@ -31,7 +25,7 @@ interface Props {
 
 /**
  * Shared right-click menu for files / directories. Used by Repo Explorer,
- * Session Meta (State tab + Config items), and Workbench tiles. Single
+ * Session Meta (State tab + Config items). Single
  * source of truth so a new entry (e.g. "Reveal in File Explorer") shows
  * up consistently everywhere.
  */
@@ -40,9 +34,7 @@ export function FileContextMenu({
   y,
   path,
   isDir = false,
-  workstreamId,
   onClose,
-  hideAddToWorkbench = false,
   onNewFile,
   onNewFolder,
 }: Props) {
@@ -284,14 +276,6 @@ export function FileContextMenu({
         onClick={() => void openInSystem()}
         testid="ctx-open-system"
       />
-      {!isDir && !hideAddToWorkbench && (
-        <Item
-          icon={<BeakerIcon style={iconStyle} />}
-          label="Add to Workbench"
-          onClick={close(() => { dispatchAddToWorkbench({ path, workstreamId }); })}
-          testid="ctx-add-to-workbench"
-        />
-      )}
       </>
       )}
       {actionError && (

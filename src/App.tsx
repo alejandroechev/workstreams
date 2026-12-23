@@ -4,10 +4,8 @@ import { useState, useEffect, useCallback, useRef, useMemo, useSyncExternalStore
 import { invoke } from "@tauri-apps/api/core";
 import {
   hydrateAppSettings,
-  getAppSettings,
   resolveCopilotCommand,
 } from "./domain/app-settings";
-import { isFeatureEnabled, isTileTypeEnabled } from "./domain/feature-flags";
 import { restorableLoadedIds, visiblyLoadedIds } from "./domain/loaded-workstreams";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -18,16 +16,13 @@ import { PrInboxModal } from "./workstream/PrInboxModal";
 import { openTriage } from "./workstream/open-triage";
 import type { AgentMessage } from "./domain/agent-messages";
 import { revealTile } from "./tiling/reveal-tile";
+import { dispatchExplorerNavigate, explorerConfigOpening, explorerTileFor } from "./domain/explorer-nav";
 import { SyncPanel } from "./sync-monitor/SyncPanel";
 import { useSyncMonitor } from "./sync-monitor/useSyncMonitor";
 import { statusLevel } from "./domain/sync-monitor";
 import { PipelinesModal } from "./workstream/PipelinesModal";
 import { PlanningView } from "./planning/PlanningView";
 import { usePlanning } from "./planning/usePlanning";
-import { TaskBoard } from "./tasks/TaskBoard";
-import { WorkstreamQuickNote } from "./tasks/WorkstreamQuickNote";
-import { InProgressTaskList } from "./tasks/InProgressTaskList";
-import { subscribeTasksChanged } from "./domain/task-events-bus";
 import ProjectCreateForm from "./workstream/ProjectCreateForm";
 import RepoCreateForm from "./workstream/RepoCreateForm";
 import { ChangeWorktreeForm } from "./workstream/ChangeWorktreeForm";
@@ -70,8 +65,6 @@ import {
   type ProvisioningState,
   type WorktreeProgressEvent,
 } from "./domain/worktree-provisioning";
-import { workbenchStore } from "./domain/workbench-store-instance";
-import { setWorkbenchStoreForDispatcher } from "./domain/workbench-events";
 import { useBackend } from "./backend/context";
 import { decideUnarchive, isArchived } from "./domain/topics";
 import type { AgentAsk, FinishProposal, StartedWorkstream, StartOptions } from "./domain/start-workstream";
@@ -93,10 +86,6 @@ import { relinkTile } from "./companion/relink";
 import { homeDir } from "@tauri-apps/api/path";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
-// Wire the persistent Workbench store into the cross-tile dispatcher
-// so right-clicks from anywhere persist to the workstream's setting
-// even when no Workbench tile is currently mounted.
-setWorkbenchStoreForDispatcher(workbenchStore);
 
 export default function App() {
   const backend = useBackend();
@@ -382,45 +371,6 @@ export default function App() {
   const [linkingTileId, setLinkingTileId] = useState<string | null>(null);
   const [showProjectCreate, setShowProjectCreate] = useState(false);
   const [showRepoCreate, setShowRepoCreate] = useState(false);
-  // The task board is sunset behind a flag. Read once at module scope rather
-  // than per render: it is a build-time constant, and threading it through
-  // effects would imply it can change while the app is running.
-  const tasksEnabled = isFeatureEnabled("tasks");
-  const [showTaskBoard, setShowTaskBoard] = useState(false);
-  const [taskForWsId, setTaskForWsId] = useState<string | null>(null);
-  const [focusTaskId, setFocusTaskId] = useState<string | null>(null);
-  // Which workstreams already have a task, so the sidebar can offer "Go to
-  // task" instead of "Create task…". Refreshed off the tasks-changed bus, or
-  // the menu would keep offering Create for a workstream just bound.
-  const [taskIdByWs, setTaskIdByWs] = useState<Map<string, string>>(new Map());
-  useEffect(() => {
-    let cancelled = false;
-    const load = () => {
-      void backend
-        .listTasks()
-        .then((tasks) => {
-          if (cancelled) return;
-          const next = new Map<string, string>();
-          for (const task of tasks) {
-            if (task.workstreamId) next.set(task.workstreamId, task.id);
-          }
-          setTaskIdByWs(next);
-        })
-        .catch(() => {
-          if (!cancelled) setTaskIdByWs(new Map());
-        });
-    };
-    load();
-    const unsubscribe = subscribeTasksChanged(load);
-    return () => {
-      cancelled = true;
-      unsubscribe();
-    };
-  }, [backend]);
-  const workstreamsWithTasks = useMemo(
-    () => new Set(taskIdByWs.keys()),
-    [taskIdByWs],
-  );
   /** New workstream from here, or in a topic when there is no parent (ADR 063). */
   const [startDialog, setStartDialog] = useState<{ topicId: string; parent?: { workstreamId: string; tileId: string; name: string } } | null>(null);
   const [topicPage, setTopicPage] = useState<{ id: string; showArchived: number } | null>(null);
@@ -1746,11 +1696,8 @@ export default function App() {
   );
 
   const addTile = useCallback(
-    async (tileType: TileType, extraConfig?: Record<string, string>, opts?: { initialPrompt?: string; title?: string }) => {
+    async (tileType: TileType, extraConfig?: Record<string, string>, opts?: { initialPrompt?: string; title?: string; configJson?: string }) => {
       if (!activeWsId) return;
-      // Hidden features (sunset flags) cannot be created from any path:
-      // menu, shortcut or programmatic.
-      if (!isTileTypeEnabled(tileType)) return;
       const ws = workstreams.find((w) => w.id === activeWsId);
       const cwd = ws?.directory || defaultRootDir();
       const command =
@@ -1760,15 +1707,9 @@ export default function App() {
         terminal: terminalTileLabel(),
         copilot_session: "Copilot",
         pipeline: "Pipeline",
-        file_viewer: "Viewer",
         file_explorer: "Repo",
-        code_viewer: "Code",
-        doc_viewer: "Doc",
         session_meta: "Meta-session",
-        workbench: "Bench",
         plan: "Plan",
-        code_review: "Code Review",
-        debug_walkthrough: "Walkthrough",
         diagram: "Diagram",
         pair_pilot: "Pair Pilot",
       };
@@ -1809,14 +1750,8 @@ export default function App() {
         const sessionName = `${wsName}/${tileCount + 1}`;
         config = createCopilotSessionConfig(sessionName, cwd);
         title = sessionName;
-      } else if (extraConfig) {
-        config = JSON.stringify(extraConfig);
-        title = extraConfig.filePath
-          ? extraConfig.filePath.split("\\").pop() ||
-            `${typeLabels[tileType]} ${tileCount + 1}`
-          : `${typeLabels[tileType]} ${tileCount + 1}`;
       } else {
-        config = "{}";
+        config = opts?.configJson ?? (extraConfig ? JSON.stringify(extraConfig) : "{}");
         title = `${typeLabels[tileType]} ${tileCount + 1}`;
       }
       if (opts?.title) title = opts.title;
@@ -2126,6 +2061,19 @@ export default function App() {
     // Even when it was already focused: the Inbox took keyboard focus.
     setFocusToken((n) => n + 1);
   };
+  // Another tile asked to show a file (a pipeline template): the workstream's
+  // Repo Explorer opens it, or a new explorer is added already on it.
+  const openFileInRepoExplorer = (path: string) => {
+    if (!activeWsId) return;
+    const explorerId = explorerTileFor(tiles, tileOrder, tileOrder[focusedIndex] ?? null);
+    if (!explorerId) {
+      void addTile("file_explorer", undefined, { configJson: explorerConfigOpening(path) });
+      return;
+    }
+    dispatchExplorerNavigate({ explorerTileId: explorerId, path });
+    pendingTileFocus.current = { wsId: activeWsId, tileId: explorerId };
+    applyPendingTileFocus(wsStatesRef.current);
+  };
   const openAgentMessage = useCallback(
     (message: AgentMessage) => {
       if (!message.is_read) void inbox.setRead(message.id, true).catch((error) => console.error("Failed to mark the message read:", error));
@@ -2431,40 +2379,6 @@ export default function App() {
         onRetryCreate={handleRetryCreate}
         onRetryRemove={handleRetryRemove}
         onDiscardWorkstream={handleDiscardWorkstream}
-        onOpenTaskBoard={tasksEnabled ? () => setShowTaskBoard(true) : undefined}
-        inProgressTasks={
-          tasksEnabled ? (
-            <InProgressTaskList
-              backend={backend}
-              workstreams={workstreams}
-              activeWsId={activeWsId}
-              onOpenWorkstream={selectWorkstream}
-              onOpenTask={(taskId) => {
-                setFocusTaskId(taskId);
-                setShowTaskBoard(true);
-              }}
-            />
-          ) : undefined
-        }
-        onCreateTaskForWorkstream={
-          tasksEnabled
-            ? (wsId) => {
-                setTaskForWsId(wsId);
-                setShowTaskBoard(true);
-              }
-            : undefined
-        }
-        onGoToTaskForWorkstream={
-          tasksEnabled
-            ? (wsId) => {
-                const taskId = taskIdByWs.get(wsId);
-                if (!taskId) return;
-                setFocusTaskId(taskId);
-                setShowTaskBoard(true);
-              }
-            : undefined
-        }
-        workstreamsWithTasks={workstreamsWithTasks}
         onCreateProject={() => setShowRepoCreate(true)}
         onImportProject={() => setShowProjectCreate(true)}
         onCreateWorkstream={() => setStartDialog({ topicId: "" })}
@@ -2588,7 +2502,7 @@ export default function App() {
                   workstreamId={wsId}
                   onOpenFile={
                     isActive
-                      ? (path) => addTile("file_viewer", { filePath: path })
+                      ? openFileInRepoExplorer
                       : undefined
                   }
                   onLinkSession={
@@ -2701,14 +2615,6 @@ export default function App() {
         </div>
 
         <StatusBar
-          quickNote={
-            activeWsId ? (
-              <WorkstreamQuickNote
-                backend={backend}
-                workstreamId={activeWsId}
-              />
-            ) : null
-          }
           tileCount={orderedTiles.length}
           focusedLabel={focusedTile?.title || focusedTile?.tile_type || "none"}
           fullscreen={fullscreenTileId !== null}
@@ -2725,10 +2631,7 @@ export default function App() {
           onAddWslTerminal={() => addTile("terminal", { shell: "wsl" })}
           onAddExplorer={() => addTile("file_explorer")}
           onAddSessionMeta={() => addTile("session_meta")}
-          onAddWorkbench={() => addTile("workbench")}
           onAddPlan={() => addTile("plan")}
-          onAddCodeReview={() => addTile("code_review")}
-          onAddWalkthrough={() => addTile("debug_walkthrough")}
           onAddDiagram={() => addTile("diagram")}
           onAddPairPilot={() => addTile("pair_pilot")}
           onOpenSettings={() => setShowSettings(true)}
@@ -2838,25 +2741,6 @@ export default function App() {
       )}
 
       {/* Repo create-new modal */}
-      {tasksEnabled && showTaskBoard && (
-        <TaskBoard
-          backend={backend}
-          workstreams={workstreams}
-          projects={projects}
-          devlogDirectory={getAppSettings().devlogDirectory}
-          onOpenWorkstream={selectWorkstream}
-          createForWorkstreamId={taskForWsId}
-          onCreateForWorkstreamHandled={() => setTaskForWsId(null)}
-          focusTaskId={focusTaskId}
-          onFocusTaskHandled={() => setFocusTaskId(null)}
-          onClose={() => {
-            setShowTaskBoard(false);
-            setTaskForWsId(null);
-            setFocusTaskId(null);
-          }}
-        />
-      )}
-
       {showRepoCreate && (
         <RepoCreateForm
           onCreated={async (name, directory, color, gitRemote) => {

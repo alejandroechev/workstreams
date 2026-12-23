@@ -35,7 +35,6 @@ const SQL_KEYS = {
   terminalFontSize: "app.font.terminal",
   copilotCommand: "app.copilot_command",
   disableWebglRenderer: "app.disable_webgl_renderer",
-  devlogDirectory: "app.devlog_directory",
   diagramImageModel: "diagram.imageModel",
 } as const;
 
@@ -54,13 +53,6 @@ export interface AppSettings {
    * use the DOM renderer only. Escape hatch for GPU context-loss "black
    * terminal" issues — the DOM renderer is slower but never goes black. */
   disableWebglRenderer: boolean;
-  /**
-   * Folder the generated devlog pages are written to (e.g. the user's wiki
-   * `devlog/fy2027`). Empty means unset: the export refuses to run rather than
-   * guessing, because a wrong path would scatter generated pages somewhere the
-   * user never looks -- or next to unrelated notes.
-   */
-  devlogDirectory: string;
   /** The model of the relay turn that runs a Diagram Prompt image (ADR 048),
    * added as `--model` unless the Copilot command already sets one. */
   diagramImageModel: string;
@@ -76,7 +68,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   // context loss (see webgl-renderer.ts); defaulting off trades some render
   // speed for reliability. Users can opt back into GPU rendering in Settings.
   disableWebglRenderer: true,
-  devlogDirectory: "",
   diagramImageModel: "gpt-6-luna",
 };
 
@@ -145,8 +136,6 @@ export function sanitize(raw: Partial<AppSettings> | null | undefined): AppSetti
       typeof raw.disableWebglRenderer === "boolean"
         ? raw.disableWebglRenderer
         : DEFAULT_SETTINGS.disableWebglRenderer,
-    devlogDirectory:
-      typeof raw.devlogDirectory === "string" ? raw.devlogDirectory.trim() : DEFAULT_SETTINGS.devlogDirectory,
     diagramImageModel:
       typeof raw.diagramImageModel === "string" && raw.diagramImageModel.trim().length > 0
         ? raw.diagramImageModel.trim()
@@ -190,13 +179,6 @@ async function readSqlSettings(): Promise<Partial<AppSettings>> {
       if (typeof raw === "string" && raw.trim().length > 0) {
         entries.copilotCommand = raw;
       }
-    } catch { /* ignore */ }
-  })());
-  // String-typed: devlogDirectory.
-  tasks.push((async () => {
-    try {
-      const raw = await invoke<string | null>("get_setting", { key: SQL_KEYS.devlogDirectory });
-      if (typeof raw === "string" && raw.trim().length > 0) entries.devlogDirectory = raw;
     } catch { /* ignore */ }
   })());
   // String-typed: diagramImageModel.
@@ -321,7 +303,6 @@ export function setAppSettings(next: Partial<AppSettings>): AppSettings {
   if (merged.terminalFontSize !== cached.terminalFontSize) changed.push("terminalFontSize");
   if (merged.copilotCommand !== cached.copilotCommand) changed.push("copilotCommand");
   if (merged.disableWebglRenderer !== cached.disableWebglRenderer) changed.push("disableWebglRenderer");
-  if (merged.devlogDirectory !== cached.devlogDirectory) changed.push("devlogDirectory");
   if (merged.diagramImageModel !== cached.diagramImageModel) changed.push("diagramImageModel");
   cached = merged;
   for (const k of changed) {
@@ -331,7 +312,6 @@ export function setAppSettings(next: Partial<AppSettings>): AppSettings {
       : k === "markdownFontSize" ? merged.markdownFontSize
       : k === "terminalFontSize" ? merged.terminalFontSize
       : k === "disableWebglRenderer" ? merged.disableWebglRenderer
-      : k === "devlogDirectory" ? merged.devlogDirectory
       : k === "diagramImageModel" ? merged.diagramImageModel
       : merged.copilotCommand;
     void writeSqlSetting(k, v);

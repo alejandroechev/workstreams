@@ -13,8 +13,7 @@
  * must carry a description written for a reader, not a restatement of the
  * combo.
  *
- * The shape deliberately mirrors `KeyBinding` in `./keyboard` and
- * `WalkthroughKeyBinding` in `./walkthrough-keys`, plus a {@link
+ * The shape deliberately mirrors `KeyBinding` in `./keyboard`, plus a {@link
  * ExternalKeyBinding.surface} field so the generated reference can group the
  * entries and make clear they are not dispatched by `parseKeyAction`.
  */

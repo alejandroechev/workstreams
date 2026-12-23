@@ -30,7 +30,6 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   FolderIcon,
-  ClipboardDocumentListIcon,
   ExclamationTriangleIcon,
   MagnifyingGlassIcon,
   XMarkIcon,
@@ -85,9 +84,6 @@ interface Props {
    */
   searchFocusToken?: number;
   onSelectWorkstream: (id: string) => void;
-  /** Opens the global task board. Optional so the sidebar stays renderable
-   * without a backend (the board is owned by App, which has one). */
-  onOpenTaskBoard?: () => void;
   onOpenInbox?: () => void;
   /** Opens the Pipelines manager (ADR 038). */
   onOpenPipelines?: () => void;
@@ -106,20 +102,6 @@ interface Props {
   inboxRepos?: PrInboxRepo[];
   inboxError?: string | null;
   onConfigureInbox?: (projectId: string, mode: PrWatchMode) => Promise<void>;
-  /**
-   * Always-on list of in-progress tasks, rendered under the Tasks button.
-   * Passed in as a node so the sidebar keeps no backend dependency.
-   */
-  inProgressTasks?: React.ReactNode;
-  /** Create a task named after this workstream and open it on the board. */
-  onCreateTaskForWorkstream?: (workstreamId: string) => void;
-  /** Open the task bound to this workstream. */
-  onGoToTaskForWorkstream?: (workstreamId: string) => void;
-  /**
-   * Workstream ids that already have a task. The relation is 1:1, so these
-   * rows offer "Go to task" instead of "Create task…".
-   */
-  workstreamsWithTasks?: Set<string>;
   onCreateProject: () => void;
   onImportProject: () => void;
   /** Opens the Start dialog (Conversation, Pairing or Pipeline). */
@@ -237,7 +219,6 @@ export default function WorkstreamSidebar({
   loadedWsIds,
   searchFocusToken,
   onSelectWorkstream,
-  onOpenTaskBoard,
   onOpenInbox,
   onOpenPipelines,
   onOpenPlanning,
@@ -249,10 +230,6 @@ export default function WorkstreamSidebar({
   inboxRepos,
   inboxError,
   onConfigureInbox,
-  inProgressTasks,
-  onCreateTaskForWorkstream,
-  onGoToTaskForWorkstream,
-  workstreamsWithTasks,
   onCreateProject,
   onImportProject,
   onCreateWorkstream,
@@ -654,16 +631,6 @@ export default function WorkstreamSidebar({
                   onShowArchived={onOpenTopic ? () => onOpenTopic(ws.topic_id, true) : undefined}
                   onFinish={onFinishWorkstream && !archived ? () => onFinishWorkstream(ws.id) : undefined}
                   onArchive={() => onArchiveWorkstream(ws.id)}
-                  onCreateTask={
-                    onCreateTaskForWorkstream && !workstreamsWithTasks?.has(ws.id)
-                      ? () => onCreateTaskForWorkstream(ws.id)
-                      : undefined
-                  }
-                  onGoToTask={
-                    onGoToTaskForWorkstream && workstreamsWithTasks?.has(ws.id)
-                      ? () => onGoToTaskForWorkstream(ws.id)
-                      : undefined
-                  }
                   onCloseWorkstream={onCloseWorkstream ? () => onCloseWorkstream(ws.id) : undefined}
                   isLoaded={!!loadedWsIds && loadedWsIds.has(ws.id)}
                 />
@@ -998,32 +965,6 @@ export default function WorkstreamSidebar({
 
       {/* Divider */}
       <div style={{ borderTop: "1px solid #313244", margin: "4px 8px" }} />
-
-            {/* ── TASKS (global) ──
-          A sibling of the workstream list rather than a tile: a task may have
-          no workstream at all, and often outlives the one it had, so binding
-          the board to a single workstream would make most tasks unreachable.
-
-          Rendered only when a handler is supplied. The board is being sunset
-          behind the `tasks` feature flag, and App.tsx withholds the handler
-          when it is off -- so this whole section, button and miniview alike,
-          disappears with it rather than leaving a control that opens nothing. */}
-      {onOpenTaskBoard && (
-        <div style={{ borderTop: "1px solid #313244", padding: "4px 6px", flexShrink: 0 }}>
-          <button
-            data-testid="task-board-button"
-            onClick={onOpenTaskBoard}
-            style={footerButtonStyle}
-            onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.background = "#1e1e2e"; }}
-            onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}
-            title="Open the task board"
-          >
-            <ClipboardDocumentListIcon style={{ width: 12, height: 12 }} />
-            <span style={{ flex: 1, textAlign: "left" }}>Tasks</span>
-          </button>
-          {inProgressTasks}
-        </div>
-      )}
 
       {/* ── REPOS (footer affordance) ──
           The repo list used to live here as a `maxHeight: 40vh` panel, i.e. up

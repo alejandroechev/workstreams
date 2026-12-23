@@ -6,7 +6,6 @@ import { TauriBackend } from "./backend/tauri-backend";
 import { MemoryBackend } from "./backend/memory-backend";
 import { applyDemoSeed, type DemoMemorySeed } from "./backend/demo-seed";
 import type { Backend } from "./backend/types";
-import { _setFeatureFlagOverrideForTests } from "./domain/feature-flags";
 import { ensureLocalMonacoLoader } from "./files/monacoLoaderConfig";
 import "@xterm/xterm/css/xterm.css";
 import "./styles/theme.css";
@@ -34,12 +33,6 @@ const backend = await makeBackend();
 
 if (isE2E && typeof window !== "undefined") {
   (window as unknown as { __WS_BACKEND__?: unknown }).__WS_BACKEND__ = backend;
-  // E2E seam for flag-gated features. A spec sets __WS_FEATURE_FLAGS__ in an
-  // init script (before this module runs) to exercise a feature that ships
-  // disabled. Kept behind isE2E so a production build can never flip flags
-  // from the page.
-  const forced = (window as unknown as { __WS_FEATURE_FLAGS__?: boolean }).__WS_FEATURE_FLAGS__;
-  if (typeof forced === "boolean") _setFeatureFlagOverrideForTests(forced);
 }
 
 // E2E seam for the phone companion (ADR 033). A spec sets
@@ -78,33 +71,6 @@ if (isE2E && typeof window !== "undefined") {
       },
       devBuild: false,
     });
-  }
-}
-
-// The Rust Pocket relay (ADR 042) runs for the app's lifetime; it connects only
-// while paired, and never in development builds. E2E: a spec sets
-// __WS_LEARNING_E2E__ (settings entries) and gets an in-memory phone peer and
-// the signer; the native ledger is the spec's learning_enqueue/learning_job
-// invoke handlers.
-{
-  const seam = window as unknown as {
-    __WS_LEARNING_E2E__?: Record<string, string>;
-    __WS_LEARNING_PHONE__?: unknown;
-    __WS_LEARNING_SIGN__?: unknown;
-  };
-  const { startLearningService } = await import("./learning/service");
-  if (isE2E && seam.__WS_LEARNING_E2E__) {
-    const [{ createInMemoryLearningHub }, { createMemorySettingsStore }, { sign }] = await Promise.all([
-      import("./learning/doc"),
-      import("./companion/settings"),
-      import("./learning/protocol"),
-    ]);
-    const hub = createInMemoryLearningHub();
-    seam.__WS_LEARNING_PHONE__ = hub.peer();
-    seam.__WS_LEARNING_SIGN__ = sign;
-    startLearningService({ store: createMemorySettingsStore(seam.__WS_LEARNING_E2E__), connect: async () => hub.peer(), devBuild: false });
-  } else if (!isE2E) {
-    startLearningService();
   }
 }
 

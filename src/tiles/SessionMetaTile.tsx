@@ -42,7 +42,6 @@ interface Props {
   isFocused: boolean;
   workstreamDir?: string;
   linkedSessionIds?: string[];
-  workstreamId?: string;
   workstreamVisible?: boolean;
   configJson?: string;
   onConfigChange?: (configJson: string) => void;
@@ -84,7 +83,7 @@ function isRelevantFile(filePath: string): boolean {
   return true;
 }
 
-export default function SessionMetaTile({ tileId: _tileId, isFocused, workstreamDir, linkedSessionIds, workstreamId, workstreamVisible = true, configJson, onConfigChange }: Props) {
+export default function SessionMetaTile({ tileId: _tileId, isFocused, workstreamDir, linkedSessionIds, workstreamVisible = true, configJson, onConfigChange }: Props) {
   const backend = useBackend();
   const [items, setItems] = useState<CopilotConfigItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -905,7 +904,6 @@ export default function SessionMetaTile({ tileId: _tileId, isFocused, workstream
           x={contextMenu.x}
           y={contextMenu.y}
           path={contextMenu.path}
-          workstreamId={workstreamId ?? null}
           onClose={() => setContextMenu(null)}
           onNewFile={contextMenu.createDir ? (name) => createStateEntry(contextMenu.createDir!, "file", name) : undefined}
           onNewFolder={contextMenu.createDir ? (name) => createStateEntry(contextMenu.createDir!, "folder", name) : undefined}

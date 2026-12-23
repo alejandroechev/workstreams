@@ -1,8 +1,6 @@
 // @test-skip: Thin layout wrapper; AddTileMenu (the only logic-bearing child) has its own tests.
-import type { ReactNode } from "react";
 import { ViewColumnsIcon } from "@heroicons/react/24/outline";
 import AddTileMenu from "./AddTileMenu";
-import { isTileTypeEnabled } from "../domain/feature-flags";
 import { supportsWsl, terminalTileLabel, shortcutLabel } from "../domain/platform";
 import { shortcutForMenuKey } from "../domain/keyboard";
 import type { TileIconKey } from "./tile-icons";
@@ -26,10 +24,7 @@ interface Props {
   onAddWslTerminal?: () => void;
   onAddExplorer?: () => void;
   onAddSessionMeta?: () => void;
-  onAddWorkbench?: () => void;
   onAddPlan?: () => void;
-  onAddCodeReview?: () => void;
-  onAddWalkthrough?: () => void;
   onAddDiagram?: () => void;
   /** A Pair Pilot tile (ADR 051). */
   onAddPairPilot?: () => void;
@@ -38,14 +33,6 @@ interface Props {
   /** The stacked (horizontal) side-by-side button, next to the vertical one. */
   onToggleSideBySideHorizontal?: () => void;
   onOpenSettings?: () => void;
-  /**
-   * Slot for the active workstream's quick-note bar.
-   *
-   * Passed in as a node rather than wired here so the tiling layer keeps no
-   * dependency on tasks; it renders nothing when the workstream has no bound
-   * task, so the bar does not reserve space for it.
-   */
-  quickNote?: ReactNode;
 }
 
 // Icon-only chrome buttons (settings, fullscreen, side-by-side) — beefier
@@ -78,17 +65,13 @@ export default function StatusBar({
   onAddWslTerminal,
   onAddExplorer,
   onAddSessionMeta,
-  onAddWorkbench,
   onAddPlan,
-  onAddCodeReview,
-  onAddWalkthrough,
   onAddDiagram,
   onAddPairPilot,
   onToggleFullscreen,
   onToggleSideBySide,
   onToggleSideBySideHorizontal,
   onOpenSettings,
-  quickNote,
 }: Props) {
   // One button per orientation: highlighted only when its orientation is the
   // active split, or the one being picked.
@@ -137,10 +120,7 @@ export default function StatusBar({
     { key: "wsl", label: "WSL Terminal", icon: "terminal", shortcut: shortcutForMenuKey("wsl"), onSelect: onAddWslTerminal, gated: !supportsWsl() },
     { key: "explorer", label: "Repo Explorer", icon: "folder", shortcut: shortcutForMenuKey("explorer"), onSelect: onAddExplorer },
     { key: "meta", label: "Session Meta", icon: "info", shortcut: shortcutForMenuKey("meta"), onSelect: onAddSessionMeta },
-    { key: "workbench", label: "Workbench", icon: "beaker", shortcut: shortcutForMenuKey("workbench"), onSelect: onAddWorkbench },
     { key: "plan", label: "Plan", icon: "plan", shortcut: shortcutForMenuKey("plan"), onSelect: onAddPlan },
-    { key: "code-review", label: "Code Review", icon: "code", shortcut: shortcutForMenuKey("code-review"), onSelect: onAddCodeReview, gated: !isTileTypeEnabled("code_review") },
-    { key: "walkthrough", label: "Code Walkthrough", icon: "code", shortcut: shortcutForMenuKey("walkthrough"), onSelect: onAddWalkthrough, gated: !isTileTypeEnabled("debug_walkthrough") },
     { key: "diagram", label: "Diagram", icon: "diagram", shortcut: shortcutForMenuKey("diagram"), onSelect: onAddDiagram },
     { key: "pair-pilot", label: "Pair Pilot", icon: "pair", onSelect: onAddPairPilot },
   ];
@@ -178,11 +158,6 @@ export default function StatusBar({
           <span style={{ color: "#cba6f7" }}>{sideBySideOrientation === "horizontal" ? "⊟ Stacked" : "◫ Side-by-side"}</span>
         )}
       </div>
-      {/* Rendered directly, with no wrapper. A wrapper would be truthy even
-          when the note itself renders null, so a workstream with no bound task
-          would still reserve width in the bar. */}
-      {quickNote}
-
       <div style={{ display: "flex", gap: 4, alignItems: "center", flexShrink: 0 }}>
         <AddTileMenu items={menuItems} disabled={disabled} />
         {onOpenSettings && (

@@ -1,12 +1,15 @@
 ---
 id: "035"
-status: Accepted
+status: Superseded
 date: 2026-10-09
+superseded_by: "066"
 ---
 
 # ADR 035: Hiding the Code Review, Code Walkthrough and Goal Loop tiles
 
 ## Status
+
+**Superseded** by [ADR 066](066-remove-unused-features.md) (2026-12-23): the hidden Code Review and Code Walkthrough tiles were deleted, with the sunset flags.
 
 Accepted (2026-10-09). Hidden, not deleted. Extends the sunset-flag pattern of
 [ADR 028](028-sunsetting-the-task-board.md) and amends

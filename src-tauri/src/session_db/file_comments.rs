@@ -1,11 +1,11 @@
 //! Inline **file comments** stored in the bound Copilot session's `session.db`
-//! (unify-commenting). Sibling of the review store in `super`: same session-DB
-//! plumbing (`open_session_db_rw`, `resolve_bound_session`), a dedicated
-//! `file_comments` table, and the same reviewer↔agent reply/status model as
-//! Code Review so the agent can read/reply via its native `sql` tool (no MCP).
+//! (unify-commenting). Uses the session-DB plumbing in `super`
+//! (`open_session_db_rw`, `resolve_bound_session`), a dedicated `file_comments`
+//! table, and a reviewer↔agent reply/status model so the agent can read/reply
+//! via its native `sql` tool (no MCP).
 //!
 //! Repo-relative `file` paths (portable + what the agent sees). A linked
-//! session is a prerequisite, exactly like Code Review.
+//! session is a prerequisite.
 
 use crate::AppState;
 use rusqlite::Connection;

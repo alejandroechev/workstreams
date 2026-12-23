@@ -365,6 +365,39 @@ test("AT-12: templates are files: built-ins listed, a broken file named with its
   expect(listed.find((t) => t.id === "weekly-digest")!.template!.steps.map((s) => s.id)).toEqual(["task"]);
 });
 
+/** A user template with an error, whose file the setup form offers to edit. */
+async function seedBrokenTemplate(page: Page) {
+  const path = "~/.workstreams/pipelines/broken.yaml";
+  await backend(page, "seedFile", path, "steps:\n  - type: nope\n");
+  await pipes(page, "seedTemplateFile", { id: "broken", name: "broken", builtin: false, path, template: null, errors: ["steps[0].type: must be prompt or gate"] });
+  await page.evaluate(() => (window as unknown as { __WS_EMIT__: (e: string) => void }).__WS_EMIT__("state-changed"));
+  await page.getByTestId("pipeline-template").selectOption("feature");
+  await page.getByTestId("pipeline-template").selectOption("one-task");
+}
+const openTab = (page: Page, name: string) => page.locator(`[data-testid="open-file-tab"][data-path$="${name}"]`);
+
+test("ADR 066: a template's Edit link opens it in a new Repo Explorer when the workstream has none", async ({ page }) => {
+  await start(page, { tiles: [{ type: "pipeline", title: "Pipeline", config: {} }] });
+  await seedBrokenTemplate(page);
+  await expect(page.locator("[data-tile-id]")).toHaveCount(1);
+  await page.getByTestId("pipeline-template-fix-broken").click();
+  await expect(page.locator("[data-tile-id]")).toHaveCount(2);
+  await expect(openTab(page, "broken.yaml")).toHaveAttribute("data-active", "true");
+  const explorerTile = page.locator("[data-tile-id]").filter({ has: openTab(page, "broken.yaml") });
+  await expect(explorerTile).toHaveAttribute("data-focused", "true");
+});
+
+test("ADR 066: a template's Edit link opens it in the workstream's Repo Explorer, adding no tile", async ({ page }) => {
+  await start(page, { tiles: [{ type: "pipeline", title: "Pipeline", config: {} }, explorer] });
+  await seedBrokenTemplate(page);
+  await expect(page.locator("[data-tile-id]")).toHaveCount(2);
+  await page.getByTestId("pipeline-template-fix-broken").click();
+  await expect(openTab(page, "broken.yaml")).toHaveAttribute("data-active", "true");
+  await expect(page.locator("[data-tile-id]")).toHaveCount(2);
+  const explorerTile = page.locator("[data-tile-id]").filter({ hasText: "Repo Explorer" }).first();
+  await expect(explorerTile).toHaveAttribute("data-focused", "true");
+});
+
 test("AT-13: one Pipeline view shows every step, the current messages, past runs and the plan graph", async ({ page }) => {
   await start(page, { tiles: [{ type: "pipeline", title: "Pipeline", config: {} }] });
   await page.getByTestId("pipeline-template").selectOption("feature");

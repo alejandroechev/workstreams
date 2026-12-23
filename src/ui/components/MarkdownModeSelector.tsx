@@ -8,8 +8,8 @@ import type { MarkdownViewState, ViewMode } from "../../files/FileEditorView";
  * buttons so a user can jump straight to any mode in one click. The Slides
  * segment is only shown when the file can be presented (markdown).
  *
- * Rendered by the markdown-hosting tiles (Repo Explorer, Workbench,
- * Session Meta, Plan); `testIdPrefix` keeps their data-testids unique.
+ * Rendered by the markdown-hosting tiles (Repo Explorer, Session Meta,
+ * Plan); `testIdPrefix` keeps their data-testids unique.
  * `answer` adds a leading Answer segment (the Plan tile's grill, ADR 034);
  * while it is active none of the file's own modes is.
  */

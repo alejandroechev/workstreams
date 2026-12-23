@@ -1,12 +1,15 @@
 ---
 id: "042"
-status: Accepted
+status: Superseded
 date: 2026-11-16
+superseded_by: "066"
 ---
 
 # ADR 042: The Rust Pocket learning service
 
 ## Status
+
+**Superseded** by [ADR 066](066-remove-unused-features.md) (2026-12-23): the learning service, its `learning.*` agent commands and the `learning_jobs` table were removed.
 
 Accepted (2026-11-16).
 

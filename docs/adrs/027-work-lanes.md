@@ -11,7 +11,7 @@ date: 2026-09-14
 Accepted (2026-09-14). **Lanes were superseded by topics and tags in
 [ADR 063](063-topics-and-starting-workstreams.md)**; the filter stops were
 **superseded by [ADR 065](065-sidebar-lists-live-work-only.md)** (no stops, a
-Loaded chip, archived never listed); sorting and guarded unarchiving still hold.
+Loaded chip, archived never listed); sorting and guarded unarchiving still hold. The `work_lanes` table was dropped by [ADR 066](066-remove-unused-features.md) once its lanes had become tags.
 
 ## Context
 

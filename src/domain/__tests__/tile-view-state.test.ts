@@ -119,14 +119,14 @@ describe("parseViewState", () => {
     )).toEqual({});
   });
 
-  it("session_meta and workbench accept mdViewMode 'present' + slideIndex", () => {
+  it("session_meta and repo_explorer accept mdViewMode 'present' + slideIndex", () => {
     expect(parseViewState(
       JSON.stringify({ viewState: { mdViewMode: "present", slideIndex: 1 } }),
       "session_meta",
     )).toEqual({ mdViewMode: "present", slideIndex: 1 });
     expect(parseViewState(
       JSON.stringify({ viewState: { mdViewMode: "edit", slideIndex: 2 } }),
-      "workbench",
+      "repo_explorer",
     )).toEqual({ mdViewMode: "edit", slideIndex: 2 });
   });
 
@@ -154,13 +154,6 @@ describe("parseViewState", () => {
       filePath: "x.md",
       dbTable: "todos",
     });
-  });
-
-  it("workbench picks only viewingPath", () => {
-    const config = JSON.stringify({
-      viewState: { viewingPath: "C:\\a.ts", activeTab: "ignored" },
-    });
-    expect(parseViewState(config, "workbench")).toEqual({ viewingPath: "C:\\a.ts" });
   });
 
   it("plan picks activeTab only (legacy history fields silently dropped)", () => {

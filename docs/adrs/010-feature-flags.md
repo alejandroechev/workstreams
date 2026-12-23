@@ -1,12 +1,15 @@
 ---
 id: "010"
-status: Accepted
+status: Superseded
 date: 2026-06-08
+superseded_by: "066"
 ---
 
 # ADR 010 — Feature flags for optional tiles
 
 ## Status
+
+**Superseded** by [ADR 066](066-remove-unused-features.md) (2026-12-23): the flag registry (`src/domain/feature-flags.ts`) was deleted with the last flagged features; there are no feature flags left.
 
 Accepted (2026-06-08). **Updated 2026-07-08:** the `diff-review` flag was
 removed when the Diff Review tile was retired (ADR 007). `plan-tile` is now the

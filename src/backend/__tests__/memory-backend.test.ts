@@ -151,7 +151,7 @@ describe("MemoryBackend", () => {
     it("only lists tiles for the given workstream", async () => {
       const ws2 = await backend.createWorkstream("Other WS", "D:\\");
       await backend.createTile(wsId, "terminal", "T1", "{}");
-      await backend.createTile(ws2.id, "code_viewer", "C1", "{}");
+      await backend.createTile(ws2.id, "plan", "C1", "{}");
 
       const tiles1 = await backend.listTiles(wsId);
       expect(tiles1).toHaveLength(1);
@@ -159,7 +159,7 @@ describe("MemoryBackend", () => {
 
       const tiles2 = await backend.listTiles(ws2.id);
       expect(tiles2).toHaveLength(1);
-      expect(tiles2[0].tile_type).toBe("code_viewer");
+      expect(tiles2[0].tile_type).toBe("plan");
     });
 
     it("deletes a tile", async () => {

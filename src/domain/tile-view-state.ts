@@ -9,7 +9,7 @@ import { parseTabs, type OpenTabs } from "./open-tabs";
  * config_json values (which don't have viewState) round-trip cleanly.
  *
  * Source of truth: this module. Consumers (RepoExplorerTile,
- * SessionMetaTile, WorkbenchTile, PlanTile) should only import the
+ * SessionMetaTile, PlanTile) should only import the
  * types + helpers from here, not handle the JSON shape themselves.
  */
 
@@ -46,12 +46,6 @@ export interface SessionMetaViewState {
   slideIndex?: number;
 }
 
-export interface WorkbenchViewState {
-  viewingPath?: string;
-  mdViewMode?: "preview" | "edit" | "present";
-  slideIndex?: number;
-}
-
 export interface PlanViewState {
   activeTab?: string;
 }
@@ -59,7 +53,6 @@ export interface PlanViewState {
 export type AnyViewState =
   | { kind: "repo_explorer"; state: RepoExplorerViewState }
   | { kind: "session_meta"; state: SessionMetaViewState }
-  | { kind: "workbench"; state: WorkbenchViewState }
   | { kind: "plan"; state: PlanViewState };
 
 /**
@@ -125,7 +118,7 @@ function sanitize<K extends AnyViewState["kind"]>(
     if (typeof v === "string" && v.length > 0) out[k] = v;
   };
   // Shared markdown present-mode fields, used by every tile that hosts the
-  // markdown viewer (repo_explorer, session_meta, workbench).
+  // markdown viewer (repo_explorer, session_meta).
   const mdPresentFields = () => {
     if (raw.mdViewMode === "preview" || raw.mdViewMode === "edit" || raw.mdViewMode === "present") {
       out.mdViewMode = raw.mdViewMode;
@@ -158,10 +151,6 @@ function sanitize<K extends AnyViewState["kind"]>(
       str("activeTab");
       str("filePath");
       str("dbTable");
-      mdPresentFields();
-      break;
-    case "workbench":
-      str("viewingPath");
       mdPresentFields();
       break;
     case "plan":

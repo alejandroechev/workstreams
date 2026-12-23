@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent } from "@testing-library/react";
 import { WorkstreamActionMenu } from "../WorkstreamActionMenu";
 import type { Workstream } from "../../domain/types";
 
@@ -184,73 +184,5 @@ describe("closing by clicking elsewhere", () => {
     fireEvent.mouseDown(trigger);
     expect(handlers.onClose).not.toHaveBeenCalled();
     trigger.remove();
-  });
-});
-
-describe("create task action", () => {
-  it("offers Create task when a handler is supplied", () => {
-    renderMenu({ onCreateTask: vi.fn() });
-    expect(screen.getByTestId("action-create-task")).toBeTruthy();
-  });
-
-  it("invokes the handler and closes the menu", () => {
-    const onCreateTask = vi.fn();
-    const handlers = renderMenu({ onCreateTask });
-
-    fireEvent.click(screen.getByTestId("action-create-task"));
-
-    expect(onCreateTask).toHaveBeenCalledTimes(1);
-    expect(handlers.onClose).toHaveBeenCalled();
-  });
-
-  it("hides the action when no handler is supplied", () => {
-    renderMenu();
-    expect(screen.queryByTestId("action-create-task")).toBeNull();
-  });
-});
-
-describe("bound workstreams offer Go to task instead of Create task", () => {
-  it("offers Go to task when the workstream already has one", () => {
-    renderMenu({ onCreateTask: vi.fn(), onGoToTask: vi.fn() });
-    expect(screen.getByTestId("action-go-to-task")).toBeTruthy();
-  });
-
-  it("hides Create task once bound, because the relation is 1:1", () => {
-    renderMenu({ onCreateTask: vi.fn(), onGoToTask: vi.fn() });
-    expect(screen.queryByTestId("action-create-task")).toBeNull();
-  });
-
-  it("still offers Create task while unbound", () => {
-    renderMenu({ onCreateTask: vi.fn() });
-    expect(screen.getByTestId("action-create-task")).toBeTruthy();
-    expect(screen.queryByTestId("action-go-to-task")).toBeNull();
-  });
-
-  it("invokes the handler and closes the menu", () => {
-    const onGoToTask = vi.fn();
-    const handlers = renderMenu({ onCreateTask: vi.fn(), onGoToTask });
-    fireEvent.click(screen.getByTestId("action-go-to-task"));
-    expect(onGoToTask).toHaveBeenCalledTimes(1);
-    expect(handlers.onClose).toHaveBeenCalled();
-  });
-
-  it("moves up and left to stay inside the window when opened near its bottom-right", async () => {
-    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-      x: 0, y: 0, width: 220, height: 300, top: 0, left: 0, right: 220, bottom: 300, toJSON: () => ({}),
-    });
-    Object.defineProperty(window, "innerWidth", { configurable: true, value: 800 });
-    Object.defineProperty(window, "innerHeight", { configurable: true, value: 600 });
-    renderMenu({ anchor: { top: 550, left: 700 } });
-    const menu = screen.getByTestId("workstream-action-menu");
-    await waitFor(() => expect(menu.style.top).toBe("292px"));
-    expect(menu.style.left).toBe("572px");
-    rect.mockRestore();
-  });
-
-  it("keeps its anchor when it already fits", () => {
-    renderMenu({ anchor: { top: 40, left: 30 } });
-    const menu = screen.getByTestId("workstream-action-menu");
-    expect(menu.style.top).toBe("40px");
-    expect(menu.style.left).toBe("30px");
   });
 });

@@ -4,7 +4,7 @@
  *
  * Drives the imported-review loop headlessly against a real temp SQLite
  * `session.db`, mirroring how the Rust backend
- * (`src-tauri/src/code_review/file_comments.rs`), the `ado-file-comments`
+ * (`src-tauri/src/session_db/file_comments.rs`), the `ado-file-comments`
  * importer, and the agent's built-in `sql` tool share ONE table — no MCP, no
  * Tauri runtime.
  *
@@ -21,7 +21,7 @@
  *                orphan the thread by removing its replies
  *
  * The schema is copied verbatim from
- * `src-tauri/src/code_review/file_comments.rs::ensure_file_comments_schema`
+ * `src-tauri/src/session_db/file_comments.rs::ensure_file_comments_schema`
  * so this smoke and the app stay in lockstep.
  */
 

@@ -143,25 +143,6 @@ test.describe("inline comment interactivity", () => {
     await copy.click({ timeout: 5_000 });
   });
 
-  test("Code Review thread Resolve button is clickable and flips the status", async ({ page }) => {
-    await openCase(page, "review-thread");
-
-    const resolve = page.locator('[data-testid="resolve"]');
-    await expect(resolve).toBeVisible();
-
-    const covered = await page.evaluate(() => {
-      const el = document.querySelector('[data-testid="resolve"]');
-      if (!el) return true;
-      const r = el.getBoundingClientRect();
-      const top = document.elementFromPoint(Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2));
-      return !(top && (el === top || el.contains(top) || top.contains(el)));
-    });
-    expect(covered, "Resolve button is occluded by a Monaco layer").toBe(false);
-
-    await resolve.click({ timeout: 5_000 });
-    await expect(page.locator('[data-testid="thread-status"]').first()).toHaveText("Resolved");
-  });
-
   test("Repo Explorer Unstaged diff renders editable file-comment threads", async ({ page }) => {
     await page.goto("/?harness=diff-comment-zone", { waitUntil: "networkidle" });
     await expect(page.locator('[data-testid="harness-case"]')).toBeVisible();

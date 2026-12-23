@@ -14,7 +14,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useBackend } from "../backend/context";
 import { detectLanguage } from "../domain/tile-config";
 import { joinPath, defaultRootDir, parentDir } from "../domain/platform";
-import { subscribeWalkthroughNavigate } from "../domain/walkthrough-nav";
+import { subscribeExplorerNavigate } from "../domain/explorer-nav";
 import { diffFileCommentable, diffModeEditable } from "../domain/diff-edit";
 import { fileBufferRegistry } from "../files/FileBufferRegistry";
 import { FileCommentsLayer } from "../files/FileCommentsLayer";
@@ -427,8 +427,6 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
   // that file).
   const pendingRevealLineRef = useRef<{ path: string; line: number } | null>(null);
 
-  const [walkthroughLine, setWalkthroughLine] = useState<number | null>(null);
-
   const containerRef = useRef<HTMLDivElement>(null);
 
   const loadDir = useCallback(async (dir: string) => {
@@ -477,7 +475,7 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
 
 
   // Blob with the right MIME, and creates an object URL. The shared
-  // makeAudioBlobUrl helper is also used by Meta and Workbench tiles.
+  // makeAudioBlobUrl helper is also used by the Meta tile.
   const loadAudioFile = useCallback(async (audioPath: string): Promise<{ url: string; bytes: ArrayBuffer; size: number }> => {
     const b64 = await invoke<string>("read_file_base64", { path: audioPath });
     const r = makeAudioBlobUrl(audioPath, b64);
@@ -507,7 +505,7 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
   const openFile = useCallback(async (
     path: string,
     navMode: "push" | "replace" | "none" = "push",
-    // Casual opens (tree, links, Ctrl+P, search, walkthroughs) reuse the preview tab.
+    // Casual opens (tree, links, Ctrl+P, search, other tiles) reuse the preview tab.
     // "activate" selects an existing tab without adding, replacing or closing any.
     intent: OpenIntent | "activate" | "none" = "preview",
   ) => {
@@ -517,10 +515,9 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
     const seq = ++openSeqRef.current;
     const stale = () => seq !== openSeqRef.current;
     pendingOpenRef.current = { seq, path: trimmedPath };
-    // A one-shot line reveal (search, walkthrough) belongs to its file; leaving the file spends it.
+    // A one-shot line reveal (search, comments) belongs to its file; leaving the file spends it.
     if (pendingRevealLineRef.current && pendingRevealLineRef.current.path !== trimmedPath) {
       pendingRevealLineRef.current = null;
-      setWalkthroughLine(null);
     }
     if (intent === "activate") setOpenTabs((t) => (t.tabs.some((x) => x.path === trimmedPath) ? activateTab(t, trimmedPath) : t));
     else if (intent !== "none") setOpenTabs((t) => openTab(t, trimmedPath, intent));
@@ -648,15 +645,12 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
     // Don't clear activeDiffMode here — it persists from browse diff selection.
   }, [entries, loadAudioFile]);
 
-  // Follow a code walkthrough. The controller tile owns the trace and step
-  // order; this tile just reveals whatever line it is told to. Events are
-  // filtered by tile id so only the explicitly-bound explorer reacts — several
+  // Open a file another tile asked for (e.g. a pipeline template). Events are
+  // filtered by tile id so only the targeted explorer reacts — several
   // explorers can be open, and the others must stay where the user left them.
   useEffect(() => {
-    return subscribeWalkthroughNavigate((payload) => {
+    return subscribeExplorerNavigate((payload) => {
       if (payload.explorerTileId !== tileId) return;
-      pendingRevealLineRef.current = { path: payload.path, line: payload.line };
-      setWalkthroughLine(payload.line);
       void openFile(payload.path);
     });
   }, [tileId, openFile]);
@@ -767,7 +761,6 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
     setFocusEditorPath(opts.focus ? path : null);
     // Returning to a tab restores its own place, not an old reveal request.
     pendingRevealLineRef.current = null;
-    setWalkthroughLine(null);
     // Tab keys work from Diff too: leave it, dropping any diff load in flight.
     if (latest.current.activeDiffMode) {
       diffRequestEpochRef.current += 1;
@@ -1764,7 +1757,6 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
           y={contextMenu.y}
           path={contextMenu.path}
           isDir={contextMenu.isDir}
-          workstreamId={workstreamId ?? null}
           onClose={() => setContextMenu(null)}
           onNewFile={(name) => createEntry(contextMenu.isDir ? contextMenu.path : currentDir, "file", name)}
           onNewFolder={(name) => createEntry(contextMenu.isDir ? contextMenu.path : currentDir, "folder", name)}
@@ -2384,7 +2376,6 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
               initialViewMode={mdModes[filePath] ?? (restoredMdRef.current?.path === filePath ? restoredMdRef.current.mode : undefined)}
               initialSlideIndex={restoredMdRef.current?.path === filePath ? restoredMdRef.current.slideIndex : undefined}
               initialRevealLine={pendingRevealLineRef.current?.path === filePath ? pendingRevealLineRef.current.line : undefined}
-              highlightLine={pendingRevealLineRef.current?.path === filePath ? walkthroughLine : null}
               renderMarkdownPreview={(markdownContent) => (
                 <MarkdownView
                   style={markdownContainerStyle}
@@ -2799,7 +2790,7 @@ export default function RepoExplorerTile({ tileId, isFocused, rootDir, initialPa
             onSelect={(comment) => {
               setSelectedCommentId(comment.id);
               const absolute = joinPath(rootDir ?? currentDir, comment.file);
-              // Same reveal channel the Search tab and walkthrough use.
+              // Same reveal channel the Search tab uses.
               pendingRevealLineRef.current = { path: absolute, line: comment.anchor_line_start };
               // Deliberately NOT openFile(): it always setMode()s, which would
               // drop us into the full-tile View branch and destroy this tab's

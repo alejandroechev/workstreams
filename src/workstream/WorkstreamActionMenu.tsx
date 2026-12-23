@@ -12,7 +12,6 @@ import {
   FolderArrowDownIcon,
   RectangleStackIcon,
   MoonIcon,
-  ClipboardDocumentListIcon,
 } from "@heroicons/react/20/solid";
 
 type WorkstreamStatus = Workstream["status"];
@@ -38,17 +37,6 @@ export interface WorkstreamActionMenuProps {
   /** Ask its agent what the topic should keep, then archive. */
   onFinish?: () => void;
   onArchive: () => void;
-  /**
-   * Create a task for this workstream and open it on the board. Optional so
-   * the menu stays renderable without a backend.
-   */
-  onCreateTask?: () => void;
-  /**
-   * Open this workstream's task on the board. Supplied only when one exists;
-   * its presence is what replaces "Create task…", since the task↔workstream
-   * relation is 1:1 and a second one could never be created anyway.
-   */
-  onGoToTask?: () => void;
   /**
    * Stop a loaded workstream's inner tiles/processes without archiving it. The
    * workstream stays in the active list and reverts to the "stopped" (moon)
@@ -81,8 +69,6 @@ export function WorkstreamActionMenu({
   onShowArchived,
   onFinish,
   onArchive,
-  onCreateTask,
-  onGoToTask,
   onCloseWorkstream,
   isLoaded,
   anchor,
@@ -192,24 +178,6 @@ export function WorkstreamActionMenu({
       )}
       {!!archivedCount && onShowArchived && (
         <MenuItem icon={<ArchiveBoxIcon style={iconStyle} />} label={`Archived workstreams (${archivedCount})`} onClick={close(onShowArchived)} testid="action-topic-archived" />
-      )}
-
-      {onGoToTask ? (
-        <MenuItem
-          icon={<ClipboardDocumentListIcon style={iconStyle} />}
-          label="Go to task"
-          onClick={close(onGoToTask)}
-          testid="action-go-to-task"
-        />
-      ) : (
-        onCreateTask && (
-          <MenuItem
-            icon={<ClipboardDocumentListIcon style={iconStyle} />}
-            label="Create task…"
-            onClick={close(onCreateTask)}
-            testid="action-create-task"
-          />
-        )
       )}
 
       <Divider />

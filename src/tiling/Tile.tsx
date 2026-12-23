@@ -9,33 +9,10 @@ import { sideBySideForClick, type SideBySideOrientation } from "../domain/tile-l
 import CopilotSessionTile from "../tiles/CopilotSessionTile";
 import RepoExplorerTile from "../tiles/RepoExplorerTile";
 import SessionMetaTile from "../tiles/SessionMetaTile";
-import WorkbenchTile from "../tiles/WorkbenchTile";
 import PlanTile from "../tiles/PlanTile";
-import CodeReviewTile from "../tiles/CodeReviewTile";
-import DebugWalkthroughTile from "../tiles/DebugWalkthroughTile";
 import DiagramTile from "../tiles/DiagramTile";
 import PairPilotTile from "../tiles/PairPilotTile";
-import { featureDescriptor, isTileTypeEnabled, tileTypeFeature } from "../domain/feature-flags";
 import { shortcutLabel, defaultRootDir } from "../domain/platform";
-
-function DisabledFeaturePlaceholder({ label, requires }: { label: string; requires: string }) {
-  return (
-    <div style={{
-      padding: 24,
-      display: "flex",
-      flexDirection: "column",
-      alignItems: "center",
-      justifyContent: "center",
-      gap: 8,
-      height: "100%",
-      color: "#a6adc8",
-      textAlign: "center",
-    }}>
-      <div style={{ fontSize: 13, fontWeight: 600, color: "#f9e2af" }}>{label} tile is disabled</div>
-      <div style={{ fontSize: 11, color: "#6c7086", maxWidth: 360 }}>{requires}</div>
-    </div>
-  );
-}
 import type { Tile } from "../workstream/types";
 import type { CopilotSessionStats, WorkstreamMode } from "../domain/types";
 import { invoke } from "@tauri-apps/api/core";
@@ -59,10 +36,6 @@ interface TileProps {
    * etc.) when the user can't see the result of the work anyway.
    */
   workstreamVisible?: boolean;
-  /** Repo Explorer tiles in this workstream, for walkthrough binding. */
-  explorerCandidates?: ReadonlyArray<{ id: string; title: string | null }>;
-  /** Current HEAD sha, used to flag a walkthrough trace as stale. */
-  headCommitSha?: string | null;
   /** When true the side-by-side selection checkbox is rendered in the header. */
   selectable?: boolean;
   /** Whether this tile is currently selected for side-by-side. */
@@ -105,8 +78,6 @@ function TileWrapperImpl({
   isSideBySide = false,
   hidden = false,
   workstreamVisible = true,
-  explorerCandidates = [],
-  headCommitSha = null,
   selectable = false,
   isSelected = false,
   onToggleSelect,
@@ -187,13 +158,7 @@ function TileWrapperImpl({
   };
 
   let content: ReactNode;
-  // A tile whose feature is hidden keeps its place in a saved layout but shows
-  // why it is empty, with a close button, instead of mounting.
-  const hiddenFeature = isTileTypeEnabled(tile.tile_type) ? null : tileTypeFeature(tile.tile_type);
-  if (hiddenFeature) {
-    const d = featureDescriptor(hiddenFeature);
-    content = <DisabledFeaturePlaceholder label={d.label} requires={d.requires} />;
-  } else switch (tile.tile_type) {
+  switch (tile.tile_type) {
     case "terminal":
       content = (
         <TerminalTile
@@ -235,24 +200,6 @@ function TileWrapperImpl({
       );
       break;
     }
-    case "code_viewer":
-    case "doc_viewer":
-    case "file_viewer": {
-      const cfg = JSON.parse(tile.config_json || "{}");
-      content = (
-        <RepoExplorerTile
-          tileId={tile.id}
-          isFocused={isFocused}
-          rootDir={workstreamDir || defaultRootDir()}
-          initialPath={cfg.filePath}
-          workstreamId={workstreamId}
-          workstreamVisible={workstreamVisible}
-          configJson={tile.config_json}
-          onConfigChange={(c) => onUpdateTileConfig?.(tile.id, c)}
-        />
-      );
-      break;
-    }
     case "file_explorer":
       content = (
         <RepoExplorerTile
@@ -273,22 +220,9 @@ function TileWrapperImpl({
           isFocused={isFocused}
           workstreamDir={workstreamDir}
           linkedSessionIds={linkedSessionIds}
-          workstreamId={workstreamId}
           workstreamVisible={workstreamVisible}
           configJson={tile.config_json}
           onConfigChange={(c) => onUpdateTileConfig?.(tile.id, c)}
-        />
-      );
-      break;
-    case "workbench":
-      content = (
-        <WorkbenchTile
-          tileId={tile.id}
-          isFocused={isFocused}
-          configJson={tile.config_json}
-          onConfigChange={(cfg) => onUpdateTileConfig?.(tile.id, cfg)}
-          workstreamId={workstreamId}
-          workstreamVisible={workstreamVisible}
         />
       );
       break;
@@ -307,47 +241,6 @@ function TileWrapperImpl({
         );
       }
       break;
-    case "code_review": {
-      if (!workstreamId) {
-        content = (
-          <div style={{ padding: 16, color: "#f38ba8" }}>
-            Code Review tile requires a workstream.
-          </div>
-        );
-      } else {
-        content = (
-          <CodeReviewTile
-            tileId={tile.id}
-            isFocused={isFocused}
-            workstreamId={workstreamId}
-            workstreamDir={workstreamDir}
-          />
-        );
-      }
-      break;
-    }
-    case "debug_walkthrough": {
-      {
-        const cfg = (() => {
-          try { return JSON.parse(tile.config_json || "{}"); } catch { return {}; }
-        })();
-        content = (
-          <DebugWalkthroughTile
-            tileId={tile.id}
-            workstreamId={workstreamId ?? null}
-            explorerCandidates={explorerCandidates}
-            boundExplorerId={cfg.bound_explorer_id ?? null}
-            onBindExplorer={(explorerTileId) =>
-              onUpdateTileConfig?.(tile.id, JSON.stringify({ ...cfg, bound_explorer_id: explorerTileId }))
-            }
-            headCommitSha={headCommitSha ?? null}
-            workstreamDir={workstreamDir ?? null}
-            linkedSessionIds={linkedSessionIds}
-          />
-        );
-      }
-      break;
-    }
     case "diagram":
       content = (
         <DiagramTile

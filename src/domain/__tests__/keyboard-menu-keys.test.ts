@@ -35,9 +35,6 @@ describe("tile-creation menu keys", () => {
     expect(shortcutForMenuKey("wsl")).toBe(shortcutLabel("W"));
     expect(shortcutForMenuKey("explorer")).toBe(shortcutLabel("R"));
     expect(shortcutForMenuKey("meta")).toBe(shortcutLabel("M"));
-    expect(shortcutForMenuKey("workbench")).toBe(shortcutLabel("B"));
     expect(shortcutForMenuKey("plan")).toBe(shortcutLabel("P"));
-    expect(shortcutForMenuKey("code-review")).toBe(shortcutLabel("A"));
-    expect(shortcutForMenuKey("walkthrough")).toBe(shortcutLabel("D"));
   });
 });

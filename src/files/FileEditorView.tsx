@@ -35,7 +35,7 @@ export type ViewMode = "preview" | "edit" | "present";
 /**
  * View-state descriptor emitted to host tiles so they can render an external
  * toolbar with a three-way mode selector (Edit / Preview / Slides). Shared so
- * the three markdown-hosting tiles (Repo Explorer, Workbench, Session Meta)
+ * the markdown-hosting tiles (Repo Explorer, Session Meta)
  * all type their `editorViewState` identically.
  */
 export interface MarkdownViewState {
@@ -76,7 +76,7 @@ export interface FileEditorViewProps extends FileCommentActions {
   /**
    * When false, the internal header (Back / title / Edit) is hidden. The
    * parent is expected to render its own toolbar with equivalent affordances.
-   * Defaults to true for back-compat with Workbench / SessionMeta callers.
+   * Defaults to true for back-compat with SessionMeta callers.
    */
   showHeader?: boolean;
   /**
@@ -113,12 +113,6 @@ export interface FileEditorViewProps extends FileCommentActions {
    * editor goes away and (throttled) while the user scrolls or moves the cursor.
    */
   onEditorViewStateChange?: (viewState: unknown, place: { line: number; cursorLine: number; cursorColumn: number }) => void;
-  /**
-   * Line to mark as the code walkthrough's current step. Distinct from
-   * `initialRevealLine`, which only scrolls: the highlight persists while the
-   * user scrolls away, so they can see where the trace is when they come back.
-   */
-  highlightLine?: number | null;
   /**
    * Inline file comments to render as Monaco view zones below their anchor.
    * Only used when `commentsEnabled` is true and the editor is mounted.
@@ -233,7 +227,6 @@ export function FileEditorView({
   autoFocus = false,
   initialPlace,
   onEditorViewStateChange,
-  highlightLine = null,
   comments = [],
   commentsEnabled = false,
   focusedCommentId = null,
@@ -485,36 +478,6 @@ export function FileEditorView({
       editor.setPosition({ lineNumber: line, column: 1 });
     }
   }, [initialRevealLine, editorReadyToken]);
-
-  // Mark the walkthrough's current step with a whole-line decoration. Kept
-  // separate from the reveal effect above because reveal is a one-shot scroll
-  // while this must survive the user scrolling elsewhere — that persistence is
-  // what makes "wander off and come back" workable.
-  const highlightCollectionRef = useRef<MonacoNs.editor.IEditorDecorationsCollection | null>(null);
-  useEffect(() => {
-    const editor = editorRef.current;
-    if (!editor) return;
-    if (!highlightCollectionRef.current) {
-      // Guard the API rather than assume it: Monaco is loaded dynamically and
-      // decoration collections are a newer addition, so an older build (or a
-      // narrower test double) may not provide it. Losing the highlight is an
-      // acceptable degradation; taking the editor down is not.
-      if (typeof editor.createDecorationsCollection !== "function") return;
-      highlightCollectionRef.current = editor.createDecorationsCollection([]);
-    }
-    const collection = highlightCollectionRef.current;
-    if (typeof highlightLine !== "number" || highlightLine < 1) {
-      collection.clear();
-      return;
-    }
-    const line = Math.max(1, Math.floor(highlightLine));
-    collection.set([
-      {
-        range: { startLineNumber: line, startColumn: 1, endLineNumber: line, endColumn: 1 },
-        options: { isWholeLine: true, className: "ws-walkthrough-current-line" },
-      },
-    ]);
-  }, [highlightLine, editorReadyToken]);
 
   // ─── Live font-size updates from global app settings ──────────────────
   useEffect(() => {

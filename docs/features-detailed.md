@@ -409,16 +409,20 @@ Terminal and Copilot tiles resize xterm and the underlying PTY as one
 operation, so a wrapped command line keeps its first row visible and the cursor
 stays over the character it is actually on while you edit.
 
-## Code viewer tiles
+## Code editor
 
-Monaco Editor with syntax highlighting for 20+ languages, plus the editable
-behaviour described under "Editable text files".
+Files open in the Repo Explorer (and Session Meta) in Monaco Editor, with
+syntax highlighting for 20+ languages, plus the editable behaviour described
+under "Editable text files". A tile that points at a file (a pipeline
+template's **Edit** link) opens it in the workstream's Repo Explorer, adding one
+when the workstream has none
+([ADR 066](adrs/066-remove-unused-features.md)).
 
 ![Monaco editor with TypeScript syntax highlighting](assets/feature-code-editor.png)
 
-## Doc viewer tiles
+## Markdown rendering
 
-VS Code-style markdown renderer with:
+Markdown files render in a VS Code-style renderer with:
 
 - GFM support and syntax-highlighted code blocks
 - Inline **Mermaid diagrams** with zoom / pan
@@ -527,7 +531,7 @@ lists the same `branch...HEAD` changed-file set as the custom diff picker.
 
 ## Editable text files
 
-Repo Explorer / Session Meta / Workbench file-detail panes use a
+Repo Explorer / Session Meta file-detail panes use a
 Monaco-backed editor with:
 
 - Explicit Ctrl+S plus 10 s debounced auto-save
@@ -657,7 +661,8 @@ the Inbox and the phone) and Feature (Grill, Spec · Acceptance, Plan,
 Implement, Review, Validate, then Before ship, with the Grill and Acceptance
 gates on and the Plan gate off) are built in. Your own are YAML files in
 `~/.workstreams/pipelines/<id>.yaml`; the template list shows invalid ones
-with their errors and an **Edit** link. `workstreams pipeline validate <file>`
+with their errors and an **Edit** link that opens the file in the Repo
+Explorer. `workstreams pipeline validate <file>`
 checks a file, and the `create-pipeline` skill writes one from a description.
 
 **Schedules** use the presets of the old Periodic sessions: hourly, every N
@@ -1028,13 +1033,6 @@ A whiteboard for thinking next to your sessions and code, built on Excalidraw
   `diagram.add_image board=<name> file=<png|jpeg>` places a picture the agent
   already has to the right of the drawing.
 
-## Workbench tile
-
-A per-workstream scratch list of files you're actively working on. Right-click
-on file rows or the open-file toolbar gets the shared file context menu (copy
-path / copy filename / open in system). The opened file's full path is shown
-in the viewer toolbar.
-
 ## App settings
 
 Status-bar gear opens a Settings modal with one tab per section — Fonts,
@@ -1261,23 +1259,6 @@ workstreams agent call ws.create name="Read chunks" type=worktree \
 workstreams agent call ws.create name="Waimea main" type=base_repo repo=<id>
 ```
 
-Pull requests can be linked to a workstream, many-to-many: a workstream often
-carries several PRs, and the same PR is frequently relevant to more than one
-workstream — the one whose branch produced it, and the one reviewing it.
-
-```sh
-workstreams agent call pr.link url=https://dev.azure.com/org/proj/_git/repo/pullrequest/25563 note="review round 2"
-workstreams agent call pr.list
-workstreams agent call pr.unlink url=https://.../pullrequest/25563
-```
-
-The URL is parsed when it is stored, so a typo is rejected while the agent can
-still fix it and a listing can show `repo#25563` instead of the full URL.
-Re-linking is idempotent — the same PR pasted in either Azure DevOps host shape,
-with different casing or a `?_a=…` query string, resolves to one link rather
-than several — and never erases an existing note. This stores the **link only**:
-nothing reads the pull request, its comments or its builds.
-
 **`ws.create` provisions, it does not merely record.** A `type=worktree` request
 runs the same `git worktree add` the UI runs, creates the pinned session tile,
 and returns the resulting directory — so the workstream opens on real code and
@@ -1475,7 +1456,7 @@ See [ADR 011](adrs/011-nonblocking-worktree-ops.md).
 
 ## Present mode (markdown slides)
 
-Any markdown file opened in Repo Explorer, Workbench, or Session Meta can be
+Any markdown file opened in Repo Explorer or Session Meta can be
 presented as a slide deck.
 
 - Use the three-way **mode selector** (Edit / Preview / Slides) in the file
@@ -1505,10 +1486,6 @@ what the app actually does. Do not restate those tables here.
 
 Behaviour the generated table does not capture:
 
-- **Flagged rows.** A row the generated reference marks with a flag name (such
-  as `Alt+D`, flag `debug-walkthrough`) belongs to a retired tile that is
-  hidden by default, so the key does nothing
-  ([ADR 010](adrs/010-feature-flags.md), [ADR 035](adrs/035-hiding-unused-tiles.md)).
 - **Editor guard.** Tile-creation shortcuts are suppressed while a Monaco
   editor has text focus, so typing `w` in a file never spawns a terminal tile.
 - **The `+ Add tile` menu is the in-app cheat sheet.** Each tile type displays
@@ -1542,55 +1519,3 @@ installed and on your `PATH`.
 
 See [ADR 016](adrs/016-macos-support.md) and
 [ADR 017](adrs/017-macos-gui-launch-path.md).
-
-## Rust Pocket learning service
-
-Workstreams compiles and tests answers from the Rust Pocket phone app
-([ADR 042](adrs/042-rust-pocket-learning-service.md)). Each check runs real
-`rustc`/`cargo test` in its own folder (not a sandbox), with timeouts and an
-output cap, and reports each test and each declared constraint. Agents can queue
-a check and read the result:
-
-```sh
-workstreams agent call learning.check request=@- <<'END_OF_REQUEST'
-{"card_id":"even","card_version":"1","harness":{"cases":[{"name":"evens","body":"assert!(is_even(2));"}]},"source":"pub fn is_even(n: i32) -> bool { n % 2 == 0 }"}
-END_OF_REQUEST
-workstreams agent call learning.jobs id=<job-id>
-```
-
-**Pairing.** Settings → Phone has a **Rust Pocket** section under the phone
-companion. *Set up Rust Pocket* creates its document (reusing the companion's
-sync server enrolment when it's the same server) and shows a QR code with a key
-of its own. *Unpair…* and *Pair a new phone…* change only that key; the
-companion stays paired either way, and a request signed with one app's key is
-refused by the other.
-
-**Packs.** Rust Pocket's *Generate pack* asks Workstreams to draft new cards on
-a topic with the same tool-less Copilot, then validates them at once with the
-real compiler: each exercise's reference solution must pass and a deliberately
-wrong answer must fail. The draft, with each card's validation, goes back to
-the phone for review; nothing joins the shelf until you approve it there.
-
-```sh
-workstreams agent call learning.pack request=@- <<'END_OF_REQUEST'
-{"topic":"Slices and arrays"}
-END_OF_REQUEST
-```
-
-**How the phone reaches the Mac.** Requests and results travel through a
-learning document of their own on your SyncEngine server, never the
-companion's. Workstreams accepts only requests signed with the Rust Pocket key
-and at most five minutes old; each attempt runs at most once, and each result
-is signed and bound to the exact request it answers. Rust Pocket must use the
-same sync server; the pairing code names it.
-
-The tutor answers help requests (`nudge`, `hint` or `solution`) with one
-`copilot -p` call that has no tools, so a help request can never run commands
-or edit files. Its reply is read the same way:
-
-```sh
-workstreams agent call learning.help request=@- <<'END_OF_REQUEST'
-{"card_id":"even","card_version":"1","level":"hint","exercise":{"prompt":"Return whether n is even"},"source":"pub fn is_even(n: i32) -> bool { n }"}
-END_OF_REQUEST
-```
-

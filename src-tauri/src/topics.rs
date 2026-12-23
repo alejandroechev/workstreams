@@ -122,6 +122,10 @@ fn err(error: impl std::fmt::Display) -> String {
     format!("DB error: {error}")
 }
 
+fn exists(conn: &Connection, sql: &str) -> rusqlite::Result<bool> {
+    conn.prepare(sql)?.exists([])
+}
+
 fn migrated(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM settings WHERE key = ?1)",
@@ -160,22 +164,42 @@ fn back_up(conn: &Connection) -> rusqlite::Result<()> {
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !migrated(conn)? {
         back_up(conn)?;
+        // Lanes exist only in databases from before topics; a newer database
+        // has neither the table nor the column (ADR 066).
+        let has_lanes = exists(
+            conn,
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'work_lanes'",
+        )?;
+        let has_lane_column = exists(
+            conn,
+            "SELECT 1 FROM pragma_table_info('workstreams') WHERE name = 'lane_id'",
+        )?;
         let tx = conn.unchecked_transaction()?;
+        if has_lanes {
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO tags (id, name, created_at, updated_at)
+                    SELECT id, name, created_at, updated_at FROM work_lanes;",
+            )?;
+        }
         tx.execute_batch(
-            "INSERT OR IGNORE INTO tags (id, name, created_at, updated_at)
-                SELECT id, name, created_at, updated_at FROM work_lanes;
-             INSERT INTO topics (id, name, status, default_project_id, created_at, updated_at)
+            "INSERT INTO topics (id, name, status, default_project_id, created_at, updated_at)
                 SELECT 'topic-' || w.id, w.name,
                     CASE WHEN w.status IN ('archived', 'archiving') THEN 'archived' ELSE 'active' END,
                     (SELECT p.id FROM projects p WHERE p.id = w.project_id), w.created_at, w.updated_at
                 FROM workstreams w WHERE w.topic_id IS NULL;
              INSERT INTO topic_repos (topic_id, project_id)
                 SELECT 'topic-' || w.id, p.id FROM workstreams w JOIN projects p ON p.id = w.project_id
-                WHERE w.topic_id IS NULL;
-             INSERT INTO topic_tags (topic_id, tag_id)
-                SELECT 'topic-' || w.id, t.id FROM workstreams w JOIN tags t ON t.id = w.lane_id
-                WHERE w.topic_id IS NULL;
-             UPDATE workstreams SET topic_id = 'topic-' || id WHERE topic_id IS NULL;",
+                WHERE w.topic_id IS NULL;",
+        )?;
+        if has_lane_column {
+            tx.execute_batch(
+                "INSERT INTO topic_tags (topic_id, tag_id)
+                    SELECT 'topic-' || w.id, t.id FROM workstreams w JOIN tags t ON t.id = w.lane_id
+                    WHERE w.topic_id IS NULL;",
+            )?;
+        }
+        tx.execute_batch(
+            "UPDATE workstreams SET topic_id = 'topic-' || id WHERE topic_id IS NULL;",
         )?;
         tx.execute(
             "INSERT INTO settings (key, value) VALUES (?1, '1')",
@@ -745,6 +769,8 @@ mod tests {
              DROP TRIGGER workstreams_rename_their_topic;
              DELETE FROM settings WHERE key = 'topics.migrated';
              INSERT INTO projects (id, name, directory, created_at, updated_at) VALUES ('p1', 'Repo', '/r', '1', '1');
+             CREATE TABLE work_lanes (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             ALTER TABLE workstreams ADD COLUMN lane_id TEXT REFERENCES work_lanes(id) ON DELETE SET NULL;
              INSERT INTO work_lanes (id, name, created_at, updated_at) VALUES ('l1', 'Personal', '1', '1'), ('l2', 'Unused', '1', '1');
              INSERT INTO workstreams (id, name, status, lane_id, project_id, created_at, updated_at) VALUES
                 ('a', 'Hotels', 'active', 'l1', NULL, '1', '1'),
@@ -796,6 +822,15 @@ mod tests {
             })
             .unwrap();
         assert!(config.contains("copilot_session_id"));
+        let lanes_left = conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE name = 'work_lanes'")
+            .unwrap()
+            .exists([])
+            .unwrap();
+        assert!(
+            !lanes_left,
+            "the lanes are copied first, then their table is retired"
+        );
 
         // A tag deleted later stays deleted: the migration runs once.
         conn.execute("DELETE FROM tags WHERE id = 'l1'", [])

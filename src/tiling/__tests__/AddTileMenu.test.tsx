@@ -48,12 +48,12 @@ describe("AddTileMenu", () => {
     const onSelect = vi.fn();
     const items = [
       ...makeItems(),
-      { key: "code-review", label: "Code Review", icon: "code" as const, shortcut: "Alt+A", onSelect },
+      { key: "diagram", label: "Diagram", icon: "diagram" as const, shortcut: "Alt+G", onSelect },
     ];
 
     render(<AddTileMenu items={items} />);
     fireEvent.click(screen.getByTestId("add-tile-button"));
-    fireEvent.click(screen.getByTestId("add-tile-item-code-review"));
+    fireEvent.click(screen.getByTestId("add-tile-item-diagram"));
 
     expect(onSelect).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId("add-tile-menu")).toBeFalsy();

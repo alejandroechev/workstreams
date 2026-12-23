@@ -9,18 +9,14 @@ graph TB
             PrInboxUI["Inbox (ADR 030, 031, 038)<br/>per-repo watch mode + one unread badge<br/>PR events grouped per PR<br/>pipeline runs grouped per pipeline + Pipelines manager<br/>read/unread + open ADO<br/>global mutes by kind/subject/outcome (ADR 036)<br/>agent messages grouped per workstream (ADR 041)<br/>failure reports on per-pipeline schedules + triage entries,<br/>Triage now / Open in new workstream (ADR 047), Mute all (ADR 045)<br/>local snapshot refresh every 5s"]
             TileGrid["TileGrid<br/>Adaptive tiling layout"]
             Terminal["TerminalTile<br/>xterm.js + FitAddon + SerializeAddon"]
-            CodeView["CodeViewerTile<br/>Monaco Editor (read-only)"]
-            DocView["DocViewerTile<br/>MarkdownView (VS Code style)<br/>+ Mermaid + Prism highlighting<br/>+ Present (slides) mode"]
-            RepoExplorer["RepoExplorerTile<br/>Files / Diff / Log / Hooks / Search"]
+            RepoExplorer["RepoExplorerTile<br/>Files / Diff / Log / Hooks / Search<br/>opens files other tiles ask for (explorer-nav, ADR 066)"]
             SessionMeta["SessionMetaTile<br/>Session + file detail"]
-            Workbench["WorkbenchTile<br/>Workbench file detail"]
             PlanTile["PlanTile (ADR 034, 050)<br/>session features: overview / acceptance / graph<br/>Graph: lazy React Flow + dagre, live, todo drawer<br/>Grill tab: Answer mode (default) + Edit/Preview/Slides<br/>reads a session's grill, spec, acceptance tests and plan"]
             AcceptanceReview["AcceptanceReviewView (ADR 037)<br/>domain/acceptance: parse + one-line mark writers<br/>storyboards from acceptance-assets/ (sandboxed)<br/>validation screenshots read-only; no writes once approved"]
             GrillAnswer["GrillAnswerView (ADR 034)<br/>domain/grill: parse + one-slot writers<br/>CAS write + 2s poll; sandboxed srcdoc prototypes<br/>assets only from grill-assets/"]
             DiagramTile["DiagramTile (ADR 043)<br/>Excalidraw boards, lazy-loaded<br/>Mermaid import + software palette<br/>Save to file / export / copy<br/>draws queued agent additions<br/>Prompt image: dialog, placeholders, swap-in (ADR 048)"]
             PairPilotTile["PairPilotTile (ADR 051, ADR 052, ADR 054)<br/>start screen + model picker; file header (edit n of m, change marks' mode +<br/>baseline, Follow, Open file… Cmd+P → Files pane, ADR 061); read-only Monaco with the agent's caret,<br/>subtitles, chapter cards, change marks + inline diff, thinking card; Take the wheel<br/>(ADR 055: editable Monaco while the navigator drives, autosave, hand-back note);<br/>player bar<br/>(play, −/+ speed, ↺ start of edit, next edit, chapter timeline, live);<br/>Changes / Files (tree, recent, search) / Boards (ADR 062: Notes + Mermaid preview,<br/>lazy Excalidraw Sketch, export) / Chat / Tools / Settings (voice lab) panes; growing ask box + chips<br/>src/domain/pair-pilot: controller, tool host (edit beats, minimal typing,<br/>partial edits, rollback on Stop; board tools: draw plan + wireframe kit,<br/>PNG render), BoardStore (id+type-bound saves, per-element merge), router, timeline (chapters, baselines) +<br/>playhead (holds the agent while behind), diff, context, WebSpeaker voices over<br/>the native macOS synth (NativeSynth) or the WebView's"]
             InlineComments["Inline File Comments (ADR 009)<br/>view zones in FileEditorView + comments-toggle<br/>reviewer↔agent via session.db, no MCP<br/>requires a linked session"]
-            QuickNote["WorkstreamQuickNote<br/>status-bar note for this workstream<br/>seeds the future per-workstream log"]
             StatusBar["StatusBar<br/>Shortcuts + metadata"]
             ModesUI["Modes + Pipeline view (ADR 064)<br/>session-switch.switchMode: one mode control, hand-over as ADR 053<br/>Start dialog mode switch + PipelineSetupForm<br/>PipelineTile: steps, gate banner, log, runs, schedule, Settings, plan graph<br/>sidebar mode icon + step / Waiting for you<br/>domain: pipeline-engine (= Rust), pipelines, schedules"]
             Companion["Phone companion (ADR 033)<br/>src/companion: publisher + executor + runtime<br/>HMAC-checked requests, run at most once<br/>publishes phone sessions + their messages<br/>publishes session tiles; message = stop + --resume -i<br/>off by default; never in dev builds"]
@@ -34,10 +30,8 @@ graph TB
             LibRS["lib.rs<br/>22 Tauri commands"]
             PtyRS["pty.rs<br/>PtyManager: spawn, write, resize, close"]
             ShellEnvRS["shell_env.rs<br/>login-shell PATH repair (macOS GUI launch)"]
-            TasksRS["tasks.rs<br/>tasks / subtasks / labels / task_events<br/>ISO-8601 timestamps, append-only events"]
             AgentSocketRS["agent_socket.rs<br/>Unix socket in $TMPDIR, 0600<br/>newline-JSON frames<br/>connect-then-unlink stale reclaim"]
             AgentRegistryRS["agent_registry.rs<br/>named commands + app-issued tokens<br/>scope via created_by_session<br/>command_log (actor = what app can prove)"]
-            LearningRS["learning_jobs.rs + learning_runner.rs (ADR 042)<br/>Rust Pocket job ledger, one lock-free worker<br/>fixed rustc / cargo test --offline per job dir<br/>harness + content version travel with each request<br/>learning_ai.rs: tutor via tool-less copilot -p"]
             CompanionMsgRS["companion_messages.rs (ADR 033, 044)<br/>phone sessions + prompts + agent messages<br/>any session opens a thread on first send, 20/hour per tile<br/>200 per session, pruned after 3 days"]
             PipelinesRS["pipelines.rs + pipeline_engine.rs + pipeline_templates.rs (ADR 064)<br/>workstreams.mode; set_mode pauses / continues a run<br/>one run per workstream on its own session; busy session → pause<br/>templates: built-ins JSON + ~/.workstreams/pipelines/*.yaml<br/>gates, NEEDS INPUT, retries, event prompts, start at a step<br/>Inbox + phone thread pipeline:&lt;ws&gt;; retires old run tables after a backup"]
             ImageRS["diagram_image.rs (ADR 048)<br/>Prompt image: headless copilot -p via periodic_runner<br/>temp folder, 3-min timeout, ≤3 per tile, cancel by PID<br/>ok / not_available / blocked / timed_out / error<br/>PNG ≤ 1024 (image crate)"]
@@ -48,16 +42,15 @@ graph TB
             DiffOrderRS["diff_order.rs (ADR 032)<br/>exact-file-set check<br/>file-set + content fingerprints<br/>freshness: current / content / files"]
             TopicsRS["topics.rs (ADR 063)<br/>topics, tags, repos, links, append-only topic_log<br/>triggers: every workstream has one topic<br/>one-time migration from lanes, after a backup"]
             HandoffRS["handoff.rs + session_fork.rs (ADR 063)<br/>plan (locked) → make (unlocked) → record (locked)<br/>start_prompts: first messages, handed over once<br/>agent_asks: briefs, full forks, Finish<br/>full fork: copies ~/.copilot/session-state/&lt;id&gt;, then checks it opens"]
-            PullRequestsRS["pull_requests.rs<br/>ADO PR URL parsing<br/>canonical identity for dedup<br/>link storage only, no network"]
             PrInboxRS["pr_inbox.rs + pipeline_inbox.rs<br/>one app-lifetime polling worker, 120s<br/>pipelines added by link, checked after PRs (ADR 038)<br/>pipeline_digest.rs: scheduled failure reports + step fetch (ADR 045, 047)<br/>pipeline_triage.rs: headless triage via periodic_runner,<br/>hidden worktrees, verdict, cap, cleanup (ADR 047)<br/>inbox_mute.rs: one gate for every Inbox writer<br/>az token + strict ADO HTTP targets<br/>reviewer/author search + deep poll (cap 25)<br/>diff engine: comments, votes, gates, closure"]
             AgentCliRS["agent_cli.rs<br/>workstreams agent ...<br/>JSON stdout / human stderr / exit codes"]
-            DbRS["db.rs<br/>SQLite schema + WAL"]
+            DbRS["db.rs<br/>SQLite schema + WAL<br/>retires the ADR 066 tables once, after a backup"]
             FileSystemProvider["FileSystemProvider trait<br/>OS / InMemory impls"]
         end
     end
 
     subgraph Storage["Persistence"]
-        AppDB["workstreams.db<br/>(SQLite — workstreams, tiles, layouts, scrollback<br/>+ command_log audit/telemetry<br/>+ workstream_pull_requests N:M links<br/>+ topics / tags / topic_log (ADR 063)<br/>+ start_prompts / agent_asks<br/>+ diff_orders<br/>+ diagram_boards / diagram_additions<br/>+ pair_boards (ADR 062)<br/>+ pipelines / pipeline_runs / pipeline_run_log<br/>+ pipeline_run_todo_history (ADR 064, 050))"]
+        AppDB["workstreams.db<br/>(SQLite — workstreams, tiles, layouts, scrollback<br/>+ command_log audit/telemetry<br/>+ topics / tags / topic_log (ADR 063)<br/>+ start_prompts / agent_asks<br/>+ diff_orders<br/>+ diagram_boards / diagram_additions<br/>+ pair_boards (ADR 062)<br/>+ pipelines / pipeline_runs / pipeline_run_log<br/>+ pipeline_run_todo_history (ADR 064, 050))"]
         PrInboxDB["workstreams.db inbox state<br/>pr_inbox_config / baselines / seen / events<br/>pipeline_watches / pipeline_events<br/>pipeline_digests / pipeline_digest_runs (ADR 045)<br/>pipeline_triages / pipeline_triage_starts (ADR 047)<br/>agent_messages / inbox_tombstones (ADR 041)<br/>read entries expire after 5 days, startup + hourly<br/>role-scoped baselines + per-PR sub-state<br/>account-scoped dedup + durable read state"]
         CopilotDB["~/.copilot/session-store.db<br/>(read-only enrichment)"]
         CopilotSessionDB["~/.copilot/session-state/&lt;id&gt;/session.db<br/>(bound session — file_comments, RW)"]
@@ -74,16 +67,7 @@ graph TB
 
     subgraph SyncCloud["User's SyncEngine server"]
         CompanionDoc["Companion Automerge document (schema 2: immutable strings)<br/>laptop: workstreams, topics, tags (as lanes), lastSeenAt<br/>laptop.tiles: session tiles (no transcript)<br/>requests: signed load / create / session / message<br/>sessions: phone-started sessions + agent messages<br/>movedTo: signed pointer when rotated (> 2 MB)<br/>+ ephemeral presence every 10s"]
-        LearningDoc["Rust Pocket learning document (ADR 042)<br/>requests: signed check / help, harness travels along<br/>results: signed, bound to the request hash<br/>laptop.lastSeenAt + ephemeral presence"]
     end
-
-    RustPocket["rust-pocket<br/>(Android, Tauri 2 + React)<br/>own pairing key; Automerge in a worker"]
-    RustPocket -- "Automerge sync over WebSocket" --> LearningDoc
-    LearningRelay["src/learning: relay + Settings section<br/>admit: shape, learning key, freshness<br/>never in dev builds"]
-    App --> LearningRelay
-    LearningDoc -- "requests" --> LearningRelay
-    LearningRelay -- "signed results + presence" --> LearningDoc
-    LearningRelay -- "learning_enqueue / learning_job" --> LearningRS
 
     PhoneApp["workstreams-companion<br/>(Android, Tauri 2 + React)<br/>signs requests with the pairing secret<br/>Messages + Sessions: threads, message any session"]
     ArtifactPages["workstreams-artifacts (public GitHub repo)<br/>self-contained HTML + gallery<br/>GitHub Actions deploys GitHub Pages"]
@@ -109,7 +93,6 @@ graph TB
     Sidebar --> PrInboxUI
     PrInboxUI -- "Tauri: configure / snapshot / read state" --> PrInboxRS
     AgentRegistryRS -- "inbox.configure / list / read / message / pipeline_* / triage / triage_cap / mute_all_*" --> PrInboxRS
-    AgentRegistryRS -- "learning.check / learning.help / learning.jobs" --> LearningRS
     App --> PlanningUI["Planning view (ADR 039)<br/>Sprint · Features · Plan sprint · Plan feature<br/>draft → Publish to ADO"]
     PlanningUI -- "Tauri: planning_*" --> PlanningRS["ado_planning.rs<br/>team link, WIQL + batch reads<br/>draft in settings; publish with test /rev"]
     AgentRegistryRS -- "planning.*" --> PlanningRS
@@ -122,6 +105,7 @@ graph TB
     AgentRegistryRS -- "diff.order.set / get" --> DiffOrderRS
     AgentRegistryRS -- "companion.send (any session, 20/hour)" --> CompanionMsgRS
     App --> ModesUI
+    ModesUI -- "Edit a template: explorer-nav,<br/>or a new Repo Explorer on the file (ADR 066)" --> RepoExplorer
     ModesUI -- "Tauri: workstream_set_mode, pipeline_* (start, approve, answer, run_now, schedule, …)<br/>events: pipeline-run" --> PipelinesRS
     RunnerRS -- "copilot -p ... --session-id|--resume<br/>--no-ask-user --output-format json" --> CopilotCLI["Copilot CLI (non-interactive)"]
     PlanTile -- "Tauri: query_session_todos / todo_deps / review_findings, git_log<br/>(graph poll 1 min + drill-down)" --> CopilotSessionDB
@@ -139,11 +123,8 @@ graph TB
     PrInboxRS --> PrInboxDB
     App --> TileGrid
     TileGrid --> Terminal
-    TileGrid --> CodeView
-    TileGrid --> DocView
     TileGrid --> RepoExplorer
     TileGrid --> SessionMeta
-    TileGrid --> Workbench
     TileGrid --> PlanTile
     PlanTile --> GrillAnswer
     PlanTile --> AcceptanceReview
@@ -170,15 +151,9 @@ graph TB
     Terminal -- "invoke: write_to_pty, resize_pty" --> LibRS
     LibRS -- "emit: pty-output-{id}" --> Terminal
     Sidebar -- "invoke: create/list workstreams" --> LibRS
-    App --> QuickNote
-    QuickNote -- "invoke: add_task_event (manual)" --> TasksRS
-    TasksRS --> AppDB
-    CodeView -- "invoke: read_file" --> LibRS
-    DocView -- "invoke: read_file" --> LibRS
     RepoExplorer --> FileBuffers
     RepoExplorer --> InlineComments
     SessionMeta --> FileBuffers
-    Workbench --> FileBuffers
     FileBuffers --> Monaco
     FileBuffers -- "invoke: read/write/watch/canonicalize" --> LibRS
 
@@ -200,7 +175,6 @@ graph TB
     AgentCliRS -- "newline-JSON + app-issued token" --> AgentSocketRS
     AgentSocketRS --> AgentRegistryRS
     AgentRegistryRS -- "reuses the UI's own command core" --> LibRS
-    AgentRegistryRS --> PullRequestsRS
     AgentRegistryRS -- "command_log" --> AppDB
     AgentRegistryRS -- "state-changed event" --> Frontend
     LibRS -- "emit: tile-created (create_tile)" --> App
@@ -212,4 +186,4 @@ graph TB
     DiffRunner -- "git diff / gh pr diff" --> FileSystem
 ```
 
-Tiles retired and hidden by default ([ADR 035](adrs/035-hiding-unused-tiles.md)) are omitted; their code is kept behind sunset flags.
+Tasks, the Code Review, Code Walkthrough and Workbench tiles, the old viewer tiles and learning packs were removed ([ADR 066](adrs/066-remove-unused-features.md)).

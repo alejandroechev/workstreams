@@ -13,11 +13,10 @@ describe("tile-icons", () => {
     ["copilot_session", "session"],
     ["terminal", "terminal"],
     ["file_explorer", "folder"],
-    ["file_viewer", "document"],
-    ["doc_viewer", "document"],
-    ["code_viewer", "code"],
     ["session_meta", "info"],
-    ["workbench", "beaker"],
+    ["plan", "plan"],
+    ["diagram", "diagram"],
+    ["pipeline", "pipeline"],
     ["pair_pilot", "pair"],
   ])("defaultIconForType(%s) = %s", (type, expected) => {
     expect(defaultIconForType(type)).toBe(expected);

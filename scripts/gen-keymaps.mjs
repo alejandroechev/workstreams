@@ -3,22 +3,17 @@
  * gen-keymaps.mjs
  *
  * Generates docs/keymaps.md — the user-facing keyboard shortcut reference —
- * directly from the three declarative registries that are the single source of
+ * directly from the two declarative registries that are the single source of
  * truth for keys in the app:
  *
- *   - `APP_KEY_BINDINGS`         in src/domain/keyboard.ts
- *   - `WALKTHROUGH_KEY_BINDINGS` in src/domain/walkthrough-keys.ts
- *   - `EXTERNAL_KEY_BINDINGS`    in src/domain/external-keys.ts
+ *   - `APP_KEY_BINDINGS`      in src/domain/keyboard.ts
+ *   - `EXTERNAL_KEY_BINDINGS` in src/domain/external-keys.ts
  *
  * The registries are parsed with pure Node — no TypeScript compile, no deps —
  * so this is safe to run from the pre-commit hook.
  *
  * Generated content is written between sentinel markers, so any hand-written
  * prose outside them survives regeneration.
- *
- * Feature-flagged bindings (Alt+D behind `debug-walkthrough`) are rendered
- * with their flag name rather than omitted or advertised as unconditionally
- * available, per ADR 010.
  *
  * Usage:
  *   node scripts/gen-keymaps.mjs           # write docs/keymaps.md
@@ -31,7 +26,6 @@ import { dirname, join, resolve } from "node:path";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..");
 const KEYBOARD_TS = join(REPO, "src", "domain", "keyboard.ts");
-const WALKTHROUGH_TS = join(REPO, "src", "domain", "walkthrough-keys.ts");
 const EXTERNAL_TS = join(REPO, "src", "domain", "external-keys.ts");
 const OUT = join(REPO, "docs", "keymaps.md");
 
@@ -175,17 +169,6 @@ export function parseAppBindings(src) {
     combo: readStringField(entry, "combo"),
     description: readStringField(entry, "description"),
     action: readAction(entry),
-    featureFlag: readStringField(entry, "featureFlag"),
-  }));
-}
-
-export function parseWalkthroughBindings(src) {
-  const literal = extractArrayLiteral(src, "WALKTHROUGH_KEY_BINDINGS");
-  if (!literal) return [];
-  return splitObjectEntries(literal).map((entry) => ({
-    combo: readStringField(entry, "combo"),
-    description: readStringField(entry, "description"),
-    action: readAction(entry),
   }));
 }
 
@@ -203,7 +186,7 @@ export function parseExternalBindings(src) {
 const cell = (value) => (value ? String(value).replace(/\|/g, "\\|") : "—");
 
 /** The generated body placed between the sentinel markers. */
-export function renderKeymaps({ app, walkthrough, external }) {
+export function renderKeymaps({ app, external }) {
   const out = [];
   out.push("## Application shortcuts");
   out.push("");
@@ -215,19 +198,6 @@ export function renderKeymaps({ app, walkthrough, external }) {
   out.push("| Keys | Description | Action |");
   out.push("| --- | --- | --- |");
   for (const b of app) {
-    const flag = b.featureFlag ? ` _(feature-flagged: \`${b.featureFlag}\`)_` : "";
-    out.push(`| \`${b.combo}\` | ${cell(b.description)}${flag} | \`${cell(b.action)}\` |`);
-  }
-  out.push("");
-  out.push("## Walkthrough navigation");
-  out.push("");
-  out.push(
-    "Unmodified keys, active only while a debug walkthrough tile has focus.",
-  );
-  out.push("");
-  out.push("| Keys | Description | Action |");
-  out.push("| --- | --- | --- |");
-  for (const b of walkthrough) {
     out.push(`| \`${b.combo}\` | ${cell(b.description)} | \`${cell(b.action)}\` |`);
   }
   out.push("");
@@ -251,8 +221,7 @@ export function renderKeymaps({ app, walkthrough, external }) {
 
 const HEADER = `<!--
   AUTO-GENERATED — do not edit by hand.
-  Sources of truth: src/domain/keyboard.ts, src/domain/walkthrough-keys.ts,
-  src/domain/external-keys.ts
+  Sources of truth: src/domain/keyboard.ts, src/domain/external-keys.ts
   Regenerate: node scripts/gen-keymaps.mjs
 -->
 
@@ -280,19 +249,18 @@ export function applyMarkers(existing, body) {
   return `${HEADER}${block}\n`;
 }
 
-export function generate({ keyboardSrc, walkthroughSrc, externalSrc, existing }) {
+export function generate({ keyboardSrc, externalSrc, existing }) {
   const app = parseAppBindings(keyboardSrc);
-  const walkthrough = parseWalkthroughBindings(walkthroughSrc);
   const external = parseExternalBindings(externalSrc);
-  if (app.length === 0 || walkthrough.length === 0 || external.length === 0) {
+  if (app.length === 0 || external.length === 0) {
     throw new Error("gen-keymaps: parsed an empty registry — parser or source changed?");
   }
-  return applyMarkers(existing, renderKeymaps({ app, walkthrough, external }));
+  return applyMarkers(existing, renderKeymaps({ app, external }));
 }
 
 function main() {
   const check = process.argv.includes("--check");
-  for (const file of [KEYBOARD_TS, WALKTHROUGH_TS, EXTERNAL_TS]) {
+  for (const file of [KEYBOARD_TS, EXTERNAL_TS]) {
     if (!existsSync(file)) {
       console.error(`gen-keymaps: cannot find ${file}`);
       process.exit(2);
@@ -303,7 +271,6 @@ function main() {
   try {
     content = generate({
       keyboardSrc: readFileSync(KEYBOARD_TS, "utf8"),
-      walkthroughSrc: readFileSync(WALKTHROUGH_TS, "utf8"),
       externalSrc: readFileSync(EXTERNAL_TS, "utf8"),
       existing,
     });

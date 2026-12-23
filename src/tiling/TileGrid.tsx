@@ -107,14 +107,7 @@ function TileGridImpl({
     );
   };
 
-  // Repo Explorer tiles are the only valid targets a walkthrough can drive.
-  // Derived here rather than threaded from App because TileGrid already knows
-  // every tile in the workstream.
   const mainTile = useMemo(() => mainTileId(tiles), [tiles]);
-  const explorerCandidates = useMemo(
-    () => tiles.filter((t) => t.tile_type === "file_explorer").map((t) => ({ id: t.id, title: t.title })),
-    [tiles],
-  );
 
   if (orderedTiles.length === 0) {
   return (
@@ -231,7 +224,6 @@ function TileGridImpl({
             isSideBySide={isInSbs}
             hidden={hidden}
             workstreamVisible={isVisible}
-            explorerCandidates={explorerCandidates}
             selectable={showSelectable}
             isSelected={selectedForSideBySide.has(tile.id)}
             onToggleSelect={onToggleSideBySideSelect}

@@ -1,12 +1,15 @@
 ---
 id: "018"
-status: Accepted
+status: Superseded
 date: 2026-08-10
+superseded_by: "066"
 ---
 
 # ADR 018 — Code walkthrough: recorded execution traces for reading code
 
 ## Status
+
+**Superseded** by [ADR 066](066-remove-unused-features.md) (2026-12-23): the Code Walkthrough tile, the trace recorder and the `code_traces` table were removed.
 
 Accepted (2026-08-10).
 

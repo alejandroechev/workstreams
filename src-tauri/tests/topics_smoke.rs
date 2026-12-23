@@ -534,13 +534,21 @@ fn a_real_database_migrates_without_losing_anything() {
         rows.map(Result::unwrap).collect()
     };
     let kept = [
-        "SELECT id || '|' || name || '|' || status || '|' || COALESCE(directory, '') || '|' || COALESCE(lane_id, '') || '|' || updated_at FROM workstreams ORDER BY id",
-        "SELECT id || '|' || workstream_id || '|' || config_json FROM tiles ORDER BY id",
-        "SELECT workstream_id || '|' || tile_order_json FROM workstream_layouts ORDER BY workstream_id",
-        "SELECT tile_id || '|' || COALESCE(copilot_session_id, '') FROM copilot_session_links ORDER BY tile_id",
+        "SELECT id || '|' || name || '|' || status || '|' || COALESCE(directory, '') || '|' || updated_at FROM workstreams ORDER BY id",
+        // Tiles of the types ADR 066 removed are dropped on the way, with their
+        // place in each layout.
+        "SELECT id || '|' || workstream_id || '|' || config_json FROM tiles
+         WHERE tile_type NOT IN ('code_review', 'debug_walkthrough', 'workbench', 'code_viewer', 'doc_viewer', 'file_viewer')
+         ORDER BY id",
     ];
     let raw = Connection::open(&path).unwrap();
     let before: Vec<_> = kept.iter().map(|sql| dump(&raw, sql)).collect();
+    // Each workstream's lane, which becomes its topic's tag; the lane table
+    // itself is retired afterwards (ADR 066).
+    let lanes = dump(
+        &raw,
+        "SELECT id || '|' || COALESCE(lane_id, '') FROM workstreams ORDER BY id",
+    );
     drop(raw);
     let started = std::time::Instant::now();
     let db = workstreams_lib::db::open_db(&path).unwrap();
@@ -555,10 +563,15 @@ fn a_real_database_migrates_without_losing_anything() {
     let wrong = dump(
         &db,
         "SELECT w.name FROM workstreams w LEFT JOIN topics t ON t.id = w.topic_id
-         LEFT JOIN topic_tags g ON g.topic_id = t.id
-         WHERE t.name IS NOT w.name OR (w.status = 'archived') <> (t.status = 'archived') OR g.tag_id IS NOT w.lane_id",
+         WHERE t.name IS NOT w.name OR (w.status = 'archived') <> (t.status = 'archived')",
     );
     assert!(wrong.is_empty(), "{wrong:?}");
+    let tags = dump(
+        &db,
+        "SELECT w.id || '|' || COALESCE(g.tag_id, '') FROM workstreams w
+         LEFT JOIN topic_tags g ON g.topic_id = w.topic_id ORDER BY w.id",
+    );
+    assert_eq!(tags, lanes, "each lane became its topic's tag");
     let count = topics::list_topics(&db).unwrap().len();
     assert_eq!(count, before[0].len());
     drop(db);

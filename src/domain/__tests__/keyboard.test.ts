@@ -87,13 +87,17 @@ describe("parseKeyAction", () => {
     expect(parseKeyAction({ key: "c", ...alt })).toEqual({ type: "addTile", tileType: "copilot_session" });
     expect(parseKeyAction({ key: "r", ...alt })).toEqual({ type: "addTile", tileType: "file_explorer" });
     expect(parseKeyAction({ key: "p", ...alt })).toEqual({ type: "addTile", tileType: "plan" });
-    expect(parseKeyAction({ key: "a", ...alt })).toEqual({ type: "addTile", tileType: "code_review" });
     expect(parseKeyAction({ key: "l", ...alt })).toBeNull();
   });
 
-  it("returns addTile for Alt+M (session_meta) and Alt+B (workbench)", () => {
+  it("returns addTile for Alt+M (session_meta)", () => {
     expect(parseKeyAction({ key: "m", ...alt })).toEqual({ type: "addTile", tileType: "session_meta" });
-    expect(parseKeyAction({ key: "b", ...alt })).toEqual({ type: "addTile", tileType: "workbench" });
+  });
+
+  it("leaves the removed tiles' shortcuts unmapped (Alt+A, Alt+B, Alt+D)", () => {
+    expect(parseKeyAction({ key: "a", ...alt })).toBeNull();
+    expect(parseKeyAction({ key: "b", ...alt })).toBeNull();
+    expect(parseKeyAction({ key: "d", ...alt })).toBeNull();
   });
 
   it("returns null for Alt+P when a Monaco editor has text focus", () => {
@@ -191,15 +195,6 @@ describe("parseKeyAction", () => {
     expect(parseKeyAction({ key: "Enter", ...noMod })).toBeNull();
   });
 
-  it("returns addTile for Alt+D (walkthrough)", () => {
-    expect(parseKeyAction({ key: "d", ...alt })).toEqual({ type: "addTile", tileType: "debug_walkthrough" });
-    // And via code, for macOS Option+D which arrives as a special character.
-    expect(parseKeyAction({ key: "\u2202", code: "KeyD", ...alt })).toEqual({
-      type: "addTile",
-      tileType: "debug_walkthrough",
-    });
-  });
-
   it("Alt+N (old terminal shortcut) is no longer mapped", () => {
     expect(parseKeyAction({ key: "n", ...alt })).toBeNull();
   });
@@ -234,17 +229,9 @@ describe("parseKeyAction", () => {
         type: "addTile",
         tileType: "session_meta",
       });
-      expect(parseKeyAction({ key: "∫", code: "KeyB", ...alt })).toEqual({
-        type: "addTile",
-        tileType: "workbench",
-      });
       expect(parseKeyAction({ key: "π", code: "KeyP", ...alt })).toEqual({
         type: "addTile",
         tileType: "plan",
-      });
-      expect(parseKeyAction({ key: "å", code: "KeyA", ...alt })).toEqual({
-        type: "addTile",
-        tileType: "code_review",
       });
     });
 
@@ -311,10 +298,7 @@ describe("APP_KEY_BINDINGS registry", () => {
         "Alt+C",
         "Alt+R",
         "Alt+M",
-        "Alt+B",
         "Alt+P",
-        "Alt+A",
-        "Alt+D",
         "Alt+G",
         "Alt+Q",
         "Alt+F",
@@ -368,13 +352,6 @@ describe("APP_KEY_BINDINGS registry", () => {
   it("marks exactly the addTile entries as tile creation", () => {
     for (const binding of APP_KEY_BINDINGS) {
       expect(Boolean(binding.tileCreation)).toBe(binding.action.type === "addTile");
-    }
-  });
-
-  it("records the feature flag gating each hidden tile's shortcut, and none for the rest", () => {
-    const gated: Record<string, string> = { "Alt+A": "code-review", "Alt+D": "debug-walkthrough" };
-    for (const binding of APP_KEY_BINDINGS) {
-      expect(binding.featureFlag).toBe(gated[binding.combo]);
     }
   });
 

@@ -1,12 +1,15 @@
 ---
 id: "028"
-status: Accepted
+status: Superseded
 date: 2026-09-15
+superseded_by: "066"
 ---
 
 # ADR 028: Sunsetting the task board
 
 ## Status
+
+**Superseded** by [ADR 066](066-remove-unused-features.md) (2026-12-23): the task board was deleted rather than kept hidden.
 
 Accepted (2026-09-15). Hidden, not deleted — see Consequences.
 

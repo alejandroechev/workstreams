@@ -1,12 +1,16 @@
 ---
 id: "014"
-status: Accepted
+status: Superseded
 date: 2026-07-03
+superseded_by: "066"
 ---
 
 # ADR 014: Code Review Tile (diff-first, session-DB backed, MCP-free)
 
 ## Status
+
+**Superseded** by [ADR 066](066-remove-unused-features.md) (2026-12-23): the Code Review tile was removed. The Repo Explorer's inline file comments (ADR 009) stay.
+
 Accepted. **Supersedes ADR 013 (Local Agent Review).**
 
 ## Date

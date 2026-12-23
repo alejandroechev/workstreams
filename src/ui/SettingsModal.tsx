@@ -18,14 +18,11 @@ import {
 } from "../domain/app-settings";
 import { debounce } from "../domain/debounce";
 import { CompanionSettingsSection } from "../companion/CompanionSettingsSection";
-import { LearningSettingsSection } from "../learning/LearningSettingsSection";
-import { isFeatureEnabled } from "../domain/feature-flags";
 
 const SETTINGS_TABS = [
   { id: "fonts", label: "Fonts" },
   { id: "terminal", label: "Terminal" },
   { id: "copilot", label: "Copilot CLI" },
-  { id: "devlog", label: "Devlog export" },
   { id: "rendering", label: "Rendering" },
   { id: "app", label: "App behavior" },
   { id: "companion", label: "Phone" },
@@ -50,8 +47,6 @@ export default function SettingsModal({ open, onClose }: Props) {
   const [localValues, setLocalValues] = useState<AppSettings>(() => getAppSettings());
   const [confirmCloseEnabled, setConfirmCloseEnabled] = useState(true);
   const [tab, setTab] = useState<SettingsTab>("fonts");
-  // Devlog export is part of the task board; hide it with the board.
-  const tabs = SETTINGS_TABS.filter(({ id }) => id !== "devlog" || isFeatureEnabled("tasks"));
 
   useEffect(() => {
     if (!open) return;
@@ -159,7 +154,7 @@ export default function SettingsModal({ open, onClose }: Props) {
             aria-orientation="vertical"
             style={{ display: "flex", flexDirection: "column", gap: 2, padding: 8, borderRight: "1px solid #313244", minWidth: 150, flexShrink: 0 }}
           >
-            {tabs.map(({ id, label }) => (
+            {SETTINGS_TABS.map(({ id, label }) => (
               <button
                 key={id}
                 id={`settings-tab-${id}`}
@@ -173,8 +168,8 @@ export default function SettingsModal({ open, onClose }: Props) {
                   const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
                   if (!step) return;
                   e.preventDefault();
-                  const index = tabs.findIndex((t) => t.id === tab);
-                  const next = tabs[(index + step + tabs.length) % tabs.length].id;
+                  const index = SETTINGS_TABS.findIndex((t) => t.id === tab);
+                  const next = SETTINGS_TABS[(index + step + SETTINGS_TABS.length) % SETTINGS_TABS.length].id;
                   setTab(next);
                   document.getElementById(`settings-tab-${next}`)?.focus();
                 }}
@@ -212,7 +207,7 @@ export default function SettingsModal({ open, onClose }: Props) {
                 value={localValues.textFontSize}
                 committed={settings.textFontSize}
                 onChange={(v) => update({ textFontSize: v })}
-                help="Applies to Monaco editors in Repo Explorer, Workbench, and Session Meta when viewing source / text files."
+                help="Applies to Monaco editors in Repo Explorer and Session Meta when viewing source / text files."
               />
 
               <FontInput
@@ -344,43 +339,6 @@ export default function SettingsModal({ open, onClose }: Props) {
               </div>
               </>
             )}
-            {tab === "devlog" && (
-              <>
-              <label htmlFor="devlog-directory" style={{ display: "block", marginBottom: 4 }}>
-                Devlog folder
-                {localValues.devlogDirectory !== settings.devlogDirectory ? (
-                  <span style={{ color: "#f9e2af", marginLeft: 6, fontSize: 11 }}>(pending…)</span>
-                ) : null}
-              </label>
-              <input
-                id="devlog-directory"
-                data-testid="settings-devlog-directory"
-                type="text"
-                value={localValues.devlogDirectory}
-                onChange={(e) => update({ devlogDirectory: e.target.value })}
-                spellCheck={false}
-                placeholder="e.g. /Users/you/Wiki/work-wiki/devlog/fy2027"
-                style={{
-                  width: "100%",
-                  background: "#11111b",
-                  color: "#cdd6f4",
-                  border: "1px solid #313244",
-                  borderRadius: 3,
-                  padding: "4px 6px",
-                  fontFamily: "monospace",
-                  fontSize: 12,
-                  boxSizing: "border-box",
-                }}
-              />
-              <div style={{ marginTop: 4, fontSize: 11, color: "#6c7086" }}>
-                Where the task board writes its generated daily page. Export is
-                one-way and never overwrites a file it did not generate: a page
-                without a <code>generated_by: workstreams</code> front-matter key
-                is left untouched and the export is written alongside it. Leave
-                empty to disable export entirely.
-              </div>
-              </>
-            )}
             {tab === "rendering" && (
               <>
               <label style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
@@ -424,10 +382,7 @@ export default function SettingsModal({ open, onClose }: Props) {
               </>
             )}
             {tab === "companion" && (
-              <>
-                <CompanionSettingsSection />
-                <LearningSettingsSection />
-              </>
+              <CompanionSettingsSection />
             )}
           </div>
         </div>

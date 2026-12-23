@@ -19,8 +19,7 @@ const MAX_SCALE = 12;
 const ZOOM_STEP = 0.0015; // per wheel deltaY unit
 
 /**
- * Zoom + pan image viewer used by Repo Explorer, Session Meta, and
- * Workbench tiles.
+ * Zoom + pan image viewer used by the Repo Explorer and Session Meta tiles.
  *
  * - Wheel scrolls to zoom, centred on the cursor.
  * - Drag (mouse down + move) pans when zoomed in.

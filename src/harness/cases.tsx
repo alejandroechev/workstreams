@@ -2,7 +2,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FC } from "react";
 
 import { FileEditorView } from "../files/FileEditorView";
-import CodeReviewTile from "../tiles/CodeReviewTile";
 import RepoExplorerTile from "../tiles/RepoExplorerTile";
 import TerminalTile from "../tiles/TerminalTile";
 import { BackendProvider } from "../backend/context";
@@ -129,55 +128,6 @@ const CommentZoneCase: FC = () => {
           return Promise.resolve();
         }}
       />
-    </div>
-  );
-};
-
-/**
- * Case: Code Review thread zone. A `CodeReviewTile` with an active working-tree
- * review + one reviewer comment on line 2, so its inline thread view zone
- * renders the **Resolve** button. Clicking Resolve must flip the thread status
- * to "Resolved" (the state change the probe asserts).
- */
-const ReviewThreadCase: FC = () => {
-  const backend = useMemo(() => {
-    const b = new MemoryBackend();
-    b.seedBoundSession("ws-1", "sess-1");
-    b.seedReviewDiff([{ path: "src/example.ts", status: "M" }]);
-    b.seedReviewDiffSides("src/example.ts", {
-      before: "const a = 1;\nconst old = 2;\nconst c = 3;\n",
-      after: "const a = 1;\nconst renamed = 2;\nconst c = 3;\n",
-    });
-    return b;
-  }, []);
-  const [ready, setReady] = useState(false);
-  const seededRef = useRef(false);
-
-  useEffect(() => {
-    if (seededRef.current) return;
-    seededRef.current = true;
-    void (async () => {
-      const r = await backend.createReview("ws-1", "working_tree", null, null);
-      await backend.addReviewComment(
-        "ws-1",
-        r.id,
-        "src/example.ts",
-        2,
-        "new",
-        "const renamed = 2;",
-        null,
-        "Please pick a clearer name.",
-      );
-      setReady(true);
-    })();
-  }, [backend]);
-
-  if (!ready) return <div data-testid="harness-loading">seeding…</div>;
-  return (
-    <div data-testid="harness-case" data-case="review-thread" style={full}>
-      <BackendProvider backend={backend}>
-        <CodeReviewTile tileId="t1" isFocused workstreamId="ws-1" workstreamDir="C:/repo" />
-      </BackendProvider>
     </div>
   );
 };
@@ -796,10 +746,6 @@ export const harnessCases: Record<string, HarnessCase> = {
   "comment-zone": {
     title: "Repo Explorer file-comment zone (Edit/Delete buttons)",
     Component: CommentZoneCase,
-  },
-  "review-thread": {
-    title: "Code Review thread zone (Resolve/Reopen buttons)",
-    Component: ReviewThreadCase,
   },
   "imported-comment-zone": {
     title: "Imported (ADO) file-comment zone: author name + reply order",

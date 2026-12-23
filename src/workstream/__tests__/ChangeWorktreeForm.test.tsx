@@ -132,7 +132,7 @@ describe("ChangeWorktreeForm", () => {
     );
     expect(screen.queryByText(/will be restarted/i)).toBeNull();
 
-    rerender(<ChangeWorktreeForm workstream={workstream} tiles={[tile("t3", "code_viewer")]} onCancel={vi.fn()} onSubmit={vi.fn()} />);
+    rerender(<ChangeWorktreeForm workstream={workstream} tiles={[tile("t3", "file_explorer")]} onCancel={vi.fn()} onSubmit={vi.fn()} />);
     expect(screen.queryByText(/will be restarted/i)).toBeNull();
   });
 

@@ -65,7 +65,7 @@ describe("summarizeTilesToRestart", () => {
     const tiles = [
       createTile({ id: "file", tile_type: "file_explorer", title: "Files" }),
       createTile({ id: "terminal", tile_type: "terminal", title: "Shell" }),
-      createTile({ id: "doc", tile_type: "doc_viewer", title: "Docs" }),
+      createTile({ id: "doc", tile_type: "plan", title: "Docs" }),
       createTile({ id: "copilot", tile_type: "copilot_session", title: "Agent" }),
     ];
 

@@ -11,10 +11,8 @@ pub mod pull_requests;
 mod ado_planning;
 #[cfg(unix)]
 pub mod agent_socket;
-mod code_review;
 pub mod companion_messages;
 pub mod db;
-mod devlog;
 pub mod diagram_image;
 pub mod diagrams;
 pub mod diff_order;
@@ -24,10 +22,6 @@ pub mod handoff;
 mod inbox_messages;
 pub mod inbox_mute;
 mod inbox_retention;
-pub mod learning_ai;
-pub mod learning_jobs;
-pub mod learning_packs;
-pub mod learning_runner;
 pub mod native_speech;
 mod orphan_prs;
 pub mod pair_boards;
@@ -45,15 +39,14 @@ mod pipeline_triage;
 pub mod pipelines;
 mod pty;
 mod repo_create;
+mod session_db;
 mod session_fork;
 mod session_link;
 mod session_poller;
 mod shell_env;
 mod sync_monitor;
-mod tasks;
 mod topic_commands;
 pub mod topics;
-mod trace_record;
 
 use db::open_db;
 use fs_watcher::FsWatcher;
@@ -156,7 +149,6 @@ struct AppState {
     db: Arc<Mutex<Connection>>,
     _inbox_poller: pr_inbox::InboxPoller,
     _inbox_retention: inbox_retention::RetentionWorker,
-    _learning_worker: learning_jobs::LearningWorker,
     pty: PtyManager,
     session_poller: Arc<SessionPoller>,
     fs_watcher: Arc<FsWatcher>,
@@ -2699,57 +2691,6 @@ fn get_copilot_session_by_id(session_id: String) -> Result<Option<CopilotSession
     }
 }
 
-/// Link a tile to a Copilot CLI session (best-effort match)
-#[tauri::command]
-fn link_copilot_session(
-    state: State<'_, AppState>,
-    tile_id: String,
-    copilot_session_id: String,
-    context_percent: Option<f64>,
-    turn_count: Option<i32>,
-    summary: Option<String>,
-) -> Result<(), String> {
-    let db = state.db.lock().unwrap();
-    let ts = now();
-    db.execute(
-        "INSERT OR REPLACE INTO copilot_session_links (tile_id, copilot_session_id, context_percent, turn_count, summary, linked_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        (&tile_id, &copilot_session_id, &context_percent, &turn_count, &summary, &ts),
-    )
-    .map_err(|e| format!("DB error: {e}"))?;
-    Ok(())
-}
-
-/// Get Copilot session link for a tile
-#[tauri::command]
-fn get_copilot_link(
-    state: State<'_, AppState>,
-    tile_id: String,
-) -> Result<Option<CopilotSessionInfo>, String> {
-    let db = state.db.lock().unwrap();
-    let result = db.query_row(
-        "SELECT copilot_session_id, context_percent, turn_count, summary, linked_at
-         FROM copilot_session_links WHERE tile_id = ?1",
-        [&tile_id],
-        |row| {
-            Ok(CopilotSessionInfo {
-                session_id: row.get(0)?,
-                cwd: None,
-                repository: None,
-                branch: None,
-                summary: row.get(3)?,
-                created_at: row.get(4)?,
-                updated_at: None,
-            })
-        },
-    );
-    match result {
-        Ok(info) => Ok(Some(info)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(format!("DB error: {e}")),
-    }
-}
-
 // ── Filesystem Watcher Commands ────────────────────────────────────────
 
 #[tauri::command]
@@ -2799,8 +2740,8 @@ fn read_file(path: String) -> Result<String, String> {
 }
 
 /// Quick existence check for a path. Returns true when something exists at
-/// the path (file or directory), false otherwise. Used by Workbench tiles
-/// to surface stale entries that the user added but later deleted on disk.
+/// the path (file or directory), false otherwise. Used to tell whether a
+/// workstream's directory still exists.
 #[tauri::command]
 fn path_exists(path: String) -> Result<bool, String> {
     Ok(std::path::Path::new(&path).exists())
@@ -4805,26 +4746,6 @@ fn read_skill_description(path: &std::path::Path) -> Option<String> {
 
 // ── Settings ───────────────────────────────────────────────────────────
 
-/// Rust Pocket relay (ADR 042): queues a verified phone request.
-#[tauri::command]
-fn learning_enqueue(
-    state: State<'_, AppState>,
-    request: serde_json::Value,
-) -> Result<learning_jobs::Job, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    learning_jobs::enqueue_json(&db, request)
-}
-
-/// Rust Pocket relay: one job and its result, if it exists.
-#[tauri::command]
-fn learning_job(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<Option<learning_jobs::Job>, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    learning_jobs::get(&db, &id)
-}
-
 #[tauri::command]
 fn get_setting(state: State<'_, AppState>, key: String) -> Result<Option<String>, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
@@ -5340,466 +5261,6 @@ fn write_session_file(
 
     std::fs::write(&file_path, contents)
         .map_err(|e| format!("Cannot write {}: {}", relative_path, e))
-}
-
-/// ── Code walkthrough trace index ──────────────────────────────────────
-///
-/// A recorded walkthrough lives in a JSON file written by
-/// `scripts/trace-record.mjs`; that file is the source of truth. This table is
-/// only an index, so the UI can list traces without parsing every file, and so
-/// a trace produced by the CLI — which knows nothing about this database — can
-/// be adopted after the fact.
-///
-/// The `*_in` functions take a `Connection` directly so they are unit-testable
-/// against an in-memory database without standing up Tauri state.
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct CodeTrace {
-    pub id: String,
-    pub workstream_id: Option<String>,
-    pub test_name: String,
-    pub trace_path: String,
-    pub commit_sha: String,
-    pub step_count: i64,
-    pub truncated: bool,
-    pub recorded_at: String,
-}
-
-fn code_trace_from_row(row: &rusqlite::Row) -> rusqlite::Result<CodeTrace> {
-    Ok(CodeTrace {
-        id: row.get(0)?,
-        workstream_id: row.get(1)?,
-        test_name: row.get(2)?,
-        trace_path: row.get(3)?,
-        commit_sha: row.get(4)?,
-        step_count: row.get(5)?,
-        truncated: row.get::<_, i64>(6)? != 0,
-        recorded_at: row.get(7)?,
-    })
-}
-
-const CODE_TRACE_COLUMNS: &str =
-    "id, workstream_id, test_name, trace_path, commit_sha, step_count, truncated, recorded_at";
-
-fn upsert_code_trace_in(conn: &rusqlite::Connection, trace: &CodeTrace) -> Result<(), String> {
-    // INSERT OR REPLACE: re-recording a trace should update it in place rather
-    // than accumulate near-duplicate rows for the same id.
-    conn.execute(
-        "INSERT OR REPLACE INTO code_traces
-         (id, workstream_id, test_name, trace_path, commit_sha, step_count, truncated, recorded_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        rusqlite::params![
-            trace.id,
-            trace.workstream_id,
-            trace.test_name,
-            trace.trace_path,
-            trace.commit_sha,
-            trace.step_count,
-            i64::from(trace.truncated),
-            trace.recorded_at,
-        ],
-    )
-    .map_err(|e| format!("DB error: {e}"))?;
-    Ok(())
-}
-
-fn list_code_traces_in(
-    conn: &rusqlite::Connection,
-    workstream_id: Option<&str>,
-) -> Result<Vec<CodeTrace>, String> {
-    // Newest first: the picker should surface the most recent recording, not
-    // whichever happened to be inserted first.
-    let rows = match workstream_id {
-        Some(ws) => {
-            // Unscoped traces are included deliberately: the recorder CLI
-            // has no workstream context, so filtering them out would make
-            // every CLI-recorded trace invisible in the UI.
-            let sql = format!(
-                "SELECT {CODE_TRACE_COLUMNS} FROM code_traces
-                 WHERE workstream_id = ?1 OR workstream_id IS NULL
-                 ORDER BY recorded_at DESC"
-            );
-            let mut stmt = conn.prepare(&sql).map_err(|e| format!("DB error: {e}"))?;
-            let mapped = stmt
-                .query_map([ws], code_trace_from_row)
-                .map_err(|e| format!("DB error: {e}"))?;
-            mapped.collect::<Result<Vec<_>, _>>()
-        }
-        None => {
-            let sql =
-                format!("SELECT {CODE_TRACE_COLUMNS} FROM code_traces ORDER BY recorded_at DESC");
-            let mut stmt = conn.prepare(&sql).map_err(|e| format!("DB error: {e}"))?;
-            let mapped = stmt
-                .query_map([], code_trace_from_row)
-                .map_err(|e| format!("DB error: {e}"))?;
-            mapped.collect::<Result<Vec<_>, _>>()
-        }
-    };
-    rows.map_err(|e| format!("DB error: {e}"))
-}
-
-fn get_code_trace_in(conn: &rusqlite::Connection, id: &str) -> Result<Option<CodeTrace>, String> {
-    let sql = format!("SELECT {CODE_TRACE_COLUMNS} FROM code_traces WHERE id = ?1");
-    match conn.query_row(&sql, [id], code_trace_from_row) {
-        Ok(t) => Ok(Some(t)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(format!("DB error: {e}")),
-    }
-}
-
-fn delete_code_trace_in(conn: &rusqlite::Connection, id: &str) -> Result<(), String> {
-    // Deleting an already-absent row is not an error: the UI may be removing
-    // something a concurrent re-record already replaced.
-    conn.execute("DELETE FROM code_traces WHERE id = ?1", [id])
-        .map_err(|e| format!("DB error: {e}"))?;
-    Ok(())
-}
-
-#[tauri::command]
-fn list_code_traces(
-    state: State<'_, AppState>,
-    workstream_id: Option<String>,
-) -> Result<Vec<CodeTrace>, String> {
-    let db = state.db.lock().unwrap();
-    list_code_traces_in(&db, workstream_id.as_deref())
-}
-
-#[tauri::command]
-fn get_code_trace(state: State<'_, AppState>, id: String) -> Result<Option<CodeTrace>, String> {
-    let db = state.db.lock().unwrap();
-    get_code_trace_in(&db, &id)
-}
-
-#[tauri::command]
-fn delete_code_trace(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let db = state.db.lock().unwrap();
-    delete_code_trace_in(&db, &id)
-}
-
-/// Register a trace file that the recorder CLI just wrote.
-///
-/// Reads the file to derive the indexed fields rather than trusting the
-/// caller, so the index cannot drift from the file it points at.
-#[tauri::command]
-fn index_code_trace(
-    state: State<'_, AppState>,
-    trace_path: String,
-    workstream_id: Option<String>,
-) -> Result<CodeTrace, String> {
-    let raw = std::fs::read_to_string(&trace_path)
-        .map_err(|e| format!("Cannot read trace {trace_path}: {e}"))?;
-    let parsed: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("Trace {trace_path} is not valid JSON: {e}"))?;
-
-    let version = parsed.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
-    if version != 1 {
-        return Err(format!(
-            "Trace {trace_path} declares version {version}; this build supports version 1."
-        ));
-    }
-    let field = |name: &str| -> Result<String, String> {
-        parsed
-            .get(name)
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| format!("Trace {trace_path} is missing \"{name}\""))
-    };
-
-    let trace = CodeTrace {
-        // Path-keyed: re-recording to the same file updates that row in place.
-        id: trace_path.clone(),
-        workstream_id,
-        test_name: field("test")?,
-        trace_path: trace_path.clone(),
-        commit_sha: field("commitSha")?,
-        step_count: parsed
-            .get("steps")
-            .and_then(|s| s.as_array())
-            .map(|s| s.len() as i64)
-            .unwrap_or(0),
-        truncated: parsed
-            .get("truncated")
-            .and_then(|t| t.as_bool())
-            .unwrap_or(false),
-        recorded_at: field("recordedAt")?,
-    };
-
-    let db = state.db.lock().unwrap();
-    upsert_code_trace_in(&db, &trace)?;
-    Ok(trace)
-}
-
-/// How far a recorded trace has drifted from the working tree.
-///
-/// Replay is never blocked on this: the UI shows a banner and offers a
-/// re-record. Remapping line numbers was rejected — silently pointing at the
-/// wrong line is worse than an honest warning.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TraceStaleness {
-    Fresh,
-    /// HEAD has moved since the recording.
-    HeadMoved,
-    /// HEAD matches but there are uncommitted edits.
-    TreeDirty,
-    /// Not enough information to judge (e.g. git unavailable at record time).
-    Unknown,
-}
-
-/// Pure staleness rule, split out so it is testable without a git repository.
-fn classify_trace_staleness(recorded_sha: &str, head_sha: &str, dirty: bool) -> TraceStaleness {
-    // The recorder writes "unknown" when git was unavailable. Asserting
-    // staleness on no evidence would train the user to ignore the banner.
-    if recorded_sha.is_empty()
-        || head_sha.is_empty()
-        || recorded_sha == "unknown"
-        || head_sha == "unknown"
-    {
-        return TraceStaleness::Unknown;
-    }
-    // Compare by prefix: a trace may hold a short sha while `git rev-parse`
-    // returns the full one, and a literal comparison would call every trace
-    // stale.
-    let matches = recorded_sha.starts_with(head_sha) || head_sha.starts_with(recorded_sha);
-    if !matches {
-        // Both conditions can hold at once; report the larger divergence.
-        return TraceStaleness::HeadMoved;
-    }
-    if dirty {
-        return TraceStaleness::TreeDirty;
-    }
-    TraceStaleness::Fresh
-}
-
-#[tauri::command]
-fn trace_staleness(repo_dir: String, recorded_sha: String) -> Result<TraceStaleness, String> {
-    let head = std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(&repo_dir)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-
-    let dirty = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(&repo_dir)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
-        .unwrap_or(false);
-
-    Ok(classify_trace_staleness(&recorded_sha, &head, dirty))
-}
-
-/// Parse `--list` output from a libtest binary into test names.
-///
-/// Only `: test` entries are usable: a benchmark would launch but never reach
-/// the breakpoint the recorder sets.
-fn parse_test_list(stdout: &str) -> Vec<String> {
-    stdout
-        .lines()
-        .filter_map(|line| line.trim().strip_suffix(": test"))
-        .map(str::to_string)
-        .collect()
-}
-
-fn rust_test_build_args(package: Option<&str>) -> Vec<String> {
-    let mut args = vec![
-        "test".to_string(),
-        "--no-run".to_string(),
-        "--message-format=json".to_string(),
-    ];
-    if let Some(package) = package.filter(|p| !p.trim().is_empty()) {
-        args.push("-p".to_string());
-        args.push(package.trim().to_string());
-    }
-    args
-}
-
-fn rust_test_list_args(filter: Option<&str>) -> Vec<String> {
-    let mut args = vec!["--list".to_string()];
-    if let Some(filter) = filter.filter(|f| !f.trim().is_empty()) {
-        args.push(filter.trim().to_string());
-    }
-    args
-}
-
-fn select_test_executables(stdout: &str) -> Vec<String> {
-    let mut executables = Vec::new();
-    for line in stdout.lines() {
-        let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let is_test = msg
-            .get("profile")
-            .and_then(|p| p.get("test"))
-            .and_then(|t| t.as_bool())
-            == Some(true);
-        let Some(executable) = msg.get("executable").and_then(|e| e.as_str()) else {
-            continue;
-        };
-        if is_test && !executables.iter().any(|e| e == executable) {
-            executables.push(executable.to_string());
-        }
-    }
-    executables
-}
-
-/// List the tests in a crate, for the walkthrough's entry-point picker.
-///
-/// Uses cargo's own listing rather than parsing Rust source, so the result is
-/// authoritative and needs no syntax handling.
-#[tauri::command]
-async fn list_rust_tests(
-    manifest_dir: String,
-    package: Option<String>,
-    filter: Option<String>,
-) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        list_rust_tests_blocking(&manifest_dir, package.as_deref(), filter.as_deref())
-    })
-    .await
-    .map_err(|e| format!("Test discovery task failed: {e}"))?
-}
-
-fn list_rust_tests_blocking(
-    manifest_dir: &str,
-    package: Option<&str>,
-    filter: Option<&str>,
-) -> Result<Vec<String>, String> {
-    // The caller passes a repo root; the crate is often in a subdirectory
-    // (src-tauri/ for a Tauri app), so locate the manifest rather than
-    // assuming cargo can run at the top.
-    let manifest_dir = trace_record::find_cargo_manifest_dir(manifest_dir).ok_or_else(|| {
-        format!("No Cargo.toml found in {manifest_dir} or its immediate subdirectories.")
-    })?;
-    let mut env = std::collections::HashMap::new();
-    if let Some(path) = shell_env::resolved_path(&pty::default_shell()) {
-        env.insert("PATH".to_string(), path);
-    }
-    let build_args = rust_test_build_args(package);
-    let mut cargo = hidden_command("cargo");
-    cargo
-        .args(&build_args)
-        .envs(&env)
-        .current_dir(&manifest_dir);
-    let build = cargo
-        .output()
-        .map_err(|e| format!("Cannot run cargo in {manifest_dir}: {e}"))?;
-    if !build.status.success() {
-        return Err(format!(
-            "cargo {} failed: {}",
-            build_args.join(" "),
-            String::from_utf8_lossy(&build.stderr)
-                .lines()
-                .last()
-                .unwrap_or("")
-        ));
-    }
-
-    let executables = select_test_executables(&String::from_utf8_lossy(&build.stdout));
-    if executables.is_empty() {
-        return Err("cargo produced no test executable".to_string());
-    }
-
-    let list_args = rust_test_list_args(filter);
-    let mut tests = Vec::new();
-    for executable in executables {
-        let mut command = hidden_command(&executable);
-        command
-            .args(&list_args)
-            .envs(&env)
-            .current_dir(&manifest_dir);
-        let listed = command
-            .output()
-            .map_err(|e| format!("Cannot list tests in {executable}: {e}"))?;
-        if !listed.status.success() {
-            return Err(format!(
-                "{} {} failed: {}",
-                executable,
-                list_args.join(" "),
-                String::from_utf8_lossy(&listed.stderr)
-                    .lines()
-                    .last()
-                    .unwrap_or("")
-            ));
-        }
-        for test in parse_test_list(&String::from_utf8_lossy(&listed.stdout)) {
-            if !tests.contains(&test) {
-                tests.push(test);
-            }
-        }
-    }
-    tests.sort();
-    Ok(tests)
-}
-
-/// Record a code walkthrough trace for `test_name`, writing the JSON under the
-/// owning Copilot session (`session-state/<id>/files/traces/`) and indexing it.
-///
-/// Runs on a blocking thread so it never occupies Tauri's main/IPC thread: a
-/// recording drives a debugger step by step and takes seconds to minutes.
-/// Progress is emitted as `trace-record-progress` events so the tile can show
-/// something other than a frozen button.
-///
-/// The environment is repaired via `shell_env` first. A Dock-launched app
-/// inherits launchd's stunted PATH (ADR 017), which would hide `cargo`, `git`
-/// and the debug adapter and make this fail with a confusing "not found".
-#[tauri::command]
-async fn record_code_trace(
-    app: AppHandle,
-    test_name: String,
-    manifest_dir: String,
-    repo_root: String,
-    session_id: Option<String>,
-    max_steps: Option<u32>,
-    package: Option<String>,
-) -> Result<String, String> {
-    let manifest_dir = trace_record::find_cargo_manifest_dir(&manifest_dir).ok_or_else(|| {
-        format!("No Cargo.toml found in {manifest_dir} or its immediate subdirectories.")
-    })?;
-    let opts = trace_record::RecordOptions {
-        test: test_name,
-        manifest_dir,
-        repo_root: repo_root.clone(),
-        package,
-        max_steps: max_steps.unwrap_or(2000),
-    };
-
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut env = std::collections::HashMap::new();
-        if let Some(path) = shell_env::resolved_path(&pty::default_shell()) {
-            env.insert("PATH".to_string(), path);
-        }
-        let env = if env.is_empty() { None } else { Some(env) };
-
-        let app_for_progress = app.clone();
-        let trace = trace_record::record_trace(&opts, env, move |phase, steps| {
-            let _ = app_for_progress.emit(
-                "trace-record-progress",
-                serde_json::json!({ "phase": phase, "steps": steps }),
-            );
-        })?;
-
-        // Traces live under the Copilot session, never in the repo: they are a
-        // personal reading aid, and writing them into the working tree would
-        // pollute `git status` in every repo the user opens.
-        let home = dirs::home_dir().ok_or("No home directory")?;
-        let dir = trace_record::trace_output_dir(&home, session_id.as_deref());
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-        let safe_name = opts.test.replace("::", "__");
-        let path = dir.join(format!("{safe_name}.json"));
-        let json = serde_json::to_string_pretty(&trace)
-            .map_err(|e| format!("Cannot serialise trace: {e}"))?;
-        std::fs::write(&path, json).map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
-
-        Ok(path.to_string_lossy().to_string())
-    })
-    .await
-    .map_err(|e| format!("Recording task failed: {e}"))?
 }
 
 /// Returns the absolute path of `~/.copilot/session-state/<id>` so the
@@ -7289,7 +6750,6 @@ pub fn run() {
     let app_state = AppState {
         _inbox_poller: pr_inbox::InboxPoller::start(Arc::clone(&db)),
         _inbox_retention: inbox_retention::RetentionWorker::start(Arc::clone(&db)),
-        _learning_worker: learning_jobs::LearningWorker::start(Arc::clone(&db)),
         db,
         pty: PtyManager::new(),
         session_poller: poller.clone(),
@@ -7550,8 +7010,6 @@ pub fn run() {
             // Session enrichment
             get_copilot_sessions,
             get_copilot_session_by_id,
-            link_copilot_session,
-            get_copilot_link,
             // Session poller
             watch_session,
             unwatch_session,
@@ -7642,13 +7100,6 @@ pub fn run() {
             read_session_file,
             write_session_file,
             session_state_dir,
-            list_code_traces,
-            get_code_trace,
-            delete_code_trace,
-            index_code_trace,
-            trace_staleness,
-            list_rust_tests,
-            record_code_trace,
             list_session_checkpoints,
             list_session_events,
             query_session_files,
@@ -7680,45 +7131,21 @@ pub fn run() {
             git_list_branches,
             // Settings
             get_setting,
-            learning_enqueue,
-            learning_job,
             set_setting,
             // Git hooks
             list_git_hooks,
             // Filesystem watcher
             watch_directory,
             unwatch_directory,
-            code_review::code_review_diff_files,
-            code_review::code_review_diff_file_sides,
-            code_review::resolve_workstream_session,
-            code_review::create_review,
-            code_review::get_active_review,
-            code_review::list_reviews,
-            code_review::add_review_comment,
-            code_review::list_review_comments,
-            code_review::set_review_comment_status,
-            code_review::complete_code_review,
-            code_review::file_comments::list_session_file_comments,
-            code_review::file_comments::list_session_file_comments_all,
-            code_review::file_comments::add_session_file_comment,
-            code_review::file_comments::reply_session_file_comment,
-            code_review::file_comments::update_session_file_comment,
-            code_review::file_comments::set_session_file_comment_status,
-            code_review::file_comments::delete_session_file_comment,
-            code_review::file_comments::delete_session_file_comment_thread,
-            tasks::list_tasks,
-            tasks::create_task,
-            tasks::update_task,
-            tasks::delete_task,
-            tasks::list_labels,
-            tasks::set_task_labels,
-            tasks::create_subtask,
-            tasks::update_subtask,
-            tasks::delete_subtask,
-            tasks::list_task_events,
-            tasks::add_task_event,
-            tasks::delete_task_event,
-            devlog::export_devlog_day,
+            session_db::resolve_workstream_session,
+            session_db::file_comments::list_session_file_comments,
+            session_db::file_comments::list_session_file_comments_all,
+            session_db::file_comments::add_session_file_comment,
+            session_db::file_comments::reply_session_file_comment,
+            session_db::file_comments::update_session_file_comment,
+            session_db::file_comments::set_session_file_comment_status,
+            session_db::file_comments::delete_session_file_comment,
+            session_db::file_comments::delete_session_file_comment_thread,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -10405,277 +9832,5 @@ Body here.
     fn mark_plan_md_completed_noop_without_closing_fence() {
         let input = "---\nstatus: active\nno closing fence\n";
         assert_eq!(mark_plan_md_completed(input), input);
-    }
-
-    // ── Code walkthrough trace index ───────────────────────────────────
-
-    fn trace_db() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE code_traces (
-                id TEXT PRIMARY KEY,
-                workstream_id TEXT,
-                test_name TEXT NOT NULL,
-                trace_path TEXT NOT NULL,
-                commit_sha TEXT NOT NULL,
-                step_count INTEGER NOT NULL DEFAULT 0,
-                truncated INTEGER NOT NULL DEFAULT 0,
-                recorded_at TEXT NOT NULL
-            );",
-        )
-        .unwrap();
-        conn
-    }
-
-    fn sample_trace(id: &str, test: &str) -> CodeTrace {
-        CodeTrace {
-            id: id.to_string(),
-            workstream_id: Some("ws-1".to_string()),
-            test_name: test.to_string(),
-            trace_path: format!("/traces/{id}.json"),
-            commit_sha: "abc1234".to_string(),
-            step_count: 12,
-            truncated: false,
-            recorded_at: "2026-08-10T00:00:00Z".to_string(),
-        }
-    }
-
-    #[test]
-    fn upsert_and_list_code_traces_roundtrips() {
-        let conn = trace_db();
-        upsert_code_trace_in(&conn, &sample_trace("t1", "a::b")).unwrap();
-
-        let all = list_code_traces_in(&conn, None).unwrap();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].test_name, "a::b");
-        assert_eq!(all[0].step_count, 12);
-        assert!(!all[0].truncated);
-    }
-
-    #[test]
-    fn upsert_code_trace_replaces_an_earlier_recording() {
-        // Re-recording the same trace id must not accumulate duplicates —
-        // the newest recording of a given trace is the only interesting one.
-        let conn = trace_db();
-        upsert_code_trace_in(&conn, &sample_trace("t1", "a::b")).unwrap();
-        let mut updated = sample_trace("t1", "a::b");
-        updated.step_count = 99;
-        updated.truncated = true;
-        upsert_code_trace_in(&conn, &updated).unwrap();
-
-        let all = list_code_traces_in(&conn, None).unwrap();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].step_count, 99);
-        assert!(all[0].truncated, "truncated must survive the round trip");
-    }
-
-    #[test]
-    fn list_code_traces_can_scope_to_a_workstream() {
-        let conn = trace_db();
-        upsert_code_trace_in(&conn, &sample_trace("t1", "a::b")).unwrap();
-        let mut other = sample_trace("t2", "c::d");
-        other.workstream_id = Some("ws-2".to_string());
-        upsert_code_trace_in(&conn, &other).unwrap();
-
-        let scoped = list_code_traces_in(&conn, Some("ws-2")).unwrap();
-        assert_eq!(scoped.len(), 1);
-        assert_eq!(scoped[0].id, "t2");
-    }
-
-    #[test]
-    fn list_code_traces_includes_unscoped_traces() {
-        // The recorder CLI knows nothing about workstreams, so it writes rows
-        // with a NULL workstream. Scoping them away would hide every trace
-        // recorded outside the app.
-        let conn = trace_db();
-        let mut unscoped = sample_trace("cli", "from::cli");
-        unscoped.workstream_id = None;
-        upsert_code_trace_in(&conn, &unscoped).unwrap();
-
-        let scoped = list_code_traces_in(&conn, Some("ws-1")).unwrap();
-        assert_eq!(scoped.len(), 1);
-        assert_eq!(scoped[0].id, "cli");
-    }
-
-    #[test]
-    fn list_code_traces_returns_newest_first() {
-        // The picker shows the most recent recording at the top; ordering by
-        // insertion would surface stale traces first.
-        let conn = trace_db();
-        let mut older = sample_trace("old", "a::b");
-        older.recorded_at = "2026-01-01T00:00:00Z".to_string();
-        let mut newer = sample_trace("new", "c::d");
-        newer.recorded_at = "2026-08-01T00:00:00Z".to_string();
-        upsert_code_trace_in(&conn, &older).unwrap();
-        upsert_code_trace_in(&conn, &newer).unwrap();
-
-        let all = list_code_traces_in(&conn, None).unwrap();
-        assert_eq!(all[0].id, "new");
-    }
-
-    #[test]
-    fn get_code_trace_returns_none_for_unknown_id() {
-        let conn = trace_db();
-        assert!(get_code_trace_in(&conn, "nope").unwrap().is_none());
-    }
-
-    #[test]
-    fn delete_code_trace_removes_only_the_named_row() {
-        let conn = trace_db();
-        upsert_code_trace_in(&conn, &sample_trace("t1", "a::b")).unwrap();
-        upsert_code_trace_in(&conn, &sample_trace("t2", "c::d")).unwrap();
-
-        delete_code_trace_in(&conn, "t1").unwrap();
-
-        let all = list_code_traces_in(&conn, None).unwrap();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].id, "t2");
-    }
-
-    #[test]
-    fn delete_code_trace_is_a_noop_for_an_unknown_id() {
-        // The UI may delete a row that a concurrent re-record already
-        // replaced; that should not surface as an error.
-        let conn = trace_db();
-        assert!(delete_code_trace_in(&conn, "ghost").is_ok());
-    }
-
-    // ── Trace staleness ────────────────────────────────────────────────
-
-    #[test]
-    fn trace_is_fresh_when_head_matches_and_tree_is_clean() {
-        assert_eq!(
-            classify_trace_staleness("abc1234", "abc1234def", false),
-            TraceStaleness::Fresh
-        );
-    }
-
-    #[test]
-    fn trace_staleness_compares_by_prefix() {
-        // A trace may store a short sha while `git rev-parse HEAD` returns the
-        // full one; comparing them literally would call every trace stale.
-        assert_eq!(
-            classify_trace_staleness("abc1234", "abc1234000000000000", false),
-            TraceStaleness::Fresh
-        );
-        assert_eq!(
-            classify_trace_staleness("abc1234000000000000", "abc1234", false),
-            TraceStaleness::Fresh
-        );
-    }
-
-    #[test]
-    fn trace_is_stale_when_head_moved() {
-        assert_eq!(
-            classify_trace_staleness("abc1234", "999ffff", false),
-            TraceStaleness::HeadMoved
-        );
-    }
-
-    #[test]
-    fn a_dirty_tree_is_reported_even_when_head_matches() {
-        // Uncommitted edits shift line numbers just as effectively as a new
-        // commit, so the banner has to appear for them too.
-        assert_eq!(
-            classify_trace_staleness("abc1234", "abc1234", true),
-            TraceStaleness::TreeDirty
-        );
-    }
-
-    #[test]
-    fn a_moved_head_outranks_a_dirty_tree() {
-        // Both are true; reporting the bigger divergence is the honest choice.
-        assert_eq!(
-            classify_trace_staleness("abc1234", "999ffff", true),
-            TraceStaleness::HeadMoved
-        );
-    }
-
-    #[test]
-    fn an_unknown_commit_is_never_judged_stale() {
-        // The recorder writes "unknown" when git is unavailable. Claiming
-        // staleness on no evidence would train the user to ignore the banner.
-        assert_eq!(
-            classify_trace_staleness("unknown", "abc1234", false),
-            TraceStaleness::Unknown
-        );
-        assert_eq!(
-            classify_trace_staleness("", "abc1234", false),
-            TraceStaleness::Unknown
-        );
-        assert_eq!(
-            classify_trace_staleness("abc1234", "", false),
-            TraceStaleness::Unknown
-        );
-    }
-
-    // ── Test listing ───────────────────────────────────────────────────
-
-    #[test]
-    fn parses_test_names_from_libtest_list_output() {
-        let out = "pty::tests::resolves_shell: test\n                   shell_env::tests::merge_paths: test\n\n                   2 tests, 0 benchmarks\n";
-        assert_eq!(
-            parse_test_list(out),
-            vec![
-                "pty::tests::resolves_shell".to_string(),
-                "shell_env::tests::merge_paths".to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn test_list_ignores_benchmarks_and_summary_lines() {
-        // Only `: test` entries can be traced; a benchmark would launch but
-        // never hit the breakpoint.
-        let out = "a::b: test\nc::d: benchmark\n1 test, 1 benchmark\n";
-        assert_eq!(parse_test_list(out), vec!["a::b".to_string()]);
-    }
-
-    #[test]
-    fn test_list_of_empty_output_is_empty() {
-        assert!(parse_test_list("").is_empty());
-        assert!(parse_test_list("0 tests, 0 benchmarks").is_empty());
-    }
-
-    #[test]
-    fn rust_test_build_args_scope_to_a_package_when_requested() {
-        assert_eq!(
-            rust_test_build_args(Some("core-lib")),
-            vec![
-                "test",
-                "--no-run",
-                "--message-format=json",
-                "-p",
-                "core-lib"
-            ]
-        );
-        assert_eq!(
-            rust_test_build_args(None),
-            vec!["test", "--no-run", "--message-format=json"]
-        );
-    }
-
-    #[test]
-    fn rust_test_list_args_apply_the_discovery_filter() {
-        assert_eq!(
-            rust_test_list_args(Some("shell path")),
-            vec!["--list", "shell path"]
-        );
-        assert_eq!(rust_test_list_args(None), vec!["--list"]);
-    }
-
-    #[test]
-    fn collects_every_distinct_test_executable_from_cargo_output() {
-        let out = [
-            r#"{"profile":{"test":true},"target":{"name":"crate_a"},"executable":"/t/a"}"#,
-            r#"{"profile":{"test":true},"target":{"name":"crate_b"},"executable":"/t/b"}"#,
-            r#"{"profile":{"test":true},"target":{"name":"crate_a"},"executable":"/t/a"}"#,
-            r#"{"profile":{"test":false},"target":{"name":"dep"},"executable":"/t/dep"}"#,
-        ]
-        .join("\n");
-        assert_eq!(
-            select_test_executables(&out),
-            vec!["/t/a".to_string(), "/t/b".to_string()]
-        );
     }
 }

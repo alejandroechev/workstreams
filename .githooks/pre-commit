@@ -51,7 +51,7 @@ else
 fi
 
 echo "🔍 Pre-commit: Keymap reference..."
-if git diff --cached --name-only --diff-filter=ACMR -- 'src/domain/keyboard.ts' 'src/domain/walkthrough-keys.ts' 'src/domain/external-keys.ts' | grep -q .; then
+if git diff --cached --name-only --diff-filter=ACMR -- 'src/domain/keyboard.ts' 'src/domain/external-keys.ts' | grep -q .; then
   node scripts/gen-keymaps.mjs || fail "gen-keymaps.mjs failed to regenerate docs/keymaps.md"
   git add docs/keymaps.md
   echo "   (keybinding source changed → regenerated + staged docs/keymaps.md)"

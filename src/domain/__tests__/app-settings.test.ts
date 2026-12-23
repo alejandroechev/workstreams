@@ -343,38 +343,6 @@ describe("createWheelLineAccumulator", () => {
   });
 });
 
-describe("devlogDirectory", () => {
-  it("defaults to empty, because the export must never guess a path", () => {
-    // A wrong default would scatter generated pages into a folder the user
-    // never opens, or worse, next to unrelated notes.
-    expect(DEFAULT_SETTINGS.devlogDirectory).toBe("");
-  });
-
-  it("trims a configured path", () => {
-    expect(sanitize({ devlogDirectory: "  /Users/me/Wiki/devlog/fy2027 " }).devlogDirectory).toBe(
-      "/Users/me/Wiki/devlog/fy2027",
-    );
-  });
-
-  it("falls back to empty for a non-string", () => {
-    expect(sanitize({ devlogDirectory: 42 as never }).devlogDirectory).toBe("");
-  });
-
-  it("survives a restart, rather than silently reverting to unconfigured", async () => {
-    // It was hydrated but never written, so the path was lost on every restart
-    // and export quietly stopped working. Round-trip through the store rather
-    // than spying on the call, so the whole path is proven.
-    setAppSettings({ devlogDirectory: "/Users/me/Wiki/devlog/fy2027" });
-    await new Promise((r) => setTimeout(r, 0));
-
-    _resetAppSettingsCacheForTests();
-    expect(getAppSettings().devlogDirectory).toBe("");
-
-    await hydrateAppSettings();
-    expect(getAppSettings().devlogDirectory).toBe("/Users/me/Wiki/devlog/fy2027");
-  });
-});
-
 describe("diagramImageModel", () => {
   it("defaults to a light relay model and trims, falling back when blank", () => {
     expect(DEFAULT_SETTINGS.diagramImageModel).toBe("gpt-6-luna");

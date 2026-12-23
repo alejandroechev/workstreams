@@ -10,9 +10,8 @@ more lines, and leave an inline comment. Those comments are stored in **your
 own** Copilot `session.db` (the SQLite DB you already query with the built-in
 `sql` tool) — in a single table, `file_comments`. There is **no MCP**: you read
 and write this table directly with `sql`, and the tile re-reads the DB when the
-file is reopened (or the reviewer toggles comments) to show your replies. This
-mirrors the Code Review tile's reviewer↔agent model (see ADR 009 / ADR 014 in
-the workstreams repo).
+file is reopened (or the reviewer toggles comments) to show your replies. See
+ADR 009 in the workstreams repo for the reviewer↔agent model.
 
 ## When to run
 
@@ -40,8 +39,8 @@ file_comments(
 
 ## The contract
 
-You never touch the CLI's own tables (`todos`, `plans`, …) or the Code Review
-tables (`reviews`, `review_comments`). You only read/write `file_comments`.
+You never touch the CLI's own tables (`todos`, `plans`, …) or any other table.
+You only read/write `file_comments`.
 
 ### Role rule (important)
 
