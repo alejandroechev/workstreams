@@ -60,7 +60,7 @@ import {
   terminalTileLabel,
 } from "./domain/platform";
 import { createWorkstreamFlow } from "./domain/workstream-create";
-import { SwitchRefused, switchTile, type SwitchResult } from "./domain/session-switch";
+import { CONVERSATION_NOTE, MODE_LABELS, modeOfTile, SwitchRefused, switchMode, type SwitchResult } from "./domain/session-switch";
 import { pairRunning, runningWorkstreams } from "./domain/pair-pilot/running";
 import {
   applyWorktreeEvent,
@@ -82,7 +82,7 @@ import { TopicPage } from "./topics/TopicPage";
 import { AsksList, MoveDialog, OneBox, TagsDialog } from "./topics/SidebarExtras";
 import { useWorkstreamActivity } from "./workstream/useWorkstreamActivity";
 import { forgetDraft, hasDraft, whileHoldingInput } from "./tiles/draft-input";
-import type { Project, Workstream, Tile, TileType } from "./domain/types";
+import type { Project, Workstream, Tile, TileType, WorkstreamMode } from "./domain/types";
 import type { LoopSummary } from "./domain/loop";
 import { countUnreadInbox } from "./domain/pipeline-inbox";
 import { isCompanionEnabled, useCompanionService } from "./companion/useCompanionService";
@@ -867,12 +867,13 @@ export default function App() {
     }
   }, [wsStates, backend, upsertTileLocally]);
   /**
-   * Switches a Copilot session tile to Pair Pilot or back, in place, handing
-   * the same Copilot session over (ADR 053). Used by the tile's Switch button
-   * and by `pair.switch`; refusals are SwitchRefused with a code.
+   * Switches a workstream's main tile to another mode, in place, handing its
+   * one Copilot session over (ADR 053, ADR 064). Used by the mode control, the
+   * tiles' Switch button, `pair.switch` and `ws.mode`; refusals are
+   * SwitchRefused with a code, or the backend's error (a pipeline mid-step).
    */
-  const switchTileSide = useCallback(
-    async (tileId: string, force = false): Promise<SwitchResult> => {
+  const switchWorkstreamMode = useCallback(
+    async (tileId: string, to: WorkstreamMode, force = false): Promise<SwitchResult> => {
       let found: { wsId: string; tile: Tile } | null = null;
       for (const [wsId, state] of wsStatesRef.current) {
         const tile = state.tiles.find((t) => t.id === tileId);
@@ -882,7 +883,7 @@ export default function App() {
       const { wsId, tile } = found;
       const workspace = workstreamsRef.current.find((w) => w.id === wsId)?.directory || defaultRootDir();
       const command = commandForWsId(wsId);
-      const result = await switchTile(
+      const result = await switchMode(
         {
           handoffState: (sessionId) => backend.sessionHandoffState(sessionId),
           closeTerminal: async (id) => {
@@ -890,24 +891,27 @@ export default function App() {
             await backend.closeTerminal(id);
           },
           releasePair: (id) => backend.pairPilot().release(id),
-          switchTileType: (id, type, configJson) => backend.switchTileType(id, type, configJson),
+          setMode: (id, mode, configJson) => backend.setWorkstreamMode(wsId, id, mode, configJson),
           sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
           commandTemplate: command,
           now: () => Date.now(),
         },
         tile,
+        to,
         { workspace, force },
       );
       upsertTileLocally({ ...tile, tile_type: result.tile_type, config_json: result.config_json });
+      setWorkstreams((prev) => prev.map((w) => (w.id === wsId ? { ...w, mode: result.mode } : w)));
       if (result.tile_type === "copilot_session") {
         // Started once the session tile has mounted, so it sees the CLI from its first frame.
         await new Promise((r) => setTimeout(r, 300));
         const cwd = (JSON.parse(result.config_json) as { cwd?: string }).cwd || workspace;
-        await backend.clearStaleSessionLocks(result.session_id).catch(() => 0);
+        if (result.session_id) await backend.clearStaleSessionLocks(result.session_id).catch(() => 0);
         spawnedPtys.current.add(tileId);
         try {
-          await backend.spawnCopilotSession(tileId, cwd, result.session_id, 30, 120, command);
-          postTileNotice(tileId, "Continued from Pair Pilot");
+          // The agent's first turn says it is back in Conversation (C4).
+          await backend.spawnCopilotSession(tileId, cwd, result.session_id, 30, 120, command, result.session_id ? CONVERSATION_NOTE : null);
+          postTileNotice(tileId, `Switched to Conversation from ${MODE_LABELS[modeOfTile(tile.tile_type) ?? "pairing"]}`);
         } catch (e) {
           spawnedPtys.current.delete(tileId);
           throw e;
@@ -917,20 +921,30 @@ export default function App() {
     },
     [backend, commandForWsId, upsertTileLocally],
   );
-  const onSwitchTileClick = useCallback(
-    (tileId: string) => {
+  const switchTileSide = useCallback(
+    (tileId: string, force = false): Promise<SwitchResult> => {
+      const tile = [...wsStatesRef.current.values()].flatMap((st) => st.tiles).find((t) => t.id === tileId);
+      if (tile && tile.tile_type !== "copilot_session" && tile.tile_type !== "pair_pilot") {
+        return Promise.reject(new SwitchRefused("BAD_TILE", `A ${tile.tile_type} tile can't switch: only Copilot session and Pair Pilot tiles do.`));
+      }
+      return switchWorkstreamMode(tileId, tile?.tile_type === "copilot_session" ? "pairing" : "conversation", force);
+    },
+    [switchWorkstreamMode],
+  );
+  const onSwitchModeClick = useCallback(
+    (tileId: string, mode: WorkstreamMode) => {
       const report = (e: unknown) => window.alert(e instanceof Error ? e.message : String(e));
-      switchTileSide(tileId).catch((e: unknown) => {
+      switchWorkstreamMode(tileId, mode).catch((e: unknown) => {
         // A busy pairing: offer to stop it and switch anyway.
         const fromPair = [...wsStatesRef.current.values()].some((st) => st.tiles.some((t) => t.id === tileId && t.tile_type === "pair_pilot"));
         if (e instanceof SwitchRefused && e.code === "SWITCH_BUSY" && fromPair) {
-          if (window.confirm("Pair Pilot is mid-turn. Stop it and switch to the Copilot session?")) switchTileSide(tileId, true).catch(report);
+          if (window.confirm(`Pair Pilot is mid-turn. Stop it and switch to ${MODE_LABELS[mode]}?`)) switchWorkstreamMode(tileId, mode, true).catch(report);
           return;
         }
         report(e);
       });
     },
-    [switchTileSide],
+    [switchWorkstreamMode],
   );
   // `pair.switch` from the agent CLI does exactly what the Switch button does (force=true stops a busy pairing).
   useEffect(
@@ -3182,7 +3196,7 @@ export default function App() {
                         }
                       : undefined
                   }
-                  onSwitchTile={isActive ? onSwitchTileClick : undefined}
+                  onSwitchMode={isActive ? onSwitchModeClick : undefined}
                   onBranchOff={isActive ? (tileId) => void openBranchOff(wsId, tileId) : undefined}
                   onUpdateTileConfig={async (tileId, configJson) => {
                     // Hidden workstreams keep saving too: a Pair Pilot works on

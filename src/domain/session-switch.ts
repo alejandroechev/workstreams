@@ -1,12 +1,14 @@
 /**
- * Switching one Copilot session between a session tile and a Pair Pilot tile,
- * in place (ADR 053). Both sides share the CLI's session store, so the
+ * Switching a workstream between its modes, in place (ADR 053, ADR 064): the
+ * main tile is a Copilot session tile (Conversation), a Pair Pilot tile
+ * (Pairing) or a Pipeline tile, always on the one session. Both sides share the CLI's session store, so the
  * conversation carries over by session id. The CLI does not stop two processes
  * from writing one session, though, so the switch hands it over: refuse while
  * a turn is in flight, stop this side's process, wait until no process holds
  * the session, and only then change the tile so the other side can resume it.
  */
 import type { PairTileConfig, TranscriptEntry } from "./pair-pilot/types";
+import type { WorkstreamMode } from "./types";
 
 export type SwitchCode = "SWITCH_BUSY" | "NO_SESSION" | "SESSION_IN_USE" | "BAD_TILE" | "NOT_LOADED";
 
@@ -28,7 +30,28 @@ export const SWITCH_NOTE = "Continued from a Copilot session";
  * CLI habits for a turn, answering in text rather than through `say`).
  */
 export const SWITCH_PROMPT_NOTE =
-  "[Workstreams: this Copilot session was just switched to Pair Pilot. From now on you are the Pair Pilot driver: follow the Pair Pilot instructions and use only its tools.]";
+  "[Workstreams: this workstream just switched to Pairing mode. From now on you are the Pair Pilot driver: follow the Pair Pilot instructions and use only its tools.]";
+
+/**
+ * The first turn after a switch back to Conversation (C4): the interactive
+ * CLI starts with it, so the agent drops Pair Pilot's or the pipeline's tools.
+ */
+export const CONVERSATION_NOTE =
+  "[Workstreams: this workstream just switched to Conversation mode. You are in the interactive Copilot CLI again, with its usual tools; Pair Pilot's tools and the pipeline's step instructions no longer apply. Reply only “Ready.” and wait for the user.]";
+
+export const MODE_LABELS: Record<WorkstreamMode, string> = { conversation: "Conversation", pairing: "Pairing", pipeline: "Pipeline" };
+
+/** The main tile type each mode shows. */
+export const MODE_TILE: Record<WorkstreamMode, "copilot_session" | "pair_pilot" | "pipeline"> = {
+  conversation: "copilot_session",
+  pairing: "pair_pilot",
+  pipeline: "pipeline",
+};
+
+/** The mode a main tile shows, or null for any other tile. */
+export function modeOfTile(tileType: string): WorkstreamMode | null {
+  return (Object.keys(MODE_TILE) as WorkstreamMode[]).find((m) => MODE_TILE[m] === tileType) ?? null;
+}
 
 export interface HandoffState {
   /** A turn is in flight. */
@@ -45,7 +68,8 @@ export interface SwitchDeps {
   closeTerminal(tileId: string): Promise<void>;
   /** Ends a Pair Pilot tile's engine session, resolving once its CLI process stopped. */
   releasePair(tileId: string): Promise<string | null>;
-  switchTileType(tileId: string, tileType: "pair_pilot" | "copilot_session", configJson: string): Promise<void>;
+  /** Records the switch: the backend pauses a pipeline run (refused mid-step), changes the tile and the mode. */
+  setMode(tileId: string, mode: WorkstreamMode, configJson: string): Promise<void>;
   sleep(ms: number): Promise<void>;
   /** The Copilot command a new session tile config records. */
   commandTemplate: string;
@@ -60,9 +84,11 @@ export interface SwitchableTile {
 
 export interface SwitchResult {
   tile_id: string;
-  tile_type: "pair_pilot" | "copilot_session";
+  tile_type: "pair_pilot" | "copilot_session" | "pipeline";
+  mode: WorkstreamMode;
   config_json: string;
-  session_id: string;
+  /** Null only when the workstream had no session yet (a pipeline that never ran). */
+  session_id: string | null;
 }
 
 type Json = Record<string, unknown>;
@@ -161,35 +187,86 @@ async function waitFree(deps: SwitchDeps, sessionId: string): Promise<HandoffSta
 
 const BUSY = (who: string) => new SwitchRefused("SWITCH_BUSY", `${who} is mid-turn. Wait for it to finish (or stop it), then switch.`);
 
+/** The session a main tile's config names, whatever its type. */
+export function sessionOfConfig(configJson: string): string | null {
+  const cfg = parse(configJson);
+  const pair = (cfg.pair && typeof cfg.pair === "object" ? cfg.pair : {}) as PairTileConfig;
+  const found = [cfg.copilot_session_id, cfg.resume_by_id, pair.sessionId].find((v) => typeof v === "string" && v !== "");
+  return (found as string | undefined) ?? null;
+}
+
+/** A Pipeline tile's config from another main tile's: the session tile's shape, so Conversation resumes it as is. */
+function toPipelineConfig(configJson: string, fromType: string, opts: { cwd: string; commandTemplate: string; now: string }): string {
+  if (fromType !== "pair_pilot") return configJson || "{}";
+  const cfg = parse(configJson);
+  const pair = (cfg.pair && typeof cfg.pair === "object" ? cfg.pair : {}) as PairTileConfig;
+  if (pair.sessionId) return toCopilotConfig(configJson, opts);
+  const { switchedIn: _switchedIn, ...kept } = pair;
+  return JSON.stringify({ session_name: pair.task?.trim() || "Pipeline", command_template: opts.commandTemplate, cwd: opts.cwd, created_at: opts.now, pair: kept });
+}
+
 /**
- * Switches a session tile to Pair Pilot or back, handing the session over safely.
- * `force` (Pair Pilot → session only): a busy pairing is stopped first instead of refused.
+ * Switches a workstream's main tile to another mode, handing its session over
+ * safely: refused while the side being left is mid-turn, that side's process
+ * stopped, and the switch recorded only once no process holds the session.
+ * Leaving Pipeline stops nothing here; the backend pauses the run, refusing
+ * while a step is running. `force` (Pairing only): a busy pairing is stopped first.
+ */
+export async function switchMode(
+  deps: SwitchDeps,
+  tile: SwitchableTile,
+  to: WorkstreamMode,
+  opts: { workspace: string; force?: boolean },
+): Promise<SwitchResult> {
+  const from = modeOfTile(tile.tile_type);
+  if (!from) throw new SwitchRefused("BAD_TILE", `A ${tile.tile_type} tile can't switch: only a workstream's Conversation, Pairing or Pipeline tile does.`);
+  if (from === to) throw new SwitchRefused("BAD_TILE", `This workstream is already in ${MODE_LABELS[to]} mode.`);
+  const nowIso = new Date(deps.now()).toISOString();
+  const copilotOpts = { cwd: opts.workspace, commandTemplate: deps.commandTemplate, now: nowIso };
+  let sessionId = sessionOfConfig(tile.config_json);
+  // Built first: a config that can't be made is refused before anything stops.
+  const build = (model: string | null): string => {
+    if (to === "pairing") {
+      if (from === "conversation" || sessionId) return toPairConfig(from === "pipeline" ? tile.config_json : tile.config_json, { model, now: deps.now() });
+      const { pair: _pair, ...copilot } = parse(tile.config_json);
+      return JSON.stringify({ copilot, pair: {} });
+    }
+    if (to === "conversation") return from === "pairing" ? toCopilotConfig(tile.config_json, copilotOpts) : tile.config_json || "{}";
+    return toPipelineConfig(tile.config_json, tile.tile_type, copilotOpts);
+  };
+  build(null);
+  let model: string | null = null;
+  if (from === "conversation" && sessionId) {
+    if ((await deps.handoffState(sessionId)).open) throw BUSY("Copilot");
+    await deps.closeTerminal(tile.id);
+    model = (await waitFree(deps, sessionId)).model;
+  } else if (from === "conversation") {
+    await deps.closeTerminal(tile.id);
+  } else if (from === "pairing") {
+    if (opts.force) {
+      if (pairActivity.busy(tile.id)) await pairActivity.stop(tile.id);
+    } else if (pairActivity.busy(tile.id) || (sessionId && (await deps.handoffState(sessionId)).open)) throw BUSY("Pair Pilot");
+    await deps.releasePair(tile.id);
+    if (sessionId) model = (await waitFree(deps, sessionId)).model;
+  }
+  const config_json = build(model);
+  await deps.setMode(tile.id, to, config_json);
+  sessionId = sessionOfConfig(config_json);
+  return { tile_id: tile.id, tile_type: MODE_TILE[to], mode: to, config_json, session_id: sessionId };
+}
+
+/**
+ * Switches a session tile to Pair Pilot or back (ADR 053's Switch button and
+ * `pair.switch`): Conversation ⇄ Pairing.
  */
 export async function switchTile(deps: SwitchDeps, tile: SwitchableTile, opts: { workspace: string; force?: boolean }): Promise<SwitchResult> {
   if (tile.tile_type === "copilot_session") {
-    // Built first: a tile with no session is refused before anything stops.
-    const probe = toPairConfig(tile.config_json, { model: null, now: deps.now() });
-    const sessionId = (JSON.parse(probe).pair as PairTileConfig).sessionId!;
-    if ((await deps.handoffState(sessionId)).open) throw BUSY("Copilot");
-    await deps.closeTerminal(tile.id);
-    const free = await waitFree(deps, sessionId);
-    const config_json = toPairConfig(tile.config_json, { model: free.model, now: deps.now() });
-    await deps.switchTileType(tile.id, "pair_pilot", config_json);
-    return { tile_id: tile.id, tile_type: "pair_pilot", config_json, session_id: sessionId };
+    if (!sessionOfConfig(tile.config_json)) toPairConfig(tile.config_json, { model: null, now: deps.now() });
+    return switchMode(deps, tile, "pairing", opts);
   }
   if (tile.tile_type === "pair_pilot") {
-    const nowIso = new Date(deps.now()).toISOString();
-    const opts2 = { cwd: opts.workspace, commandTemplate: deps.commandTemplate, now: nowIso };
-    const probe = toCopilotConfig(tile.config_json, opts2);
-    const sessionId = JSON.parse(probe).copilot_session_id as string;
-    if (opts.force) {
-      // Stopped, the turn's process ends with the release; the session tile resumes it.
-      if (pairActivity.busy(tile.id)) await pairActivity.stop(tile.id);
-    } else if (pairActivity.busy(tile.id) || (await deps.handoffState(sessionId)).open) throw BUSY("Pair Pilot");
-    await deps.releasePair(tile.id);
-    await waitFree(deps, sessionId);
-    await deps.switchTileType(tile.id, "copilot_session", probe);
-    return { tile_id: tile.id, tile_type: "copilot_session", config_json: probe, session_id: sessionId };
+    if (!sessionOfConfig(tile.config_json)) toCopilotConfig(tile.config_json, { cwd: opts.workspace, commandTemplate: deps.commandTemplate, now: "" });
+    return switchMode(deps, tile, "conversation", opts);
   }
   throw new SwitchRefused("BAD_TILE", `A ${tile.tile_type} tile can't switch: only Copilot session and Pair Pilot tiles do.`);
 }

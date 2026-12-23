@@ -142,7 +142,7 @@ describe("memory pipelines (mirror of pipelines.rs)", () => {
     const session = p.sessionOf(ws.id, true)!;
     p.setSessionOpen(session, true);
     const run = await p.start(ws.id, oneTask());
-    const paused = await until(() => p.run(run.id), (d) => d.run.engine.paused);
+    const paused = await until(() => p.run(run.id), (d) => !!d.run.engine.paused);
     expect(paused.log.some((e) => e.text === SESSION_BUSY)).toBe(true);
     expect(p.spawnLog(run.id)).toHaveLength(0);
   });
@@ -154,7 +154,7 @@ describe("memory pipelines (mirror of pipelines.rs)", () => {
     const running = await until(() => runOf(p, run.id), (r) => !!r.engine.running);
     await p.updateConfig(run.id, { ...running.config, phone: "none" });
     expect((await p.run(run.id)).log.some((e) => e.text.startsWith("Phone notifications"))).toBe(true);
-    await p.killStep(run.id, running.engine.execution);
+    await p.killStep(run.id, running.engine.execution ?? 0);
     expect(p.killLog()).toHaveLength(1);
     await until(() => runOf(p, run.id), (r) => r.engine.gate?.kind === "failure");
     await expect(p.killStep(run.id, 1)).rejects.toThrow(/No step/);

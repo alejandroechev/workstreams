@@ -7,6 +7,9 @@ import {
   toCopilotConfig,
   toPairConfig,
   type SwitchDeps,
+  switchMode,
+  modeOfTile,
+  sessionOfConfig,
 } from "../session-switch";
 
 const copilotCfg = JSON.stringify({
@@ -108,7 +111,7 @@ function deps(over: Partial<SwitchDeps> = {}): SwitchDeps & { calls: string[] } 
     handoffState: vi.fn(async () => ({ open: false, owners: [], model: "claude-sonnet-5.5" })),
     closeTerminal: vi.fn(async (id: string) => void calls.push(`close ${id}`)),
     releasePair: vi.fn(async (id: string) => (calls.push(`release ${id}`), "S1")),
-    switchTileType: vi.fn(async (id: string, type: string) => void calls.push(`switch ${id} ${type}`)),
+    setMode: vi.fn(async (id: string, mode: string) => void calls.push(`switch ${id} ${mode}`)),
     sleep: vi.fn(async () => {}),
     commandTemplate: "copilot --yolo",
     now: () => 0,
@@ -122,7 +125,7 @@ describe("switchTile", () => {
     const owners = [[4242], []];
     d.handoffState = vi.fn(async () => ({ open: false, owners: owners.shift() ?? [], model: "claude-sonnet-5.5" }));
     const out = await switchTile(d, { id: "t1", tile_type: "copilot_session", config_json: copilotCfg }, { workspace: "/ws" });
-    expect(d.calls).toEqual(["close t1", "switch t1 pair_pilot"]);
+    expect(d.calls).toEqual(["close t1", "switch t1 pairing"]);
     expect(out.tile_type).toBe("pair_pilot");
     expect(out.session_id).toBe("S1");
     expect(JSON.parse(out.config_json).pair.model).toBe("claude-sonnet-5.5");
@@ -132,7 +135,7 @@ describe("switchTile", () => {
     const d = deps();
     const pairCfg = toPairConfig(copilotCfg, { model: "m", now: 1 });
     const out = await switchTile(d, { id: "t1", tile_type: "pair_pilot", config_json: pairCfg }, { workspace: "/ws" });
-    expect(d.calls).toEqual(["release t1", "switch t1 copilot_session"]);
+    expect(d.calls).toEqual(["release t1", "switch t1 conversation"]);
     expect(out).toMatchObject({ tile_id: "t1", tile_type: "copilot_session", session_id: "S1" });
   });
 
@@ -164,7 +167,7 @@ describe("switchTile", () => {
     const pairCfg = toPairConfig(copilotCfg, { model: "m", now: 1 });
     const out = await switchTile(d, { id: "t1", tile_type: "pair_pilot", config_json: pairCfg }, { workspace: "/ws", force: true });
     off();
-    expect(d.calls).toEqual(["stop t1", "release t1", "switch t1 copilot_session"]);
+    expect(d.calls).toEqual(["stop t1", "release t1", "switch t1 conversation"]);
     expect(out.tile_type).toBe("copilot_session");
   });
 
@@ -186,6 +189,53 @@ describe("switchTile", () => {
     const d = deps();
     await expect(switchTile(d, { id: "t1", tile_type: "terminal", config_json: "{}" }, { workspace: "/ws" })).rejects.toMatchObject({ code: "BAD_TILE" });
     await expect(switchTile(d, { id: "t1", tile_type: "copilot_session", config_json: "{}" }, { workspace: "/ws" })).rejects.toMatchObject({ code: "NO_SESSION" });
+    expect(d.calls).toEqual([]);
+  });
+});
+
+describe("switchMode (ADR 064)", () => {
+  it("turns a conversation into a pipeline on the same session, after its terminal stopped", async () => {
+    const d = deps();
+    const out = await switchMode(d, { id: "t1", tile_type: "copilot_session", config_json: copilotCfg }, "pipeline", { workspace: "/ws" });
+    expect(d.calls).toEqual(["close t1", "switch t1 pipeline"]);
+    expect(out).toMatchObject({ tile_type: "pipeline", mode: "pipeline", session_id: "S1" });
+  });
+
+  it("leaves a pipeline without stopping anything (the backend pauses the run)", async () => {
+    const d = deps();
+    const out = await switchMode(d, { id: "t1", tile_type: "pipeline", config_json: copilotCfg }, "conversation", { workspace: "/ws" });
+    expect(d.calls).toEqual(["switch t1 conversation"]);
+    expect(out.session_id).toBe("S1");
+    const pair = await switchMode(d, { id: "t1", tile_type: "pipeline", config_json: copilotCfg }, "pairing", { workspace: "/ws" });
+    expect(JSON.parse(pair.config_json).pair).toMatchObject({ sessionId: "S1", switchedIn: true });
+  });
+
+  it("moves a pairing into a pipeline, with or without a session", async () => {
+    const d = deps();
+    const pairCfg = toPairConfig(copilotCfg, { model: "m", now: 1 });
+    const out = await switchMode(d, { id: "t1", tile_type: "pair_pilot", config_json: pairCfg }, "pipeline", { workspace: "/ws" });
+    expect(d.calls).toEqual(["release t1", "switch t1 pipeline"]);
+    expect(JSON.parse(out.config_json).copilot_session_id).toBe("S1");
+    const fresh = await switchMode(d, { id: "t2", tile_type: "pair_pilot", config_json: JSON.stringify({ pair: { task: "Draw" } }) }, "pipeline", { workspace: "/ws" });
+    expect(fresh.session_id).toBeNull();
+    expect(JSON.parse(fresh.config_json)).toMatchObject({ session_name: "Draw", cwd: "/ws" });
+  });
+
+  it("starts a pairing from a pipeline that never ran, and a conversation with no session yet", async () => {
+    const d = deps();
+    const pair = await switchMode(d, { id: "t1", tile_type: "pipeline", config_json: "{}" }, "pairing", { workspace: "/ws" });
+    expect(JSON.parse(pair.config_json).pair).toEqual({});
+    const chat = await switchMode(d, { id: "t2", tile_type: "copilot_session", config_json: "{}" }, "pipeline", { workspace: "/ws" });
+    expect(chat.session_id).toBeNull();
+    expect(d.calls).toEqual(["switch t1 pairing", "close t2", "switch t2 pipeline"]);
+  });
+
+  it("refuses the mode it is already in, and other tiles", async () => {
+    const d = deps();
+    await expect(switchMode(d, { id: "t1", tile_type: "pipeline", config_json: "{}" }, "pipeline", { workspace: "/ws" })).rejects.toThrow(/already in Pipeline/);
+    await expect(switchMode(d, { id: "t1", tile_type: "terminal", config_json: "{}" }, "pipeline", { workspace: "/ws" })).rejects.toMatchObject({ code: "BAD_TILE" });
+    expect(modeOfTile("pair_pilot")).toBe("pairing");
+    expect(sessionOfConfig("{")).toBeNull();
     expect(d.calls).toEqual([]);
   });
 });

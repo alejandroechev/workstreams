@@ -1,6 +1,8 @@
 // @test-skip: Thin React wrapper; pure border logic in tile-border.ts is tested
 import { ReactNode, createElement, memo, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowsRightLeftIcon, ArrowTopRightOnSquareIcon } from "@heroicons/react/24/outline";
+import { ArrowTopRightOnSquareIcon } from "@heroicons/react/24/outline";
+import { MODE_ICONS, MODE_ORDER } from "../workstream/mode-icons";
+import { MODE_LABELS, modeOfTile } from "../domain/session-switch";
 import TerminalTile from "../tiles/TerminalTile";
 import { sideBySideForClick, type SideBySideOrientation } from "../domain/tile-layout-mode";
 import CopilotSessionTile from "../tiles/CopilotSessionTile";
@@ -36,7 +38,7 @@ function DisabledFeaturePlaceholder({ label, requires }: { label: string; requir
   );
 }
 import type { Tile } from "../workstream/types";
-import type { CopilotSessionStats } from "../domain/types";
+import type { CopilotSessionStats, WorkstreamMode } from "../domain/types";
 import { invoke } from "@tauri-apps/api/core";
 import { computeTileBorder } from "./tile-border";
 import { resolveTileIcon } from "./tile-icons";
@@ -80,7 +82,8 @@ interface TileProps {
   onRestart?: (tileId: string) => void;
   onUpdateTileConfig?: (tileId: string, configJson: string, title?: string) => void;
   /** Switches a Copilot session tile to Pair Pilot or back, in place (ADR 053). */
-  onSwitchTile?: (tileId: string) => void;
+  /** Switches the workstream's main tile to another mode (ADR 064). */
+  onSwitchMode?: (tileId: string, mode: WorkstreamMode) => void;
   /** New workstream from this session (ADR 063). */
   onBranchOff?: (tileId: string) => void;
   workstreamDir?: string;
@@ -117,7 +120,7 @@ function TileWrapperImpl({
   onAutoLink,
   onRestart,
   onUpdateTileConfig,
-  onSwitchTile,
+  onSwitchMode,
   onBranchOff,
   workstreamDir,
   workstreamId,
@@ -555,19 +558,30 @@ function TileWrapperImpl({
               <ArrowTopRightOnSquareIcon style={{ width: 13, height: 13 }} />
             </button>
           )}
-          {onSwitchTile && (isSessionTile || tile.tile_type === "pair_pilot") && (
-            <button
-              data-testid={`tile-switch-${tile.id}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                onSwitchTile(tile.id);
-              }}
-              style={{ background: "none", border: "none", color: "#585b70", cursor: "pointer", padding: "0 3px", lineHeight: 1, display: "flex" }}
-              title={isSessionTile ? "Switch to Pair Pilot (same Copilot session)" : "Switch to Copilot session (same conversation)"}
-              aria-label={isSessionTile ? "Switch to Pair Pilot" : "Switch to Copilot session"}
-            >
-              <ArrowsRightLeftIcon style={{ width: 13, height: 13 }} />
-            </button>
+          {onSwitchMode && modeOfTile(tile.tile_type) && (
+            <div role="group" aria-label="Mode" data-testid={`tile-modes-${tile.id}`} style={{ display: "flex", gap: 1, marginRight: 2 }}>
+              {MODE_ORDER.map((mode) => {
+                const Icon = MODE_ICONS[mode];
+                const current = modeOfTile(tile.tile_type) === mode;
+                return (
+                  <button
+                    key={mode}
+                    data-testid={`tile-mode-${mode}-${tile.id}`}
+                    aria-pressed={current}
+                    disabled={current}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSwitchMode(tile.id, mode);
+                    }}
+                    style={{ background: current ? "#313244" : "none", border: "none", borderRadius: 3, color: current ? "#cdd6f4" : "#585b70", cursor: current ? "default" : "pointer", padding: "1px 3px", lineHeight: 1, display: "flex" }}
+                    title={current ? `${MODE_LABELS[mode]} (current mode)` : `Switch to ${MODE_LABELS[mode]} (same Copilot session)`}
+                    aria-label={current ? `${MODE_LABELS[mode]} (current mode)` : `Switch to ${MODE_LABELS[mode]}`}
+                  >
+                    <Icon style={{ width: 13, height: 13 }} />
+                  </button>
+                );
+              })}
+            </div>
           )}
           {isTermLike && (
             <>

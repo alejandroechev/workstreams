@@ -1049,23 +1049,31 @@ pub fn set_mode(
 ) -> Result<Option<String>, String> {
     let tile_type = tile_type_of(mode)
         .ok_or_else(|| format!("Unknown mode “{mode}”: conversation, pairing or pipeline."))?;
-    let from = mode_of(conn, workstream)?;
+    mode_of(conn, workstream)?;
+    let found: Option<(String, String)> = conn
+        .query_row(
+            "SELECT workstream_id, tile_type FROM tiles WHERE id = ?1",
+            [tile],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((_, current_type)) = found.filter(|(owner, _)| owner == workstream) else {
+        return Err(format!("Tile {tile} isn't in this workstream."));
+    };
+    // The main tile says which mode it is in; the column follows it.
+    let from = MODES
+        .iter()
+        .copied()
+        .find(|m| tile_type_of(m) == Some(current_type.as_str()))
+        .ok_or_else(|| {
+            format!("A {current_type} tile can't switch: only a workstream's Conversation, Pairing or Pipeline tile does.")
+        })?;
     if from == mode {
         return Err(format!(
             "This workstream is already in {} mode.",
             mode_label(mode)
         ));
-    }
-    let owner: Option<String> = conn
-        .query_row(
-            "SELECT workstream_id FROM tiles WHERE id = ?1",
-            [tile],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    if owner.as_deref() != Some(workstream) {
-        return Err(format!("Tile {tile} isn't in this workstream."));
     }
     let mut config: serde_json::Value = serde_json::from_str(config_json)
         .map_err(|e| format!("The tile config isn't JSON: {e}"))?;

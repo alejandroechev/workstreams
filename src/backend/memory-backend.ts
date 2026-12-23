@@ -256,11 +256,12 @@ export class MemoryBackend implements Backend {
     const ws = this.workstreams.get(workstreamId);
     if (!ws) throw new Error(`No workstream ${workstreamId}`);
     if (!(mode in MODE_LABELS)) throw new Error(`Unknown mode “${mode}”: conversation, pairing or pipeline.`);
-    const from = ws.mode ?? "conversation";
-    if (from === mode) throw new Error(`This workstream is already in ${MODE_LABELS[mode]} mode.`);
     const tile = this.tiles.get(tileId);
     if (!tile || tile.workstream_id !== workstreamId) throw new Error(`Tile ${tileId} isn't in this workstream.`);
-    if (!["copilot_session", "pair_pilot", "pipeline"].includes(tile.tile_type)) throw new Error(`No Copilot session, Pair Pilot or Pipeline tile ${tileId} to switch to ${mode}`);
+    // The main tile says which mode it is in; the field follows it.
+    const from = ({ copilot_session: "conversation", pair_pilot: "pairing", pipeline: "pipeline" } as Record<string, WorkstreamMode>)[tile.tile_type];
+    if (!from) throw new Error(`A ${tile.tile_type} tile can't switch: only a workstream's Conversation, Pairing or Pipeline tile does.`);
+    if (from === mode) throw new Error(`This workstream is already in ${MODE_LABELS[mode]} mode.`);
     const config = JSON.parse(configJson) as Record<string, unknown>;
     if (mode === "pipeline") config.switch_note = true;
     const paused = from === "pipeline" ? await this.memoryPipelines.pauseForSwitch(workstreamId) : false;

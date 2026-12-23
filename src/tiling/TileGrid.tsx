@@ -2,6 +2,7 @@
 import { memo, useMemo, useRef } from "react";
 import { DEFAULT_SPLIT, splitFromPointer, type SideBySideOrientation } from "../domain/tile-layout-mode";
 import type { Tile } from "../workstream/types";
+import type { WorkstreamMode } from "../domain/types";
 import { computeLayout, computeSideBySideLayout } from "../domain/layout";
 import TileWrapper from "./Tile";
 
@@ -40,7 +41,7 @@ interface Props {
   onAutoLink?: (tileId: string, sessionId: string, summary?: string) => void;
   onRestart?: (tileId: string) => void;
   onUpdateTileConfig?: (tileId: string, configJson: string) => void;
-  onSwitchTile?: (tileId: string) => void;
+  onSwitchMode?: (tileId: string, mode: WorkstreamMode) => void;
   /** New workstream from this session (ADR 063). */
   onBranchOff?: (tileId: string) => void;
   workstreamDir?: string;
@@ -72,7 +73,7 @@ function TileGridImpl({
   onAutoLink,
   onRestart,
   onUpdateTileConfig,
-  onSwitchTile,
+  onSwitchMode,
   onBranchOff,
   workstreamDir,
   workstreamId,
@@ -241,7 +242,7 @@ function TileGridImpl({
             onAutoLink={onAutoLink}
             onRestart={onRestart}
             onUpdateTileConfig={onUpdateTileConfig}
-            onSwitchTile={onSwitchTile}
+            onSwitchMode={onSwitchMode}
             onBranchOff={onBranchOff}
             workstreamDir={workstreamDir}
             workstreamId={workstreamId}
