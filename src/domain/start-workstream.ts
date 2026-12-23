@@ -15,7 +15,14 @@ export interface PipelineStart {
   when?: PipelineWhen;
   frequency?: ScheduleFrequency | null;
 }
-export type Place = "worktree" | "repo" | "folder";
+export type Place = "worktree" | "existing" | "repo" | "folder";
+
+/** One of a repository's worktrees other than its own folder (`handoff::ExistingWorktree`). */
+export interface ExistingWorktree {
+  path: string;
+  /** Null when its HEAD is detached. */
+  branch: string | null;
+}
 
 export interface StartOptions {
   goal: string;
@@ -30,6 +37,8 @@ export interface StartOptions {
   projectId?: string;
   /** Only when chosen by hand. */
   place?: Place;
+  /** With `place: "existing"`: one of the repository's worktrees. */
+  worktreePath?: string;
   /** Conversation (default), Pairing or Pipeline (ADR 064). */
   workMode?: WorkstreamMode;
   pipeline?: PipelineStart;

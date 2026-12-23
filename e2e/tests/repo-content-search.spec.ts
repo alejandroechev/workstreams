@@ -4,6 +4,7 @@
  * Tauri command is stubbed to return a deterministic match.
  */
 import { test, expect, type Page } from "@playwright/test";
+import { startWorkstream } from "./start-helpers";
 
 async function configureInvokeHandlers(page: Page) {
   await page.addInitScript(() => {
@@ -36,13 +37,7 @@ async function seedSearchFile(page: Page) {
 }
 
 async function ensureWorkstreamWithExplorer(page: Page, name: string) {
-  await page.locator('[data-testid="new-workstream-button"]').click();
-  await page.locator('[data-testid="ws-create-form"]').waitFor();
-  await page.locator('[data-testid="ws-create-project"]').selectOption({ label: "Demo" });
-  await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-  await page.locator('[data-testid="ws-create-name"]').fill(name);
-  await page.locator('[data-testid="ws-create-submit"]').click();
-  await page.locator('[data-testid="ws-create-form"]').waitFor({ state: "detached" });
+  await startWorkstream(page, name);
   await page.locator('[data-testid="add-tile-button"]').click();
   await page.locator('[data-testid="add-tile-item-explorer"]').click();
   await page.waitForTimeout(500);

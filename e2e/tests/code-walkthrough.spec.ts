@@ -9,6 +9,7 @@
  * the OS-dependent half stays in a CLI, so this flow is testable in a browser.
  */
 import { test, expect, type Page } from "@playwright/test";
+import { startWorkstream } from "./start-helpers";
 
 const TRACE_PATH = "/repo/.workstreams/traces/demo.json";
 
@@ -86,13 +87,7 @@ async function configure(page: Page) {
 }
 
 async function createWorkstream(page: Page, name: string) {
-  await page.locator('[data-testid="new-workstream-button"]').click();
-  await expect(page.locator('[data-testid="ws-create-form"]')).toBeVisible();
-  await page.locator('[data-testid="ws-create-project"]').selectOption({ label: "Demo" });
-  await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-  await page.locator('[data-testid="ws-create-name"]').fill(name);
-  await page.locator('[data-testid="ws-create-submit"]').click();
-  await expect(page.locator('[data-testid="ws-create-form"]')).toHaveCount(0);
+  await startWorkstream(page, name);
 }
 
 async function openWalkthroughTile(page: Page) {

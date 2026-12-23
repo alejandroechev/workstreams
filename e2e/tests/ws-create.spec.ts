@@ -1,8 +1,20 @@
 /**
- * E2E tests for the workstream creation flow.
- * Vite dev server with VITE_E2E=1 (MemoryBackend + Tauri invoke shim).
+ * E2E tests for creating a workstream from the sidebar's "+", which opens the
+ * Start dialog (ADR 063). Vite dev server with VITE_E2E=1 (MemoryBackend +
+ * Tauri invoke shim); starting goes through `MemoryTopics.start`.
  */
 import { test, expect, type Page } from "@playwright/test";
+import { chooseStartPlace, openStartDialog, startWorkstream } from "./start-helpers";
+
+const DEMO_DIR = "C:\\repos\\demo";
+
+interface ListedWorkstream {
+  name: string;
+  directory: string;
+  project_id: string | null;
+  worktree_branch: string | null;
+  workstream_type: string;
+}
 
 async function configureInvokeHandlers(page: Page) {
   await page.addInitScript(() => {
@@ -64,13 +76,6 @@ async function configureInvokeHandlers(page: Page) {
   });
 }
 
-async function openWsCreateForm(page: Page) {
-  await page.locator('[data-testid="new-workstream-button"]').click();
-  await expect(page.locator('[data-testid="ws-create-form"]')).toBeVisible();
-  // Select the seeded Demo project so base_repo/worktree have a directory.
-  await page.locator('[data-testid="ws-create-project"]').selectOption({ label: "Demo" });
-}
-
 async function readInvokeLog(page: Page): Promise<Array<{ cmd: string; args: Record<string, unknown> }>> {
   return page.evaluate(
     () =>
@@ -85,97 +90,119 @@ test.beforeEach(async ({ page }) => {
   await page.waitForLoadState("networkidle");
 });
 
-test.describe("Workstream creation flow", () => {
-  test("base_repo + new session creates a pinned session tile", async ({ page }) => {
-    await openWsCreateForm(page);
-    // Demo project auto-selects worktree; switch to base_repo
-    await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-    await page.locator('[data-testid="ws-create-name"]').fill("Feature A");
-    await page.locator('[data-testid="ws-create-submit"]').click();
+async function listWorkstreams(page: Page): Promise<ListedWorkstream[]> {
+  return page.evaluate(() =>
+    (window as unknown as { __WS_BACKEND__: { listWorkstreams(): Promise<ListedWorkstream[]> } }).__WS_BACKEND__.listWorkstreams(),
+  );
+}
 
-    await expect(page.locator('[data-testid="ws-create-form"]')).toHaveCount(0);
-    const item = page.locator('[data-testid="workstream-item"]', { hasText: "Feature A" });
-    await expect(item).toBeVisible();
+async function workstreamNamed(page: Page, name: string): Promise<ListedWorkstream | undefined> {
+  return (await listWorkstreams(page)).find((w) => w.name === name);
+}
+
+/** Seeds the Demo repository's existing worktrees (`git worktree list` in the native app). */
+async function seedDemoWorktrees(page: Page, worktrees: Array<{ path: string; branch: string | null }>) {
+  await page.evaluate(
+    ({ dir, worktrees }) => {
+      const backend = (window as unknown as { __WS_BACKEND__: { memoryTopics: { worktrees: Map<string, unknown[]> } } }).__WS_BACKEND__;
+      backend.memoryTopics.worktrees.set(dir, worktrees);
+    },
+    { dir: DEMO_DIR, worktrees },
+  );
+}
+
+const item = (page: Page, name: string) => page.locator('[data-testid="workstream-item"]', { hasText: name });
+
+test.beforeEach(async ({ page }) => {
+  await configureInvokeHandlers(page);
+  await page.goto("/");
+  await page.waitForLoadState("networkidle");
+});
+
+test.describe("Workstream creation from +", () => {
+  test("+ opens the Start dialog in Conversation mode, with no topic chosen", async ({ page }) => {
+    await openStartDialog(page);
+    await expect(page.getByTestId("start-work-mode-conversation")).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("start-topic")).toHaveValue("");
+    await expect(page.getByTestId("start-submit")).toBeDisabled();
+    await page.getByTestId("start-cancel").click();
+    await expect(page.getByTestId("start-dialog")).toHaveCount(0);
+  });
+
+  test("the repository itself creates a pinned session tile that spawns a session", async ({ page }) => {
+    await startWorkstream(page, "Feature A", { place: "repo" });
+
+    await expect(item(page, "Feature A")).toBeVisible();
+    await expect(item(page, "Feature A")).toHaveAttribute("data-active", "true");
     await expect(page.locator('[data-testid^="tile-pinned-"]')).toBeVisible();
+    // Pinned: its close X is hidden.
     await expect(page.locator('[data-testid^="tile-close-"]')).toHaveCount(0);
+    const ws = await workstreamNamed(page, "Feature A");
+    expect(ws).toMatchObject({ directory: DEMO_DIR, workstream_type: "base_repo", worktree_branch: null });
+    await expect
+      .poll(async () => (await readInvokeLog(page)).filter((e) => e.cmd === "spawn_copilot_session").length)
+      .toBeGreaterThan(0);
   });
 
-  test("base_repo + existing session opens the SessionPicker after submit", async ({ page }) => {
-    await openWsCreateForm(page);
-    await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-    await page.locator('[data-testid="ws-create-name"]').fill("Feature B");
-    await page.locator('[data-testid="ws-create-session-existing"] input').click();
-    await page.locator('[data-testid="ws-create-submit"]').click();
-    await expect(page.getByText("Existing demo session")).toBeVisible();
-  });
+  test("a new worktree creates the worktree workstream on its own branch and opens it", async ({ page }) => {
+    await startWorkstream(page, "Feature D", { place: "worktree" });
 
-  test("import_worktree allows both existing and new session", async ({ page }) => {
-    await openWsCreateForm(page);
-    await page.locator('[data-testid="ws-create-repo-import_worktree"] input').click();
-    await expect(page.locator('[data-testid="ws-create-session-existing"] input')).toBeEnabled();
-    await expect(page.locator('[data-testid="ws-create-session-new"] input')).toBeEnabled();
-  });
-
-  test("new worktree shows the branch field with the derived branch name", async ({ page }) => {
-    await openWsCreateForm(page);
-    await page.locator('[data-testid="ws-create-name"]').fill("Feature C");
-    // Demo project → defaults to worktree already; explicitly click anyway
-    await page.locator('[data-testid="ws-create-repo-worktree"] input').click();
-    await expect(page.locator('[data-testid="ws-create-branch"]')).toBeVisible();
-    const branch = await page.locator('[data-testid="ws-create-branch"]').inputValue();
-    expect(branch).toBe("alejandroe/feature-c");
-  });
-
-  test("new worktree submit invokes create_worktree, provisions in the background, then opens", async ({ page }) => {
-    await openWsCreateForm(page);
-    await page.locator('[data-testid="ws-create-name"]').fill("Feature D");
-    await page.locator('[data-testid="ws-create-repo-worktree"] input').click();
-    await page.locator('[data-testid="ws-create-submit"]').click();
-    await expect(page.locator('[data-testid="ws-create-form"]')).toHaveCount(0);
-    // The flow should have invoked create_worktree with the right args.
-    const log = await readInvokeLog(page);
-    const call = log.find((e) => e.cmd === "create_worktree");
-    expect(call, "create_worktree should be invoked").toBeTruthy();
-    expect(call!.args.projectDirectory).toBe("C:\\repos\\demo");
-    expect(call!.args.branchName).toBe("alejandroe/feature-d");
-    // The workstream appears in the sidebar (provisioning happens in the
-    // background; the shim emits a terminal event so it becomes ready).
-    const item = page.locator('[data-testid="workstream-item"]', { hasText: "Feature D" });
-    await expect(item).toBeVisible();
-    // Once ready it opens by itself, like a base-repo workstream: selected,
-    // loaded, and its pinned session tile on screen. No click.
-    await expect(item).toHaveAttribute("data-active", "true");
-    await expect(item.locator('[data-testid="ws-indicator-stopped"]')).toHaveCount(0);
+    const row = item(page, "Feature D");
+    await expect(row).toBeVisible();
+    await expect(row).toHaveAttribute("data-active", "true");
+    await expect(row.locator('[data-testid="ws-indicator-stopped"]')).toHaveCount(0);
     await expect(page.locator('[data-testid^="tile-pinned-"]')).toBeVisible();
-    const spawns = (await readInvokeLog(page)).filter((e) => e.cmd === "spawn_copilot_session");
-    expect(spawns.length).toBeGreaterThan(0);
+    const ws = await workstreamNamed(page, "Feature D");
+    expect(ws).toMatchObject({
+      directory: `${DEMO_DIR}-feature-d`,
+      worktree_branch: "alejandroe/feature-d",
+      workstream_type: "worktree",
+    });
+    await expect
+      .poll(async () => (await readInvokeLog(page)).filter((e) => e.cmd === "spawn_copilot_session").length)
+      .toBeGreaterThan(0);
   });
 
-  test("pinned tile cannot be closed (X hidden)", async ({ page }) => {
-    await openWsCreateForm(page);
-    await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-    await page.locator('[data-testid="ws-create-name"]').fill("Pinned Test");
-    await page.locator('[data-testid="ws-create-submit"]').click();
-    await expect(page.locator('[data-testid="ws-create-form"]')).toHaveCount(0);
+  test("an existing worktree lists the repository's worktrees and works in the chosen one", async ({ page }) => {
+    await seedDemoWorktrees(page, [
+      { path: "C:\\repos\\demo-auth", branch: "alejandroe/auth" },
+      { path: "C:\\repos\\demo-billing", branch: "alejandroe/billing" },
+    ]);
+    await openStartDialog(page);
+    await page.getByTestId("start-goal").fill("Billing fixes");
+    await chooseStartPlace(page, "existing");
+    const select = page.getByTestId("start-worktree");
+    await expect(select.locator("option")).toHaveText(["alejandroe/auth · demo-auth", "alejandroe/billing · demo-billing"]);
+    await select.selectOption({ label: "alejandroe/billing · demo-billing" });
+    await expect(page.getByTestId("start-submit")).toBeEnabled();
+    await page.getByTestId("start-submit").click();
+    await expect(page.getByTestId("start-dialog")).toHaveCount(0);
+
+    await expect(item(page, "Billing fixes")).toHaveAttribute("data-active", "true");
     await expect(page.locator('[data-testid^="tile-pinned-"]')).toBeVisible();
-    await expect(page.locator('[data-testid^="tile-close-"]')).toHaveCount(0);
+    const ws = await workstreamNamed(page, "Billing fixes");
+    expect(ws).toMatchObject({
+      directory: "C:\\repos\\demo-billing",
+      worktree_branch: "alejandroe/billing",
+      workstream_type: "import_worktree",
+    });
+  });
+
+  test("an existing worktree in a repository without others says so and can't start", async ({ page }) => {
+    await openStartDialog(page);
+    await page.getByTestId("start-goal").fill("Nowhere to go");
+    await chooseStartPlace(page, "existing");
+    await expect(page.getByTestId("start-no-worktrees")).toBeVisible();
+    await expect(page.getByTestId("start-worktree")).toHaveCount(0);
+    await expect(page.getByTestId("start-submit")).toBeDisabled();
   });
 
   test("new workstreams accumulate and remain visible in the sidebar", async ({ page }) => {
-    await openWsCreateForm(page);
-    await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-    await page.locator('[data-testid="ws-create-name"]').fill("First");
-    await page.locator('[data-testid="ws-create-submit"]').click();
-    await expect(page.locator('[data-testid="ws-create-form"]')).toHaveCount(0);
+    await startWorkstream(page, "First");
+    await startWorkstream(page, "Second");
 
-    await openWsCreateForm(page);
-    await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-    await page.locator('[data-testid="ws-create-name"]').fill("Second");
-    await page.locator('[data-testid="ws-create-submit"]').click();
-    await expect(page.locator('[data-testid="ws-create-form"]')).toHaveCount(0);
-
-    await expect(page.locator('[data-testid="workstream-item"]', { hasText: "First" })).toBeVisible();
-    await expect(page.locator('[data-testid="workstream-item"]', { hasText: "Second" })).toBeVisible();
+    await expect(item(page, "First")).toBeVisible();
+    await expect(item(page, "Second")).toBeVisible();
   });
 
   test("invoke log records get_setting on app load (shim active)", async ({ page }) => {
@@ -184,59 +211,44 @@ test.describe("Workstream creation flow", () => {
   });
 
   test("Close stops a loaded workstream but keeps it in the active list with the moon indicator", async ({ page }) => {
-    // Create a base_repo workstream — it becomes the active/loaded workstream.
-    await openWsCreateForm(page);
-    await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-    await page.locator('[data-testid="ws-create-name"]').fill("Closable");
-    await page.locator('[data-testid="ws-create-submit"]').click();
-    await expect(page.locator('[data-testid="ws-create-form"]')).toHaveCount(0);
+    // Start one in the repository itself; it becomes the active/loaded workstream.
+    await startWorkstream(page, "Closable");
 
-    const item = page.locator('[data-testid="workstream-item"]', { hasText: "Closable" });
-    await expect(item).toBeVisible();
+    const row = item(page, "Closable");
+    await expect(row).toBeVisible();
     // Loaded → its tile tree is mounted.
     await expect(page.locator('[data-testid^="tile-pinned-"]')).toBeVisible();
     // A loaded workstream is not "stopped".
-    await expect(item.locator('[data-testid="ws-indicator-stopped"]')).toHaveCount(0);
+    await expect(row.locator('[data-testid="ws-indicator-stopped"]')).toHaveCount(0);
 
     // Open the row's action menu and click Close.
-    await item.hover();
-    await item.locator('[data-testid^="ws-actions-"]').click();
+    await row.hover();
+    await row.locator('[data-testid^="ws-actions-"]').click();
     await expect(page.locator('[data-testid="action-close"]')).toBeVisible();
     await page.locator('[data-testid="action-close"]').click();
 
     // The workstream stays in the active list...
-    await expect(item).toBeVisible();
+    await expect(row).toBeVisible();
     // ...but is now stopped (moon indicator) and its tiles are unmounted.
-    await expect(item.locator('[data-testid="ws-indicator-stopped"]')).toBeVisible();
+    await expect(row.locator('[data-testid="ws-indicator-stopped"]')).toBeVisible();
     await expect(page.locator('[data-testid^="tile-pinned-"]')).toHaveCount(0);
   });
 });
 
 test.describe("Workstream without a repo", () => {
-  test("creates a new empty folder of its own under the parent folder, opens it, and numbers a second one", async ({ page }) => {
-    const create = async (name: string) => {
-      await page.locator('[data-testid="new-workstream-button"]').click();
-      await expect(page.locator('[data-testid="ws-create-form"]')).toBeVisible();
-      // No repo selected: a new folder is the default.
-      await expect(page.locator('[data-testid="ws-create-repo-standalone"] input')).toBeChecked();
-      await page.locator('[data-testid="ws-create-parent-folder"]').fill("/scratch/ws");
-      await page.locator('[data-testid="ws-create-name"]').fill(name);
-      await expect(page.locator('[data-testid="ws-create-folder-preview"]')).toContainText("/scratch/ws/scratch-idea");
-      await page.locator('[data-testid="ws-create-submit"]').click();
-      await expect(page.locator('[data-testid="ws-create-form"]')).toHaveCount(0);
-    };
-    await create("Scratch idea");
-    const item = page.locator('[data-testid="workstream-item"]', { hasText: "Scratch idea" }).first();
-    await expect(item).toHaveAttribute("data-active", "true");
+  test("its own folder makes a new folder of its own, with no repository, and opens it", async ({ page }) => {
+    await openStartDialog(page);
+    await page.getByTestId("start-goal").fill("Scratch idea");
+    await chooseStartPlace(page, "folder");
+    // No repository to choose for a folder of its own.
+    await expect(page.getByTestId("start-repo")).toHaveCount(0);
+    await expect(page.getByTestId("start-submit")).toBeEnabled();
+    await page.getByTestId("start-submit").click();
+    await expect(page.getByTestId("start-dialog")).toHaveCount(0);
+
+    await expect(item(page, "Scratch idea").first()).toHaveAttribute("data-active", "true");
     await expect(page.locator('[data-testid^="tile-pinned-"]')).toBeVisible();
-    await create("Scratch idea");
-    const dirs = await page.evaluate(async () => {
-      const backend = (window as unknown as { __WS_BACKEND__: { listWorkstreams(): Promise<Array<{ name: string; directory: string; project_id: string | null }>> } }).__WS_BACKEND__;
-      return (await backend.listWorkstreams()).filter((w) => w.name === "Scratch idea").map((w) => [w.directory, w.project_id]);
-    });
-    expect(dirs.sort()).toEqual([["/scratch/ws/scratch-idea", null], ["/scratch/ws/scratch-idea-2", null]]);
-    // The parent folder is remembered for the next one.
-    await page.locator('[data-testid="new-workstream-button"]').click();
-    await expect(page.locator('[data-testid="ws-create-parent-folder"]')).toHaveValue("/scratch/ws");
+    const ws = await workstreamNamed(page, "Scratch idea");
+    expect(ws).toMatchObject({ directory: "/home/user/Workstreams/scratch-idea", project_id: null, workstream_type: "standalone" });
   });
 });

@@ -100,7 +100,8 @@ test("AT-4: tags narrow the list, and nothing says lane", async ({ page }) => {
   await expect(page.locator("body")).not.toContainText(lane);
   await page.getByText("Done").click();
   await page.getByTestId("new-workstream-button").click();
-  await expect(page.getByTestId("ws-create-form")).not.toContainText(lane);
+  await expect(page.getByTestId("start-dialog")).toBeVisible();
+  await expect(page.getByTestId("start-topic")).not.toContainText(lane);
 });
 
 test("AT-5: the topic page shows where things stand, and its default repo is used", async ({ page }) => {

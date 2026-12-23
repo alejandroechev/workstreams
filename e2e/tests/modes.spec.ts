@@ -38,7 +38,7 @@ const item = (page: Page, name: string) => page.getByTestId("workstream-item").f
 const mainTileId = async (page: Page) => (await page.locator("[data-tile-id]").first().getAttribute("data-tile-id"))!;
 
 async function openStart(page: Page) {
-  await page.getByTestId("start-workstream-button").click();
+  await page.getByTestId("new-workstream-button").click();
   await expect(page.getByTestId("start-dialog")).toBeVisible();
 }
 
@@ -388,7 +388,9 @@ test("AT-15: the sidebar shows each workstream's mode, and a pipeline's step or 
   await start(page, { tiles: [sessionTile] });
   await pipes(page, "setScript", [{ outcome: "hold" }]);
   await startIn(page, "pipeline", "Busy pipeline");
-  await startIn(page, "pipeline", "Waiting pipeline", async (p) => p.getByTestId("pipeline-template").selectOption("feature"));
+  await startIn(page, "pipeline", "Waiting pipeline", async (p) => {
+    await p.getByTestId("pipeline-template").selectOption("feature");
+  });
   const busy = await wsNamed(page, "Busy pipeline");
   const waiting = await wsNamed(page, "Waiting pipeline");
   const pair = await wsNamed(page, "Pair");

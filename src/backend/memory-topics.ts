@@ -4,7 +4,7 @@
  * is enough of them for the app to run and be tested without it.
  */
 import { isArchived, type LogEntry, type Tag, type Topic, type TopicLink } from "../domain/topics";
-import type { AgentAsk, FinishProposal, StartedWorkstream, StartOptions, StartPreview } from "../domain/start-workstream";
+import type { AgentAsk, ExistingWorktree, FinishProposal, StartedWorkstream, StartOptions, StartPreview } from "../domain/start-workstream";
 import { folderSlug } from "../companion/folders";
 import type { Project, Tile, TileType, Workstream } from "../domain/types";
 import type { PipelineConfig } from "../domain/pipelines";
@@ -231,7 +231,17 @@ export class MemoryTopics {
     else if (options.newTopic) project = this.host.projects().find((p) => p.name.toLowerCase() === options.newTopic!.trim().toLowerCase()) ?? parents;
     const place = options.place ?? (!project ? "folder" : project.id === parents?.id ? "worktree" : "repo");
     if (place !== "folder" && !project) throw new Error("Choose a repository for the new workstream.");
+    if (place === "existing" && !options.worktreePath?.trim()) throw new Error("Choose one of the repository's worktrees.");
     return { place, project: place === "folder" ? null : project };
+  }
+
+  /** Existing worktrees by repository directory (`git worktree list` in the native app). */
+  readonly worktrees = new Map<string, ExistingWorktree[]>();
+
+  repoWorktrees(projectId: string): ExistingWorktree[] {
+    const project = this.host.projects().find((p) => p.id === projectId);
+    if (!project) throw new Error(`No repository matches ${projectId}`);
+    return structuredClone(this.worktrees.get(project.directory) ?? []);
   }
 
   preview(options: StartOptions): StartPreview {
@@ -261,12 +271,14 @@ export class MemoryTopics {
     const pipeline = (await this.host.pipelineFor?.(options)) ?? null;
     const name = options.name?.trim() || autoName(options.goal);
     const slug = folderSlug(name);
-    const branch = place === "worktree" ? `alejandroe/${slug}` : null;
-    const directory = place === "folder" ? `/home/user/Workstreams/${slug}` : place === "repo" ? project!.directory : `${project!.directory}-${slug}`;
+    const existing = place === "existing" ? this.repoWorktrees(project!.id).find((w) => w.path === options.worktreePath?.trim()) : null;
+    if (place === "existing" && !existing) throw new Error(`${options.worktreePath} isn't one of ${project!.name}'s worktrees.`);
+    const branch = place === "worktree" ? `alejandroe/${slug}` : existing ? existing.branch : null;
+    const directory = existing ? existing.path : place === "folder" ? `/home/user/Workstreams/${slug}` : place === "repo" ? project!.directory : `${project!.directory}-${slug}`;
     const topicId = options.topicId ?? (options.newTopic ? this.reuseOrCreate(options.newTopic, project?.id ?? null).id : parent?.topic_id);
     const ws = this.host.addWorkstream(name, directory, {
       project_id: project?.id ?? null, worktree_branch: branch, parent_id: parent?.id ?? null,
-      workstream_type: place === "worktree" ? "worktree" : place === "repo" ? "base_repo" : "standalone",
+      workstream_type: place === "worktree" ? "worktree" : place === "existing" ? "import_worktree" : place === "repo" ? "base_repo" : "standalone",
       ...(topicId ? { topic_id: topicId } : {}),
     });
     const copy = options.mode === "fork" ? `${session}-fork-${this.next++}` : null;

@@ -124,9 +124,8 @@ interface Props {
   workstreamsWithTasks?: Set<string>;
   onCreateProject: () => void;
   onImportProject: () => void;
-  onCreateWorkstream: (projectId?: string) => void;
-  /** Opens the Start dialog (Conversation, Pairing or Pipeline) with no topic chosen. */
-  onStartWorkstream?: () => void;
+  /** Opens the Start dialog (Conversation, Pairing or Pipeline). */
+  onCreateWorkstream: () => void;
   onArchiveWorkstream: (id: string) => void;
   /** Stop a loaded workstream's tiles/processes without archiving it. */
   onCloseWorkstream?: (id: string) => void;
@@ -259,7 +258,6 @@ export default function WorkstreamSidebar({
   onCreateProject,
   onImportProject,
   onCreateWorkstream,
-  onStartWorkstream,
   onArchiveWorkstream,
   onCloseWorkstream,
   onRenameWorkstream,
@@ -858,17 +856,6 @@ export default function WorkstreamSidebar({
         >
           <PlusIcon style={{ width: 16, height: 16 }} />
         </button>
-        {onStartWorkstream && (
-          <button
-            data-testid="start-workstream-button"
-            onClick={onStartWorkstream}
-            style={addButtonStyle}
-            title="Start a workstream: Conversation, Pairing or Pipeline"
-            aria-label="Start a workstream"
-          >
-            <RocketLaunchIcon style={{ width: 15, height: 15 }} />
-          </button>
-        )}
       </div>
 
       {startArea}

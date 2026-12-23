@@ -7,7 +7,7 @@ import { PipelineSetupForm } from "../tiles/pipeline/PipelineSetupForm";
 import { MODE_ICONS, MODE_ORDER } from "../workstream/mode-icons";
 import { compareNames, type Topic } from "../domain/topics";
 import { selectableRepositories } from "../domain/repository-visibility";
-import type { Place, StartMode, StartOptions, StartPreview } from "../domain/start-workstream";
+import type { ExistingWorktree, Place, StartMode, StartOptions, StartPreview } from "../domain/start-workstream";
 import type { Project } from "../domain/types";
 import { Button, colors, Dialog, errorText, fieldStyle, labelStyle } from "./ui";
 
@@ -22,11 +22,19 @@ interface Props {
   onStart: (options: StartOptions) => Promise<void>;
   /** The pipeline templates, read when Pipeline is chosen (ADR 064). */
   templates?: () => Promise<TemplateEntry[]>;
+  /** A repository's existing worktrees, read when "An existing worktree" is chosen. */
+  worktrees?: (projectId: string) => Promise<ExistingWorktree[]>;
   onCancel: () => void;
 }
 
 const NEW = "__new__";
-const PLACE_LABELS: Record<Place, string> = { worktree: "A new worktree", repo: "The repository itself", folder: "Its own folder" };
+const PLACE_LABELS: Record<Place, string> = { worktree: "A new worktree", existing: "An existing worktree", repo: "The repository itself", folder: "Its own folder" };
+
+/** How a worktree is named in the picker: its branch, and the folder it is in. */
+function worktreeLabel(w: ExistingWorktree): string {
+  const folder = w.path.split(/[\\/]/).filter(Boolean).pop() ?? w.path;
+  return w.branch ? `${w.branch} · ${folder}` : `${folder} (detached)`;
+}
 
 const MODE_HELP: Record<WorkstreamMode, string> = {
   conversation: "Chat with the agent in the Copilot CLI",
@@ -39,7 +47,7 @@ const MODE_HELP: Record<WorkstreamMode, string> = {
  * Conversation first), a goal, a brief or the whole conversation, and where it
  * goes. A pipeline also asks for its template, inputs and when it runs.
  */
-export function StartDialog({ parent, topicId, topics, projects, preview, onStart, onCancel, templates }: Props) {
+export function StartDialog({ parent, topicId, topics, projects, preview, onStart, onCancel, templates, worktrees }: Props) {
   const [workMode, setWorkMode] = useState<WorkstreamMode>("conversation");
   const [entries, setEntries] = useState<TemplateEntry[]>([]);
   const [setup, setSetup] = useState<PipelineSetup>(defaultSetup());
@@ -49,6 +57,9 @@ export function StartDialog({ parent, topicId, topics, projects, preview, onStar
   const [newTopic, setNewTopic] = useState("");
   const [place, setPlace] = useState<Place | null>(null);
   const [projectId, setProjectId] = useState<string | null>(null);
+  const [worktreePath, setWorktreePath] = useState<string | null>(null);
+  /** The chosen repository's existing worktrees; null while they load. */
+  const [repoWorktrees, setRepoWorktrees] = useState<{ projectId: string; list: ExistingWorktree[] | null } | null>(null);
   const [previewed, setPreviewed] = useState<{ key: string; preview: StartPreview | null } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ text: string; fork: boolean } | null>(null);
@@ -73,12 +84,16 @@ export function StartDialog({ parent, topicId, topics, projects, preview, onStar
     ...(topic === NEW ? { newTopic: newTopic.trim() } : topic ? { topicId: topic } : {}),
     ...(projectId && place !== "folder" ? { projectId } : {}),
     ...(place ? { place } : {}),
-  }), [goal, mode, parent, topic, newTopic, projectId, place, workMode, setup]);
+    ...(place === "existing" && worktreePath ? { worktreePath } : {}),
+  }), [goal, mode, parent, topic, newTopic, projectId, place, workMode, setup, worktreePath]);
 
   // The goal doesn't change where it works, so typing it asks nothing.
   const { goal: _goal, mode: _mode, workMode: _workMode, pipeline: _pipeline, ...where } = options;
   const whereKey = JSON.stringify(where);
+  // An existing worktree is asked about once one is chosen.
+  const choosingWorktree = place === "existing" && !worktreePath;
   useEffect(() => {
+    if (choosingWorktree) return;
     let current = true;
     const timer = setTimeout(() => {
       preview({ goal: "", ...(JSON.parse(whereKey) as Omit<StartOptions, "goal">) })
@@ -86,9 +101,25 @@ export function StartDialog({ parent, topicId, topics, projects, preview, onStar
         .catch((e: unknown) => { if (current) { setPreviewed({ key: whereKey, preview: null }); setError({ text: errorText(e), fork: false }); } });
     }, 120);
     return () => { current = false; clearTimeout(timer); };
-  }, [preview, whereKey]);
+  }, [preview, whereKey, choosingWorktree]);
 
   const shown = previewed?.preview;
+  const repoId = projectId ?? shown?.projectId ?? null;
+  useEffect(() => {
+    if (place !== "existing" || !repoId || !worktrees) return;
+    let live = true;
+    setRepoWorktrees({ projectId: repoId, list: null });
+    worktrees(repoId)
+      .then((list) => {
+        if (!live) return;
+        setRepoWorktrees({ projectId: repoId, list });
+        // The first one is chosen, as a repository's only worktree usually is the one meant.
+        setWorktreePath((chosen) => (chosen && list.some((w) => w.path === chosen) ? chosen : list[0]?.path ?? null));
+      })
+      .catch(() => live && setRepoWorktrees({ projectId: repoId, list: [] }));
+    return () => { live = false; };
+  }, [place, repoId, worktrees]);
+  const listed = repoWorktrees?.projectId === repoId ? repoWorktrees.list : null;
   // What stays behind must be on screen before you can start.
   const settled = !!shown && previewed?.key === whereKey;
   const ready = settled && !!goal.trim() && (topic !== NEW || !!newTopic.trim()) && !busy && !pipelineProblem;
@@ -157,16 +188,26 @@ export function StartDialog({ parent, topicId, topics, projects, preview, onStar
         )}
         <label style={labelStyle} htmlFor="start-place">Works in</label>
         <div style={{ display: "flex", gap: 6 }}>
-          <select id="start-place" data-testid="start-place" value={currentPlace} onChange={(e) => setPlace(e.target.value as Place)} style={fieldStyle}>
+          <select id="start-place" data-testid="start-place" value={currentPlace} onChange={(e) => { setPlace(e.target.value as Place); setWorktreePath(null); }} style={fieldStyle}>
             {(Object.keys(PLACE_LABELS) as Place[]).map((p) => <option key={p} value={p}>{PLACE_LABELS[p]}</option>)}
           </select>
           {currentPlace !== "folder" && (
-            <select data-testid="start-repo" aria-label="Repository" value={projectId ?? shown?.projectId ?? ""} onChange={(e) => { setProjectId(e.target.value || null); }} style={fieldStyle}>
+            <select data-testid="start-repo" aria-label="Repository" value={repoId ?? ""} onChange={(e) => { setProjectId(e.target.value || null); setWorktreePath(null); }} style={fieldStyle}>
               <option value="">Choose a repository</option>
               {selectableRepositories(projects).slice().sort((a, b) => compareNames(a.name, b.name)).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             </select>
           )}
         </div>
+        {currentPlace === "existing" && repoId && (
+          listed && listed.length === 0 ? (
+            <div data-testid="start-no-worktrees" style={{ marginTop: 6, fontSize: 11, color: colors.yellow }}>This repository has no other worktrees. Choose a new worktree instead.</div>
+          ) : (
+            <select data-testid="start-worktree" aria-label="Worktree" value={worktreePath ?? ""} disabled={!listed} onChange={(e) => setWorktreePath(e.target.value || null)} style={{ ...fieldStyle, marginTop: 6 }}>
+              {!listed && <option value="">Loading worktrees…</option>}
+              {(listed ?? []).map((w) => <option key={w.path} value={w.path} title={w.path}>{worktreeLabel(w)}</option>)}
+            </select>
+          )
+        )}
         {parent && settled && !!shown?.leftBehind && (
           <div data-testid="start-left-behind" role="status" style={{ marginTop: 10, fontSize: 11, color: colors.yellow }}>
             {shown.leftBehind} {shown.leftBehind === 1 ? "file" : "files"} with uncommitted changes will stay in &ldquo;{parent.name}&rdquo;.

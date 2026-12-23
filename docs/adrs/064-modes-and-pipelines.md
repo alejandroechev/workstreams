@@ -56,7 +56,14 @@ in use, no feature runs, and a handful of loop runs.
   when branching off, fill the main one) and **when it runs**: now, when I
   press Run, or on a schedule. "New workstream from here" offers the same
   modes, independent of Brief / Full conversation. The one box and the phone
-  still start Conversations. The "New pairing workstream" button is gone.
+  still start Conversations. The "New pairing workstream" button is gone, and
+  so is the old new-workstream form: the sidebar's `+` opens the Start dialog
+  (one place to start anything). Its **Works in** gained **An existing
+  worktree** (one of the repository's worktrees from `git worktree list`,
+  used as it is, `workstream_type = import_worktree`, never removed by an
+  undone start; `ws.branch_off place=existing worktree=<path>` for agents).
+  Starting on an existing Copilot session at creation was dropped: link the
+  session to a tile instead.
   `handoff::record` makes the main tile of the chosen mode in the same
   transaction as the workstream, and a run chosen for *now* starts right after.
 - **One mode control** on the main tile's header switches to any other mode,

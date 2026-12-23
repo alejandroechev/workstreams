@@ -200,3 +200,15 @@ describe("starting in a mode (ADR 064)", () => {
     await expect(topics.start({ goal: "x", workMode: "pipeline", pipeline: { templateId: "nope" } })).rejects.toThrow(/nope/);
   });
 });
+
+it("starts in one of the repository's existing worktrees, as it is", async () => {
+  const repo = await backend.createProject("App", "/app");
+  backend.memoryTopics.worktrees.set("/app", [{ path: "/app-wt/dark-mode", branch: "alejandroe/dark-mode" }]);
+  expect(await topics.repoWorktrees(repo.id)).toEqual([{ path: "/app-wt/dark-mode", branch: "alejandroe/dark-mode" }]);
+  const start = { goal: "Finish dark mode", projectId: repo.id, place: "existing" as const };
+  await expect(topics.preview(start)).rejects.toThrow("Choose one of the repository's worktrees.");
+  await expect(topics.start({ ...start, worktreePath: "/elsewhere" })).rejects.toThrow("/elsewhere isn't one of App's worktrees.");
+  const started = await topics.start({ ...start, worktreePath: "/app-wt/dark-mode" });
+  const ws = (await backend.listWorkstreams()).find((w) => w.id === started.workstreamId)!;
+  expect(ws).toMatchObject({ directory: "/app-wt/dark-mode", worktree_branch: "alejandroe/dark-mode", workstream_type: "import_worktree", project_id: repo.id });
+});

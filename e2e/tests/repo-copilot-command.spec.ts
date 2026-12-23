@@ -7,6 +7,7 @@
  * server (MemoryBackend + Tauri invoke shim + invoke log).
  */
 import { test, expect, type Page } from "@playwright/test";
+import { startWorkstream } from "./start-helpers";
 
 const GLOBAL_DEFAULT = "agency copilot --yolo";
 
@@ -49,13 +50,7 @@ async function readInvokeLog(page: Page): Promise<Array<{ cmd: string; args: Rec
 }
 
 async function createBaseRepoWorkstreamInDemo(page: Page, name: string) {
-  await page.locator('[data-testid="new-workstream-button"]').click();
-  await expect(page.locator('[data-testid="ws-create-form"]')).toBeVisible();
-  await page.locator('[data-testid="ws-create-project"]').selectOption({ label: "Demo" });
-  await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-  await page.locator('[data-testid="ws-create-name"]').fill(name);
-  await page.locator('[data-testid="ws-create-submit"]').click();
-  await expect(page.locator('[data-testid="ws-create-form"]')).toHaveCount(0);
+  await startWorkstream(page, name);
 }
 
 async function spawnCommand(page: Page): Promise<string | null> {

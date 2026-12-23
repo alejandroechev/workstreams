@@ -30,7 +30,6 @@ import { InProgressTaskList } from "./tasks/InProgressTaskList";
 import { subscribeTasksChanged } from "./domain/task-events-bus";
 import ProjectCreateForm from "./workstream/ProjectCreateForm";
 import RepoCreateForm from "./workstream/RepoCreateForm";
-import WorkstreamCreateForm from "./workstream/WorkstreamCreateForm";
 import { ChangeWorktreeForm } from "./workstream/ChangeWorktreeForm";
 import { WorktreeCreationOverlay } from "./ui/WorktreeCreationOverlay";
 import { ArchiveWorkstreamDialog } from "./workstream/ArchiveWorkstreamDialog";
@@ -61,7 +60,6 @@ import {
   supportsWsl,
   terminalTileLabel,
 } from "./domain/platform";
-import { createWorkstreamFlow } from "./domain/workstream-create";
 import { CONVERSATION_NOTE, MODE_LABELS, modeOfTile, SwitchRefused, switchMode, type SwitchResult } from "./domain/session-switch";
 import { pairRunning, runningWorkstreams } from "./domain/pair-pilot/running";
 import {
@@ -94,8 +92,6 @@ import { postTileNotice } from "./domain/tile-notices";
 import { relinkTile } from "./companion/relink";
 import { homeDir } from "@tauri-apps/api/path";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { createStandaloneFolder } from "./companion/folders";
-import { loadCompanionSettings, saveCompanionSettings, tauriSettingsStore } from "./companion/settings";
 
 // Wire the persistent Workbench store into the cross-tile dispatcher
 // so right-clicks from anywhere persist to the workstream's setting
@@ -425,20 +421,6 @@ export default function App() {
     () => new Set(taskIdByWs.keys()),
     [taskIdByWs],
   );
-  // Where folders for workstreams without a repo go (shared with the phone companion).
-  const [standaloneRoot, setStandaloneRoot] = useState("~/Workstreams");
-  const [showWsCreate, setShowWsCreate] = useState<{
-    show: boolean;
-    projectId?: string;
-  }>({ show: false });
-  useEffect(() => {
-    if (!showWsCreate.show) return;
-    let cancelled = false;
-    loadCompanionSettings(tauriSettingsStore)
-      .then((settings) => { if (!cancelled && settings.folderRoot.trim()) setStandaloneRoot(settings.folderRoot); })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [showWsCreate.show]);
   /** New workstream from here, or in a topic when there is no parent (ADR 063). */
   const [startDialog, setStartDialog] = useState<{ topicId: string; parent?: { workstreamId: string; tileId: string; name: string } } | null>(null);
   const [topicPage, setTopicPage] = useState<{ id: string; showArchived: number } | null>(null);
@@ -1171,27 +1153,6 @@ export default function App() {
     [backend],
   );
 
-  // When the user submits the WS create form with sessionChoice="existing",
-  // we stash the payload here, open the picker first, and only call
-  // createWorkstreamFlow after the user actually picks (or cancels).
-  type PendingCreate = {
-    name: string;
-    directory: string;
-    projectId?: string;
-    workstreamType: "import_worktree" | "base_repo" | "worktree" | "standalone";
-    worktreeBranch?: string;
-    baseBranch?: string;
-    pullBaseFirst?: boolean;
-    /** The topic to join, or a new topic's name; its own without either. */
-    topicId?: string;
-    newTopicName?: string;
-    /** A pairing workstream starts with a Pair Pilot tile instead of a session. */
-    firstTile?: "copilot_session" | "pair_pilot";
-  };
-  const [pendingCreate, setPendingCreate] = useState<PendingCreate | null>(
-    null,
-  );
-
   // Stashed provisioning params per ws id so a failed create can be retried
   // without re-entering the form.
   const provisionParamsRef = useRef<
@@ -1332,149 +1293,6 @@ export default function App() {
     [backend],
   );
 
-  const doCreateWorkstream = useCallback(
-    async (
-      payload: PendingCreate,
-      presetSessionId: string | null,
-    ): Promise<{
-      ws: Workstream;
-      tile: Tile;
-      effectiveDirectory: string;
-      pendingProvision: boolean;
-    } | null> => {
-      const needsWorktree = payload.workstreamType === "worktree";
-
-      // For worktree creation, derive the final directory up front (fast: one
-      // local `git rev-parse`, no fetch) so the workstream record can be created
-      // immediately in a `creating` state. The slow `git worktree add` then runs
-      // non-blocking in the background.
-      let effectiveDirectory = payload.directory;
-      if (needsWorktree) {
-        if (!payload.worktreeBranch) {
-          alert("A branch name is required to create a worktree workstream.");
-          return null;
-        }
-        try {
-          const derived = await invoke<{ path: string; exists: boolean }>(
-            "derive_worktree_path",
-            {
-              projectDirectory: payload.directory,
-              branchName: payload.worktreeBranch,
-            },
-          );
-          if (derived.exists) {
-            alert(
-              `Cannot create worktree: a directory already exists at\n${derived.path}`,
-            );
-            return null;
-          }
-          effectiveDirectory = derived.path;
-        } catch (e) {
-          const msg =
-            typeof e === "string" ? e : (e as Error)?.message || String(e);
-          alert(`Failed to prepare worktree: ${msg}`);
-          return null;
-        }
-      }
-
-      // The topic first: one that can't be made stops the create, rather than
-      // leaving a workstream somewhere you didn't pick.
-      let topicId = payload.topicId;
-      if (payload.newTopicName) {
-        try {
-          topicId = (await topicsPort.create(payload.newTopicName)).id;
-        } catch (e) {
-          alert(`Could not create the topic: ${typeof e === "string" ? e : (e as Error)?.message || String(e)}`);
-          return null;
-        }
-      }
-
-      let result;
-      try {
-        result = await createWorkstreamFlow(backend, {
-          name: payload.name,
-          directory: payload.directory,
-          projectId: payload.projectId,
-          workstreamType: payload.workstreamType,
-          worktreeBranch: payload.worktreeBranch,
-          baseBranch: payload.baseBranch,
-          sessionChoice: presetSessionId ? "existing" : "new",
-          pullBaseFirst: payload.pullBaseFirst,
-          effectiveDirectory,
-          initialStatus: needsWorktree ? "creating" : "active",
-          firstTile: payload.firstTile,
-          topicId,
-        });
-      } catch (e) {
-        const msg =
-          typeof e === "string" ? e : (e as Error)?.message || String(e);
-        alert(`Failed to create workstream: ${msg}`);
-        return null;
-      }
-
-      const { workstream: ws, pinnedTile: tile } = result;
-      // A new session in a topic starts with what the topic knows.
-      if (topicId && !presetSessionId && payload.firstTile !== "pair_pilot") {
-        await topicsPort.giveContext(ws.id, tile.id).catch((e) => console.error("Failed to pass on the topic's log:", e));
-      }
-
-      // If a session was pre-selected, bake its id into the tile config now so
-      // the tile mounts already linked and the poller takes the fast path.
-      if (presetSessionId) {
-        try {
-          const cfg = JSON.parse(tile.config_json || "{}");
-          cfg.copilot_session_id = presetSessionId;
-          cfg.resume_by_id = presetSessionId;
-          cfg.is_resumed = true;
-          const newConfig = JSON.stringify(cfg);
-          tile.config_json = newConfig;
-          await backend.updateTileConfig(tile.id, newConfig);
-        } catch {
-          /* ignore */
-        }
-      }
-
-      // Detect git info only when the directory exists already (non-worktree);
-      // for a pending worktree the dir doesn't exist yet — it's filled on done.
-      if (!needsWorktree) {
-        try {
-          const { repo, branch } =
-            await backend.detectGitInfo(effectiveDirectory);
-          if (repo || branch) {
-            await backend.updateWorkstream(ws.id, {});
-            ws.git_repo = repo;
-            ws.git_branch = branch;
-          }
-        } catch {
-          /* ignore */
-        }
-      }
-
-      setWorkstreams((prev) => [ws, ...prev]);
-
-      if (needsWorktree) {
-        // Seed provisioning state and kick off the non-blocking worktree add.
-        // Not selected or spawned yet: the row stays in `creating` until the
-        // background thread emits a terminal event (the global
-        // worktree-progress listener), then it opens (openWhenReadyRef).
-        openWhenReadyRef.current.set(ws.id, activeWsIdRef.current);
-        fireCreateWorktree(ws.id, {
-          projectDirectory: payload.directory,
-          branchName: payload.worktreeBranch!,
-          baseBranch: payload.baseBranch ?? null,
-          pullBaseFirst: payload.pullBaseFirst ?? false,
-        });
-        return { ws, tile, effectiveDirectory, pendingProvision: true };
-      }
-
-      setActiveWsId(ws.id);
-      setTiles([tile]);
-      setTileOrder([tile.id]);
-      return { ws, tile, effectiveDirectory, pendingProvision: false };
-    },
-    [backend, topicsPort, fireCreateWorktree],
-  );
-
   // Global listener for id-keyed worktree provisioning progress. Routes each
   // event through the pure reducer to update the per-ws provisioning state,
   // and on a terminal state flips the workstream row's status (creating →
@@ -1520,89 +1338,6 @@ export default function App() {
       unlisten.then((f) => f()).catch(() => {});
     };
   }, [backend]);
-
-  const handleCreateWorkstream = useCallback(
-    async (
-      name: string,
-      directory: string,
-      opts: {
-        projectId?: string;
-        workstreamType: string;
-        worktreeBranch?: string;
-        sessionChoice?: "new" | "existing";
-        baseBranch?: string;
-        pullBaseFirst?: boolean;
-        parentFolder?: string;
-        topicId?: string;
-        newTopicName?: string;
-      },
-    ) => {
-      // No repo: the workstream gets a new empty folder of its own, like one
-      // created from the phone, under the same root setting.
-      if (opts.workstreamType === "standalone") {
-        const root = opts.parentFolder?.trim() || standaloneRoot;
-        try {
-          directory = await createStandaloneFolder({
-            root,
-            name,
-            homeDir: () => homeDir(),
-            createDirectory: (path) => backend.createDirectory(path),
-          });
-        } catch (e) {
-          alert(`Could not create the workstream's folder: ${typeof e === "string" ? e : (e as Error)?.message || String(e)}`);
-          return;
-        }
-        if (root !== standaloneRoot) {
-          setStandaloneRoot(root);
-          void saveCompanionSettings(tauriSettingsStore, { folderRoot: root }).catch(() => {});
-        }
-      }
-      const payload: PendingCreate = {
-        name,
-        directory,
-        projectId: opts.projectId,
-        workstreamType: opts.workstreamType as PendingCreate["workstreamType"],
-        worktreeBranch: opts.worktreeBranch,
-        baseBranch: opts.baseBranch,
-        pullBaseFirst: opts.pullBaseFirst,
-        topicId: opts.topicId,
-        newTopicName: opts.newTopicName,
-      };
-
-      if (opts.sessionChoice === "existing") {
-        // Defer WS creation until the user actually picks a session. This
-        // avoids registering a no-session tile with the poller and prevents
-        // the wrong-link race.
-        setPendingCreate(payload);
-        setShowWsCreate({ show: false });
-        setShowSessionPicker(true);
-        return;
-      }
-
-      setShowWsCreate({ show: false });
-      const created = await doCreateWorkstream(payload, null);
-      if (!created) return;
-      // A pending worktree provisions in the background and is not selected; its
-      // session spawns when the user opens the ready workstream. Skip immediate spawn.
-      if (created.pendingProvision) return;
-
-      // New session — spawn agency.exe and register PID correlation with the poller.
-      spawnedPtys.current.add(created.tile.id);
-      backend
-        .spawnCopilotSession(
-          created.tile.id,
-          created.effectiveDirectory,
-          null,
-          30,
-          120,
-          commandForWs(created.ws),
-        )
-        .catch(() => {
-          spawnedPtys.current.delete(created.tile.id);
-        });
-    },
-    [backend, doCreateWorkstream, standaloneRoot],
-  );
 
   const handleRenameWorkstream = useCallback(
     async (id: string, newName: string) => {
@@ -2732,10 +2467,7 @@ export default function App() {
         workstreamsWithTasks={workstreamsWithTasks}
         onCreateProject={() => setShowRepoCreate(true)}
         onImportProject={() => setShowProjectCreate(true)}
-        onStartWorkstream={() => setStartDialog({ topicId: "" })}
-        onCreateWorkstream={(projectId) =>
-          setShowWsCreate({ show: true, projectId })
-        }
+        onCreateWorkstream={() => setStartDialog({ topicId: "" })}
         onArchiveWorkstream={handleArchiveWorkstream}
         onCloseWorkstream={handleCloseWorkstream}
         onRenameWorkstream={handleRenameWorkstream}
@@ -3029,37 +2761,6 @@ export default function App() {
           }
           onSelect={async (session) => {
             setShowSessionPicker(false);
-            // Case A: user started "new WS + existing session" — create the
-            // WS now with the picked session id baked into the tile config.
-            if (pendingCreate) {
-              const payload = pendingCreate;
-              setPendingCreate(null);
-              const created = await doCreateWorkstream(
-                payload,
-                session.session_id,
-              );
-              if (!created) return;
-              // Update sidebar info now that we have a real session.
-              setSessionInfoByWs((prev) => ({
-                ...prev,
-                [created.ws.id]:
-                  session.summary || session.session_id.slice(0, 8),
-              }));
-              // Pending worktrees provision in the background; defer spawn.
-              if (created.pendingProvision) return;
-              spawnedPtys.current.add(created.tile.id);
-              backend
-                .spawnCopilotSession(
-                  created.tile.id,
-                  created.effectiveDirectory,
-                  session.session_id,
-                  30,
-                  120,
-                  commandForWs(created.ws),
-                )
-                .catch(() => spawnedPtys.current.delete(created.tile.id));
-              return;
-            }
             if (linkingTileId) {
               // Link session to existing tile — update config and persist to DB
               const tile = tiles.find((t) => t.id === linkingTileId);
@@ -3118,44 +2819,12 @@ export default function App() {
           }}
           onCreateNew={() => {
             setShowSessionPicker(false);
-            // Case A: user wanted "existing session" but changes mind →
-            // create the WS now with a new session instead.
-            if (pendingCreate) {
-              const payload = pendingCreate;
-              setPendingCreate(null);
-              void (async () => {
-                const created = await doCreateWorkstream(payload, null);
-                if (!created) return;
-                if (created.pendingProvision) return;
-                spawnedPtys.current.add(created.tile.id);
-                backend
-                  .spawnCopilotSession(
-                    created.tile.id,
-                    created.effectiveDirectory,
-                    null,
-                    30,
-                    120,
-                    commandForWs(created.ws),
-                  )
-                  .catch(() => spawnedPtys.current.delete(created.tile.id));
-              })();
-              return;
-            }
             setLinkingTileId(null);
             addTile("copilot_session");
           }}
           onCancel={() => {
             setShowSessionPicker(false);
             setLinkingTileId(null);
-            // If we were mid-create, reopen the create form so the user can
-            // adjust their choice instead of losing the entered data.
-            if (pendingCreate) {
-              setShowWsCreate({
-                show: true,
-                projectId: pendingCreate.projectId,
-              });
-              setPendingCreate(null);
-            }
           }}
         />
       )}
@@ -3195,22 +2864,6 @@ export default function App() {
             setShowRepoCreate(false);
           }}
           onCancel={() => setShowRepoCreate(false)}
-        />
-      )}
-
-      {/* Workstream creation modal */}
-      {showWsCreate.show && (
-        <WorkstreamCreateForm
-          project={
-            showWsCreate.projectId
-              ? projects.find((p) => p.id === showWsCreate.projectId)
-              : undefined
-          }
-          projects={projects}
-          standaloneRoot={standaloneRoot}
-          topics={topics}
-          onSubmit={(name, directory, opts) => handleCreateWorkstream(name, directory, opts)}
-          onCancel={() => setShowWsCreate({ show: false })}
         />
       )}
 
@@ -3254,6 +2907,7 @@ export default function App() {
           preview={topicsPort.preview}
           onStart={startFromDialog}
           templates={pipelineTemplates}
+          worktrees={topicsPort.repoWorktrees}
           onCancel={() => setStartDialog(null)}
         />
       )}

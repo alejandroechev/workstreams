@@ -1,7 +1,7 @@
 /** Topics and starting workstreams, as the app calls them (ADR 063). */
 import { invoke } from "@tauri-apps/api/core";
 import type { LogEntry, Tag, Topic, TopicLink } from "../domain/topics";
-import type { AgentAsk, FinishProposal, StartedWorkstream, StartOptions, StartPreview } from "../domain/start-workstream";
+import type { AgentAsk, ExistingWorktree, FinishProposal, StartedWorkstream, StartOptions, StartPreview } from "../domain/start-workstream";
 import type { MemoryTopics } from "./memory-topics";
 
 export interface TopicsPort {
@@ -29,6 +29,8 @@ export interface TopicsPort {
   eraseLog(topicId: string, number: number): Promise<void>;
 
   preview(options: StartOptions): Promise<StartPreview>;
+  /** A repository's existing worktrees, for "Works in". */
+  repoWorktrees(projectId: string): Promise<ExistingWorktree[]>;
   /** Starts a workstream now: a one-off or a full fork. */
   start(options: StartOptions): Promise<StartedWorkstream>;
   /** Gives a new session in a topic its log as the first message. */
@@ -72,6 +74,7 @@ export const tauriTopics: TopicsPort = {
   addLog: (topicId, text, replaces = null) => invoke("add_topic_log", { topicId, text, replaces }),
   eraseLog: (topicId, number) => invoke("erase_topic_log", { topicId, number }),
   preview: (options) => invoke("preview_start", { options }),
+  repoWorktrees: (projectId) => invoke("list_repo_worktrees", { projectId }),
   start: (options) => invoke("start_workstream", { options }),
   giveContext: (workstreamId, tileId) => invoke("give_topic_context", { workstreamId, tileId }),
   waitingToStart: () => invoke("workstreams_waiting_to_start"),
@@ -108,6 +111,7 @@ export function memoryTopicsPort(memory: MemoryTopics): TopicsPort {
     addLog: async (topicId, text, replaces = null) => memory.addLog(topicId, text, replaces),
     eraseLog: async (topicId, number) => memory.eraseLog(topicId, number),
     preview: async (options) => memory.preview(options),
+    repoWorktrees: async (projectId) => memory.repoWorktrees(projectId),
     start: (options) => memory.start(options),
     giveContext: async (workstreamId, tileId) => memory.giveContext(workstreamId, tileId),
     waitingToStart: async () => memory.waitingToStart(),

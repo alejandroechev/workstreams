@@ -2086,6 +2086,17 @@ impl agent_registry::Provisioner for AppProvisioner {
         rollback_worktree_inner(project_directory, path, branch)
     }
 
+    fn list_worktrees(&self, project_directory: &str) -> Vec<handoff::ExistingWorktree> {
+        git_command()
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(project_directory)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| handoff::parse_worktrees(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default()
+    }
+
     fn fetch_branch(&self, project_directory: &str, branch: &str) -> Result<(), String> {
         fetch_branch_inner(project_directory, branch)
     }
@@ -7509,6 +7520,7 @@ pub fn run() {
             topic_commands::queue_agent_ask,
             topic_commands::mark_agent_sending,
             topic_commands::preview_start,
+            topic_commands::list_repo_worktrees,
             topic_commands::start_workstream,
             topic_commands::start_without_brief,
             topic_commands::session_agent_state,

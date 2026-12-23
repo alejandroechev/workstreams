@@ -161,6 +161,9 @@ instead of buried behind tabs.
   app, or by asking in chat.
 - **One box for one-offs** — type a task, press Enter, and an agent is on it in
   its own folder.
+- **One Start dialog** — `+` in the sidebar opens it: a mode, a goal, a topic,
+  and where it works: a new worktree, an **existing worktree** of the
+  repository, the repository itself, or its own folder.
 - **A list that stays short** — filter by tag, by Loaded / Not archived / All, or
   by typing (`Alt+K`). The set you had open comes back open on the next launch,
   without respawning everything in it.

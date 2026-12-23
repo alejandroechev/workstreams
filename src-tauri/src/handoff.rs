@@ -32,8 +32,10 @@ pub struct StartOptions {
     pub topic_id: Option<String>,
     pub new_topic: Option<String>,
     pub project_id: Option<String>,
-    /// `worktree`, `repo` or `folder`, when chosen by hand.
+    /// `worktree`, `existing`, `repo` or `folder`, when chosen by hand.
     pub place: Option<String>,
+    /// With `place = existing`: one of the repository's worktrees.
+    pub worktree_path: Option<String>,
     /// `conversation` (default), `pairing` or `pipeline` (ADR 064).
     pub work_mode: Option<String>,
     /// What a Pipeline workstream runs, and when.
@@ -169,9 +171,56 @@ pub struct Plan {
     parent: Option<Parent>,
     destination: Destination,
     repo: Option<Repo>,
-    /// `worktree`, `repo` or `folder`.
+    /// `worktree`, `existing`, `repo` or `folder`.
     place: &'static str,
     folder_root: String,
+}
+
+/// One of a repository's worktrees other than its main folder.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExistingWorktree {
+    pub path: String,
+    /// None when its HEAD is detached.
+    pub branch: Option<String>,
+}
+
+/// Reads `git worktree list --porcelain`: every worktree but the first (the
+/// repository's own folder), a bare one, or one whose folder is gone.
+pub fn parse_worktrees(porcelain: &str) -> Vec<ExistingWorktree> {
+    porcelain
+        .split("\n\n")
+        .skip(1)
+        .filter_map(|entry| {
+            let lines: Vec<&str> = entry.lines().map(str::trim).collect();
+            let path = lines.iter().find_map(|l| l.strip_prefix("worktree "))?;
+            if lines
+                .iter()
+                .any(|l| *l == "bare" || l.starts_with("prunable"))
+            {
+                return None;
+            }
+            let branch = lines
+                .iter()
+                .find_map(|l| l.strip_prefix("branch "))
+                .map(|b| b.trim_start_matches("refs/heads/").to_string());
+            Some(ExistingWorktree {
+                path: path.to_string(),
+                branch,
+            })
+        })
+        .collect()
+}
+
+/// A repository's existing worktrees, for the Start dialog.
+pub fn repo_worktrees(
+    db: &Connection,
+    provisioner: &dyn Provisioner,
+    project_id: &str,
+) -> Result<Vec<ExistingWorktree>, String> {
+    let repo =
+        find_repo(db, project_id)?.ok_or_else(|| format!("No repository matches {project_id}"))?;
+    Ok(provisioner.list_worktrees(&repo.directory))
 }
 
 /// What step 2 made, and so what [`undo`] removes.
@@ -183,6 +232,8 @@ pub struct Made {
     base_commit: Option<String>,
     repo_directory: Option<String>,
     own_folder: bool,
+    /// A worktree that was already there: never removed.
+    existing: bool,
     /// The copied conversation, and the size it had.
     session_id: Option<String>,
     copied_bytes: u64,
@@ -387,6 +438,12 @@ pub fn plan(db: &Connection, options: &StartOptions) -> Result<Plan, String> {
     let place = match (options.place.as_deref(), &repo) {
         (Some("folder"), _) | (None, None) => "folder",
         (Some("worktree"), Some(_)) => "worktree",
+        (Some("existing"), Some(_)) => {
+            if named(&options.worktree_path).is_none() {
+                return Err("Choose one of the repository's worktrees.".into());
+            }
+            "existing"
+        }
         (Some("repo"), Some(_)) => "repo",
         (None, Some(_)) if same_repo => "worktree",
         (None, Some(_)) => "repo",
@@ -521,6 +578,25 @@ pub fn make(
 ) -> Result<Made, String> {
     let mut made = match (&plan.repo, plan.place) {
         (Some(repo), "worktree") => create_worktree(plan, repo, provisioner)?,
+        (Some(repo), "existing") => {
+            let wanted = plan
+                .options
+                .worktree_path
+                .as_deref()
+                .unwrap_or_default()
+                .trim();
+            let found = provisioner
+                .list_worktrees(&repo.directory)
+                .into_iter()
+                .find(|w| w.path == wanted)
+                .ok_or_else(|| format!("{wanted} isn't one of {}'s worktrees.", repo.name))?;
+            Made {
+                directory: found.path,
+                branch: found.branch,
+                existing: true,
+                ..Made::default()
+            }
+        }
         (Some(repo), _) => Made {
             directory: repo.directory.clone(),
             ..Made::default()
@@ -562,7 +638,7 @@ pub fn undo(made: &Made, provisioner: &dyn Provisioner, sessions_root: &Path) ->
     if let Some(session) = &made.session_id {
         session_fork::remove(sessions_root, session);
     }
-    if let (Some(repo), Some(branch)) = (&made.repo_directory, &made.branch) {
+    if let (Some(repo), Some(branch), false) = (&made.repo_directory, &made.branch, made.existing) {
         if provisioner
             .remove_unchanged_worktree(
                 repo,
@@ -734,6 +810,7 @@ pub fn record(
             project_id: project,
             workstream_type: Some(match plan.place {
                 "worktree" => "worktree".into(),
+                "existing" => "import_worktree".into(),
                 "repo" => "base_repo".into(),
                 _ => "standalone".into(),
             }),

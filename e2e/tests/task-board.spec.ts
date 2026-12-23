@@ -16,6 +16,7 @@
  * covers the default state -- that it is genuinely gone when the flag is off.
  */
 import { test, expect, type Page } from "@playwright/test";
+import { startWorkstream } from "./start-helpers";
 
 async function configureInvokeHandlers(page: Page) {
   await page.addInitScript(() => {
@@ -208,15 +209,10 @@ test("the card lists open subtasks and hides finished ones", async ({ page }) =>
 test("creating a task from the workstream menu opens it ready to rename", async ({ page }) => {
   // The whole point of the shortcut is that it is one step, so this drives the
   // real menu rather than the board prop it eventually sets.
-  await page.locator('[data-testid="new-workstream-button"]').click();
-  await expect(page.locator('[data-testid="ws-create-form"]')).toBeVisible();
-  await page.locator('[data-testid="ws-create-project"]').selectOption({ label: "Demo" });
-  await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-  await page.locator('[data-testid="ws-create-name"]').fill("offline-sdk-mock-store");
-  await page.locator('[data-testid="ws-create-submit"]').click();
+  await startWorkstream(page, "Offline-sdk-mock-store");
 
   const row = page.locator('[data-testid="workstream-item"]', {
-    hasText: "offline-sdk-mock-store",
+    hasText: "Offline-sdk-mock-store",
   });
   await expect(row).toBeVisible();
   await row.hover();
@@ -226,7 +222,7 @@ test("creating a task from the workstream menu opens it ready to rename", async 
   // The board opens with the task created, selected, and named after the
   // workstream, with the workstream already attached.
   await expect(page.locator('[data-testid="task-board"]')).toBeVisible();
-  await expect(page.locator('[data-testid="detail-title"]')).toHaveValue("offline-sdk-mock-store");
+  await expect(page.locator('[data-testid="detail-title"]')).toHaveValue("Offline-sdk-mock-store");
   await expect(page.locator('[data-testid="detail-workstream"]')).not.toHaveValue("");
   await expect(page.locator('[data-testid="detail-open-workstream"]')).toBeVisible();
 
@@ -239,17 +235,13 @@ test("creating a task from the workstream menu opens it ready to rename", async 
 });
 
 test("reopening the board does not create the task again", async ({ page }) => {
-  await page.locator('[data-testid="new-workstream-button"]').click();
-  await page.locator('[data-testid="ws-create-project"]').selectOption({ label: "Demo" });
-  await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-  await page.locator('[data-testid="ws-create-name"]').fill("dup-check");
-  await page.locator('[data-testid="ws-create-submit"]').click();
+  await startWorkstream(page, "Dup-check");
 
-  const row = page.locator('[data-testid="workstream-item"]', { hasText: "dup-check" });
+  const row = page.locator('[data-testid="workstream-item"]', { hasText: "Dup-check" });
   await row.hover();
   await row.locator('[data-testid^="ws-actions-"]').click();
   await page.locator('[data-testid="action-create-task"]').click();
-  await expect(page.locator('[data-testid="detail-title"]')).toHaveValue("dup-check");
+  await expect(page.locator('[data-testid="detail-title"]')).toHaveValue("Dup-check");
 
   await page.locator('[data-testid="board-close"]').click();
   await page.locator('[data-testid="task-board-button"]').click();
@@ -316,12 +308,7 @@ test("notes and the activity log stay separate", async ({ page }) => {
 
 /** Create a workstream and return its sidebar row. */
 async function createWorkstream(page: Page, name: string) {
-  await page.locator('[data-testid="new-workstream-button"]').click();
-  await expect(page.locator('[data-testid="ws-create-form"]')).toBeVisible();
-  await page.locator('[data-testid="ws-create-project"]').selectOption({ label: "Demo" });
-  await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-  await page.locator('[data-testid="ws-create-name"]').fill(name);
-  await page.locator('[data-testid="ws-create-submit"]').click();
+  await startWorkstream(page, name);
   const row = page.locator('[data-testid="workstream-item"]', { hasText: name });
   await expect(row).toBeVisible();
   return row;
@@ -330,7 +317,7 @@ async function createWorkstream(page: Page, name: string) {
 test("the quick note lives in the bottom bar and is actually usable", async ({ page }) => {
   // It now competes for width with the tile controls, so "renders" is not
   // enough -- it has to be reachable and typeable at a real viewport size.
-  const row = await createWorkstream(page, "quick-note-host");
+  const row = await createWorkstream(page, "Quick-note-host");
   await row.hover();
   await row.locator('[data-testid^="ws-actions-"]').click();
   await page.locator('[data-testid="action-create-task"]').click();
@@ -359,7 +346,7 @@ test("the quick note lives in the bottom bar and is actually usable", async ({ p
 test("no quick note appears for a workstream with no task", async ({ page }) => {
   // Most workstreams have no bound task, and a permanent empty prompt on all
   // of them is exactly the noise that motivated moving it off its own strip.
-  await createWorkstream(page, "taskless");
+  await createWorkstream(page, "Taskless");
 
   await expect(page.locator('[data-testid="add-tile-button"]')).toBeVisible();
   await expect(page.locator('[data-testid="quick-note"]')).toHaveCount(0);
@@ -395,7 +382,7 @@ test("the exported page defaults to the last work day and uses the sectioned for
 });
 
 test("a bound workstream offers Go to task instead of Create task", async ({ page }) => {
-  const row = await createWorkstream(page, "bound-ws");
+  const row = await createWorkstream(page, "Bound-ws");
 
   await row.hover();
   await row.locator('[data-testid^="ws-actions-"]').click();
@@ -496,7 +483,7 @@ test("the activity feed shows today, with earlier entries a click away", async (
 });
 
 test("in-progress tasks are always visible under the Tasks button", async ({ page }) => {
-  const row = await createWorkstream(page, "offline-sdk-ws");
+  const row = await createWorkstream(page, "Offline-sdk-ws");
   await row.hover();
   await row.locator('[data-testid^="ws-actions-"]').click();
   await page.locator('[data-testid="action-create-task"]').click();
@@ -513,7 +500,7 @@ test("in-progress tasks are always visible under the Tasks button", async ({ pag
   const entry = list.locator('[data-testid^="in-progress-task-"]');
   await expect(entry).toBeVisible();
   await expect(entry).toContainText("Offline SDK Read Mock Storage");
-  await expect(entry).toContainText("ws:offline-sdk-ws");
+  await expect(entry).toContainText("ws:Offline-sdk-ws");
 
   // Clicking navigates to the bound workstream.
   await entry.click();
@@ -587,7 +574,7 @@ test("a log entry can hold multiple lines and reaches the exported page", async 
 test("clicking an in-progress task inside its own workstream opens the task", async ({ page }) => {
   // Navigating to the workstream you are already in is a no-op, so the click
   // used to appear to do nothing at all.
-  const row = await createWorkstream(page, "already-active-ws");
+  const row = await createWorkstream(page, "Already-active-ws");
   await row.hover();
   await row.locator('[data-testid^="ws-actions-"]').click();
   await page.locator('[data-testid="action-create-task"]').click();
@@ -612,7 +599,7 @@ test("clicking an in-progress task inside its own workstream opens the task", as
 });
 
 test("clicking an in-progress task in another workstream still navigates", async ({ page }) => {
-  const host = await createWorkstream(page, "task-host-ws");
+  const host = await createWorkstream(page, "Task-host-ws");
   await host.hover();
   await host.locator('[data-testid^="ws-actions-"]').click();
   await page.locator('[data-testid="action-create-task"]').click();
@@ -620,7 +607,7 @@ test("clicking an in-progress task in another workstream still navigates", async
   await page.locator('[data-testid="board-close"]').click();
 
   // Make a different workstream active.
-  const other = await createWorkstream(page, "somewhere-else");
+  const other = await createWorkstream(page, "Somewhere-else");
   await other.click();
 
   const entry = page.locator('[data-testid^="in-progress-task-"]').first();

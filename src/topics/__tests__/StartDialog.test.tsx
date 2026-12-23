@@ -154,3 +154,46 @@ describe("StartDialog from the sidebar (ADR 064)", () => {
     await waitFor(() => expect(onStart).toHaveBeenCalledWith({ goal: "Plan the trip" }));
   });
 });
+
+describe("StartDialog in an existing worktree", () => {
+  const open = (worktrees: (id: string) => Promise<Array<{ path: string; branch: string | null }>>) => {
+    const onStart = vi.fn(async (_o: StartOptions) => {});
+    const preview = vi.fn(async (o: StartOptions) => ({ place: o.place ?? ("worktree" as const), projectId: o.projectId ?? "p1", topicId: null, leftBehind: 0 }));
+    render(
+      <StartDialog topicId="" topics={[]} projects={[repo("p1", "app"), repo("p2", "kaksin")]} onCancel={vi.fn()} onStart={onStart}
+        preview={preview} worktrees={vi.fn(worktrees)} />,
+    );
+    return { onStart, preview };
+  };
+
+  it("lists the repository's worktrees, chooses the first, and starts in the one picked", async () => {
+    const lists: Record<string, Array<{ path: string; branch: string | null }>> = {
+      p1: [{ path: "/wt/dark-mode", branch: "alejandroe/dark-mode" }, { path: "/wt/spike", branch: null }],
+      p2: [{ path: "/wt/kaksin-fix", branch: "fix" }],
+    };
+    const { onStart, preview } = open(async (id) => lists[id]);
+    type("start-goal", "Finish dark mode");
+    type("start-place", "existing");
+    type("start-repo", "p1");
+    await waitFor(() => expect(screen.getByTestId("start-worktree")).toHaveValue("/wt/dark-mode"));
+    expect(screen.getByRole("option", { name: "alejandroe/dark-mode · dark-mode" })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "spike (detached)" })).toBeInTheDocument();
+    // Nothing is asked about a place with no worktree chosen yet.
+    expect(preview.mock.calls.every(([o]) => o.place !== "existing" || !!o.worktreePath)).toBe(true);
+    type("start-worktree", "/wt/spike");
+    await submit();
+    await waitFor(() => expect(onStart).toHaveBeenCalledWith(expect.objectContaining({ place: "existing", projectId: "p1", worktreePath: "/wt/spike" })));
+    // Another repository: its own worktrees.
+    type("start-repo", "p2");
+    await waitFor(() => expect(screen.getByTestId("start-worktree")).toHaveValue("/wt/kaksin-fix"));
+  });
+
+  it("says when the repository has no other worktrees, and can't start", async () => {
+    open(async () => []);
+    type("start-goal", "Anything");
+    type("start-place", "existing");
+    type("start-repo", "p1");
+    await screen.findByTestId("start-no-worktrees");
+    expect(screen.getByTestId("start-submit")).toBeDisabled();
+  });
+});

@@ -2,6 +2,7 @@
  * E2E for the Repo Explorer audio playback feature.
  */
 import { test, expect, type Page } from "@playwright/test";
+import { startWorkstream } from "./start-helpers";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,13 +40,7 @@ async function seedAudioFile(page: Page) {
 }
 
 async function ensureWorkstreamWithExplorer(page: Page, name: string) {
-  await page.locator('[data-testid="new-workstream-button"]').click();
-  await page.locator('[data-testid="ws-create-form"]').waitFor();
-  await page.locator('[data-testid="ws-create-project"]').selectOption({ label: "Demo" });
-  await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-  await page.locator('[data-testid="ws-create-name"]').fill(name);
-  await page.locator('[data-testid="ws-create-submit"]').click();
-  await page.locator('[data-testid="ws-create-form"]').waitFor({ state: "detached" });
+  await startWorkstream(page, name);
   await page.locator('[data-testid="add-tile-button"]').click();
   await page.locator('[data-testid="add-tile-item-explorer"]').click();
   await page.waitForTimeout(500);

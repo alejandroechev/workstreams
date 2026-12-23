@@ -7,6 +7,7 @@
  * meaningful jsdom equivalent.
  */
 import { test, expect, type Page } from "@playwright/test";
+import { startWorkstream } from "./start-helpers";
 
 async function configureInvokeHandlers(page: Page, options: { pathExists?: boolean } = {}) {
   const pathExists = options.pathExists ?? true;
@@ -35,13 +36,7 @@ async function configureInvokeHandlers(page: Page, options: { pathExists?: boole
 
 /** Creates a workstream through the UI so the test exercises the real path. */
 async function createWorkstream(page: Page, name: string) {
-  await page.locator('[data-testid="new-workstream-button"]').click();
-  await expect(page.locator('[data-testid="ws-create-form"]')).toBeVisible();
-  await page.locator('[data-testid="ws-create-project"]').selectOption({ label: "Demo" });
-  await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-  await page.locator('[data-testid="ws-create-name"]').fill(name);
-  await page.locator('[data-testid="ws-create-submit"]').click();
-  await expect(page.locator('[data-testid="ws-create-form"]')).toHaveCount(0);
+  await startWorkstream(page, name);
   // The new workstream's terminal takes focus a moment later; wait for it, or
   // it steals focus from (and so closes) whatever the test opens next.
   await expect(page.getByRole("textbox", { name: "Terminal input" }).last()).toBeFocused();

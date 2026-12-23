@@ -25,15 +25,20 @@ A workstream allows at most one linked Copilot session; secondary Copilot
 session tiles hide the "🔗 Link" button so only the first tile becomes the
 linked one.
 
-![New Workstream dialog](assets/feature-workstream-create.png)
+**Starting a workstream.** The sidebar's `+` opens the **Start dialog** — the
+same one as "New workstream from here" and topic pages: a mode (Conversation,
+Pairing or Pipeline), a goal (the workstream is named from its first words), a
+topic (its own by default) and where it **works in**:
 
-**Workstreams without a repo.** Leave **Repo** at *None* and the dialog offers
-**New Folder** (the default) or **Existing Folder**. New Folder creates an empty
-folder of its own under the **Parent folder** (default `~/Workstreams`), named
-after the workstream (`<parent>/<slug>`, with `-2`, `-3`… if taken), and opens
-the workstream there with a new Copilot session. The parent folder is the same
-setting the phone companion uses for the workstreams it creates, and the last
-one you used is remembered.
+| Works in | What it gets |
+| --- | --- |
+| A new worktree | A fresh branch and worktree of the chosen repository |
+| An existing worktree | One of the repository's worktrees that is already there, as it is (listed by branch and folder; never removed when you discard or undo the start) |
+| The repository itself | The repository's own folder |
+| Its own folder | An empty folder under `~/Workstreams` (the folder the phone companion uses) |
+
+A new workstream always starts its own Copilot session; to work on a session
+you already have, link it to a session tile.
 
 ## Repo creation
 
@@ -676,9 +681,8 @@ pipelines: on first start the app backs up the database to
 Pair with a Copilot agent that **drives** while you **navigate** (ADR 051): it
 types code into a shared editor at human pace and explains each step aloud,
 and you interrupt it whenever you want. Add one from **+ Add tile → Pair
-Pilot**, or use **New pairing workstream** (the people icon next to `+` in the
-sidebar): the usual new-workstream form, folder or new worktree, creating a
-workstream whose only tile is Pair Pilot. It can sit next to a Copilot session
+Pilot**, or choose **Pairing** in the Start dialog (`+` in the sidebar) for a
+workstream whose main tile is Pair Pilot. It can sit next to a Copilot session
 tile; it works in the workstream's folder or worktree.
 
 ![A Pair Pilot tile: the shared editor with a chapter card, the agent's spoken explanation, the player timeline and the Changes pane.](assets/feature-pair-pilot.png)
@@ -1361,6 +1365,8 @@ its agent gets:
 
 It joins the same topic unless you pick another. For the same repository it gets
 a new worktree, and the dialog says how many uncommitted files stay behind.
+**Works in** can also pick the repository itself, one of its existing
+worktrees, or a folder of its own.
 
 If the agent is busy you'll see **Brief pending**; nothing interrupts it, and
 **Start without a brief** is there if you don't want to wait. You can also just

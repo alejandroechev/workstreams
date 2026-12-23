@@ -10,6 +10,7 @@ struct Fake {
     dirty: usize,
     has_commits: bool,
     calls: Mutex<Vec<String>>,
+    worktrees: Vec<ExistingWorktree>,
 }
 
 impl Provisioner for Fake {
@@ -56,6 +57,9 @@ impl Provisioner for Fake {
             return Err("contains modified or untracked files".into());
         }
         std::fs::remove_dir_all(path).map_err(|e| e.to_string())
+    }
+    fn list_worktrees(&self, _: &str) -> Vec<ExistingWorktree> {
+        self.worktrees.clone()
     }
     fn delete_branch_at(&self, _: &str, branch: &str, commit: &str) {
         self.calls
@@ -114,6 +118,7 @@ fn world() -> World {
         dirty: 3,
         has_commits: true,
         calls: Mutex::default(),
+        worktrees: vec![],
     };
     World { db, home, git }
 }
@@ -230,6 +235,85 @@ fn the_same_repo_gets_a_new_worktree_from_where_the_parent_is() {
         )
         .unwrap();
     assert_eq!(parent.as_deref(), Some("w1"));
+}
+
+#[test]
+fn reads_a_repos_other_worktrees_from_git() {
+    let porcelain = "worktree /app\nHEAD aaa\nbranch refs/heads/main\n\n\
+                     worktree /app-wt/dark-mode\nHEAD bbb\nbranch refs/heads/alejandroe/dark-mode\n\n\
+                     worktree /app-wt/detached\nHEAD ccc\ndetached\n\n\
+                     worktree /app-wt/gone\nHEAD ddd\nbranch refs/heads/gone\nprunable gitdir file points to non-existent location\n";
+    assert_eq!(
+        parse_worktrees(porcelain),
+        [
+            ExistingWorktree {
+                path: "/app-wt/dark-mode".into(),
+                branch: Some("alejandroe/dark-mode".into())
+            },
+            ExistingWorktree {
+                path: "/app-wt/detached".into(),
+                branch: None
+            },
+        ]
+    );
+    assert_eq!(parse_worktrees(""), []);
+}
+
+#[test]
+fn an_existing_worktree_is_worked_in_as_it_is_and_never_removed() {
+    let mut w = world();
+    let path = w.home.join("dark-mode");
+    std::fs::create_dir_all(&path).unwrap();
+    let path = path.to_string_lossy().to_string();
+    w.git.worktrees = vec![ExistingWorktree {
+        path: path.clone(),
+        branch: Some("alejandroe/dark-mode".into()),
+    }];
+    assert_eq!(
+        repo_worktrees(&w.db, &w.git, "p1").unwrap(),
+        w.git.worktrees
+    );
+    let existing = |worktree: Option<&str>| StartOptions {
+        goal: "Finish dark mode".into(),
+        project_id: Some("p1".into()),
+        place: Some("existing".into()),
+        worktree_path: worktree.map(str::to_string),
+        ..Default::default()
+    };
+    assert_eq!(
+        plan(&w.db, &existing(None)).unwrap_err(),
+        "Choose one of the repository's worktrees."
+    );
+    assert!(w
+        .start(&existing(Some("/elsewhere")))
+        .unwrap_err()
+        .contains("isn't one of app's worktrees"));
+    assert_eq!(w.preview(&existing(Some(&path))).place, "existing");
+    let started = w.start(&existing(Some(&path))).unwrap();
+    assert_eq!(started.directory, path);
+    assert_eq!(started.branch.as_deref(), Some("alejandroe/dark-mode"));
+    let kind: String =
+        w.db.query_row(
+            "SELECT workstream_type FROM workstreams WHERE id = ?1",
+            [&started.workstream_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kind, "import_worktree");
+    // Undoing a start in it leaves the worktree and its branch alone.
+    let made = make(
+        &plan(&w.db, &existing(Some(&path))).unwrap(),
+        &w.git,
+        &w.home,
+        &w.home.join("sessions"),
+    )
+    .unwrap();
+    assert_eq!(undo(&made, &w.git, &w.home.join("sessions")), None);
+    assert!(Path::new(&path).exists());
+    assert!(
+        w.git.calls.lock().unwrap().is_empty(),
+        "nothing was created or removed"
+    );
 }
 
 #[test]

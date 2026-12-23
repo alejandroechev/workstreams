@@ -42,14 +42,13 @@ function renderWith(handlers: Partial<React.ComponentProps<typeof WorkstreamSide
   );
 }
 
-describe("WorkstreamSidebar Start button", () => {
-  it("opens the Start dialog, and is hidden when there is nothing to open", () => {
-    const onStartWorkstream = vi.fn();
-    const { getByTestId } = renderWith({ onStartWorkstream });
-    fireEvent.click(getByTestId("start-workstream-button"));
-    expect(onStartWorkstream).toHaveBeenCalledTimes(1);
-    cleanup();
-    expect(renderWith().queryByTestId("start-workstream-button")).toBeNull();
+describe("WorkstreamSidebar new workstream button", () => {
+  it("is the one way to start a workstream from the sidebar", () => {
+    const onCreateWorkstream = vi.fn();
+    const { getByTestId, queryByTestId } = renderWith({ onCreateWorkstream });
+    fireEvent.click(getByTestId("new-workstream-button"));
+    expect(onCreateWorkstream).toHaveBeenCalledTimes(1);
+    expect(queryByTestId("start-workstream-button")).toBeNull();
     cleanup();
   });
 });

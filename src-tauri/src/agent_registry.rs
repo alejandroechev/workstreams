@@ -274,6 +274,12 @@ pub trait Provisioner: Send + Sync {
         None
     }
 
+    /// The repo's other worktrees (not its main folder), for starting a
+    /// workstream in one that already exists. Fakes have none.
+    fn list_worktrees(&self, _project_directory: &str) -> Vec<crate::handoff::ExistingWorktree> {
+        vec![]
+    }
+
     /// Removes a worktree an investigation made but won't use, and its branch
     /// when the branch has no commits of its own. Fakes need not.
     fn rollback_worktree(
@@ -793,7 +799,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "ws.branch_off",
         log_params: &["ask", "mode"],
-        summary: "Start a new workstream from this one, with its own agent (params: goal; brief=@- up to 400 words: what its agent needs, with only what matters for the goal; mode=brief|fork, where fork copies this whole conversation instead of a brief; topic= a topic's name or id, default this one's, a new name creates it; repo=, place=worktree|repo|folder and name= to override where it works; work_mode=conversation|pairing|pipeline, default conversation; with pipeline: template= (default one-task, its main input the goal and brief), when=now|manual|schedule, frequency=every:30m|daily:09:00…, start_at=<step>; ask= when the app asked for the brief). Only when the user asks for it",
+        summary: "Start a new workstream from this one, with its own agent (params: goal; brief=@- up to 400 words: what its agent needs, with only what matters for the goal; mode=brief|fork, where fork copies this whole conversation instead of a brief; topic= a topic's name or id, default this one's, a new name creates it; repo=, place=worktree|existing|repo|folder (existing: worktree=<path> of one of the repo's worktrees) and name= to override where it works; work_mode=conversation|pairing|pipeline, default conversation; with pipeline: template= (default one-task, its main input the goal and brief), when=now|manual|schedule, frequency=every:30m|daily:09:00…, start_at=<step>; ask= when the app asked for the brief). Only when the user asks for it",
         requires_identity: true,
         destructive: false,
         handler: ws_branch_off,
@@ -3421,6 +3427,7 @@ fn branch_off_options(
             None => None,
         },
         place: optional_str(params, "place"),
+        worktree_path: optional_str(params, "worktree"),
         work_mode: optional_str(params, "work_mode"),
         pipeline: pipeline_start_params(params)?,
         ask: None,

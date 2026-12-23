@@ -56,18 +56,3 @@ export function folderSlug(name: string): string {
     .replace(/-+$/g, "");
   return slug || "workstream";
 }
-
-/**
- * A fresh, empty folder for a new workstream without a repo:
- * `<root>/<slug of name>`, or a numbered variant if that is taken. `~` in the
- * root is the user's home folder.
- */
-export async function createStandaloneFolder(input: {
-  root: string;
-  name: string;
-  homeDir: () => Promise<string>;
-  createDirectory: (path: string) => Promise<void>;
-}): Promise<string> {
-  const home = input.root.trim().startsWith("~") ? await input.homeDir() : "";
-  return createUniqueFolder(expandHome(input.root, home), folderSlug(input.name), input.createDirectory);
-}

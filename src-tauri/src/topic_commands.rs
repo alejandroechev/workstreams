@@ -90,6 +90,18 @@ pub(crate) fn scrub_until_done(path: Option<String>) {
     });
 }
 
+/// A repository's existing worktrees, for the Start dialog's "Works in".
+#[tauri::command(async)]
+pub fn list_repo_worktrees(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Vec<handoff::ExistingWorktree>, String> {
+    with(&state, |db| {
+        handoff::repo_worktrees(db, &AppProvisioner { app: app.clone() }, &project_id)
+    })
+}
+
 /// Where a workstream would work, for the dialog.
 #[tauri::command(async)]
 pub fn preview_start(

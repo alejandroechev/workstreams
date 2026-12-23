@@ -1,12 +1,13 @@
 /**
  * E2E for the PID-based session correlation fix:
- *  - For "existing session" the WS is NOT created until the user picks
- *    (or skips creation entirely on cancel by reopening the form).
- *  - For "new session" the picker never opens; the WS is created and
- *    `spawn_copilot_session` is invoked (not `spawn_terminal` with
- *    agency.exe as the command).
+ *  - A new workstream (started from "+") gets a fresh session: the picker
+ *    never opens and `spawn_copilot_session` is invoked (not `spawn_terminal`
+ *    with agency.exe as the command).
+ *  - An existing session is attached through a tile: adding a Copilot
+ *    session tile opens the SessionPicker, and picking resumes that session.
  */
 import { test, expect, type Page } from "@playwright/test";
+import { startWorkstream } from "./start-helpers";
 
 async function configureInvokeHandlers(page: Page) {
   await page.addInitScript(() => {
@@ -52,12 +53,6 @@ async function readInvokeLog(page: Page) {
   return page.evaluate(() => (window as unknown as { __WS_INVOKE_LOG__?: Array<{ cmd: string; args: Record<string, unknown> }> }).__WS_INVOKE_LOG__ ?? []);
 }
 
-async function openWsCreate(page: Page) {
-  await page.locator('[data-testid="new-workstream-button"]').click();
-  await expect(page.locator('[data-testid="ws-create-form"]')).toBeVisible();
-  await page.locator('[data-testid="ws-create-project"]').selectOption({ label: "Demo" });
-}
-
 test.beforeEach(async ({ page }) => {
   await configureInvokeHandlers(page);
   await page.goto("/");
@@ -66,11 +61,7 @@ test.beforeEach(async ({ page }) => {
 
 test.describe("Session correlation fix", () => {
   test("new session → spawn_copilot_session is invoked (not spawn_terminal-with-agency)", async ({ page }) => {
-    await openWsCreate(page);
-    await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-    await page.locator('[data-testid="ws-create-name"]').fill("FreshFeature");
-    await page.locator('[data-testid="ws-create-submit"]').click();
-    await expect(page.locator('[data-testid="ws-create-form"]')).toHaveCount(0);
+    await startWorkstream(page, "FreshFeature");
 
     const spawnCopilot = await waitForInvoke(page, "spawn_copilot_session");
     const log = await readInvokeLog(page);
@@ -80,47 +71,24 @@ test.describe("Session correlation fix", () => {
     expect(spawnCopilot, "should call spawn_copilot_session").toBeTruthy();
     expect(spawnTerminalAgency, "should NOT call spawn_terminal with agency.exe").toBeFalsy();
     expect(spawnCopilot!.args.resumeSessionId).toBeNull();
+    await expect(page.getByText("Existing session A")).toHaveCount(0);
   });
 
-  test("existing session → WS is NOT created until pick", async ({ page }) => {
-    await openWsCreate(page);
-    await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-    await page.locator('[data-testid="ws-create-name"]').fill("DeferredCreate");
-    await page.locator('[data-testid="ws-create-session-existing"] input').click();
-    await page.locator('[data-testid="ws-create-submit"]').click();
+  test("existing session → a session tile resumes the one picked", async ({ page }) => {
+    await startWorkstream(page, "PickLater");
+    await waitForInvoke(page, "spawn_copilot_session");
 
-    await expect(page.locator('[data-testid="ws-create-form"]')).toHaveCount(0);
+    await page.locator('[data-testid="add-tile-button"]').click();
+    await page.locator('[data-testid="add-tile-item-session"]').click();
     await expect(page.getByText("Existing session A")).toBeVisible();
-    await expect(
-      page.locator('[data-testid="workstream-item"]', { hasText: "DeferredCreate" }),
-    ).toHaveCount(0);
-
     await page.getByText("Existing session A").click();
-    await expect(
-      page.locator('[data-testid="workstream-item"]', { hasText: "DeferredCreate" }),
-    ).toBeVisible();
 
-    const spawn = await waitForInvoke(page, "spawn_copilot_session");
-    expect(spawn).toBeTruthy();
-    expect(spawn!.args.resumeSessionId).toBe("aaaaaaaa-1111-2222-3333-444444444444");
-  });
-
-  test("existing session → cancel picker reopens the create form", async ({ page }) => {
-    await openWsCreate(page);
-    await page.locator('[data-testid="ws-create-repo-base_repo"] input').click();
-    await page.locator('[data-testid="ws-create-name"]').fill("CancelledFlow");
-    await page.locator('[data-testid="ws-create-session-existing"] input').click();
-    await page.locator('[data-testid="ws-create-submit"]').click();
-
-    // Picker visible, no WS yet
-    await expect(page.getByText("Existing session A")).toBeVisible();
-    // Press Escape to dismiss (Cancel button has only an "✕" glyph; Esc is reliable)
-    await page.keyboard.press("Escape");
-
-    // Form should be visible again, no WS created
-    await expect(page.locator('[data-testid="ws-create-form"]')).toBeVisible();
-    await expect(
-      page.locator('[data-testid="workstream-item"]', { hasText: "CancelledFlow" }),
-    ).toHaveCount(0);
+    await expect
+      .poll(async () =>
+        (await readInvokeLog(page)).some(
+          (e) => e.cmd === "spawn_copilot_session" && e.args.resumeSessionId === "aaaaaaaa-1111-2222-3333-444444444444",
+        ),
+      )
+      .toBe(true);
   });
 });
