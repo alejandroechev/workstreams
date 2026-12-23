@@ -1,3 +1,4 @@
+import { pipelineThreadTiles, replyToPipeline, workstreamOfThread } from "./companion/pipeline-reply";
 import { usePipelineHeadlines } from "./workstream/usePipelineHeadlines";
 import { useState, useEffect, useCallback, useRef, useMemo, useLayoutEffect, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -1950,7 +1951,8 @@ export default function App() {
   const refreshAsks = agentAsks.refresh;
   const pipelineTemplates = useCallback(() => backend.pipelines().templates(), [backend]);
   const pipelinePort = useMemo(() => backend.pipelines(), [backend]);
-  const pipelineHeadlineMap = usePipelineHeadlines(pipelinePort);
+  const pipelineState = usePipelineHeadlines(pipelinePort);
+  const pipelineHeadlineMap = pipelineState.headlines;
   const startFromDialog = useCallback(async (options: StartOptions) => {
     if (options.parentWorkstreamId && options.mode !== "fork") await topicsPort.askForBrief(options);
     else openStarted(await topicsPort.start(options), !options.parentWorkstreamId);
@@ -2402,8 +2404,10 @@ export default function App() {
   const companionPublishTiles = useMemo(() => {
     const tiles = new Map(companionSessionTiles);
     for (const [ws, threads] of featureRunThreadTiles(featureRuns)) tiles.set(ws, [...(tiles.get(ws) ?? []), ...threads]);
+    // Each Pipeline workstream's thread: Run now, and its run's gates (ADR 064).
+    for (const [ws, threads] of pipelineThreadTiles(workstreams, pipelineState.gates)) tiles.set(ws, [...(tiles.get(ws) ?? []), ...threads]);
     return tiles as ReadonlyMap<string, Tile[]>;
-  }, [companionSessionTiles, featureRuns]);
+  }, [companionSessionTiles, featureRuns, workstreams, pipelineState.gates]);
 
   const createWorkstreamForCompanion = useCallback(
     async (name: string, directory: string): Promise<string> => {
@@ -2575,6 +2579,13 @@ export default function App() {
       guard: () => void,
       requestId: string,
     ): Promise<void> => {
+      // A reply in a Pipeline workstream's thread: Run now, or its run's gate (ADR 064).
+      if (workstreamOfThread(target.tileId)) {
+        return replyToPipeline({
+          reply: (ws, text, gate) => backend.pipelines().phoneReply(ws, text, gate),
+          currentGate: async (ws) => (await backend.pipelines().runs(ws)).find((r) => r.status !== "done" && r.status !== "stopped")?.engine.gate?.id ?? null,
+        }, target, guard);
+      }
       // A reply to a feature run's notification answers or approves it (ADR 049).
       if (runIdOfThread(target.tileId)) {
         return replyToFeatureRun({
@@ -2712,6 +2723,7 @@ export default function App() {
     tags,
     loadedIds: loadedWsIds,
     sessionCounts: companionSessionCounts,
+    pipelineHeadlines: pipelineHeadlineMap,
     sessionTiles: companionPublishTiles,
     commandFor: commandForWs,
     globalCommand: resolveCopilotCommand(null),

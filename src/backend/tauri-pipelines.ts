@@ -66,4 +66,7 @@ export class TauriPipelines implements PipelinesPort {
   runNow(workstreamId: string): Promise<PipelineRun> {
     return invoke<PipelineRun>("pipeline_run_now", { workstreamId });
   }
+  phoneReply(workstreamId: string, text: string, gateId: string | null): Promise<PipelineRun> {
+    return invoke<PipelineRun>("pipeline_phone_reply", { workstreamId, text, gateId });
+  }
 }

@@ -80,17 +80,17 @@ describe("memory pipelines (mirror of pipelines.rs)", () => {
     const run = await p.start(ws.id, config);
     const asked = await until(() => runOf(p, run.id), (r) => r.engine.gate?.kind === "question");
     await expect(p.answer(run.id, "Use the dark palette", "")).rejects.toThrow(GATE_REQUIRED);
-    await p.phoneReply(run.id, "Use the dark palette", asked.engine.gate!.id);
+    await p.phoneReplyToRun(run.id, "Use the dark palette", asked.engine.gate!.id);
     const gated = await until(() => runOf(p, run.id), (r) => r.engine.gate?.kind === "approve");
     expect(p.spawnLog(run.id).map((s) => s.prompt).some((pr) => pr.includes("Use the dark palette"))).toBe(true);
-    await expect(p.phoneReply(run.id, "maybe", gated.engine.gate!.id)).rejects.toThrow(/approve/);
+    await expect(p.phoneReplyToRun(run.id, "maybe", gated.engine.gate!.id)).rejects.toThrow(/approve/);
     await p.requestChanges(run.id, "Add a test for contrast", gated.engine.gate!.id);
     const again = await until(() => runOf(p, run.id), (r) => r.engine.gate?.kind === "approve" && r.engine.gate.id !== gated.engine.gate!.id);
     expect(again.engine.gate!.step).toBe(gated.engine.gate!.step);
     await expect(p.approve(run.id, gated.engine.gate!.id)).rejects.toThrow(STALE_GATE);
-    await p.phoneReply(run.id, "approve", again.engine.gate!.id);
+    await p.phoneReplyToRun(run.id, "approve", again.engine.gate!.id);
     await until(() => runOf(p, run.id), (r) => r.engine.steps.plan !== "not_started");
-    await expect(p.phoneReply(run.id, "hi", null)).rejects.toThrow(/which gate/);
+    await expect(p.phoneReplyToRun(run.id, "hi", null)).rejects.toThrow(/which gate/);
   });
 
   it("retries a failing step once, then stops at a failure gate offering Retry", async () => {
@@ -223,5 +223,19 @@ describe("memory pipelines (mirror of pipelines.rs)", () => {
     const tile = (await backend.listTiles(ws.id))[0];
     await backend.updateTileConfig(tile.id, JSON.stringify({ pair: { sessionId: "11111111-1111-4111-8111-111111111111" } }));
     expect(p.sessionOf(ws.id, true)).toBe("11111111-1111-4111-8111-111111111111");
+  });
+});
+
+describe("memory pipelines on the phone (D11)", () => {
+  it("runs now from the workstream's thread, and acts on its run", async () => {
+    const { ws, p } = await setup();
+    await expect(p.phoneReply(ws.id, "run now", null)).rejects.toThrow(/no pipeline/);
+    await p.setSettings(ws.id, oneTask());
+    await expect(p.phoneReply(ws.id, "approve", "g1")).rejects.toThrow(/run now/);
+    p.setScript([{ outcome: "hold" }]);
+    const run = await p.phoneReply(ws.id, "Run now.", null);
+    await until(() => p.spawnLog(run.id), (s) => s.length === 1);
+    await expect(p.phoneReply(ws.id, "run now", null)).rejects.toThrow(/already running/);
+    await expect(p.phoneReply(ws.id, "stop", "g9")).rejects.toThrow();
   });
 });

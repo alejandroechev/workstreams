@@ -24,6 +24,7 @@ import {
   resume,
   resumeWithInstructions,
   retryStep,
+  runHeadline,
   runningRequires,
   STALE_GATE,
   stopRun,
@@ -464,7 +465,7 @@ export class MemoryPipelines implements PipelinesPort {
     return structuredClone(run);
   }
 
-  async phoneReply(id: string, text: string, gateId?: string | null): Promise<PipelineRun> {
+  async phoneReplyToRun(id: string, text: string, gateId?: string | null): Promise<PipelineRun> {
     const run = this.require(id);
     if (!gateId) throw new Error("This reply doesn't say which gate it answers: reply to the run's latest message.");
     const word = text.trim().replace(/[.!]+$/, "").toLowerCase();
@@ -479,6 +480,18 @@ export class MemoryPipelines implements PipelinesPort {
       throw new Error("This run is waiting at a gate: reply “approve” or “stop”.");
     }
     throw new Error("This run isn't waiting for a reply.");
+  }
+
+  /** A reply in the workstream's phone thread (`phone_reply_to_workstream`). */
+  async phoneReply(workstreamId: string, text: string, gateId: string | null): Promise<PipelineRun> {
+    const word = text.trim().replace(/[.!]+$/, "").toLowerCase();
+    const run = this.current(workstreamId);
+    if (run && word === "run now") throw new Error(`It is already running: ${runHeadline(run)}.`);
+    if (run) return this.phoneReplyToRun(run.id, text, gateId);
+    if (word !== "run now") throw new Error("No run is going: reply “run now” to start one.");
+    const saved = this.settingsByWs.get(workstreamId);
+    if (!saved) throw new Error("This workstream has no pipeline yet.");
+    return this.startRun(workstreamId, saved.config, null, "manual");
   }
 
   /** Left for another mode (C2): no new step starts. Refused mid-step. */
@@ -559,7 +572,7 @@ export class MemoryPipelines implements PipelinesPort {
       if (phoneWants(run.config.phone, effect.event)) {
         const reply = effect.event === "question" ? "\n\nReply to answer." : effect.event === "gate" ? "\n\nReply “approve” or “stop”." : "";
         const tag = effect.gateId ? ` [${effect.gateId}]` : "";
-        await this.host.postPhone(`pipeline:${run.id}`, run.workstreamId, clip(`${headline}${tag}\n${text}${reply}`, NOTIFY_MAX), `Pipeline: ${name}`);
+        await this.host.postPhone(`pipeline:${run.workstreamId}`, run.workstreamId, clip(`${headline}${tag}\n${text}${reply}`, NOTIFY_MAX), `Pipeline: ${name}`);
         this.host.emit("state-changed", { entity: "companion_message", id: "", action: "added" });
       }
     }

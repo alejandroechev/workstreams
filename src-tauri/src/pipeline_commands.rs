@@ -370,3 +370,29 @@ pub fn spawn_scheduler(app: AppHandle, db: std::sync::Arc<std::sync::Mutex<rusql
         }
     });
 }
+
+/// A reply in a Pipeline workstream's phone thread (ADR 064, D11).
+#[tauri::command]
+pub(crate) fn pipeline_phone_reply(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workstream_id: String,
+    text: String,
+    gate_id: Option<String>,
+) -> Result<PipelineRun, String> {
+    let mut notices = vec![];
+    let run = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        pipelines::phone_reply_to_workstream(
+            &db,
+            &session_root(),
+            &workstream_id,
+            &text,
+            gate_id.as_deref(),
+            &mut notices,
+        )?
+    };
+    announce(&app, notices);
+    pipelines::kick(&run.id);
+    Ok(run)
+}

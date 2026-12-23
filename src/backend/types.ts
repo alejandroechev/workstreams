@@ -830,4 +830,6 @@ export interface PipelinesPort {
   pauseSchedule(workstreamId: string, paused: boolean): Promise<void>;
   /** Starts the saved pipeline now. */
   runNow(workstreamId: string): Promise<PipelineRun>;
+  /** A reply in the workstream's phone thread: "run now", or an answer / "approve" / "stop" for its run's gate. */
+  phoneReply(workstreamId: string, text: string, gateId: string | null): Promise<PipelineRun>;
 }

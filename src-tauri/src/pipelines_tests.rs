@@ -237,7 +237,7 @@ fn a_finished_run_puts_its_answer_in_the_inbox() {
     let phone: Vec<String> = conn
         .prepare("SELECT text FROM companion_messages WHERE tile_id = ?1")
         .unwrap()
-        .query_map([phone_thread(&run.id)], |r| r.get(0))
+        .query_map([phone_thread(&run.workstream_id)], |r| r.get(0))
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
@@ -667,5 +667,34 @@ fn the_first_step_after_a_switch_opens_with_a_note_naming_the_mode_and_step() {
         .spawn
         .prompt
         .contains("step 1 of 1 of the One task pipeline: Do the task"));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_phone_reply_in_the_workstream_thread_runs_now_or_acts_on_the_run() {
+    let conn = db();
+    let root = temp_root();
+    assert!(
+        phone_reply_to_workstream(&conn, &root, "w1", "run now", None, &mut vec![])
+            .unwrap_err()
+            .contains("no pipeline")
+    );
+    set_config(&conn, "w1", &one_task("Summarise")).unwrap();
+    assert!(
+        phone_reply_to_workstream(&conn, &root, "w1", "approve", Some("g1"), &mut vec![])
+            .unwrap_err()
+            .contains("run now")
+    );
+    let run = phone_reply_to_workstream(&conn, &root, "w1", "Run now.", None, &mut vec![]).unwrap();
+    assert_eq!(run.trigger, "manual");
+    assert!(
+        phone_reply_to_workstream(&conn, &root, "w1", "run now", None, &mut vec![])
+            .unwrap_err()
+            .contains("already running")
+    );
+    let stopped = phone_reply_to_workstream(&conn, &root, "w1", "stop", Some("g1"), &mut vec![]);
+    assert!(stopped.is_err(), "a stale gate is refused");
+    assert_eq!(workstream_of_thread("pipeline:w1"), Some("w1"));
+    assert_eq!(workstream_of_thread("tile-1"), None);
     std::fs::remove_dir_all(&root).ok();
 }

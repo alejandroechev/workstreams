@@ -41,7 +41,7 @@ describe("what the laptop publishes", () => {
       sessionCounts: new Map([["1", 2]]),
     });
     expect(state.workstreams.map((w) => w.name)).toEqual(["Clock", "Flights 9", "Flights 10"]);
-    expect(state.workstreams[2]).toEqual({ id: "1", name: "Flights 10", laneId: "tag-z", topicId: "madrid", loaded: true, sessionCount: 2 });
+    expect(state.workstreams[2]).toEqual({ id: "1", name: "Flights 10", laneId: "tag-z", topicId: "madrid", loaded: true, sessionCount: 2, mode: "conversation" });
     expect(state.topics).toEqual([{ id: "clock", name: "clock", tagIds: ["tag-a", "tag-z"] }, { id: "madrid", name: "Madrid", tagIds: ["tag-z"] }]);
     // What a phone app from before topics reads: tags as lanes, the first tag as the lane.
     expect(state.lanes).toEqual([{ id: "tag-a", name: "Alpha" }, { id: "tag-z", name: "Zeta" }]);
@@ -50,6 +50,19 @@ describe("what the laptop publishes", () => {
 });
 
 describe("publishing", () => {
+  it("publishes each workstream's mode, and a pipeline's step or that it waits (ADR 064)", () => {
+    const state = buildLaptopState({
+      workstreams: [{ ...ws("1", "Chat"), topic_id: "t" }, { ...ws("2", "Digest"), topic_id: "t", mode: "pipeline" }, { ...ws("3", "Idle"), topic_id: "t", mode: "pipeline" }],
+      topics: [topic("t", "T")], tags: [], loadedIds: new Set(), sessionCounts: new Map(),
+      pipelineHeadlines: new Map([["2", "Waiting for you"]]),
+    });
+    expect(state.workstreams.map((w) => [w.name, w.mode, w.pipeline ?? null])).toEqual([
+      ["Chat", "conversation", null],
+      ["Digest", "pipeline", { headline: "Waiting for you", waiting: true }],
+      ["Idle", "pipeline", { headline: null, waiting: false }],
+    ]);
+  });
+
   it("writes when only a topic changed", () => {
     const laptop = createInMemoryHub().peer();
     publishLaptopState(laptop, state);

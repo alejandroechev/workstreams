@@ -14,12 +14,27 @@ export function pipelineHeadlines(runs: PipelineRun[]): Map<string, string> {
   return out;
 }
 
+/** Each workstream's current run's open gate, for its phone thread's link. */
+export function pipelineGates(runs: PipelineRun[]): Map<string, string | null> {
+  const out = new Map<string, string | null>();
+  for (const run of [...runs].sort((a, b) => b.createdAt - a.createdAt)) {
+    if (out.has(run.workstreamId) || run.status === "done" || run.status === "stopped") continue;
+    out.set(run.workstreamId, run.engine.gate?.id ?? null);
+  }
+  return out;
+}
+
+export interface PipelineState {
+  headlines: Map<string, string>;
+  gates: Map<string, string | null>;
+}
+
 /** Kept current from the backend's `pipeline-run` events. */
-export function usePipelineHeadlines(port: Pick<PipelinesPort, "runs">): Map<string, string> {
-  const [headlines, setHeadlines] = useState<Map<string, string>>(new Map());
+export function usePipelineHeadlines(port: Pick<PipelinesPort, "runs">): PipelineState {
+  const [state, setState] = useState<PipelineState>({ headlines: new Map(), gates: new Map() });
   useEffect(() => {
     let live = true;
-    const load = () => port.runs().then((runs) => live && setHeadlines(pipelineHeadlines(runs))).catch(() => undefined);
+    const load = () => port.runs().then((runs) => live && setState({ headlines: pipelineHeadlines(runs), gates: pipelineGates(runs) })).catch(() => undefined);
     void load();
     const off = listen("pipeline-run", () => void load());
     return () => {
@@ -27,5 +42,5 @@ export function usePipelineHeadlines(port: Pick<PipelinesPort, "runs">): Map<str
       void off.then((u) => u());
     };
   }, [port]);
-  return headlines;
+  return state;
 }

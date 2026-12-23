@@ -7920,9 +7920,7 @@ pub fn run() {
                             let socket = None;
                             pipelines::run_env(run, &identities, socket)
                         }),
-                        release: Arc::new(move |run_id| {
-                            release_ids.forget_tile(&pipelines::phone_thread(run_id))
-                        }),
+                        release: Arc::new(move |thread| release_ids.forget_tile(thread)),
                         todos: Arc::new(|session_id| {
                             open_session_db_ro(session_id)
                                 .map(|conn| session_todo_statuses(&conn))
@@ -8226,6 +8224,7 @@ pub fn run() {
             pipeline_commands::pipeline_set_schedule,
             pipeline_commands::pipeline_pause_schedule,
             pipeline_commands::pipeline_run_now,
+            pipeline_commands::pipeline_phone_reply,
             periodic_run_list,
             periodic_run_get,
             periodic_run_skip,

@@ -38,6 +38,8 @@ export interface CompanionBindings {
   loadedIds: ReadonlySet<string>;
   /** Running Copilot session tiles per workstream. */
   sessionCounts: ReadonlyMap<string, number>;
+  /** A Pipeline workstream's current run (ADR 064). */
+  pipelineHeadlines?: ReadonlyMap<string, string>;
   /** Every workstream's tiles (live for mounted ones, saved for the rest); the Copilot ones are published. */
   sessionTiles?: ReadonlyMap<string, Tile[]>;
   commandFor(workstream: Workstream): string;
@@ -530,8 +532,9 @@ export function useCompanionService(bindings: CompanionBindings, explicitDeps?: 
       tags: bindings.tags,
       loadedIds: bindings.loadedIds,
       sessionCounts: bindings.sessionCounts,
+      pipelineHeadlines: bindings.pipelineHeadlines,
     }),
-    [bindings.workstreams, bindings.topics, bindings.tags, bindings.loadedIds, bindings.sessionCounts],
+    [bindings.workstreams, bindings.topics, bindings.tags, bindings.loadedIds, bindings.sessionCounts, bindings.pipelineHeadlines],
   );
   const laptopKey = JSON.stringify(laptopState);
   useEffect(() => {

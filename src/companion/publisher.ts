@@ -36,6 +36,8 @@ export function buildLaptopState(input: {
   tags: Tag[];
   loadedIds: ReadonlySet<string>;
   sessionCounts: ReadonlyMap<string, number>;
+  /** A Pipeline workstream's current run, as the sidebar names it (ADR 064). */
+  pipelineHeadlines?: ReadonlyMap<string, string>;
 }): LaptopState {
   const known = new Set(input.tags.map((tag) => tag.id));
   const visible = input.workstreams.filter((workstream) => workstream.status !== "archived");
@@ -49,10 +51,16 @@ export function buildLaptopState(input: {
       topicId: row.topic.id,
       loaded: input.loadedIds.has(workstream.id),
       sessionCount: input.sessionCounts.get(workstream.id) ?? 0,
+      mode: workstream.mode ?? "conversation",
+      ...(workstream.mode === "pipeline" ? { pipeline: pipelineOf(input.pipelineHeadlines?.get(workstream.id) ?? null) } : {}),
     }))),
     lanes: input.tags.slice().sort((left, right) => compareNames(left.name, right.name)).map((tag) => ({ id: tag.id, name: tag.name })),
     topics: rows.map(({ topic }) => ({ id: topic.id, name: topic.name, tagIds: tagIds(topic) })),
   };
+}
+
+function pipelineOf(headline: string | null): { headline: string | null; waiting: boolean } {
+  return { headline, waiting: headline === "Waiting for you" };
 }
 
 /**

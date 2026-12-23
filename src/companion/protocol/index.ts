@@ -81,6 +81,10 @@ export interface PublishedWorkstream {
   topicId?: string;
   loaded: boolean;
   sessionCount: number;
+  /** How it is worked on (ADR 064). Missing from a laptop from before modes. */
+  mode?: "conversation" | "pairing" | "pipeline";
+  /** A Pipeline workstream's run: its step, or "Waiting for you"; null when none is going. */
+  pipeline?: { headline: string | null; waiting: boolean };
 }
 
 /** A tag. Published as `lanes`, its name from before topics. */

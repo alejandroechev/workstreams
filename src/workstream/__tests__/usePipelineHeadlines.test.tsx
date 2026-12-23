@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { renderHook, waitFor } from "@testing-library/react";
-import { pipelineHeadlines, usePipelineHeadlines } from "../usePipelineHeadlines";
+import { pipelineGates, pipelineHeadlines, usePipelineHeadlines } from "../usePipelineHeadlines";
 import type { PipelineRun } from "../../domain/pipeline-engine";
 import { BUILTIN_TEMPLATES, defaultConfig } from "../../domain/pipelines";
 
@@ -10,6 +10,14 @@ const config = defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "feature")!,
 const run = (workstreamId: string, status: PipelineRun["status"], createdAt: number, steps: Record<string, string> = {}): PipelineRun =>
   ({ id: `${workstreamId}-${createdAt}`, workstreamId, directory: "/w", sessionId: "s", trigger: "manual", config, status, createdAt, updatedAt: createdAt,
     engine: { status, steps, queue: [], gate: null, running: null, sessionStarted: true, gateSeq: 0, execution: 0, activations: {}, activationSeq: 0 } }) as unknown as PipelineRun;
+
+describe("pipelineGates", () => {
+  it("gives each live run's open gate", () => {
+    const waiting = run("a", "waiting", 2);
+    (waiting.engine as unknown as { gate: { id: string } }).gate = { id: "g4" };
+    expect([...pipelineGates([waiting, run("b", "running", 1), run("c", "done", 3)])]).toEqual([["a", "g4"], ["b", null]]);
+  });
+});
 
 describe("pipelineHeadlines", () => {
   it("names each workstream's current run, and nothing once it ended", () => {
@@ -26,6 +34,7 @@ describe("pipelineHeadlines", () => {
   it("loads them from the backend", async () => {
     const port = { runs: vi.fn(async () => [run("a", "failed", 1)]) };
     const { result } = renderHook(() => usePipelineHeadlines(port));
-    await waitFor(() => expect(result.current.get("a")).toBe("Failed"));
+    await waitFor(() => expect(result.current.headlines.get("a")).toBe("Failed"));
+    expect(result.current.gates.get("a")).toBeNull();
   });
 });

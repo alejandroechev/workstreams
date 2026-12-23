@@ -37,6 +37,7 @@ describe("TauriPipelines (ADR 064)", () => {
     await port.setSchedule("w", frequency);
     await port.pauseSchedule("w", true);
     await port.runNow("w");
+    await port.phoneReply("w", "approve", "g");
     expect(invoke.mock.calls).toEqual([
       ["pipeline_templates"],
       ["pipeline_template_save", { template: BUILTIN_TEMPLATES[0] }],
@@ -60,6 +61,7 @@ describe("TauriPipelines (ADR 064)", () => {
       ["pipeline_set_schedule", { workstreamId: "w", frequency }],
       ["pipeline_pause_schedule", { workstreamId: "w", paused: true }],
       ["pipeline_run_now", { workstreamId: "w" }],
+      ["pipeline_phone_reply", { workstreamId: "w", text: "approve", gateId: "g" }],
     ]);
   });
 });

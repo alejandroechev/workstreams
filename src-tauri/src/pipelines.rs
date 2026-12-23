@@ -410,9 +410,16 @@ pub enum Notice {
     Workstreams,
 }
 
-/// A run's phone thread and agent identity (a companion session without a tile).
-pub fn phone_thread(run_id: &str) -> String {
-    format!("pipeline:{run_id}")
+/// A Pipeline workstream's phone thread and its runs' agent identity (a
+/// companion session without a tile): one per workstream, so the phone can
+/// reply to a run, and Run now when none is going.
+pub fn phone_thread(workstream_id: &str) -> String {
+    format!("pipeline:{workstream_id}")
+}
+
+/// The workstream a phone thread is of, if it is a pipeline's.
+pub fn workstream_of_thread(thread: &str) -> Option<&str> {
+    thread.strip_prefix("pipeline:").filter(|w| !w.is_empty())
 }
 
 pub const NOTIFY_MAX: usize = 4000;
@@ -434,7 +441,7 @@ fn workstream_name(conn: &Connection, id: &str) -> String {
 }
 
 fn post_phone(conn: &Connection, run: &PipelineRun, text: &str) -> Result<(), String> {
-    let thread = phone_thread(&run.id);
+    let thread = phone_thread(&run.workstream_id);
     crate::companion_messages::post_app_message(
         conn,
         &thread,
@@ -496,7 +503,7 @@ fn store_effects(
                 let text = clip(text, NOTIFY_MAX);
                 let tile = main_tile(conn, &run.workstream_id)?
                     .map(|t| t.0)
-                    .unwrap_or_else(|| phone_thread(&run.id));
+                    .unwrap_or_else(|| phone_thread(&run.workstream_id));
                 let body = format!(
                     "{} · {}\n\n{text}",
                     run.config.label(step),
@@ -942,6 +949,41 @@ pub fn phone_reply(
     }
 }
 
+/// A reply in a Pipeline workstream's phone thread: "run now" starts its
+/// saved pipeline when none is going; otherwise it answers, approves or stops
+/// the current run (`phone_reply`). Returns the run it started or acted on.
+pub fn phone_reply_to_workstream(
+    conn: &Connection,
+    session_root: &Path,
+    workstream: &str,
+    text: &str,
+    gate: Option<&str>,
+    notices: &mut Vec<Notice>,
+) -> Result<PipelineRun, String> {
+    let word = text.trim().trim_end_matches(['.', '!']).to_lowercase();
+    match current(conn, workstream)? {
+        Some(run) if word == "run now" => Err(format!(
+            "It is already running: {}.",
+            engine::headline(&run.status, &run.engine, &run.config)
+        )),
+        Some(run) => phone_reply(conn, &run.id, text, gate, notices),
+        None if word == "run now" => {
+            let saved =
+                pipeline(conn, workstream)?.ok_or("This workstream has no pipeline yet.")?;
+            start(
+                conn,
+                session_root,
+                workstream,
+                saved.config,
+                None,
+                "manual",
+                notices,
+            )
+        }
+        None => Err("No run is going: reply “run now” to start one.".into()),
+    }
+}
+
 /// Kills the running step's process group (by PID); with no runner driving
 /// the run, the kill is recorded at once.
 pub fn kill_step(
@@ -1175,7 +1217,7 @@ pub fn run_env(
     identities: &crate::agent_registry::IdentityRegistry,
     socket: Option<String>,
 ) -> Vec<(String, String)> {
-    let tile = phone_thread(&run.id);
+    let tile = phone_thread(&run.workstream_id);
     let mut env = vec![
         (
             "WORKSTREAMS_ACTIVE_WS".to_string(),
@@ -1515,11 +1557,14 @@ impl Runtime {
                 }
                 None => false,
             };
-            (self.hooks.release)(id);
+            let found = get(&db, id).ok().flatten();
+            if let Some(run) = &found {
+                (self.hooks.release)(&phone_thread(&run.workstream_id));
+            }
             if self.quitting() {
                 return false;
             }
-            if let Ok(Some(mut run)) = get(&db, id) {
+            if let Some(mut run) = found {
                 if evidence {
                     run.engine.session_started = true;
                 }
