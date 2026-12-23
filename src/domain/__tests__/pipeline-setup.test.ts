@@ -66,3 +66,16 @@ describe("monitor templates in the setup", () => {
     expect(p.start).not.toHaveBeenCalled();
   });
 });
+
+describe("changing a monitor thread", () => {
+  it("keeps its mutes and thresholds when its template stays, and drops them for another", async () => {
+    const sync = chooseTemplate(defaultSetup(), entries, "sync-server");
+    const previous = { ...configOf(sync, entries), mutes: { cpu: 9 }, thresholds: { cpuPercent: 90 } };
+    const same = port();
+    await applySetup(same, "w", { ...sync, inputs: { key: "new" } }, entries, previous);
+    expect(same.configure).toHaveBeenCalledWith("w", expect.objectContaining({ inputs: { key: "new" }, mutes: { cpu: 9 }, thresholds: { cpuPercent: 90 } }), null);
+    const other = port();
+    await applySetup(other, "w", { ...defaultSetup({ prompt: "Go" }), when: "manual" }, entries, previous);
+    expect(other.configure).toHaveBeenCalledWith("w", expect.not.objectContaining({ mutes: expect.anything() }), null);
+  });
+});

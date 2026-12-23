@@ -91,10 +91,15 @@ export interface SetupPort {
  * run, if one started. Starting from a later step (C3) belongs to a run
  * that starts now: a manual or scheduled run always starts at the first step.
  */
-export async function applySetup(port: SetupPort, workstreamId: string, setup: PipelineSetup, entries: TemplateEntry[]): Promise<PipelineRun | null> {
+export async function applySetup(port: SetupPort, workstreamId: string, setup: PipelineSetup, entries: TemplateEntry[], previous?: PipelineConfig | null): Promise<PipelineRun | null> {
   const problem = setupProblem(setup, entries);
   if (problem) throw new Error(problem);
-  const config = configOf(setup, entries);
+  let config = configOf(setup, entries);
+  // A monitor thread changed on the same template (a new key) keeps its mutes and thresholds.
+  if (previous && previous.template.id === config.template.id) {
+    if (previous.mutes) config = { ...config, mutes: previous.mutes };
+    if (previous.thresholds) config = { ...config, thresholds: previous.thresholds };
+  }
   await port.configure(workstreamId, config, setup.when === "schedule" ? setup.frequency : null);
   // "On an event" waits for one: events start its runs.
   return setup.when === "now" ? port.start(workstreamId, config, setup.startAt) : null;

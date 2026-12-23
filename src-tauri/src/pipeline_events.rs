@@ -64,6 +64,8 @@ pub struct Delivery {
     pub skipped: Vec<String>,
     /// Threads that had seen it already.
     pub duplicates: Vec<String>,
+    /// Threads whose settings mute its kind (`payload.kind`): nothing is kept.
+    pub muted: Vec<String>,
 }
 
 pub fn cap_reason(cap: i64) -> String {
@@ -178,7 +180,15 @@ pub fn deliver_event(
     }
     let subject = templates::normalize_subject(&event.source, &event.subject);
     let mut delivery = Delivery::default();
+    let kind = event.payload.get("kind").and_then(Value::as_str);
     for workstream in subscribers(conn, &event.source, &subject)? {
+        if let Some(kind) = kind {
+            let config = pipelines::pipeline(conn, &workstream)?.map(|p| p.config);
+            if config.is_some_and(|c| c.muted(kind, event.at)) {
+                delivery.muted.push(workstream);
+                continue;
+            }
+        }
         let stored = conn
             .execute(
                 "INSERT OR IGNORE INTO monitor_events (workstream_id, source, subject, dedup_key, title, payload_json, received_at)

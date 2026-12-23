@@ -46,6 +46,7 @@ import {
   EVENT_SOURCES,
   normalizeConfig,
   normalizeSubject,
+  isMuted,
   render,
   stepLabel,
   timedOutText,
@@ -271,8 +272,15 @@ export class MemoryPipelines implements PipelinesPort {
     if (!(EVENT_SOURCES as readonly string[]).includes(event.source)) throw new Error(`Unknown event source “${event.source}”: ${EVENT_SOURCES.join(", ")}.`);
     if (!event.dedupKey.trim() || !event.title.trim()) throw new Error("An event needs a dedup key and a title.");
     const subject = normalizeSubject(event.source, event.subject);
-    const delivery: Delivery = { queued: [], started: [], skipped: [], duplicates: [] };
+    const delivery: Delivery = { queued: [], started: [], skipped: [], duplicates: [], muted: [] };
+    const raw = (event.payload as { kind?: unknown } | null | undefined)?.kind;
+    const kind = typeof raw === "string" ? raw : null;
     for (const workstreamId of this.subscribers(event.source, subject)) {
+      const config = this.settingsByWs.get(workstreamId)?.config;
+      if (kind && config && isMuted(config, kind, event.at)) {
+        delivery.muted.push(workstreamId);
+        continue;
+      }
       if (this.monitorEvents.some((e) => e.workstreamId === workstreamId && e.dedupKey === event.dedupKey.trim())) {
         delivery.duplicates.push(workstreamId);
         continue;
@@ -374,6 +382,11 @@ export class MemoryPipelines implements PipelinesPort {
     return path;
   }
 
+  /** Every thread's saved settings (what `pipelines::pipelines` lists). */
+  allSettings(): PipelineSettings[] {
+    return structuredClone([...this.settingsByWs.values()]);
+  }
+
   async settings(workstreamId: string): Promise<PipelineSettings | null> {
     const p = this.settingsByWs.get(workstreamId);
     return p ? structuredClone(p) : null;
@@ -393,6 +406,8 @@ export class MemoryPipelines implements PipelinesPort {
         lastRunAt: null, lastResult: null, lastError: null, failures: 0, revision: 0,
       });
     }
+    // A monitor thread's mutes or thresholds are read by its source at once (`pipeline_set_settings`).
+    this.host.emit("state-changed", { entity: "workstream", id: workstreamId, action: "updated" });
   }
 
   async existingFiles(workstreamId: string, config: PipelineConfig): Promise<Record<string, string[]>> {

@@ -17,7 +17,6 @@ import { openTriage } from "./workstream/open-triage";
 import type { AgentMessage } from "./domain/agent-messages";
 import { revealTile } from "./tiling/reveal-tile";
 import { dispatchExplorerNavigate, explorerConfigOpening, explorerTileFor } from "./domain/explorer-nav";
-import { SyncPanel } from "./sync-monitor/SyncPanel";
 import { useSyncMonitor } from "./sync-monitor/useSyncMonitor";
 import { statusLevel } from "./domain/sync-monitor";
 import { PipelinesModal } from "./workstream/PipelinesModal";
@@ -93,7 +92,6 @@ export default function App() {
   const [showInbox, setShowInbox] = useState(false);
   const [showPipelines, setShowPipelines] = useState(false);
   const [showPlanning, setShowPlanning] = useState(false);
-  const [showSync, setShowSync] = useState(false);
   const syncMonitor = useSyncMonitor(backend);
   const planning = usePlanning(backend, showPlanning);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -2338,7 +2336,6 @@ export default function App() {
           onClose={() => setShowInbox(false)} />
       )}
       {showPlanning && <PlanningView planning={planning} onClose={() => setShowPlanning(false)} />}
-      {showSync && <SyncPanel monitor={syncMonitor} onClose={() => setShowSync(false)} />}
       {showPipelines && (
         <PipelinesModal pipelines={inbox.snapshot.pipelines ?? []}
           onAdd={inbox.addPipeline} onSetMode={inbox.setPipelineMode} onSetBranches={inbox.setPipelineBranches} onRemove={inbox.removePipeline}
@@ -2359,7 +2356,13 @@ export default function App() {
         inboxMuted={!!inbox.snapshot.mute?.muted}
         onOpenPipelines={() => setShowPipelines(true)}
         onOpenPlanning={() => setShowPlanning(true)}
-        onOpenSync={() => setShowSync(true)}
+        onOpenSync={() => {
+          // The monitor lives in the Sync server thread; without one, start it.
+          const thread = syncMonitor.state?.workstream_id;
+          if (thread) selectWorkstream(thread);
+          else setStartDialog({ topicId: "" });
+        }}
+        syncThread={!!syncMonitor.state?.workstream_id}
         syncLevel={statusLevel(!!syncMonitor.state?.configured, syncMonitor.state?.problems ?? [])}
         pipelinesError={(inbox.snapshot.pipelines ?? []).some((pipeline) => !!pipeline.error)}
         inboxRepos={inbox.loading ? undefined : inbox.snapshot.repos}

@@ -241,10 +241,15 @@ instead of buried behind tabs.
   - Uses your `az login` account, checks every two minutes while the app is
     open, keeps read state across restarts, and expires read entries after 5
     days.
-- **Sync server monitoring** — a status dot in the sidebar watches the shared
+- **Sync server monitoring** — a **Sync server** thread (a Pipeline workstream
+  in the *Sync server* topic, from the Sync server template) watches the shared
   sync server every two minutes: unreachable, CPU, memory, disk, refused
-  logins, and documents growing out of hand. Each problem raises one Inbox
-  entry and desktop notification when it starts and one when it clears
+  logins, and documents growing out of hand. Each problem posts one Inbox
+  entry (and a phone message, per the thread's setting) through the thread's
+  Notify step, plus a desktop notification, when it starts and one when it
+  clears. The monitor key is the thread's input; mutes (24 h per kind) and
+  thresholds are in its settings; the sidebar's status dot opens it. A monitor
+  configured before is moved into the thread on first start
   ([ADR 040](docs/adrs/040-sync-server-monitoring.md)).
 - **Phone companion** *(opt-in)* — pair the
   [Android companion](https://github.com/alejandroechev/workstreams-companion)

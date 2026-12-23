@@ -46,11 +46,12 @@ import { selectableRepositories } from "../domain/repository-visibility";
 import { WorkstreamActionMenu } from "./WorkstreamActionMenu";
 
 const SYNC_TITLES: Record<StatusLevel, string> = {
-  off: "Sync server: not configured (set it up in Settings → Companion)",
-  ok: "Sync server: healthy",
-  warning: "Sync server: a warning — open for details",
-  critical: "Sync server: a problem affecting every app that syncs — open for details",
+  off: "Sync server: not watched — open its thread (it needs the companion's server, Settings → Companion)",
+  ok: "Sync server: healthy — open its thread",
+  warning: "Sync server: a warning — open its thread",
+  critical: "Sync server: a problem affecting every app that syncs — open its thread",
 };
+const SYNC_NO_THREAD = "Sync server: not watched — start a Sync server thread (Pipeline mode, Sync server template)";
 
 const RUN_BADGE_STYLE: React.CSSProperties = { fontSize: 9, padding: "0 5px", borderRadius: 8, fontWeight: 600, whiteSpace: "nowrap", flexShrink: 0 };
 const RUN_BADGE_COLORS: Record<string, React.CSSProperties> = {
@@ -89,10 +90,12 @@ interface Props {
   onOpenPipelines?: () => void;
   /** Opens Planning: your ADO sprint and features (ADR 039). */
   onOpenPlanning?: () => void;
-  /** Opens the Sync server panel (ADR 040). */
+  /** Opens the Sync server thread, where the monitor is configured, or starts one (ADR 040). */
   onOpenSync?: () => void;
   /** The sync server's monitored state, for the status dot. */
   syncLevel?: StatusLevel;
+  /** A Sync server thread exists (the dot opens it rather than starting one). */
+  syncThread?: boolean;
   /** A watched pipeline's last check failed. */
   pipelinesError?: boolean;
   /** Pull requests with at least one unread event, not the event count. */
@@ -224,6 +227,7 @@ export default function WorkstreamSidebar({
   onOpenPlanning,
   onOpenSync,
   syncLevel = "off",
+  syncThread = true,
   pipelinesError = false,
   inboxUnread = 0,
   inboxMuted = false,
@@ -1033,7 +1037,7 @@ export default function WorkstreamSidebar({
             data-testid="sync-status-button"
             data-level={syncLevel}
             onClick={onOpenSync}
-            title={SYNC_TITLES[syncLevel]}
+            title={syncThread ? SYNC_TITLES[syncLevel] : SYNC_NO_THREAD}
             style={{ ...footerButtonStyle, color: syncLevel === "critical" || syncLevel === "warning" ? "#cdd6f4" : "#6c7086" }}
             onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.background = "#1e1e2e"; }}
             onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}

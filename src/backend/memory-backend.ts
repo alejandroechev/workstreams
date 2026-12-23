@@ -52,7 +52,8 @@ import {
 } from "../domain/pipeline-triage";
 import { getAppSettings, resolveCopilotCommand } from "../domain/app-settings";
 
-import { baseKind, MUTE_KINDS, type SyncCheck, type SyncEvent, type SyncMonitorState, type SyncProblem, type SyncThresholds, type SyncVitals } from "../domain/sync-monitor";
+import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem, SyncVitals } from "../domain/sync-monitor";
+import type { PipelineSettings } from "../domain/pipelines";
 import {
   addChange as addPlanningChange,
   SETTABLE_STATES,
@@ -324,8 +325,8 @@ export class MemoryBackend implements Backend {
   // ── Sync server monitoring (ADR 040): an in-memory sync server ──
   private syncServer: { url: string | null; health: "ok" | "slow" | "down"; vitals: SyncVitals | null; monitorKey: string | null } =
     { url: null, health: "ok", vitals: null, monitorKey: null };
-  private syncStore: { key: string; thresholds: Partial<SyncThresholds>; mutes: Record<string, number>; checks: SyncCheck[]; problems: SyncProblem[]; events: SyncEvent[] } =
-    { key: "", thresholds: {}, mutes: {}, checks: [], problems: [], events: [] };
+  /** The checks, the open problems, and the alerts recorded before the Sync server thread (still in the Inbox). */
+  private syncStore: { checks: SyncCheck[]; problems: SyncProblem[]; events: SyncEvent[] } = { checks: [], problems: [], events: [] };
   private syncNotified: SyncEvent[] = [];
   private planningOrphanDays = 30;
   private planningOrphanHidden: OrphanHidden = { prs: [], repos: [] };
@@ -426,12 +427,26 @@ export class MemoryBackend implements Backend {
     });
   }
 
+  /** The Sync server thread (`sync_monitor::thread`): not archived, on a sync-problem template, a watching one first. */
+  private syncThread(): { settings: PipelineSettings; watching: boolean } | null {
+    const found = this.memoryPipelines.allSettings()
+      .filter((p) => p.config.template.trigger?.event === "sync_problem")
+      .filter((p) => { const ws = this.workstreams.get(p.workstreamId); return !!ws && ws.status !== "archived"; })
+      .map((settings) => ({ settings, watching: !settings.paused && settings.config.trigger?.source === "sync_problem" }));
+    return found.find((t) => t.watching) ?? found[0] ?? null;
+  }
+
+  private syncKey(): string {
+    const thread = this.syncThread();
+    return thread?.watching ? (thread.settings.config.inputs.key ?? "").trim() : "";
+  }
+
   async syncMonitorCheck(): Promise<SyncCheck | null> {
     const server = this.syncServer;
-    if (!server.url) return null;
+    if (!server.url || !this.syncThread()?.watching) return null;
     const at = Date.now();
     const reachable = server.health !== "down";
-    const key = this.syncStore.key;
+    const key = this.syncKey();
     let vitals: SyncVitals | null = null;
     let vitalsError: string | null = null;
     if (reachable && key) {
@@ -449,44 +464,41 @@ export class MemoryBackend implements Backend {
 
   async syncMonitorState(): Promise<SyncMonitorState> {
     const now = Date.now();
-    const mutes = Object.fromEntries(Object.entries(this.syncStore.mutes).filter(([, until]) => until > now));
+    const thread = this.syncThread();
+    const config = thread?.settings.config;
+    const mutes: Record<string, number> = Object.fromEntries(Object.entries(config?.mutes ?? {}).filter(([, until]) => until > now));
     return structuredClone({
-      configured: !!this.syncServer.url,
+      configured: !!this.syncServer.url && !!thread?.watching,
       server_url: this.syncServer.url,
-      has_key: !!this.syncStore.key,
-      thresholds: this.syncStore.thresholds,
+      has_key: !!this.syncKey(),
+      thresholds: config?.thresholds ?? {},
       mutes,
+      workstream_id: thread?.settings.workstreamId ?? null,
       checks: this.syncStore.checks.filter((c) => c.at >= now - 86_400_000),
       problems: this.syncStore.problems,
       events: [...this.syncStore.events].sort((a, b) => b.at - a.at).slice(0, 100),
     });
   }
 
+  /** As sync_monitor::apply: the problems saved, each new alert delivered to the Sync server thread. */
   async syncMonitorApply(problems: SyncProblem[], events: SyncEvent[], notify: SyncEvent[]): Promise<void> {
     this.syncStore.problems = structuredClone(problems);
-    const known = new Set(this.syncStore.events.map((e) => e.id));
-    // A mute set while the evaluation ran still wins.
-    const muted = this.isInboxMuted();
-    const inserted = events.filter((e) => !muted && !known.has(e.id) && !((this.syncStore.mutes[baseKind(e.kind)] ?? 0) > e.at));
-    this.syncStore.events.push(...structuredClone(inserted));
-    // Only what was actually recorded is notified, so a repeat never alerts twice.
-    const insertedIds = new Set(inserted.map((e) => e.id));
-    this.syncNotified.push(...structuredClone(notify.filter((e) => insertedIds.has(e.id))));
+    // Mute all drops sync alerts like every other Inbox source (ADR 045).
+    if (this.isInboxMuted()) return;
+    const delivered = new Set<string>();
+    for (const e of events) {
+      const delivery = await this.memoryPipelines.deliverEvent({
+        source: "sync_problem", subject: "server", dedupKey: e.id, title: e.message,
+        payload: { kind: e.kind, event: e.event, detail: e.hint }, at: e.at,
+      });
+      if (delivery.queued.some((ws) => !delivery.skipped.includes(ws))) delivered.add(e.id);
+    }
+    // Only what a thread took is notified, so a repeat never alerts twice.
+    this.syncNotified.push(...structuredClone(notify.filter((e) => delivered.has(e.id))));
   }
 
-  async syncMonitorSetKey(key: string): Promise<void> { this.syncStore.key = key.trim(); }
-
-  async syncMonitorSetThresholds(thresholds: Partial<SyncThresholds>): Promise<void> {
-    this.syncStore.thresholds = structuredClone(thresholds);
-  }
-
-  async syncMonitorMute(kind: string, hours: number): Promise<number> {
-    const base = baseKind(kind);
-    if (!(MUTE_KINDS as readonly string[]).includes(base)) throw new Error(`Unknown problem kind ${kind}`);
-    const until = Date.now() + hours * 3_600_000;
-    this.syncStore.mutes[base] = until;
-    return until;
-  }
+  /** An alert as the monitor recorded it before the Sync server thread (for the Inbox's old entries). */
+  seedSyncEvent(event: SyncEvent): void { this.syncStore.events.push(structuredClone(event)); }
 
   async syncMonitorSetRead(id: string, isRead: boolean): Promise<void> {
     const event = this.syncStore.events.find((e) => e.id === id);

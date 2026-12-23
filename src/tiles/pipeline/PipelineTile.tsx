@@ -167,7 +167,7 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
           {settings && <button type="button" onClick={() => setEditing(false)} style={buttonStyle}>Cancel</button>}
           <button type="button" data-testid="pipeline-setup-save" disabled={!!problem || !!current} title={current ? "Stop the current run first." : problem ?? ""}
             onClick={() => void act(async () => {
-              await applySetup(port, workstreamId, setup, templates);
+              await applySetup(port, workstreamId, setup, templates, settings?.config);
               setEditing(false);
             })}
             style={{ ...buttonStyle, background: "#89b4fa", color: "#11111b", opacity: problem || current ? 0.5 : 1 }}>

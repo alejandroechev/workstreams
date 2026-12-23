@@ -201,6 +201,10 @@ export interface PipelineConfig {
   stepNotify?: Record<string, StepNotify>;
   /** A run's events (set when it starts; not part of the saved settings). */
   batch?: BatchEvent[];
+  /** A monitor thread's mutes: an event kind (its payload's `kind`, up to a `:`) → muted until (ms). */
+  mutes?: Record<string, number>;
+  /** A monitor thread's thresholds, read by its source (the sync server's rules); absent: the defaults. */
+  thresholds?: Record<string, number>;
 }
 
 export const BUILTIN_TEMPLATES: readonly PipelineTemplate[] = (builtins.templates as PipelineTemplate[]).map((t) => ({ ...t, builtin: true, path: null }));
@@ -457,6 +461,10 @@ export function validateConfig(config: PipelineConfig): string[] {
     else if (config.trigger.source !== config.template.trigger.event) problems.push(`This template runs on ${EVENT_SOURCE_LABELS[config.template.trigger.event]}, not ${config.trigger.source}.`);
     else if (!(eventSubject(config.template, config.inputs) ?? "").trim()) problems.push("Fill in what the event trigger watches.");
   }
+  if ((Object.keys(config.mutes ?? {}).length > 0 || Object.keys(config.thresholds ?? {}).length > 0) && !config.template.trigger) {
+    problems.push("Mutes and thresholds are for a template that runs on events.");
+  }
+  if (Object.values(config.thresholds ?? {}).some((v) => typeof v !== "number" || !Number.isFinite(v) || v < 0)) problems.push("A threshold must be a number of 0 or more.");
   if (config.limits) {
     if (!whole(config.limits.cap24h, 1, 1000)) problems.push("The 24-hour cap must be a whole number from 1 to 1000.");
     if (!whole(config.limits.timeoutMinutes, 1, 1440)) problems.push("The timeout must be 1 to 1440 minutes.");
@@ -548,6 +556,9 @@ export function configChanges(before: PipelineConfig, after: PipelineConfig): st
   const limits = (c: PipelineConfig) => JSON.stringify(effectiveLimits(c));
   const now = effectiveLimits(after);
   if (limits(before) !== limits(after) && now) out.push(`Limits set to ${now.cap24h} event runs a day, ${now.timeoutMinutes} minutes a step, ${now.keepRuns} runs kept.`);
+  const sorted = (o: Record<string, number> | undefined) => JSON.stringify(Object.entries(o ?? {}).sort());
+  if (sorted(before.mutes) !== sorted(after.mutes)) out.push("Mutes changed.");
+  if (sorted(before.thresholds) !== sorted(after.thresholds)) out.push("Thresholds changed.");
   for (const step of after.template.steps) {
     const was = JSON.stringify(stepNotify(before, step));
     const is = stepNotify(after, step);
@@ -676,6 +687,36 @@ export interface Delivery {
   started: string[];
   skipped: string[];
   duplicates: string[];
+  /** Threads whose settings mute its kind: nothing is kept. */
+  muted: string[];
+}
+
+/** Whether events of `kind` (`doc_size:abc` counts as `doc_size`) are muted at `at` (`Config::muted`). */
+export function isMuted(config: Pick<PipelineConfig, "mutes">, kind: string, at: number): boolean {
+  return (config.mutes?.[kind.split(":")[0]] ?? 0) > at;
+}
+
+/** The kinds a monitor thread can mute in its settings, by its event source, and for how long. */
+export const MONITOR_MUTES: Partial<Record<EventSource, { kinds: Array<{ id: string; label: string }>; hours: number }>> = {
+  sync_problem: {
+    hours: 24,
+    kinds: [
+      { id: "unreachable", label: "Unreachable or slow" },
+      { id: "cpu", label: "CPU" },
+      { id: "memory", label: "Memory" },
+      { id: "disk", label: "Disk" },
+      { id: "logins", label: "Rejected logins" },
+      { id: "doc_size", label: "Document size" },
+      { id: "doc_growth", label: "Document growth" },
+    ],
+  },
+};
+
+/** Mutes `kind` for its source's time from `now` (null unmutes it); ended mutes go. */
+export function muteFor(config: PipelineConfig, kind: string, now: number, until: number | null = now + (MONITOR_MUTES[config.template.trigger?.event ?? "sync_problem"]?.hours ?? 24) * 3_600_000): PipelineConfig {
+  const mutes = Object.fromEntries(Object.entries(config.mutes ?? {}).filter(([k, t]) => t > now && k !== kind));
+  if (until !== null) mutes[kind] = until;
+  return { ...config, mutes };
 }
 
 export const DAY_MS = 24 * 60 * 60 * 1000;

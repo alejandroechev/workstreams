@@ -85,6 +85,13 @@ workstreams agent call pipeline.event source=pr_event subject=<project id> title
   — `always`, `never`, or when the answer starts with the marker (with a quiet
   marker set, an answer with neither notifies too). A run whose steps notify
   nothing ends quietly.
+- `config.mutes`: `{"doc_size": <until, ms since the epoch>}` — an event
+  whose `payload.kind` (up to a `:`) is muted isn't delivered to that thread.
+  The Sync server thread's mutes are also set with
+  `sync.mute kind=<kind> hours=24`; its `config.thresholds` (e.g.
+  `{"cpuPercent":90}`) replace the rules' defaults.
+- A `secret` input (the Sync server's `key`) reads `••••••` in the output;
+  passing that value back keeps the saved key.
 - `pipeline.event` sources: `sync_problem` (subject `server`), `pr_event`
   (subject: the repository's project id), `ado_run_failed` (subject: the
   pipeline's link or `org/project/definitionId`).

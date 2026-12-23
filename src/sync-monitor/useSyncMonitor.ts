@@ -10,7 +10,6 @@ import {
   thresholdsFrom,
   transition,
   type SyncMonitorState,
-  type SyncThresholds,
 } from "../domain/sync-monitor";
 
 const message = (error: unknown) => String(error instanceof Error ? error.message : error);
@@ -30,13 +29,17 @@ async function storedCompanionDocs(): Promise<CompanionDocs> {
 }
 
 /**
- * Watches the sync server while the app runs (ADR 040): a check every two
- * minutes, the rules applied to the stored checks, and new or resolved
- * problems saved as Inbox entries and desktop notifications.
+ * Watches the sync server while the app runs (ADR 040) and a Sync server
+ * thread watches it: a check every two minutes, the rules applied to the
+ * stored checks with the thread's thresholds and mutes, and new or resolved
+ * problems delivered to the thread (its Notify step posts them) with a
+ * desktop notification. The monitor is configured in the thread.
  */
 export function useSyncMonitor(backend: Backend, deps: { companionDocs?: () => Promise<CompanionDocs> } = {}) {
   const companionDocsRef = useRef(deps.companionDocs ?? storedCompanionDocs);
   const [state, setState] = useState<SyncMonitorState | null>(null);
+  const stateRef = useRef<SyncMonitorState | null>(null);
+  useEffect(() => { stateRef.current = state; }, [state]);
   const [error, setError] = useState<string | null>(null);
   // Every check and evaluation runs one at a time: two reading the same open
   // problems at once would both alert for the same new one.
@@ -47,7 +50,6 @@ export function useSyncMonitor(backend: Backend, deps: { companionDocs?: () => P
     return next;
   }, []);
 
-  /** Applies the rules to what's stored, without a new check. */
   /** The stored state with the companion's documents named (the server names them by a fixed id). */
   const read = useCallback(async (): Promise<SyncMonitorState> => {
     const stored = await backend.syncMonitorState();
@@ -68,8 +70,6 @@ export function useSyncMonitor(backend: Backend, deps: { companionDocs?: () => P
     }
   }, [backend, read]);
 
-  const evaluate = useCallback(() => serial(evaluateNow), [serial, evaluateNow]);
-
   const cycle = useCallback(() => serial(async () => {
     try {
       await backend.syncMonitorCheck();
@@ -80,41 +80,36 @@ export function useSyncMonitor(backend: Backend, deps: { companionDocs?: () => P
     }
   }), [backend, evaluateNow, serial]);
 
+  /** Rereads the state; checks at once when a Sync server thread has just started watching. */
+  const refresh = useCallback(() => serial(async () => {
+    const before = stateRef.current?.configured ?? false;
+    const next = await read();
+    // Before the render: a second change right behind this one mustn't check again.
+    stateRef.current = next;
+    setState(next);
+    return !before && next.configured;
+  }), [read, serial]);
+
   useEffect(() => {
     void Promise.resolve().then(cycle);
     const timer = setInterval(() => void cycle(), CHECK_INTERVAL_MS);
-    // An agent muted something.
+    // The Sync server thread changed: its key, mutes, thresholds or pause.
     const unlisten = listen<{ entity?: string }>("state-changed", (event) => {
-      if (event.payload?.entity === "sync") void evaluate().catch((failure) => setError(message(failure)));
+      if (event.payload?.entity !== "workstream") return;
+      void refresh().then((started) => (started ? cycle() : undefined)).catch((failure) => setError(message(failure)));
     }).catch(() => null);
     return () => {
       clearInterval(timer);
       void unlisten.then((dispose) => dispose?.());
     };
-  }, [cycle, evaluate]);
-
-  const setKey = useCallback(async (key: string) => {
-    await backend.syncMonitorSetKey(key);
-    await cycle();
-  }, [backend, cycle]);
-
-  const setThresholds = useCallback(async (thresholds: Partial<SyncThresholds>) => {
-    await backend.syncMonitorSetThresholds(thresholds);
-    await evaluate();
-  }, [backend, evaluate]);
-
-
-  const mute = useCallback(async (kind: string, hours = 24) => {
-    await backend.syncMonitorMute(kind, hours);
-    setState(await read());
-  }, [backend, read]);
+  }, [cycle, refresh]);
 
   const setRead = useCallback(async (id: string, isRead: boolean) => {
     await backend.syncMonitorSetRead(id, isRead);
     setState(await read());
   }, [backend, read]);
 
-  return { state, error, check: cycle, setKey, setThresholds, mute, setRead };
+  return { state, error, check: cycle, setRead };
 }
 
 export type SyncMonitor = ReturnType<typeof useSyncMonitor>;

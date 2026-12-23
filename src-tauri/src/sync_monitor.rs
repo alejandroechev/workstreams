@@ -1,16 +1,18 @@
-//! Sync server monitoring (ADR 040). Checks the shared sync server's `/health`
-//! and, with a monitor key, its read-only `/health/vitals`; keeps 24 hours of
-//! checks, the open problems and the alert events in SQLite. The alert rules
-//! themselves live in TypeScript (`src/domain/sync-monitor.ts`); this side
-//! does the network, the storage, and the agent commands.
+//! Sync server monitoring (ADR 040), an event source of the Sync server
+//! thread (monitors as pipelines). Checks the shared sync server's `/health`
+//! and, with the thread's monitor key, its read-only `/health/vitals`; keeps
+//! 24 hours of checks and the open problems in SQLite, and delivers each
+//! problem that starts or clears to the thread as a `sync_problem` event. The
+//! alert rules themselves live in TypeScript (`src/domain/sync-monitor.ts`);
+//! this side does the network, the storage, the delivery and the agent
+//! commands. With no Sync server thread (or a paused one) nothing is checked.
 
+use crate::pipelines::{Notice, Pipeline};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::Path;
 
-const KEY_SETTING: &str = "sync_monitor.key";
-const THRESHOLDS_SETTING: &str = "sync_monitor.thresholds";
-const MUTES_SETTING: &str = "sync_monitor.mutes";
 const SERVER_SETTING: &str = "companion.server_url";
 const KEEP_MS: i64 = 24 * 60 * 60 * 1000;
 /// A health answer slower than this is a bad check even when it succeeds.
@@ -56,14 +58,17 @@ pub struct Event {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct State {
-    /// A sync server is set up (the companion's server URL).
+    /// A sync server is set up (the companion's server URL) and a Sync
+    /// server thread watches it.
     pub configured: bool,
     pub server_url: Option<String>,
     pub has_key: bool,
-    /// JSON object; empty means the defaults.
+    /// JSON object, from the thread's settings; empty means the defaults.
     pub thresholds: Value,
     /// Base problem kind → muted until (ms since the epoch).
     pub mutes: std::collections::BTreeMap<String, i64>,
+    /// The Sync server thread, where the monitor is configured.
+    pub workstream_id: Option<String>,
     pub checks: Vec<Check>,
     pub problems: Vec<Problem>,
     pub events: Vec<Event>,
@@ -124,22 +129,22 @@ impl Probe for HttpProbe {
     }
 }
 
-// ── Settings ────────────────────────────────────────────────────────────
+// ── The Sync server thread ──────────────────────────────────────────
+
+/// The event source the monitor delivers to, and what it watches.
+pub const SOURCE: &str = "sync_problem";
+pub const SUBJECT: &str = "server";
+/// The settings the monitor kept before it became a thread; only the
+/// migration reads them now (`monitor_migration`).
+pub const KEY_SETTING: &str = "sync_monitor.key";
+pub const THRESHOLDS_SETTING: &str = "sync_monitor.thresholds";
+pub const MUTES_SETTING: &str = "sync_monitor.mutes";
 
 fn get(db: &Connection, key: &str) -> Result<Option<String>, String> {
     db.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
         r.get(0)
     })
     .optional()
-    .map_err(|e| e.to_string())
-}
-
-fn set(db: &Connection, key: &str, value: &str) -> Result<(), String> {
-    db.execute(
-        "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
-        params![key, value],
-    )
-    .map(|_| ())
     .map_err(|e| e.to_string())
 }
 
@@ -150,25 +155,65 @@ pub fn server_url(db: &Connection) -> Result<Option<String>, String> {
         .filter(|s| !s.is_empty()))
 }
 
-pub fn monitor_key(db: &Connection) -> Result<Option<String>, String> {
-    Ok(get(db, KEY_SETTING)?.filter(|s| !s.trim().is_empty()))
+/// A thread that takes the sync server's problems now: its trigger on, not paused.
+pub fn watching(p: &Pipeline) -> bool {
+    !p.paused
+        && p.config
+            .trigger
+            .as_ref()
+            .is_some_and(|t| t.source == SOURCE)
 }
 
-pub fn set_monitor_key(db: &Connection, key: &str) -> Result<(), String> {
-    set(db, KEY_SETTING, key.trim())
-}
-
-pub fn set_thresholds(db: &Connection, thresholds: &Value) -> Result<(), String> {
-    if !thresholds.is_object() {
-        return Err("Thresholds must be an object".into());
+/// The Sync server thread: a Pipeline thread, not archived, on a template that
+/// runs on sync problems; one that is watching comes first.
+pub fn thread(db: &Connection) -> Result<Option<Pipeline>, String> {
+    let mut found = vec![];
+    for p in crate::pipelines::pipelines(db)? {
+        if !p
+            .config
+            .template
+            .trigger
+            .as_ref()
+            .is_some_and(|t| t.event == SOURCE)
+        {
+            continue;
+        }
+        let archived: bool = db
+            .query_row(
+                "SELECT status = 'archived' FROM workstreams WHERE id = ?1",
+                [&p.workstream_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(true);
+        if !archived {
+            found.push(p);
+        }
     }
-    set(db, THRESHOLDS_SETTING, &thresholds.to_string())
+    found.sort_by_key(|p| !watching(p));
+    Ok(found.into_iter().next())
 }
 
-fn mutes(db: &Connection) -> Result<std::collections::BTreeMap<String, i64>, String> {
-    Ok(get(db, MUTES_SETTING)?
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default())
+/// The monitor key: the watching Sync server thread's `key` input.
+pub fn monitor_key(db: &Connection) -> Result<Option<String>, String> {
+    Ok(thread(db)?
+        .filter(watching)
+        .and_then(|p| p.config.inputs.get("key").cloned())
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty()))
+}
+
+/// What to check, when anything: the companion's server, while a Sync server
+/// thread watches it (with no thread, or a paused one, nothing is polled).
+pub fn watched(db: &Connection) -> Result<Option<(String, Option<String>)>, String> {
+    let Some(server) = server_url(db)? else {
+        return Ok(None);
+    };
+    if !thread(db)?.is_some_and(|p| watching(&p)) {
+        return Ok(None);
+    }
+    Ok(Some((server, monitor_key(db)?)))
 }
 
 /// The base kind of a problem ("doc_size:abc" → "doc_size").
@@ -186,8 +231,9 @@ pub const KINDS: [&str; 7] = [
     "doc_growth",
 ];
 
-/// Mutes a problem kind's alerts for `hours` from `now`.
-pub fn mute(db: &Connection, kind: &str, hours: u32, now: i64) -> Result<i64, String> {
+/// Mutes a problem kind's alerts for `hours` from `now`, in the Sync server
+/// thread's settings. Returns the thread and until when.
+pub fn mute(db: &Connection, kind: &str, hours: u32, now: i64) -> Result<(String, i64), String> {
     let base = base_kind(kind);
     if !KINDS.contains(&base) {
         return Err(format!(
@@ -198,17 +244,17 @@ pub fn mute(db: &Connection, kind: &str, hours: u32, now: i64) -> Result<i64, St
     if hours == 0 || hours > 24 * 7 {
         return Err("Mute for 1 to 168 hours".into());
     }
-    let mut all = mutes(db)?;
-    all.retain(|_, until| *until > now);
+    let p = thread(db)?.ok_or(NO_THREAD)?;
+    let mut config = p.config;
+    config.mutes.retain(|_, until| *until > now);
     let until = now + i64::from(hours) * 3_600_000;
-    all.insert(base.to_string(), until);
-    set(
-        db,
-        MUTES_SETTING,
-        &serde_json::to_string(&all).map_err(|e| e.to_string())?,
-    )?;
-    Ok(until)
+    config.mutes.insert(base.to_string(), until);
+    crate::pipelines::set_config(db, &p.workstream_id, &config)?;
+    Ok((p.workstream_id, until))
 }
+
+pub const NO_THREAD: &str =
+    "No Sync server thread: start a Pipeline workstream from the Sync server template.";
 
 // ── Checks ──────────────────────────────────────────────────────────────
 
@@ -319,15 +365,27 @@ pub fn events(db: &Connection, limit: u32) -> Result<Vec<Event>, String> {
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
-/// Replaces the open problems and records new events, in one transaction.
-/// An event id that exists already is ignored, so applying twice is harmless.
-/// Returns the ids actually recorded, the only ones worth notifying.
+/// What applying a check did: the alerts delivered to a Sync server thread
+/// (the only ones worth a desktop notification) and the runs they started.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Applied {
+    pub delivered: Vec<String>,
+    pub started: Vec<String>,
+}
+
+/// Replaces the open problems, and delivers each new alert to the Sync server
+/// thread as a `sync_problem` event (its id is the dedup key, so applying
+/// twice is harmless), where the thread's Notify step posts it. A kind muted
+/// in the thread's settings delivers nothing; while the Inbox is muted
+/// (ADR 045) nothing is delivered. The caller kicks the runs started.
 pub fn apply(
-    db: &mut Connection,
+    db: &Connection,
+    session_root: &Path,
     open: &[Problem],
     new_events: &[Event],
-) -> Result<Vec<String>, String> {
-    let tx = db.transaction().map_err(|e| e.to_string())?;
+    notices: &mut Vec<Notice>,
+) -> Result<Applied, String> {
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM sync_problems", [])
         .map_err(|e| e.to_string())?;
     for p in open {
@@ -337,46 +395,40 @@ pub fn apply(
         )
         .map_err(|e| e.to_string())?;
     }
-    // Mutes are read inside the transaction, so one set while the
-    // evaluation ran (by an agent) still suppresses the alert.
-    let mutes: std::collections::BTreeMap<String, i64> = tx
-        .query_row(
-            "SELECT value FROM settings WHERE key = ?1",
-            [MUTES_SETTING],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
-    let mut inserted = Vec::new();
+    tx.commit().map_err(|e| e.to_string())?;
+    let mut applied = Applied::default();
     // Mute all drops sync alerts like every other Inbox source (ADR 045).
-    let muted = crate::inbox_mute::is_muted(&tx)?;
-    for e in new_events.iter().filter(|_| !muted) {
-        if mutes
-            .get(base_kind(&e.kind))
-            .is_some_and(|until| *until > e.at)
+    if crate::inbox_mute::is_muted(db)? {
+        return Ok(applied);
+    }
+    for e in new_events {
+        let delivery = crate::pipeline_events::deliver_event(
+            db,
+            session_root,
+            &crate::pipeline_events::Event {
+                source: SOURCE.into(),
+                subject: SUBJECT.into(),
+                dedup_key: e.id.clone(),
+                title: e.message.clone(),
+                payload: serde_json::json!({ "kind": e.kind, "event": e.event, "detail": e.hint }),
+                at: e.at,
+            },
+            notices,
+        )?;
+        applied.started.extend(delivery.started);
+        if delivery
+            .queued
+            .iter()
+            .any(|ws| !delivery.skipped.contains(ws))
         {
-            continue;
-        }
-        // An expired alert is not recorded again (ADR 041).
-        if crate::inbox_retention::tombstoned(&tx, &crate::inbox_retention::sync_key(&e.id))? {
-            continue;
-        }
-        let added = tx
-            .execute(
-                "INSERT OR IGNORE INTO sync_events (id, kind, event, at, message, hint, is_read) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
-                params![e.id, e.kind, e.event, e.at, e.message, e.hint],
-            )
-            .map_err(|e| e.to_string())?;
-        if added > 0 {
-            inserted.push(e.id.clone());
+            applied.delivered.push(e.id.clone());
         }
     }
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(inserted)
+    Ok(applied)
 }
 
+/// Marks an alert recorded before the monitor became a thread read or unread
+/// (they stay in the Inbox until they expire, ADR 041).
 pub fn set_read(db: &Connection, id: &str, is_read: bool) -> Result<(), String> {
     db.execute(
         "UPDATE sync_events SET is_read = ?2 WHERE id = ?1",
@@ -388,16 +440,20 @@ pub fn set_read(db: &Connection, id: &str, is_read: bool) -> Result<(), String> 
 
 pub fn state(db: &Connection, now: i64) -> Result<State, String> {
     let server_url = server_url(db)?;
-    let mut active_mutes = mutes(db)?;
-    active_mutes.retain(|_, until| *until > now);
+    let thread = thread(db)?;
+    let on = thread.as_ref().is_some_and(watching);
+    let (thresholds, mut mutes) = thread
+        .as_ref()
+        .map(|p| (p.config.thresholds.clone(), p.config.mutes.clone()))
+        .unwrap_or_default();
+    mutes.retain(|_, until| *until > now);
     Ok(State {
-        configured: server_url.is_some(),
+        configured: server_url.is_some() && on,
         server_url,
         has_key: monitor_key(db)?.is_some(),
-        thresholds: get(db, THRESHOLDS_SETTING)?
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_else(|| Value::Object(Default::default())),
-        mutes: active_mutes,
+        thresholds: serde_json::to_value(thresholds).unwrap_or_default(),
+        mutes,
+        workstream_id: thread.map(|p| p.workstream_id),
         checks: checks_since(db, now - KEEP_MS)?,
         problems: problems(db)?,
         events: events(db, 100)?,
@@ -489,144 +545,194 @@ mod tests {
         assert_eq!(kept[0].vitals.as_ref().unwrap()["box"]["cpuPercent"], 2.0);
     }
 
-    #[test]
-    fn checks_never_delete_alerts_only_inbox_expiry_does() {
-        let mut db = db();
-        let old = Event {
-            id: "cpu-1-started".into(),
-            kind: "cpu".into(),
+    /// A Sync server thread `id` (Pipeline mode, its trigger on), with `key`.
+    fn sync_thread(db: &Connection, id: &str, key: &str) -> crate::pipeline_templates::Config {
+        db.execute(
+            "INSERT INTO workstreams (id, name, directory, mode, created_at, updated_at) VALUES (?1, ?1, '/work', 'pipeline', 'x', 'x')",
+            [id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at) VALUES (?1, ?2, 'pipeline', '{}', 'x', 'x')",
+            params![format!("tile-{id}"), id],
+        )
+        .unwrap();
+        let template = crate::pipeline_templates::builtins()
+            .into_iter()
+            .find(|t| t.id == "sync-server")
+            .unwrap();
+        let config = crate::pipeline_templates::Config::new(
+            template,
+            [("key".to_string(), key.to_string())].into(),
+        );
+        crate::pipelines::set_config(db, id, &config).unwrap();
+        config
+    }
+
+    fn root() -> std::path::PathBuf {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("ws-sync-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn started(kind: &str, at: i64) -> Event {
+        Event {
+            id: format!("{kind}-{at}-started"),
+            kind: kind.into(),
             event: "started".into(),
-            at: 1,
-            message: "m".into(),
-            hint: "h".into(),
+            at,
+            message: format!("Sync server {kind}"),
+            hint: "What to check.".into(),
             is_read: false,
+        }
+    }
+
+    fn set_server(db: &Connection) {
+        db.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, 'https://sync.example')",
+            [SERVER_SETTING],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn only_a_watching_sync_server_thread_is_checked_with_its_key() {
+        let db = db();
+        set_server(&db);
+        assert_eq!(watched(&db).unwrap(), None, "no thread, nothing polled");
+        assert!(!state(&db, 0).unwrap().configured);
+        let mut config = sync_thread(&db, "sync", " k1 ");
+        assert_eq!(
+            watched(&db).unwrap(),
+            Some(("https://sync.example".into(), Some("k1".into())))
+        );
+        let st = state(&db, 0).unwrap();
+        assert!(st.configured && st.has_key);
+        assert_eq!(st.workstream_id.as_deref(), Some("sync"));
+        crate::pipeline_schedule::set_paused(&db, "sync", true, 0).unwrap();
+        assert_eq!(watched(&db).unwrap(), None, "a paused thread polls nothing");
+        let st = state(&db, 0).unwrap();
+        assert!(!st.configured);
+        assert_eq!(
+            st.workstream_id.as_deref(),
+            Some("sync"),
+            "the dot still opens it"
+        );
+        crate::pipeline_schedule::set_paused(&db, "sync", false, 0).unwrap();
+        config.trigger = None;
+        crate::pipelines::set_config(&db, "sync", &config).unwrap();
+        assert_eq!(watched(&db).unwrap(), None, "its trigger is off");
+        db.execute(
+            "UPDATE workstreams SET status = 'archived' WHERE id = 'sync'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(state(&db, 0).unwrap().workstream_id, None);
+    }
+
+    #[test]
+    fn each_alert_is_delivered_to_the_thread_once_and_a_muted_kind_not_at_all() {
+        let db = db();
+        let root = root();
+        sync_thread(&db, "sync", "");
+        let cpu = Problem {
+            kind: "cpu".into(),
+            severity: "critical".into(),
+            started_at: 5,
+            message: "Sync server cpu".into(),
+            hint: "h".into(),
         };
-        apply(&mut db, &[], std::slice::from_ref(&old)).unwrap();
-        let s = stub();
-        store_check(&db, &run_check(&s, "u", Some("k"), 30 * KEEP_MS)).unwrap();
-        assert_eq!(events(&db, 10).unwrap(), vec![old], "an unread alert stays");
+        let applied = apply(
+            &db,
+            &root,
+            std::slice::from_ref(&cpu),
+            &[started("cpu", 5)],
+            &mut vec![],
+        )
+        .unwrap();
+        assert_eq!(applied.delivered, ["cpu-5-started"]);
+        assert_eq!(applied.started.len(), 1);
+        assert_eq!(problems(&db).unwrap(), vec![cpu.clone()]);
+        let stored = crate::pipeline_events::events(&db, "sync", 10).unwrap();
+        assert_eq!(stored[0].title, "Sync server cpu");
+        assert_eq!(stored[0].payload["kind"], "cpu");
+        assert_eq!(stored[0].payload["detail"], "What to check.");
+        let again = apply(
+            &db,
+            &root,
+            std::slice::from_ref(&cpu),
+            &[started("cpu", 5)],
+            &mut vec![],
+        )
+        .unwrap();
+        assert_eq!(again, Applied::default(), "nothing new to notify");
+        let (ws, until) = mute(&db, "doc_size:abc", 24, 0).unwrap();
+        assert_eq!((ws.as_str(), until), ("sync", 24 * 3_600_000));
+        let muted = apply(&db, &root, &[], &[started("doc_size:abc", 9)], &mut vec![]).unwrap();
+        assert!(muted.delivered.is_empty());
+        assert_eq!(
+            crate::pipeline_events::events(&db, "sync", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(problems(&db).unwrap().is_empty());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// Mute all (ADR 045): sync alerts are dropped while the Inbox is muted.
     #[test]
-    fn no_alert_is_recorded_while_the_inbox_is_muted() {
-        let mut db = db();
+    fn no_alert_is_delivered_while_the_inbox_is_muted() {
+        let db = db();
+        let root = root();
+        sync_thread(&db, "sync", "");
         crate::inbox_mute::mute(&db, None).unwrap();
-        let e = Event {
-            id: "cpu-7-started".into(),
-            kind: "cpu".into(),
-            event: "started".into(),
-            at: 7,
-            message: "m".into(),
-            hint: "h".into(),
-            is_read: false,
-        };
-        assert!(apply(&mut db, &[], std::slice::from_ref(&e))
+        let applied = apply(&db, &root, &[], &[started("cpu", 7)], &mut vec![]).unwrap();
+        assert_eq!(applied, Applied::default());
+        assert!(crate::pipeline_events::events(&db, "sync", 10)
             .unwrap()
             .is_empty());
-        assert!(events(&db, 10).unwrap().is_empty());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
-    fn an_expired_alert_is_not_recorded_again() {
-        let mut db = db();
-        let e = Event {
-            id: "cpu-5-started".into(),
-            kind: "cpu".into(),
-            event: "started".into(),
-            at: 5,
-            message: "m".into(),
-            hint: "h".into(),
-            is_read: false,
-        };
-        apply(&mut db, &[], std::slice::from_ref(&e)).unwrap();
-        set_read(&db, &e.id, true).unwrap();
-        crate::inbox_retention::expire(&db, "2026-01-01T00:00:00Z").unwrap();
-        assert!(events(&db, 10).unwrap().is_empty());
-        assert!(apply(&mut db, &[], std::slice::from_ref(&e))
-            .unwrap()
-            .is_empty());
-        assert!(events(&db, 10).unwrap().is_empty());
-    }
-
-    #[test]
-    fn problems_and_events_are_applied_together_and_once() {
-        let mut db = db();
-        let p = Problem {
-            kind: "cpu".into(),
-            severity: "critical".into(),
-            started_at: 5,
-            message: "CPU 92%".into(),
-            hint: "h".into(),
-        };
-        let e = Event {
-            id: "cpu-5-started".into(),
-            kind: "cpu".into(),
-            event: "started".into(),
-            at: 5,
-            message: "CPU 92%".into(),
-            hint: "h".into(),
-            is_read: false,
-        };
-        assert_eq!(
-            apply(&mut db, std::slice::from_ref(&p), std::slice::from_ref(&e)).unwrap(),
-            vec!["cpu-5-started".to_string()]
-        );
-        assert!(
-            apply(&mut db, std::slice::from_ref(&p), std::slice::from_ref(&e))
-                .unwrap()
-                .is_empty(),
-            "nothing new to notify"
-        );
-        assert_eq!(problems(&db).unwrap(), vec![p]);
-        assert_eq!(events(&db, 10).unwrap(), vec![e]);
-        set_read(&db, "cpu-5-started", true).unwrap();
-        // A mute set while an evaluation ran still wins.
-        mute(&db, "disk", 24, 0).unwrap();
-        let disk = Event {
-            id: "disk-9-started".into(),
-            kind: "disk".into(),
-            event: "started".into(),
-            at: 9,
-            message: "m".into(),
-            hint: "h".into(),
-            is_read: false,
-        };
-        assert!(apply(&mut db, &[], std::slice::from_ref(&disk))
-            .unwrap()
-            .is_empty());
-        assert_eq!(events(&db, 10).unwrap().len(), 1);
-        assert!(events(&db, 10).unwrap()[0].is_read);
-        apply(&mut db, &[], &[]).unwrap();
-        assert!(problems(&db).unwrap().is_empty());
-    }
-
-    #[test]
-    fn state_reports_the_server_key_thresholds_and_live_mutes() {
+    fn mutes_live_in_the_thread_and_state_reads_them_with_its_thresholds() {
         let db = db();
         let now = 10_000_000;
-        assert!(
-            !state(&db, now).unwrap().configured,
-            "no checks without a server"
-        );
-        set(&db, SERVER_SETTING, "https://sync.stormlab.app").unwrap();
-        set_monitor_key(&db, " secret ").unwrap();
-        set_thresholds(&db, &json!({"cpuPercent": 90})).unwrap();
-        assert!(set_thresholds(&db, &json!(5)).is_err());
-        mute(&db, "doc_size:abc", 24, now).unwrap();
+        assert_eq!(mute(&db, "cpu", 24, now).unwrap_err(), NO_THREAD);
+        let mut config = sync_thread(&db, "sync", "k");
+        config.thresholds.insert("cpuPercent".into(), 90.0);
+        crate::pipelines::set_config(&db, "sync", &config).unwrap();
         assert!(mute(&db, "weather", 24, now)
             .unwrap_err()
             .contains("Unknown problem kind"));
         assert!(mute(&db, "cpu", 0, now).is_err());
+        mute(&db, "doc_size:abc", 24, now).unwrap();
+        let saved = crate::pipelines::pipeline(&db, "sync").unwrap().unwrap();
+        assert_eq!(saved.config.mutes["doc_size"], now + 24 * 3_600_000);
         let st = state(&db, now).unwrap();
-        assert_eq!(st.server_url.as_deref(), Some("https://sync.stormlab.app"));
-        assert!(st.has_key);
-        assert_eq!(monitor_key(&db).unwrap().as_deref(), Some("secret"));
-        assert_eq!(st.thresholds["cpuPercent"], 90);
+        assert_eq!(st.thresholds["cpuPercent"], 90.0);
         assert_eq!(st.mutes.get("doc_size"), Some(&(now + 24 * 3_600_000)));
         assert!(
             state(&db, now + 25 * 3_600_000).unwrap().mutes.is_empty(),
             "expired mutes are gone"
         );
+    }
+
+    #[test]
+    fn checks_never_delete_alerts_recorded_before_the_thread() {
+        let db = db();
+        db.execute(
+            "INSERT INTO sync_events (id, kind, event, at, message, hint, is_read) VALUES ('cpu-1-started', 'cpu', 'started', 1, 'm', 'h', 0)",
+            [],
+        )
+        .unwrap();
+        let s = stub();
+        store_check(&db, &run_check(&s, "u", Some("k"), 30 * KEEP_MS)).unwrap();
+        assert_eq!(events(&db, 10).unwrap().len(), 1, "an unread alert stays");
+        set_read(&db, "cpu-1-started", true).unwrap();
+        assert!(events(&db, 10).unwrap()[0].is_read);
     }
 }

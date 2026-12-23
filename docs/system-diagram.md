@@ -99,8 +99,9 @@ graph TB
     AgentRegistryRS -- "planning.*" --> PlanningRS
     PlanningRS --> AzureCli
     PlanningRS -- "bounded HTTPS (GET / POST / PATCH)" --> AdoAPI
-    App --> SyncMonUI["Sync server dot + panel (ADR 040)<br/>rules in TS: once per problem, mutes<br/>Inbox entries + desktop notifications"]
-    SyncMonUI -- "Tauri: sync_monitor_*" --> SyncMonRS["sync_monitor.rs<br/>check every 2 min · 24 h of checks<br/>problems + events in SQLite"]
+    App --> SyncMonUI["Sync server dot (ADR 040) → opens the Sync server thread<br/>rules in TS: once per problem, the thread's mutes + thresholds<br/>desktop notifications"]
+    SyncMonUI -- "Tauri: sync_monitor_*" --> SyncMonRS["sync_monitor.rs<br/>check every 2 min while a Sync server thread watches · 24 h of checks<br/>problems in SQLite; alerts → sync_problem events"]
+    SyncMonRS -- "deliver_event (sync_problem, server)" --> PipelinesRS
     AgentRegistryRS -- "sync.*" --> SyncMonRS
     SyncMonRS -- "/health + /health/vitals (MONITOR_KEY)" --> SyncCloud
     AgentRegistryRS -- "diff.order.set / get" --> DiffOrderRS

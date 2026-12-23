@@ -24,6 +24,9 @@ pub fn pr_key(
 pub fn pipeline_key(watch: &str, run_id: u64, result: &str) -> String {
     format!("pipeline|{watch}|{run_id}|{result}")
 }
+/// Sync alerts aren't recorded any more (the Sync server thread posts them);
+/// expired old ones are tombstoned under this key.
+#[cfg(test)]
 pub fn sync_key(id: &str) -> String {
     format!("sync|{id}")
 }

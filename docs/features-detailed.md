@@ -116,28 +116,38 @@ The draft commands change the same draft the view shows. See
 
 ## Sync server monitoring
 
-The **Sync server** button in the sidebar footer shows the shared sync server's
-state as a dot: grey (no server configured — set one up under Settings →
-Companion), green, yellow (a warning, e.g. a large document) or red
-(unreachable, CPU, memory, disk or refused logins). Workstreams checks it every
-two minutes while open.
+The shared sync server is watched by a **Sync server** thread: a Pipeline
+workstream in the **Sync server** topic, made from the **Sync server**
+template (Start dialog → Pipeline → Sync server, *On an event*). Its input is
+the optional **monitor key** (`MONITOR_KEY` from the server's `.env`); the
+server is the companion's (Settings → Companion). With no Sync server thread,
+or a paused one, nothing is checked. Workstreams checks it every two minutes
+while open.
 
-Click it for the **Sync server** panel:
-- reachability, and with a **monitor key** the vitals: CPU, memory, swap,
-  disk, refused logins;
-- 24-hour sparklines and the largest documents with their app;
-- open problems, each with **Mute 24 h**, and recent alerts;
-- **Settings**: the monitor key (`MONITOR_KEY` from the server's `.env`) and
-  every threshold.
+The **Sync server** button in the sidebar footer shows the state as a dot:
+grey (not watched), green, yellow (a warning, e.g. a large document) or red
+(unreachable, CPU, memory, disk or refused logins). It opens the thread, or the
+Start dialog when there is none.
 
-Each problem adds one Inbox entry (under **Sync server**, with a hint on what to
-check) and one desktop notification when it starts, and one more when it
-clears.
+Each problem that starts or clears is delivered to the thread as a
+`sync_problem` event; its Notify step posts one Inbox entry (with a hint on
+what to check) and a phone message per its phone setting, and the monitor
+shows one desktop notification. The thread's **Settings** hold:
+- **Mutes**: each problem kind can be muted for 24 hours (a muted kind posts
+  nothing; it still shows on the dot); **Mute all** on the Inbox still
+  silences everything;
+- **Thresholds**: every rule's threshold (empty means the default);
+- its limits and phone notifications, like any monitor thread.
+
+A monitor configured before threads (its key, mutes and thresholds in
+settings) becomes the Sync server thread on first start, after a backup of the
+database (`<db>.before-monitors.bak`); alerts already in the Inbox stay.
 
 ```sh
-workstreams agent call sync.status
+workstreams agent call sync.status              # state, latest vitals, problems, the thread's mutes
 workstreams agent call sync.history hours=6
-workstreams agent call sync.mute kind=cpu hours=24
+workstreams agent call sync.mute kind=cpu hours=24   # in the thread's settings
+workstreams agent call pipeline.get workstream="Sync server"   # the key reads ••••••
 ```
 
 See [ADR 040](adrs/040-sync-server-monitoring.md).

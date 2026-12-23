@@ -17,11 +17,18 @@ fn pipeline_error(error: String) -> AgentError {
     )
 }
 
+/// A value as the agent CLI shows it: secret inputs (a monitor key) masked.
+fn masked<T: serde::Serialize>(value: T) -> Value {
+    let mut value = serde_json::to_value(value).unwrap_or_default();
+    templates::mask_secrets(&mut value);
+    value
+}
+
 fn changed(run: &PipelineRun, notices: Vec<pipelines::Notice>, action: &str) -> CommandOutcome {
     pipelines::announce(notices);
     pipelines::kick(&run.id);
     CommandOutcome::changed(
-        serde_json::to_value(run).unwrap_or_default(),
+        masked(run),
         StateChange::new("pipeline_run", &run.id, action),
     )
 }
@@ -107,13 +114,16 @@ fn merge_config(base: &Config, params: &Value) -> Result<Config, AgentError> {
             }
         }
     }
-    serde_json::from_value(merged).map_err(|e| {
+    let mut config: Config = serde_json::from_value(merged).map_err(|e| {
         AgentError::new(
             "BAD_PARAM",
             format!("config doesn't fit a pipeline: {e}"),
             "See pipeline.start's summary for its fields.",
         )
-    })
+    })?;
+    // A key read back masked from pipeline.get stays the one saved.
+    config.restore_secrets(base);
+    Ok(config)
 }
 
 fn frequency_param(params: &Value) -> Result<Option<Value>, AgentError> {
@@ -164,6 +174,9 @@ pub fn pipeline_start(
     let has_trigger = template.trigger.is_some();
     let topic = template.topic.clone().filter(|t| !t.trim().is_empty());
     let mut config = merge_config(&Config::new(template, inputs), params)?;
+    if let Some(saved) = pipelines::pipeline(context.db, &workstream).map_err(pipeline_error)? {
+        config.restore_secrets(&saved.config);
+    }
     let frequency = frequency_param(params)?;
     let when = optional_str(params, "when").unwrap_or_else(|| {
         if frequency.is_some() {
@@ -247,7 +260,7 @@ pub fn pipeline_start(
             )
             .map_err(pipeline_error)?;
             Ok(CommandOutcome::changed(
-                serde_json::to_value(saved).unwrap_or_default(),
+                masked(saved),
                 StateChange::new("workstream", &workstream, "updated"),
             ))
         }
@@ -292,9 +305,7 @@ pub fn pipeline_get(
     if optional_str(params, "id").is_some() {
         let run = target_run(context, params)?;
         let detail = pipelines::detail(context.db, &run.id).map_err(pipeline_error)?;
-        return Ok(CommandOutcome::read(
-            serde_json::to_value(detail).unwrap_or_default(),
-        ));
+        return Ok(CommandOutcome::read(masked(detail)));
     }
     let workstream = target_workstream(context, params)?;
     let settings = pipelines::pipeline(context.db, &workstream).map_err(pipeline_error)?;
@@ -325,7 +336,7 @@ pub fn pipeline_get(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(CommandOutcome::read(json!({
+    Ok(CommandOutcome::read(masked(json!({
         "workstreamId": workstream, "mode": mode, "pipeline": settings, "run": run,
         "headline": shown.map(|r| crate::pipeline_engine::headline(&r.status, &r.engine, &r.config)),
         "trigger": settings.as_ref().and_then(|p| p.config.trigger.clone()),
@@ -333,7 +344,7 @@ pub fn pipeline_get(
         "notify": notify,
         "events": events,
         "runs": runs.iter().map(|r| json!({ "id": r.id, "status": r.status, "trigger": r.trigger, "createdAt": r.created_at })).collect::<Vec<_>>(),
-    })))
+    }))))
 }
 
 /// Delivers an event to the Pipeline threads that watch it, as a native
@@ -433,7 +444,7 @@ pub fn pipeline_schedule(
             )
         })?;
     Ok(CommandOutcome::changed(
-        serde_json::to_value(saved).unwrap_or_default(),
+        masked(saved),
         StateChange::new("workstream", &workstream, "updated"),
     ))
 }

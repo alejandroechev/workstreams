@@ -24,6 +24,9 @@ import {
   normalizeSubject,
   quietFinish,
   DEFAULT_LIMITS,
+  isMuted,
+  MONITOR_MUTES,
+  muteFor,
   type PipelineTemplate,
 } from "../pipelines";
 
@@ -238,5 +241,37 @@ describe("monitor templates: triggers, notify-when, Notify steps and limits", ()
       "Triage notifies when its answer starts with ISSUE:.",
     ]);
     expect(templateFromRun(before, "mine", "Mine")).toMatchObject({ topic: "ADO pipelines", trigger: watch.trigger });
+  });
+});
+
+describe("monitor mutes and thresholds (C3)", () => {
+  const sync = () => defaultConfig(builtinTemplate("sync-server")!);
+
+  it("a kind is muted until its time, a document's kind by its base", () => {
+    const config = { ...sync(), mutes: { doc_size: 1_000 } };
+    expect(isMuted(config, "doc_size:abc", 999)).toBe(true);
+    expect(isMuted(config, "doc_size", 999)).toBe(true);
+    expect(isMuted(config, "doc_size:abc", 1_000)).toBe(false);
+    expect(isMuted(config, "cpu", 0)).toBe(false);
+    expect(isMuted(sync(), "cpu", 0)).toBe(false);
+  });
+
+  it("the sync server's kinds mute for 24 hours, dropping ended mutes", () => {
+    expect(MONITOR_MUTES.sync_problem?.kinds.map((k) => k.id)).toEqual(["unreachable", "cpu", "memory", "disk", "logins", "doc_size", "doc_growth"]);
+    const config = { ...sync(), mutes: { cpu: 5 } };
+    expect(muteFor(config, "doc_size", 100).mutes).toEqual({ doc_size: 100 + 24 * 3_600_000 });
+    expect(muteFor({ ...config, mutes: { cpu: 500, disk: 1 } }, "disk", 100, null).mutes).toEqual({ cpu: 500 });
+  });
+
+  it("mutes and thresholds belong to a template that runs on events, thresholds 0 or more", () => {
+    expect(validateConfig({ ...sync(), mutes: { cpu: 5 }, thresholds: { cpuPercent: 90 } })).toEqual([]);
+    expect(validateConfig({ ...sync(), thresholds: { cpuPercent: -1 } })).toEqual(["A threshold must be a number of 0 or more."]);
+    const plain = defaultConfig(builtinTemplate("one-task")!, { prompt: "x" });
+    expect(validateConfig({ ...plain, mutes: { cpu: 5 } })).toEqual(["Mutes and thresholds are for a template that runs on events."]);
+  });
+
+  it("a mute's change is logged", () => {
+    expect(configChanges(sync(), { ...sync(), mutes: { cpu: 5 } })).toEqual(["Mutes changed."]);
+    expect(configChanges(sync(), { ...sync(), thresholds: { cpuPercent: 90 } })).toEqual(["Thresholds changed."]);
   });
 });

@@ -204,3 +204,11 @@ One task and Feature run:
   10 for event threads) cap event-triggered runs in 24 hours (an event over it
   is recorded as skipped with the reason), stop a step at the timeout, and
   trim old runs.
+- Phase 2 (sync server): a monitor thread's settings gain `mutes` (event
+  kind → muted until; an event whose `payload.kind` is muted is not delivered
+  to that thread, `Delivery.muted`) and `thresholds` (read by its source). A
+  template input marked `secret` (the monitor key) reads `••••••` in the agent
+  CLI's output, and a masked value written back keeps the saved one. The sync
+  monitor's settings are migrated into a Sync server thread on first start,
+  after a `<db>.before-monitors.bak` backup shared by the later sources
+  (`monitor_migration.rs`).

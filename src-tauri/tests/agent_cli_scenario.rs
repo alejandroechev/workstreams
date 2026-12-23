@@ -616,6 +616,85 @@ fn monitor_threads_are_made_fed_capped_and_paused_through_the_cli() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The Sync server thread (monitors as pipelines, Phase 2) through the real
+/// CLI/socket/database path: made from its template with the key as a secret
+/// input (masked in every answer), muted in its settings with `sync.mute`, a
+/// muted kind not delivered, and `sync.status` naming the thread.
+#[test]
+fn the_sync_server_thread_is_configured_muted_and_read_through_the_cli() {
+    let dir = scratch_dir("sync-thread");
+    let path = socket_path_in(&dir, 32);
+    let db_path = dir.join("ws.db");
+    let db = workstreams_lib::db::open_db(&db_path).expect("db");
+    db.execute_batch(
+        "INSERT INTO workstreams (id, name, directory, status, created_at, updated_at)
+           VALUES ('ws-1','Home','/home-ws','active','2026-01-01','2026-01-01');
+         INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at)
+           VALUES ('tile-1','ws-1','copilot_session','{}','x','x');
+         INSERT INTO workstreams (id, name, directory, status, mode, created_by_session, created_at, updated_at)
+           VALUES ('ws-2','Sync server','/sync','active','pipeline','tile-1','2026-01-01','2026-01-01');
+         INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at)
+           VALUES ('tile-2','ws-2','pipeline','{}','x','x');
+         INSERT INTO settings (key, value) VALUES ('companion.server_url', 'https://sync.example');",
+    )
+    .expect("seed");
+    drop(db);
+    let identities = std::sync::Arc::new(IdentityRegistry::new());
+    let token = identities.issue("tile-1", "ws-1");
+    let server = AgentSocketServer::start(
+        path.clone(),
+        serve_with_db(std::sync::Arc::clone(&identities), db_path.clone()),
+    )
+    .expect("start server");
+    let run = |args: &[&str]| {
+        let output = cli()
+            .args(["agent", "call"])
+            .args(args)
+            .env(SOCKET_ENV_VAR, &path)
+            .env(TOKEN_ENV_VAR, &token)
+            .output()
+            .expect("run the CLI");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("parse stdout")
+    };
+
+    assert_eq!(run(&["sync.mute", "kind=cpu"])["code"], "SYNC_MONITOR");
+    let saved = run(&[
+        "pipeline.start",
+        "workstream=ws-2",
+        "template=sync-server",
+        r#"inputs={"key":"k-secret"}"#,
+    ]);
+    assert!(!saved.to_string().contains("k-secret"), "{saved}");
+    let status = run(&["sync.status"]);
+    assert_eq!(status["data"]["configured"], true, "{status}");
+    assert_eq!(status["data"]["has_key"], true);
+    assert_eq!(status["data"]["workstreamId"], "ws-2");
+    let muted = run(&["sync.mute", "kind=doc_size:abc", "hours=24"]);
+    assert_eq!(muted["data"]["kind"], "doc_size", "{muted}");
+    assert_eq!(muted["data"]["workstreamId"], "ws-2");
+    let ignored = run(&[
+        "pipeline.event",
+        "source=sync_problem",
+        "subject=server",
+        "title=Pagos+ document is 3 MB",
+        "key=doc_size:abc-1-started",
+        r#"payload={"kind":"doc_size:abc"}"#,
+    ]);
+    assert_eq!(ignored["data"]["muted"][0], "ws-2", "{ignored}");
+    let got = run(&["pipeline.get", "workstream=ws-2"]);
+    assert!(!got.to_string().contains("k-secret"), "{got}");
+    assert_eq!(got["data"]["pipeline"]["config"]["inputs"]["key"], "••••••");
+    assert!(got["data"]["pipeline"]["config"]["mutes"]["doc_size"].is_i64());
+    assert_eq!(got["data"]["events"], serde_json::json!([]));
+    assert_eq!(
+        run(&["sync.status"])["data"]["mutes"]["doc_size"],
+        got["data"]["pipeline"]["config"]["mutes"]["doc_size"]
+    );
+
+    drop(server);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Archives and restores a repository through the real CLI/socket/database path.
 #[test]
 fn repositories_archive_and_restore_through_the_cli() {

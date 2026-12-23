@@ -9,7 +9,7 @@ import type { PipelineConfig, PipelineSettings, PipelineTemplate, StoredMonitorE
 import type { PairBoardsPort, PairPilotPort } from "../domain/pair-pilot/types";
 import type { PrInboxMute, PrInboxSnapshot, PrWatchMode } from "../domain/pr-inbox";
 import type { BranchScope, PipelineMode, PipelineStatus } from "../domain/pipeline-inbox";
-import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem, SyncThresholds } from "../domain/sync-monitor";
+import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem } from "../domain/sync-monitor";
 import type { InboxMuteState } from "../domain/inbox-mute";
 import type { TriageOpened, TriageSetting } from "../domain/pipeline-triage";
 import type { Change, KtloFeature, OrphanHidden, OrphanReport, PlanningConnection, PlanningData, PlanningState, PublishResult } from "../domain/planning";
@@ -98,16 +98,17 @@ export interface Backend {
   planningKtlo(): Promise<KtloFeature | null>;
   /** Sets the KTLO feature from its link; refused (unchanged) unless it's an open Feature in Planning's project. */
   planningSetKtlo(link: string): Promise<KtloFeature>;
-  // Sync server monitoring (ADR 040)
-  /** Checks the sync server once and stores it; null when none is configured. */
+  // Sync server monitoring (ADR 040), configured in the Sync server thread
+  /** Checks the sync server once and stores it; null when none is set or no Sync server thread watches it. */
   syncMonitorCheck(): Promise<SyncCheck | null>;
   syncMonitorState(): Promise<SyncMonitorState>;
-  /** Saves the open problems and new events; shows a desktop notification for each in `notify`. */
+  /**
+   * Saves the open problems and delivers new alerts to the Sync server thread
+   * (its Notify step posts them); a desktop notification for each one in
+   * `notify` it took.
+   */
   syncMonitorApply(problems: SyncProblem[], events: SyncEvent[], notify: SyncEvent[]): Promise<void>;
-  syncMonitorSetKey(key: string): Promise<void>;
-  syncMonitorSetThresholds(thresholds: Partial<SyncThresholds>): Promise<void>;
-  /** Mutes a problem kind's alerts; returns until when (ms). */
-  syncMonitorMute(kind: string, hours: number): Promise<number>;
+  /** Marks an alert recorded before the thread (still in the Inbox) read or unread. */
   syncMonitorSetRead(id: string, isRead: boolean): Promise<void>;
   // Projects
   listProjects(): Promise<Project[]>;

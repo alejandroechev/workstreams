@@ -646,6 +646,29 @@ pub fn make(
     Ok(made)
 }
 
+/// Starts a workstream that works in its own new folder under the folder root
+/// (the Start dialog's "Its own folder"), with no repository and no parent:
+/// what a migration makes a monitor thread with. Nothing stays on failure.
+pub fn start_in_own_folder(
+    db: &Connection,
+    options: &StartOptions,
+    home: &Path,
+) -> Result<Started, String> {
+    let mut options = options.clone();
+    options.place = Some("folder".into());
+    options.project_id = None;
+    options.parent_workstream_id = None;
+    let plan = plan(db, &options)?;
+    let made = Made {
+        directory: create_own_folder(&expand_home(&plan.folder_root, home), &plan.name)?,
+        own_folder: true,
+        ..Made::default()
+    };
+    record(db, &plan, &made, None).inspect_err(|_| {
+        let _ = std::fs::remove_dir(&made.directory);
+    })
+}
+
 /// Takes back what [`make`] made, except a worktree something was changed in
 /// meanwhile: its folder is returned, and it keeps its branch.
 pub fn undo(made: &Made, provisioner: &dyn Provisioner, sessions_root: &Path) -> Option<String> {

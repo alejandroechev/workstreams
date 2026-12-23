@@ -64,12 +64,18 @@ pub(crate) fn pipeline_settings(
 
 #[tauri::command]
 pub(crate) fn pipeline_set_settings(
+    app: AppHandle,
     state: State<'_, AppState>,
     workstream_id: String,
     config: Config,
 ) -> Result<(), String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    pipelines::set_config(&db, &workstream_id, &config)
+    {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        pipelines::set_config(&db, &workstream_id, &config)?;
+    }
+    // A monitor thread's mutes or thresholds are read by its source at once.
+    announce(&app, vec![Notice::Workstreams]);
+    Ok(())
 }
 
 /// Saves the settings and the schedule together (applying the setup form).

@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { describe, expect, it, vi } from "vitest";
+import { useState } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { PipelineConfigForm } from "../PipelineConfigForm";
 import { BUILTIN_TEMPLATES, defaultConfig, type PipelineConfig } from "../../../domain/pipelines";
@@ -80,5 +81,27 @@ describe("PipelineConfigForm for a thread that runs on events", () => {
     expect(screen.queryByTestId("pipeline-config-trigger")).toBeNull();
     expect(screen.queryByTestId("pipeline-config-limits")).toBeNull();
     expect(screen.queryByTestId("pipeline-config-notify-task")).toBeNull();
+    expect(screen.queryByTestId("pipeline-config-mutes")).toBeNull();
+    expect(screen.queryByTestId("pipeline-config-thresholds")).toBeNull();
+  });
+
+  it("mutes and unmutes a sync problem kind for 24 hours, and sets a threshold (C3)", () => {
+    let current = defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "sync-server")!);
+    function Harness() {
+      const [config, setConfig] = useState(current);
+      return <PipelineConfigForm config={config} onChange={(next) => { current = next; setConfig(next); }} />;
+    }
+    render(<Harness />);
+    expect(screen.queryByTestId("pipeline-config-muted-doc_size")).toBeNull();
+    fireEvent.click(screen.getByTestId("pipeline-config-mute-doc_size"));
+    expect((current.mutes?.doc_size ?? 0) - Date.now()).toBeGreaterThan(23.9 * 3_600_000);
+    expect(screen.getByTestId("pipeline-config-muted-doc_size")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("pipeline-config-mute-doc_size"));
+    expect(current.mutes).toEqual({});
+    expect(screen.getByTestId("pipeline-config-mute-doc_size")).toHaveTextContent("Mute 24 h");
+    fireEvent.change(screen.getByTestId("pipeline-config-threshold-cpuPercent"), { target: { value: "90" } });
+    expect(current.thresholds).toEqual({ cpuPercent: 90 });
+    fireEvent.change(screen.getByTestId("pipeline-config-threshold-cpuPercent"), { target: { value: "" } });
+    expect(current.thresholds).toEqual({});
   });
 });

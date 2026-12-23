@@ -22,6 +22,7 @@ pub mod handoff;
 mod inbox_messages;
 pub mod inbox_mute;
 mod inbox_retention;
+mod monitor_migration;
 pub mod native_speech;
 mod orphan_prs;
 pub mod pair_boards;
@@ -788,20 +789,18 @@ pub(crate) fn sync_monitor_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// One sync server check (ADR 040), stored; None when no server is configured.
-/// The request runs off the IPC thread and without the DB lock.
+/// One sync server check (ADR 040), stored; None when no server is set or no
+/// Sync server thread watches it. The request runs off the IPC thread and
+/// without the DB lock.
 #[tauri::command]
 async fn sync_monitor_check(
     state: State<'_, AppState>,
 ) -> Result<Option<sync_monitor::Check>, String> {
-    let (server, key) = {
+    let watched = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
-        (
-            sync_monitor::server_url(&db)?,
-            sync_monitor::monitor_key(&db)?,
-        )
+        sync_monitor::watched(&db)?
     };
-    let Some(server) = server else {
+    let Some((server, key)) = watched else {
         return Ok(None);
     };
     let check = tauri::async_runtime::spawn_blocking(move || {
@@ -820,8 +819,9 @@ fn sync_monitor_state(state: State<'_, AppState>) -> Result<sync_monitor::State,
     sync_monitor::state(&db, now_ms())
 }
 
-/// Saves the open problems and new alert events, and shows a desktop
-/// notification for each event in `notify`.
+/// Saves the open problems and delivers new alerts to the Sync server thread
+/// (its Notify step posts them to the Inbox and the phone), and shows a
+/// desktop notification for each one in `notify` it took: once per problem.
 #[tauri::command]
 fn sync_monitor_apply(
     app: tauri::AppHandle,
@@ -830,13 +830,24 @@ fn sync_monitor_apply(
     events: Vec<sync_monitor::Event>,
     notify: Vec<sync_monitor::Event>,
 ) -> Result<(), String> {
-    let inserted = {
-        let mut db = state.db.lock().map_err(|e| e.to_string())?;
-        sync_monitor::apply(&mut db, &problems, &events)?
+    let mut notices = vec![];
+    let applied = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        sync_monitor::apply(
+            &db,
+            &pipeline_commands::session_root(),
+            &problems,
+            &events,
+            &mut notices,
+        )?
     };
+    pipelines::announce(notices);
+    for run in &applied.started {
+        pipelines::kick(run);
+    }
     use tauri_plugin_notification::NotificationExt;
-    // Only events recorded just now: a repeat never notifies twice.
-    for event in notify.iter().filter(|e| inserted.contains(&e.id)) {
+    // Only alerts delivered just now: a repeat never notifies twice.
+    for event in notify.iter().filter(|e| applied.delivered.contains(&e.id)) {
         // A refused permission leaves the Inbox and the status dot.
         let _ = app
             .notification()
@@ -846,27 +857,6 @@ fn sync_monitor_apply(
             .show();
     }
     Ok(())
-}
-
-#[tauri::command]
-fn sync_monitor_set_key(state: State<'_, AppState>, key: String) -> Result<(), String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    sync_monitor::set_monitor_key(&db, &key)
-}
-
-#[tauri::command]
-fn sync_monitor_set_thresholds(
-    state: State<'_, AppState>,
-    thresholds: serde_json::Value,
-) -> Result<(), String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    sync_monitor::set_thresholds(&db, &thresholds)
-}
-
-#[tauri::command]
-fn sync_monitor_mute(state: State<'_, AppState>, kind: String, hours: u32) -> Result<i64, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    sync_monitor::mute(&db, &kind, hours, now_ms())
 }
 
 #[tauri::command]
@@ -6722,6 +6712,10 @@ pub fn run() {
     eprintln!("[workstreams] using DB: {}", db_path.display());
 
     let conn = open_db(&db_path).expect("Failed to initialize database");
+    // The app-wide monitors become Pipeline threads (monitors as pipelines).
+    if let Some(home) = dirs::home_dir() {
+        monitor_migration::migrate_all(&conn, &home);
+    }
     // Triages left running died with the app (ADR 047); before the poller
     // can start new ones.
     if let Err(error) = pipeline_triage::interrupt_running(&conn, &pipeline_digest::Clock::system())
@@ -6923,9 +6917,6 @@ pub fn run() {
             sync_monitor_check,
             sync_monitor_state,
             sync_monitor_apply,
-            sync_monitor_set_key,
-            sync_monitor_set_thresholds,
-            sync_monitor_mute,
             sync_monitor_set_read,
             planning_set_orphan_days,
             planning_ktlo,

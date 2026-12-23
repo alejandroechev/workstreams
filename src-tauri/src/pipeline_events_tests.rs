@@ -614,3 +614,54 @@ mod process {
         std::fs::remove_dir_all(&root).ok();
     }
 }
+
+fn sync_problem(kind: &str, key: &str, at: i64) -> Event {
+    Event {
+        source: "sync_problem".into(),
+        subject: "server".into(),
+        dedup_key: key.into(),
+        title: format!("Sync server {kind}"),
+        payload: serde_json::json!({ "kind": kind, "detail": "What to check." }),
+        at,
+    }
+}
+
+/// C3: a kind muted in a thread's settings delivers nothing to it, until the mute ends.
+#[test]
+fn a_kind_muted_in_a_thread_delivers_nothing_to_it() {
+    let conn = db();
+    let root = temp_root();
+    let mut config = thread(&conn, "sync", "sync-server", &[]);
+    config.mutes.insert("doc_size".into(), T0 + HOUR);
+    pipelines::set_config(&conn, "sync", &config).unwrap();
+    let muted = deliver_event(
+        &conn,
+        &root,
+        &sync_problem("doc_size:abc", "doc_size:abc-1-started", T0),
+        &mut vec![],
+    )
+    .unwrap();
+    assert_eq!(muted.muted, ["sync"]);
+    assert!(muted.queued.is_empty());
+    assert_eq!(
+        count(&conn, "SELECT COUNT(*) FROM monitor_events"),
+        0,
+        "nothing is kept"
+    );
+    let other = deliver_event(
+        &conn,
+        &root,
+        &sync_problem("cpu", "cpu-1-started", T0),
+        &mut vec![],
+    )
+    .unwrap();
+    assert_eq!(other.queued, ["sync"]);
+    let later = deliver_event(
+        &conn,
+        &root,
+        &sync_problem("doc_size:abc", "doc_size:abc-2-started", T0 + 2 * HOUR),
+        &mut vec![],
+    )
+    .unwrap();
+    assert_eq!(later.queued, ["sync"], "the mute has ended");
+}

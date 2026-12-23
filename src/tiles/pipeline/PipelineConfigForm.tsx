@@ -1,4 +1,4 @@
-import type { CSSProperties } from "react";
+import { useState, type CSSProperties } from "react";
 import { PlusIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import {
   addEventPrompt,
@@ -8,6 +8,8 @@ import {
   eventSubject,
   isSkipped,
   MODEL_SUGGESTIONS,
+  MONITOR_MUTES,
+  muteFor,
   PHONE_LABELS,
   quickAdd,
   quickAddsFor,
@@ -23,6 +25,7 @@ import {
   type StepState,
 } from "../../domain/pipelines";
 import { buttonStyle, inputStyle } from "../../schedules/styles";
+import { DEFAULT_THRESHOLDS, THRESHOLD_LABELS, type SyncThresholds } from "../../domain/sync-monitor";
 
 const sectionLabel: CSSProperties = { display: "block", color: "#a6adc8", fontSize: 10, textTransform: "uppercase", letterSpacing: "0.05em", margin: "12px 0 4px" };
 const hintStyle: CSSProperties = { color: "#6c7086", fontSize: 11 };
@@ -46,10 +49,12 @@ const LIMIT_FIELDS: Array<[keyof Limits, string, string]> = [
  * run and which gates wait for you, each prompt step's model, whether the
  * agent may stop and ask, phone notices, and event prompts. A thread that
  * runs on events also shows its trigger, its limits and each step's
- * notify-when (monitors).
+ * notify-when (monitors), and a monitor thread its mutes and thresholds.
  */
 export function PipelineConfigForm({ config, onChange, stepStates = {} }: Props) {
+  const [now] = useState(() => Date.now());
   const set = (patch: Partial<PipelineConfig>) => onChange({ ...config, ...patch });
+  const mutes = config.template.trigger ? MONITOR_MUTES[config.template.trigger.event] : undefined;
   const steps = config.template.steps;
   const setEvent = (index: number, patch: Partial<{ when: EventWhen; text: string }>) =>
     set({ events: config.events.map((e, i) => (i === index ? { ...e, ...patch } : e)) });
@@ -126,6 +131,52 @@ export function PipelineConfigForm({ config, onChange, stepStates = {} }: Props)
           </>
         );
       })()}
+      {mutes && (
+        <>
+          <span style={sectionLabel}>Mutes</span>
+          <div style={{ ...hintStyle, marginBottom: 6 }}>A muted kind posts nothing for {mutes.hours} hours. Mute all on the Inbox still silences everything.</div>
+          <div data-testid="pipeline-config-mutes" style={{ ...cardStyle, display: "grid", gridTemplateColumns: "1fr auto auto", gap: "4px 10px", alignItems: "center" }}>
+            {mutes.kinds.map((kind) => {
+              const until = config.mutes?.[kind.id] ?? 0;
+              const on = until > now;
+              return (
+                <div key={kind.id} style={{ display: "contents" }}>
+                  <span>{kind.label}</span>
+                  {on
+                    ? <span data-testid={`pipeline-config-muted-${kind.id}`} style={hintStyle}>muted until {new Date(until).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</span>
+                    : <span />}
+                  <button type="button" data-testid={`pipeline-config-mute-${kind.id}`} style={{ ...buttonStyle, padding: "1px 6px" }}
+                    onClick={() => onChange(on ? muteFor(config, kind.id, Date.now(), null) : muteFor(config, kind.id, Date.now()))}>
+                    {on ? "Unmute" : `Mute ${mutes.hours} h`}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+      {config.template.trigger?.event === "sync_problem" && (
+        <>
+          <span style={sectionLabel}>Thresholds</span>
+          <div style={{ ...hintStyle, marginBottom: 6 }}>Empty: the default. Values exactly at a threshold don't alert.</div>
+          <div data-testid="pipeline-config-thresholds" style={{ ...cardStyle, display: "grid", gridTemplateColumns: "1fr 90px", gap: "4px 10px", alignItems: "center" }}>
+            {(Object.keys(DEFAULT_THRESHOLDS) as Array<keyof SyncThresholds>).map((key) => (
+              <label key={key} style={{ display: "contents" }}>
+                <span>{THRESHOLD_LABELS[key]}</span>
+                <input type="number" min={0} data-testid={`pipeline-config-threshold-${key}`} aria-label={THRESHOLD_LABELS[key]}
+                  placeholder={String(DEFAULT_THRESHOLDS[key])} value={config.thresholds?.[key] ?? ""}
+                  onChange={(e) => {
+                    const thresholds = { ...(config.thresholds ?? {}) };
+                    if (e.target.value.trim() === "") delete thresholds[key];
+                    else thresholds[key] = Number(e.target.value);
+                    set({ thresholds });
+                  }}
+                  onKeyDown={(e) => e.stopPropagation()} style={inputStyle} />
+              </label>
+            ))}
+          </div>
+        </>
+      )}
       {(config.template.trigger || Object.keys(config.stepNotify ?? {}).length > 0 || steps.some((st) => st.type === "prompt" && st.notify)) && (
         <>
           <span style={sectionLabel}>Notify</span>

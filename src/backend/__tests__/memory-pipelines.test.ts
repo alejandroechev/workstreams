@@ -415,4 +415,16 @@ describe("monitor events (mirror of pipeline_events.rs)", () => {
     expect((await backend.pipelines().settings(again.workstreamId))?.config.trigger).toBeUndefined();
     expect(await backend.pipelines().runs(again.workstreamId)).toHaveLength(1);
   });
+
+  it("a kind muted in a thread's settings delivers nothing to it, until the mute ends (C3)", async () => {
+    const t0 = Date.now();
+    const sync = { ...defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "sync-server")!), mutes: { doc_size: t0 + 1000 } };
+    const { ws, p } = await thread(sync);
+    p.setScript([{ outcome: "hold" }]);
+    const problem = (kind: string, key: string, at: number) => ({ source: "sync_problem" as const, subject: "server", dedupKey: key, title: `Sync ${kind}`, payload: { kind }, at });
+    expect(await p.deliverEvent(problem("doc_size:abc", "d1", t0))).toMatchObject({ queued: [], muted: [ws.id] });
+    expect(await p.events(ws.id)).toEqual([]);
+    expect((await p.deliverEvent(problem("cpu", "c1", t0))).queued).toEqual([ws.id]);
+    expect((await p.deliverEvent(problem("doc_size:abc", "d2", t0 + 2000))).queued).toEqual([ws.id]);
+  });
 });

@@ -261,6 +261,14 @@ pub struct Config {
     /// A run's events (set when it starts; not part of the saved settings).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub batch: Vec<BatchEvent>,
+    /// A monitor thread's mutes: an event kind (its payload's `kind`, up to a
+    /// `:`) → muted until (ms since the epoch). A muted event isn't delivered.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mutes: BTreeMap<String, i64>,
+    /// A monitor thread's thresholds, read by its source (the sync server's
+    /// rules); empty means the source's defaults.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub thresholds: BTreeMap<String, f64>,
 }
 
 impl Config {
@@ -297,6 +305,32 @@ impl Config {
             limits: None,
             step_notify: BTreeMap::new(),
             batch: vec![],
+            mutes: BTreeMap::new(),
+            thresholds: BTreeMap::new(),
+        }
+    }
+
+    /// Whether events of `kind` (`doc_size:abc` counts as `doc_size`) are muted at `at`.
+    pub fn muted(&self, kind: &str, at: i64) -> bool {
+        let base = kind.split(':').next().unwrap_or(kind);
+        self.mutes.get(base).is_some_and(|until| *until > at)
+    }
+
+    /// Takes back a secret input's value where it came back masked (an agent
+    /// read the settings with `pipeline.get` and wrote them back).
+    pub fn restore_secrets(&mut self, from: &Config) {
+        for input in self
+            .template
+            .inputs
+            .iter()
+            .filter(|i| i.secret == Some(true))
+        {
+            if self.inputs.get(&input.id).map(String::as_str) == Some(SECRET_MASK) {
+                match from.inputs.get(&input.id) {
+                    Some(old) => self.inputs.insert(input.id.clone(), old.clone()),
+                    None => self.inputs.remove(&input.id),
+                };
+            }
         }
     }
 
@@ -394,6 +428,44 @@ impl Config {
                 }
             })
             .or_else(|| self.run_model())
+    }
+}
+
+/// What a secret input's value reads as outside the app.
+pub const SECRET_MASK: &str = "••••••";
+
+/// Hides every secret input's value in a JSON document (any pipeline config
+/// in it: settings, runs), so the agent CLI never shows a key.
+pub fn mask_secrets(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let secret: Vec<String> = map
+                .get("template")
+                .and_then(|t| t.get("inputs"))
+                .and_then(|i| i.as_array())
+                .map(|inputs| {
+                    inputs
+                        .iter()
+                        .filter(|i| i.get("secret").and_then(|s| s.as_bool()) == Some(true))
+                        .filter_map(|i| i.get("id").and_then(|id| id.as_str()).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(serde_json::Value::Object(inputs)) = map.get_mut("inputs") {
+                for id in &secret {
+                    if let Some(v) = inputs.get_mut(id) {
+                        if v.as_str().is_some_and(|s| !s.is_empty()) {
+                            *v = serde_json::Value::String(SECRET_MASK.into());
+                        }
+                    }
+                }
+            }
+            for child in map.values_mut() {
+                mask_secrets(child);
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(mask_secrets),
+        _ => {}
     }
 }
 
@@ -924,6 +996,18 @@ pub fn validate_config(config: &Config) -> Vec<String> {
         if !(1..=1000).contains(&limits.keep_runs) {
             problems.push("Keep 1 to 1000 past runs.".to_string());
         }
+    }
+    if (!config.mutes.is_empty() || !config.thresholds.is_empty())
+        && config.template.trigger.is_none()
+    {
+        problems.push("Mutes and thresholds are for a template that runs on events.".to_string());
+    }
+    if config
+        .thresholds
+        .values()
+        .any(|v| !v.is_finite() || *v < 0.0)
+    {
+        problems.push("A threshold must be a number of 0 or more.".to_string());
     }
     for (id, rule) in &config.step_notify {
         match config.step(id).filter(|s| s.is_prompt()) {
@@ -1540,5 +1624,62 @@ mod tests {
             ["This template doesn't run on events."]
         );
         assert_eq!(format_events(&[]), "(no events)");
+    }
+
+    fn sync_server() -> PipelineTemplate {
+        builtins()
+            .into_iter()
+            .find(|t| t.id == "sync-server")
+            .unwrap()
+    }
+
+    #[test]
+    fn a_monitor_thread_mutes_an_event_kind_until_a_time() {
+        let mut config = Config::new(sync_server(), BTreeMap::new());
+        config.mutes.insert("doc_size".into(), 1_000);
+        assert!(config.muted("doc_size:abc", 999));
+        assert!(config.muted("doc_size", 999));
+        assert!(!config.muted("doc_size:abc", 1_000), "the mute has ended");
+        assert!(!config.muted("cpu", 0));
+        assert!(validate_config(&config).is_empty());
+        config.thresholds.insert("cpuPercent".into(), -1.0);
+        assert_eq!(
+            validate_config(&config),
+            ["A threshold must be a number of 0 or more."]
+        );
+        let mut plain = Config::new(
+            builtins().remove(0),
+            [("prompt".to_string(), "x".to_string())].into(),
+        );
+        plain.mutes.insert("cpu".into(), 5);
+        assert_eq!(
+            validate_config(&plain),
+            ["Mutes and thresholds are for a template that runs on events."]
+        );
+    }
+
+    #[test]
+    fn secret_inputs_are_masked_and_a_masked_value_written_back_keeps_the_old_one() {
+        let config = Config::new(
+            sync_server(),
+            [("key".to_string(), "s3cret".to_string())].into(),
+        );
+        let mut shown =
+            serde_json::json!({ "pipeline": { "config": config }, "runs": [{ "config": config }] });
+        mask_secrets(&mut shown);
+        let text = shown.to_string();
+        assert!(!text.contains("s3cret"), "{text}");
+        assert_eq!(shown["pipeline"]["config"]["inputs"]["key"], SECRET_MASK);
+        assert_eq!(shown["runs"][0]["config"]["inputs"]["key"], SECRET_MASK);
+        let mut back: Config = serde_json::from_value(shown["pipeline"]["config"].clone()).unwrap();
+        back.restore_secrets(&config);
+        assert_eq!(back.inputs["key"], "s3cret");
+        let mut changed = back.clone();
+        changed.inputs.insert("key".into(), "new".into());
+        changed.restore_secrets(&config);
+        assert_eq!(changed.inputs["key"], "new", "a new key is kept");
+        let mut empty = serde_json::json!({ "template": { "inputs": [{ "id": "key", "secret": true }] }, "inputs": { "key": "" } });
+        mask_secrets(&mut empty);
+        assert_eq!(empty["inputs"]["key"], "", "an empty key stays empty");
     }
 }

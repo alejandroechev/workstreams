@@ -11,7 +11,7 @@ import type { PairBoardsPort, PairPilotPort } from "../domain/pair-pilot/types";
 import { tauriTopics, type TopicsPort } from "./topics-port";
 import type { PrInboxSnapshot, PrWatchMode, PrInboxMute } from "../domain/pr-inbox";
 import type { BranchScope, PipelineMode, PipelineStatus } from "../domain/pipeline-inbox";
-import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem, SyncThresholds } from "../domain/sync-monitor";
+import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem } from "../domain/sync-monitor";
 import type { InboxMuteState } from "../domain/inbox-mute";
 import type { TriageOpened, TriageSetting } from "../domain/pipeline-triage";
 import type { Change, KtloFeature, OrphanHidden, OrphanReport, PlanningConnection, PlanningData, PlanningState, PublishResult } from "../domain/planning";
@@ -79,18 +79,6 @@ export class TauriBackend implements Backend {
 
   async syncMonitorApply(problems: SyncProblem[], events: SyncEvent[], notify: SyncEvent[]): Promise<void> {
     await invoke("sync_monitor_apply", { problems, events, notify });
-  }
-
-  async syncMonitorSetKey(key: string): Promise<void> {
-    await invoke("sync_monitor_set_key", { key });
-  }
-
-  async syncMonitorSetThresholds(thresholds: Partial<SyncThresholds>): Promise<void> {
-    await invoke("sync_monitor_set_thresholds", { thresholds });
-  }
-
-  async syncMonitorMute(kind: string, hours: number): Promise<number> {
-    return invoke<number>("sync_monitor_mute", { kind, hours });
   }
 
   async syncMonitorSetRead(id: string, isRead: boolean): Promise<void> {

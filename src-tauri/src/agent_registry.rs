@@ -527,7 +527,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "sync.status",
         log_params: &[],
-        summary: "The sync server's monitored state (ADR 040): whether one is configured, the latest check and vitals, open problems and active mutes",
+        summary: "The sync server's monitored state (ADR 040): whether a Sync server thread watches it (workstreamId), the latest check and vitals, open problems and the thread's active mutes",
         requires_identity: true,
         destructive: false,
         handler: sync_status,
@@ -543,7 +543,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "sync.mute",
         log_params: &["kind", "hours"],
-        summary: "Mute a sync server problem kind's alerts (params: kind = unreachable | cpu | memory | disk | logins | doc_size | doc_growth, hours = default 24)",
+        summary: "Mute a sync server problem kind's alerts in the Sync server thread's settings (params: kind = unreachable | cpu | memory | disk | logins | doc_size | doc_growth, hours = default 24)",
         requires_identity: true,
         destructive: false,
         handler: sync_mute,
@@ -1728,7 +1728,7 @@ fn sync_error(message: String) -> AgentError {
     AgentError::new(
         "SYNC_MONITOR",
         message,
-        "Check Settings → Sync server monitoring.",
+        "The sync server is watched by a Sync server thread: start one with pipeline.start template=sync-server, and configure it there.",
     )
 }
 
@@ -1742,6 +1742,7 @@ fn sync_status(
         "configured": state.configured,
         "server_url": state.server_url,
         "has_key": state.has_key,
+        "workstreamId": state.workstream_id,
         "latest": state.checks.last(),
         "problems": state.problems,
         "mutes": state.mutes,
@@ -1772,11 +1773,12 @@ fn sync_mute(
         None | Some(serde_json::Value::Null) => 24,
         Some(_) => param_i64(params, "hours")?.clamp(0, i64::from(u32::MAX)) as u32,
     };
-    let until = crate::sync_monitor::mute(context.db, &kind, hours, crate::sync_monitor_now())
-        .map_err(sync_error)?;
+    let (workstream, until) =
+        crate::sync_monitor::mute(context.db, &kind, hours, crate::sync_monitor_now())
+            .map_err(sync_error)?;
     Ok(CommandOutcome::changed(
-        serde_json::json!({ "kind": crate::sync_monitor::base_kind(&kind), "until": until }),
-        StateChange::new("sync", "mutes", "changed"),
+        serde_json::json!({ "kind": crate::sync_monitor::base_kind(&kind), "until": until, "workstreamId": workstream }),
+        StateChange::new("workstream", &workstream, "updated"),
     ))
 }
 
@@ -5620,7 +5622,7 @@ mod tests {
     /// no longer knows me", because only one of them is fixed by restarting.
     #[test]
     fn sync_commands_report_history_and_mute() {
-        let mut db = memory_db();
+        let db = memory_db();
         let caller = agent("tile-1", "ws-own");
         let off = call(&db, &caller, "sync.status", serde_json::Value::Null)
             .unwrap()
@@ -5629,6 +5631,30 @@ mod tests {
         db.execute(
             "INSERT INTO settings (key, value) VALUES ('companion.server_url', 'https://sync.example')",
             [],
+        )
+        .unwrap();
+        let no_thread = call(
+            &db,
+            &caller,
+            "sync.mute",
+            serde_json::json!({"kind": "cpu"}),
+        )
+        .unwrap_err();
+        assert_eq!(no_thread.code, "SYNC_MONITOR");
+        // The Sync server thread, where the monitor is configured now.
+        db.execute(
+            "INSERT INTO workstreams (id, name, directory, mode, created_at, updated_at) VALUES ('ws-sync', 'Sync server', '/w', 'pipeline', 'x', 'x')",
+            [],
+        )
+        .unwrap();
+        let template = crate::pipeline_templates::builtins()
+            .into_iter()
+            .find(|t| t.id == "sync-server")
+            .unwrap();
+        crate::pipelines::set_config(
+            &db,
+            "ws-sync",
+            &crate::pipeline_templates::Config::new(template, Default::default()),
         )
         .unwrap();
         let now = crate::sync_monitor_now();
@@ -5665,12 +5691,20 @@ mod tests {
             message: "CPU 92%".into(),
             hint: "h".into(),
         };
-        crate::sync_monitor::apply(&mut db, &[problem], &[]).unwrap();
+        crate::sync_monitor::apply(
+            &db,
+            std::path::Path::new("/nonexistent"),
+            &[problem],
+            &[],
+            &mut vec![],
+        )
+        .unwrap();
 
         let status = call(&db, &caller, "sync.status", serde_json::Value::Null)
             .unwrap()
             .data;
         assert_eq!(status["configured"], true);
+        assert_eq!(status["workstreamId"], "ws-sync");
         assert_eq!(status["latest"]["vitals"]["box"]["cpuPercent"], 92.0);
         assert_eq!(status["problems"][0]["kind"], "cpu");
         let history = call(
@@ -5694,6 +5728,11 @@ mod tests {
             .unwrap()
             .data;
         assert!(status["mutes"]["cpu"].as_i64().is_some());
+        let saved = crate::pipelines::pipeline(&db, "ws-sync").unwrap().unwrap();
+        assert!(
+            saved.config.mutes.contains_key("cpu"),
+            "in the thread's settings"
+        );
         assert!(call(
             &db,
             &caller,

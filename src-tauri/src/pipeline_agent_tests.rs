@@ -385,3 +385,36 @@ fn a_monitor_thread_is_made_configured_fed_and_read_through_the_cli() {
         .message
         .contains("doesn't run on events"));
 }
+
+/// The Sync server thread's monitor key never shows in the CLI's output, and
+/// writing the masked value back keeps the key.
+#[test]
+fn a_secret_input_is_masked_in_the_cli_and_kept_when_written_back_masked() {
+    let db = db();
+    let saved = call(
+        &db,
+        "pipeline.start",
+        json!({ "workstream": "digest", "template": "sync-server", "inputs": "{\"key\":\"s3cret\"}" }),
+    )
+    .unwrap();
+    assert!(!saved.data.to_string().contains("s3cret"), "{}", saved.data);
+    let got = call(&db, "pipeline.get", json!({ "workstream": "w2" })).unwrap();
+    assert!(!got.data.to_string().contains("s3cret"), "{}", got.data);
+    assert_eq!(
+        got.data["pipeline"]["config"]["inputs"]["key"],
+        templates::SECRET_MASK
+    );
+    call(
+        &db,
+        "pipeline.start",
+        json!({ "workstream": "w2", "template": "sync-server", "inputs": got.data["pipeline"]["config"]["inputs"].to_string(),
+                "config": { "mutes": { "cpu": 99 } } }),
+    )
+    .unwrap();
+    let kept = crate::pipelines::pipeline(&db, "w2").unwrap().unwrap();
+    assert_eq!(kept.config.inputs["key"], "s3cret");
+    assert_eq!(
+        kept.config.mutes["cpu"], 99,
+        "mutes are set like any setting"
+    );
+}

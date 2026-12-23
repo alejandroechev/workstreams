@@ -77,12 +77,15 @@ export interface SyncThresholds {
 }
 
 export interface SyncMonitorState {
+  /** The companion's server is set and a Sync server thread watches it. */
   configured: boolean;
   server_url: string | null;
   has_key: boolean;
   thresholds: Partial<SyncThresholds>;
-  /** Base problem kind → muted until (ms). */
+  /** Base problem kind → muted until (ms), from the thread's settings. */
   mutes: Record<string, number>;
+  /** The Sync server thread, where the monitor is configured (the status dot opens it). */
+  workstream_id: string | null;
   checks: SyncCheck[];
   problems: SyncProblem[];
   events: SyncEvent[];
@@ -150,7 +153,7 @@ const cpuOf = (v: SyncVitals) => v.box.cpuPercent ?? v.process.cpuPercent;
 
 const HINTS = {
   unreachable: "Every app that syncs is affected. On the VPS check `docker compose ps` and the server's CPU: a client pushing a document with a huge history can stall it.",
-  cpu: "A client may be syncing a document with a huge history: see Largest documents in the Sync server panel, and which app grew.",
+  cpu: "A client may be syncing a document with a huge history: see the largest documents and which app grew (`workstreams agent call sync.status`).",
   memory: "The server may be loading a large document, or the box is short on RAM. Restart the sync server; if it recurs, find the growing document.",
   disk: "Blobs and documents fill the data volume: check /data on the VPS (`du -sh /data/*`).",
   logins: "Devices are being refused: their tokens aren't accepted. Check data/devices.json on the server (and devices.json.bak).",

@@ -147,13 +147,18 @@ describe("WorkstreamSidebar Planning entry", () => {
     expect(onOpenPlanning).toHaveBeenCalled();
   });
 
-  it("shows the sync server's state as a dot and opens its panel", () => {
+  it("shows the sync server's state as a dot and opens its thread", () => {
     const onOpenSync = vi.fn();
-    renderSidebar({ onOpenSync, syncLevel: "critical" });
+    renderSidebar({ onOpenSync, syncLevel: "critical", syncThread: true });
     const button = screen.getByTestId("sync-status-button");
     expect(button).toHaveAttribute("data-level", "critical");
-    expect(button).toHaveAttribute("title", expect.stringContaining("every app that syncs"));
+    expect(button).toHaveAttribute("title", expect.stringContaining("every app that syncs — open its thread"));
     fireEvent.click(button);
     expect(onOpenSync).toHaveBeenCalled();
+  });
+
+  it("offers to start a Sync server thread when there is none", () => {
+    renderSidebar({ onOpenSync: vi.fn(), syncLevel: "off", syncThread: false });
+    expect(screen.getByTestId("sync-status-button")).toHaveAttribute("title", expect.stringContaining("start a Sync server thread"));
   });
 });

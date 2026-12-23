@@ -30,7 +30,7 @@ interface Props {
   onResetMutes?: () => Promise<unknown>;
   /** Opens the Pipelines manager (ADR 038). */
   onOpenPipelines?: () => void;
-  /** Sync server alerts (ADR 040), newest first. */
+  /** Sync server alerts recorded before the Sync server thread (ADR 040), newest first. */
   syncEvents?: SyncEvent[];
   onSyncRead?: (id: string, isRead: boolean) => Promise<void>;
   /** Triage now (ADR 047): a headless triage of a failed run or a failure report (by its id). */
@@ -497,7 +497,7 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onReset
             <section data-testid="inbox-section-sync">
               {kind === "all" && <h2 style={sectionHeadingStyle}>Sync server</h2>}
               {kind === "sync" && syncEvents.length === 0 && (
-                <p style={emptyStyle}>No sync server alerts. Open Sync server in the sidebar to see its state.</p>
+                <p style={emptyStyle}>No older sync server alerts. New ones come from the Sync server thread (Sync server in the sidebar).</p>
               )}
               <ul style={{ listStyle: "none", margin: 0, padding: "0 12px", display: "grid", gap: 6 }}>
                 {visibleSync.map((e) => (
