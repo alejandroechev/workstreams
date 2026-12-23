@@ -55,29 +55,6 @@ export function compareNames(left: string, right: string): number {
   });
 }
 
-/**
- * What the list is showing.
- *
- * Named for what each stop actually does, because the obvious labels would lie.
- * "Live / Live+Idle / All" reads as one scale, but live-vs-idle is a *runtime*
- * fact — are this workstream's tiles loaded right now? — while archived is a
- * persisted status. Restarting the app makes everything idle and archives
- * nothing, so presenting them as one axis mis-describes the thing.
- */
-export type ListFilter = "loaded" | "not_archived" | "all";
-
-export const LIST_FILTERS: readonly ListFilter[] = [
-  "loaded",
-  "not_archived",
-  "all",
-] as const;
-
-export const LIST_FILTER_LABELS: Record<ListFilter, string> = {
-  loaded: "Loaded",
-  not_archived: "Not archived",
-  all: "All",
-};
-
 const ARCHIVED_STATUSES: ReadonlySet<Workstream["status"]> = new Set([
   "archived",
   "archiving",
@@ -96,24 +73,21 @@ const ALWAYS_VISIBLE: ReadonlySet<Workstream["status"]> = new Set([
   "create_failed",
 ]);
 
-/** Whether a workstream passes the current filter. */
+/**
+ * Whether a workstream shows in the sidebar. Archived ones don't (an archived
+ * workstream of an active topic is reached from the topic's page), except
+ * while its worktree is still being removed: that progress, and a removal that
+ * failed, have no other place to show. "Loaded" narrows the rest to those
+ * whose tiles are open right now.
+ */
 export function matchesFilter(
   workstream: Workstream,
-  filter: ListFilter,
+  loadedOnly: boolean,
   loadedWsIds: ReadonlySet<string> | undefined | null,
 ): boolean {
-  if (ALWAYS_VISIBLE.has(workstream.status)) return true;
-  const archived = ARCHIVED_STATUSES.has(workstream.status);
-  switch (filter) {
-    case "all":
-      return true;
-    case "not_archived":
-      return !archived;
-    case "loaded":
-      // Archived workstreams are never loaded, so this is narrower than
-      // "not archived" rather than a different axis of it.
-      return !archived && !!loadedWsIds?.has(workstream.id);
-  }
+  if (ALWAYS_VISIBLE.has(workstream.status) || workstream.status === "archiving") return true;
+  if (ARCHIVED_STATUSES.has(workstream.status)) return false;
+  return !loadedOnly || !!loadedWsIds?.has(workstream.id);
 }
 
 /** One line of the list: a topic, and the workstreams of it that show. */
@@ -125,7 +99,10 @@ export interface TopicRow {
 export interface TopicListInput {
   topics: readonly Topic[];
   workstreams: readonly Workstream[];
-  filter: ListFilter;
+  /** Only workstreams whose tiles are open now (the Loaded chip). */
+  loadedOnly?: boolean;
+  /** Shown whatever else holds: an archived one whose worktree removal failed. */
+  alwaysShow?: ReadonlySet<string>;
   /** Show only topics with this tag; `null` for all. */
   tagId?: string | null;
   search?: string;
@@ -134,12 +111,15 @@ export interface TopicListInput {
 }
 
 /**
- * The list, flat and by name. A topic shows when one of its workstreams does.
- * One with none of its own left to show (they are all archived, but it has a
- * log) still shows under Not archived, or it could never be picked back up.
+ * The list, flat and by name. A topic shows when one of its workstreams does;
+ * an archived topic never does. An active topic with no workstream left (they
+ * were deleted, but it has a log) still shows, or it could never be picked
+ * back up.
  */
 export function topicRows(input: TopicListInput): TopicRow[] {
-  const { topics, workstreams, filter, tagId = null, search = "", loadedWsIds, repoName } = input;
+  const { topics, workstreams, loadedOnly = false, alwaysShow, tagId = null, search = "", loadedWsIds, repoName } = input;
+  // Nothing hides these: they need doing something about, and show nowhere else.
+  const needsYou = (ws: Workstream) => ws.status === "create_failed" || ws.status === "archiving" || !!alwaysShow?.has(ws.id);
   const byTopic = new Map<string, Workstream[]>();
   for (const ws of workstreams) {
     const siblings = byTopic.get(ws.topic_id);
@@ -155,14 +135,14 @@ export function topicRows(input: TopicListInput): TopicRow[] {
   for (const ws of unknown) byTopic.set(`ws:${ws.id}`, [ws]);
   for (const topic of [...topics, ...unknown.map(placeholderTopic)]) {
     const members = byTopic.get(topic.id) ?? [];
+    if (topic.status === "archived" && !members.some(needsYou)) continue;
     const named = isSearching(search) && topic.name.toLowerCase().includes(needle);
     const tagged = tagId === null || topic.tag_ids.includes(tagId);
     const shown = members.filter((ws) =>
-      // A failed creation has no other signal in the app, so nothing hides it.
-      ws.status === "create_failed" ||
-      (tagged && matchesFilter(ws, filter, loadedWsIds) && (named || matchesText(ws, search, repoName))));
-    const quiet = tagged && filter !== "loaded" && (filter === "all" || topic.status === "active") && (named || !isSearching(search))
-      && !members.some((ws) => ws.status !== "archived" && ws.status !== "archiving");
+      // A failed creation or worktree removal has no other signal in the app, so nothing hides it.
+      needsYou(ws) ||
+      (tagged && matchesFilter(ws, loadedOnly, loadedWsIds) && (named || matchesText(ws, search, repoName))));
+    const quiet = tagged && !loadedOnly && (named || !isSearching(search)) && members.length === 0;
     if (shown.length > 0 || quiet) {
       rows.push({ topic, workstreams: shown.sort((a, b) => compareNames(a.name, b.name)) });
     }

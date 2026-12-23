@@ -78,25 +78,35 @@ describe("WorkstreamSidebar unified list", () => {
     }
   });
 
-  it("filters to loaded workstreams only", () => {
+  it("the Loaded chip shows loaded workstreams only, and remembers it", () => {
     renderSidebar([mkWs("a"), mkWs("b")], new Set(["a"]));
+    expect(screen.queryByTestId("ws-list-filter")).not.toBeInTheDocument();
+    const chip = screen.getByTestId("ws-filter-loaded");
+    expect(chip).toHaveAttribute("aria-pressed", "false");
 
-    fireEvent.click(screen.getByTestId("ws-list-filter-loaded"));
+    fireEvent.click(chip);
+    expect(chip).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByText("a")).toBeInTheDocument();
     expect(screen.queryByText("b")).not.toBeInTheDocument();
+    expect(localStorage.getItem("ws-sidebar-loaded-only")).toBe("1");
+
+    fireEvent.click(chip);
+    expect(screen.getByText("b")).toBeInTheDocument();
   });
 
-  it("hides archived until the All filter, then shows them dimmed", () => {
+  it("carries the old Loaded stop over to the chip", () => {
+    localStorage.setItem("ws-sidebar-list-filter", "loaded");
+    renderSidebar([mkWs("a"), mkWs("b")], new Set(["a"]));
+    expect(screen.getByTestId("ws-filter-loaded")).toHaveAttribute("aria-pressed", "true");
+    localStorage.clear();
+  });
+
+  it("never shows an archived workstream", () => {
     renderSidebar([mkWs("a"), mkWs("b", { status: "archived" })], new Set());
-
     expect(screen.queryByText("b")).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByTestId("ws-list-filter-all"));
-    expect(screen.getByText("b")).toBeInTheDocument();
-    const archived = screen
-      .getAllByTestId("workstream-item")
-      .find((row) => row.getAttribute("data-workstream-id") === "b");
-    expect(archived).toHaveAttribute("data-archived", "true");
+    fireEvent.click(screen.getByTestId("ws-filter-loaded"));
+    expect(screen.queryByText("b")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("ws-filter-loaded"));
   });
 
   /**
@@ -106,7 +116,7 @@ describe("WorkstreamSidebar unified list", () => {
   it("never hides a failed creation, even under the narrowest filter", () => {
     renderSidebar([mkWs("a"), mkWs("broken", { status: "create_failed" })], new Set());
 
-    fireEvent.click(screen.getByTestId("ws-list-filter-loaded"));
+    fireEvent.click(screen.getByTestId("ws-filter-loaded"));
     expect(screen.getByText("broken")).toBeInTheDocument();
     expect(screen.queryByText("a")).not.toBeInTheDocument();
   });

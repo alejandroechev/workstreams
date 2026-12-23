@@ -12,9 +12,6 @@ import {
   matchesFilter,
   tagColor,
   topicRows,
-  LIST_FILTERS,
-  LIST_FILTER_LABELS,
-  type ListFilter,
   type Tag,
   type Topic,
   type TopicRow, relatives } from "../domain/topics";
@@ -25,6 +22,7 @@ import { RepoManagerModal } from "./RepoManagerModal";
 import type { ProvisioningState } from "../domain/worktree-provisioning";
 import {
   BellAlertIcon,
+  CheckIcon,
   EllipsisHorizontalIcon,
   MoonIcon,
   PlusIcon,
@@ -318,18 +316,24 @@ export default function WorkstreamSidebar({
   // A deleted tag must not leave the list filtered by nothing you can see.
   const tagId = tags.some((t) => t.id === tagFilter) ? tagFilter : null;
 
-  const [listFilter, setListFilter] = useState<ListFilter>(() => {
+  // The Loaded chip (as on the phone): only workstreams whose tiles are open.
+  const [loadedOnly, setLoadedOnly] = useState<boolean>(() => {
     try {
-      const raw = localStorage.getItem("ws-sidebar-list-filter");
-      if (raw && (LIST_FILTERS as readonly string[]).includes(raw)) return raw as ListFilter;
-    } catch { /* fall through */ }
-    return "not_archived";
+      const raw = localStorage.getItem("ws-sidebar-loaded-only");
+      if (raw !== null) return raw === "1";
+      // The old Loaded stop carries over.
+      return localStorage.getItem("ws-sidebar-list-filter") === "loaded";
+    } catch {
+      return false;
+    }
   });
-  const chooseFilter = (next: ListFilter) => {
-    setListFilter(next);
-    try {
-      localStorage.setItem("ws-sidebar-list-filter", next);
-    } catch { /* persistence is best-effort */ }
+  const toggleLoaded = () => {
+    setLoadedOnly((on) => {
+      try {
+        localStorage.setItem("ws-sidebar-loaded-only", on ? "0" : "1");
+      } catch { /* persistence is best-effort */ }
+      return !on;
+    });
   };
   /**
    * Free-text filter over the list.
@@ -388,9 +392,13 @@ export default function WorkstreamSidebar({
   const repoName = (projectId: string | null) => getProject(projectId)?.name;
   const searching = isSearching(search);
   const byId = new Map(workstreams.map((w) => [w.id, w]));
-  const rows = topicRows({ topics, workstreams, filter: listFilter, tagId, search, loadedWsIds, repoName });
+  const removalFailed = new Set([...(provisioning ?? [])].filter(([, state]) => !!state.warning).map(([id]) => id));
+  const rows = topicRows({ topics, workstreams, loadedOnly, alwaysShow: removalFailed, tagId, search, loadedWsIds, repoName });
   const visibleWorkstreams = rows.flatMap((row) => row.workstreams);
-  const elsewhereCount = matchesElsewhere(workstreams, visibleWorkstreams, search, repoName);
+  // Archived workstreams aren't in the sidebar at all, so they aren't "elsewhere" either.
+  const archivedTopics = new Set(topics.filter((t) => t.status === "archived").map((t) => t.id));
+  const listable = workstreams.filter((w) => !isArchived(w) && !archivedTopics.has(w.topic_id));
+  const elsewhereCount = matchesElsewhere(listable, visibleWorkstreams, search, repoName);
   const activeWorkstreams = workstreams.filter(
     (ws) => ws.status !== "archived" && ws.status !== "archiving",
   );
@@ -935,35 +943,6 @@ export default function WorkstreamSidebar({
             )}
           </div>
         </div>
-        {LIST_FILTERS.length > 0 && (
-          <div
-            data-testid="ws-list-filter"
-            style={{ display: "flex", gap: 3, padding: "4px 4px 6px" }}
-          >
-            {LIST_FILTERS.map((option) => (
-              <button
-                key={option}
-                data-testid={`ws-list-filter-${option}`}
-                onClick={() => chooseFilter(option)}
-                aria-pressed={listFilter === option}
-                style={{
-                  flex: 1,
-                  background: listFilter === option ? "#313244" : "transparent",
-                  color: listFilter === option ? "#89b4fa" : "#6c7086",
-                  border: "none",
-                  borderRadius: 3,
-                  padding: "3px 4px",
-                  cursor: "pointer",
-                  font: "inherit",
-                  fontSize: 10,
-                }}
-                title={LIST_FILTER_LABELS[option]}
-              >
-                {LIST_FILTER_LABELS[option]}
-              </button>
-            ))}
-          </div>
-        )}
         {/* An empty list under a stop is ambiguous: nothing matches, or nothing
             matches *here*. Only the second is actionable, and only this line
             distinguishes them. */}
@@ -972,13 +951,25 @@ export default function WorkstreamSidebar({
             data-testid="ws-search-elsewhere"
             style={{ padding: "4px 6px", color: "#f9e2af", fontSize: 10 }}
           >
-            No matches in {LIST_FILTER_LABELS[listFilter]} — {elsewhereCount} under
-            another filter
+            No matches {loadedOnly ? "among loaded workstreams" : "with this tag"} — {elsewhereCount}{" "}
+            {loadedOnly ? "not loaded" : "under another tag"}
           </div>
         )}
-        {tags.length > 0 && (
-          <div data-testid="ws-tag-filter" style={{ display: "flex", flexWrap: "wrap", gap: 3, padding: "0 4px 6px", alignItems: "center" }}>
-            {[null, ...tags.slice().sort((a, b) => a.name.localeCompare(b.name))].map((tag) => {
+        {(
+          <div data-testid="ws-tag-filter" style={{ display: "flex", flexWrap: "wrap", gap: 3, padding: "4px 4px 6px", alignItems: "center" }}>
+            <button
+              type="button"
+              data-testid="ws-filter-loaded"
+              aria-pressed={loadedOnly}
+              title={loadedOnly ? "Showing loaded workstreams only" : "Show loaded workstreams only"}
+              onClick={toggleLoaded}
+              style={{ display: "inline-flex", alignItems: "center", gap: 3, background: loadedOnly ? "#89b4fa33" : "transparent", color: "#89b4fa", border: `1px solid #89b4fa${loadedOnly ? "" : "55"}`, borderRadius: 8, padding: "0 7px", fontSize: 10, lineHeight: "16px", cursor: "pointer", fontFamily: "inherit" }}
+            >
+              {loadedOnly && <CheckIcon style={{ width: 10, height: 10 }} />}
+              Loaded
+            </button>
+            {tags.length > 0 && <span aria-hidden style={{ width: 1, height: 12, background: "#45475a", margin: "0 2px" }} />}
+            {(tags.length > 0 ? [null, ...tags.slice().sort((a, b) => a.name.localeCompare(b.name))] : []).map((tag) => {
               const chosen = tagId === (tag?.id ?? null);
               const color = tag ? tagColor(tag.id) : "#a6adc8";
               return (

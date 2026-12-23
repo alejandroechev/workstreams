@@ -52,8 +52,8 @@ test.describe("workstream list", () => {
   test("the filter selection sticks and keeps open work visible", async ({ page }) => {
     await createWorkstream(page, "Open one");
 
-    await page.locator('[data-testid="ws-list-filter-loaded"]').click();
-    await expect(page.locator('[data-testid="ws-list-filter-loaded"]')).toHaveAttribute(
+    await page.locator('[data-testid="ws-filter-loaded"]').click();
+    await expect(page.locator('[data-testid="ws-filter-loaded"]')).toHaveAttribute(
       "aria-pressed",
       "true",
     );
@@ -66,13 +66,13 @@ test.describe("workstream list", () => {
     // widen again the next time the app starts.
     await page.reload();
     await page.waitForLoadState("networkidle");
-    await expect(page.locator('[data-testid="ws-list-filter-loaded"]')).toHaveAttribute(
+    await expect(page.locator('[data-testid="ws-filter-loaded"]')).toHaveAttribute(
       "aria-pressed",
       "true",
     );
   });
 
-  test("archived workstreams appear only under All, and look different", async ({ page }) => {
+  test("archived workstreams leave the list for good", async ({ page }) => {
     await createWorkstream(page, "Old work");
 
     const row = page.locator('[data-testid="workstream-item"]', { hasText: "Old work" });
@@ -85,10 +85,10 @@ test.describe("workstream list", () => {
       page.locator('[data-testid="workstream-item"]', { hasText: "Old work" }),
     ).toHaveCount(0);
 
-    await page.locator('[data-testid="ws-list-filter-all"]').click();
-    const archived = page.locator('[data-testid="workstream-item"]', { hasText: "Old work" });
-    await expect(archived).toBeVisible();
-    await expect(archived).toHaveAttribute("data-archived", "true");
+    // No filter brings them back: there is no "All" any more.
+    await expect(page.locator('[data-testid^="ws-list-filter"]')).toHaveCount(0);
+    await page.locator('[data-testid="ws-search-input"]').fill("old work");
+    await expect(page.locator('[data-testid="workstream-item"]', { hasText: "Old work" })).toHaveCount(0);
   });
 
   test("the actions menu closes on a click in the terminal, or on its own button", async ({ page }) => {

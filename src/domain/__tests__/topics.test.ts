@@ -3,11 +3,9 @@ import {
   compareNames,
   decideUnarchive,
   isSingle,
-  LIST_FILTERS,
   matchesFilter,
   tagColor,
   topicRows,
-  type ListFilter,
   type Topic,
   type TopicListInput,
 } from "../topics";
@@ -47,22 +45,40 @@ describe("topicRows", () => {
   const member = (name: string, topicId: string, status: WorkstreamStatus = "active"): Workstream =>
     ({ ...ws(name), name, status, topic_id: topicId });
   const list = (input: Partial<TopicListInput>) =>
-    topicRows({ topics: [], workstreams: [], filter: "not_archived", ...input }).map((r) => [r.topic.id, r.workstreams.map((w) => w.name).join()]);
+    topicRows({ topics: [], workstreams: [], ...input }).map((r) => [r.topic.id, r.workstreams.map((w) => w.name).join()]);
 
   it("lists topics by name, each once, with its workstreams by name", () => {
     const topics = [topic("madrid", { tag_ids: ["a", "b"] }), topic("Kaksin")];
     const workstreams = [member("Flights", "madrid"), member("airbnb", "madrid"), member("Kaksin", "Kaksin")];
     expect(list({ topics, workstreams })).toEqual([["Kaksin", "Kaksin"], ["madrid", "airbnb,Flights"]]);
     expect(list({ topics, workstreams, tagId: "b" })).toEqual([["madrid", "airbnb,Flights"]]);
-    expect(topicRows({ topics, workstreams, filter: "all" }).map(isSingle)).toEqual([true, false]);
+    expect(topicRows({ topics, workstreams }).map(isSingle)).toEqual([true, false]);
   });
 
-  it("hides archived one-offs until All, and keeps a topic that has a log", () => {
-    const topics = [topic("one-off", { status: "archived" }), topic("known", { log_count: 2 })];
-    const workstreams = [member("a", "one-off", "archived"), member("b", "known", "archived")];
-    expect(list({ topics, workstreams })).toEqual([["known", ""]]);
-    expect(list({ topics, workstreams, filter: "loaded" })).toEqual([]);
-    expect(list({ topics, workstreams, filter: "all" })).toEqual([["known", "b"], ["one-off", "a"]]);
+  it("never shows an archived topic or an archived workstream; keeps an active topic with no workstreams left", () => {
+    const topics = [
+      topic("one-off", { status: "archived" }),
+      topic("known", { status: "archived", log_count: 2 }),
+      topic("mixed"),
+      topic("kept", { log_count: 1 }),
+    ];
+    const workstreams = [
+      member("a", "one-off", "archived"),
+      member("b", "known", "archived"),
+      member("live", "mixed"),
+      member("done", "mixed", "archived"),
+    ];
+    expect(list({ topics, workstreams })).toEqual([["kept", ""], ["mixed", "live"]]);
+    expect(list({ topics, workstreams, search: "known" })).toEqual([]);
+    expect(list({ topics, workstreams, search: "done" })).toEqual([]);
+  });
+
+  it("the Loaded chip shows only workstreams whose tiles are open", () => {
+    const topics = [topic("t"), topic("u"), topic("kept", { log_count: 1 })];
+    const workstreams = [member("open", "t"), member("idle", "t"), member("other", "u")];
+    const loadedWsIds = new Set([workstreams[0].id]);
+    expect(list({ topics, workstreams, loadedOnly: true, loadedWsIds })).toEqual([["t", "open"]]);
+    expect(list({ topics, workstreams, loadedOnly: false, loadedWsIds })).toEqual([["kept", ""], ["t", "idle,open"], ["u", "other"]]);
   });
 
   it("finds by workstream, topic or repo name, within the tag and filter", () => {
@@ -76,14 +92,14 @@ describe("topicRows", () => {
   });
 
   it("shows a workstream whose topic isn't loaded, on its own", () => {
-    const rows = topicRows({ topics: [], workstreams: [member("a", "gone"), member("b", "gone")], filter: "not_archived" });
+    const rows = topicRows({ topics: [], workstreams: [member("a", "gone"), member("b", "gone")] });
     expect(rows.map((r) => [r.topic.name, isSingle(r)])).toEqual([["a", true], ["b", true]]);
   });
 
   it("never hides a failed creation", () => {
     const topics = [topic("t")];
     const workstreams = [member("broken", "t", "create_failed")];
-    expect(list({ topics, workstreams, filter: "loaded", tagId: "other", search: "zzz" })).toEqual([["t", "broken"]]);
+    expect(list({ topics, workstreams, loadedOnly: true, tagId: "other", search: "zzz" })).toEqual([["t", "broken"]]);
   });
 });
 
@@ -91,21 +107,17 @@ describe("matchesFilter", () => {
   const withStatus = (status: Workstream["status"]) => ({ ...ws("a", "Alpha"), status });
   const loaded = new Set(["a"]);
 
-  it("loaded means tiles are open, which is narrower than not archived", () => {
+  it("Loaded means tiles are open; without it every unarchived workstream shows", () => {
     const active = withStatus("active");
-    expect(matchesFilter(active, "loaded", loaded)).toBe(true);
-    expect(matchesFilter(active, "loaded", new Set())).toBe(false);
-    // Same workstream, same status — only the runtime fact differs.
-    expect(matchesFilter(active, "not_archived", new Set())).toBe(true);
+    expect(matchesFilter(active, true, loaded)).toBe(true);
+    expect(matchesFilter(active, true, new Set())).toBe(false);
+    expect(matchesFilter(active, false, new Set())).toBe(true);
   });
 
-  it("hides archived until All", () => {
-    for (const status of ["archived", "archiving"] as const) {
-      const row = withStatus(status);
-      expect(matchesFilter(row, "loaded", loaded)).toBe(false);
-      expect(matchesFilter(row, "not_archived", loaded)).toBe(false);
-      expect(matchesFilter(row, "all", loaded)).toBe(true);
-    }
+  it("never shows an archived workstream, but shows one whose worktree is still being removed", () => {
+    expect(matchesFilter(withStatus("archived"), false, loaded)).toBe(false);
+    expect(matchesFilter(withStatus("archived"), true, loaded)).toBe(false);
+    expect(matchesFilter(withStatus("archiving"), true, new Set())).toBe(true);
   });
 
   /**
@@ -113,43 +125,15 @@ describe("matchesFilter", () => {
    * action and has no other signal. A filter that hid it would make a broken
    * workstream silently disappear.
    */
-  it("never hides creating or create_failed, under any filter", () => {
+  it("never hides creating or create_failed", () => {
     for (const status of ["creating", "create_failed"] as const) {
-      for (const filter of LIST_FILTERS) {
-        expect(
-          matchesFilter(withStatus(status), filter, new Set()),
-          `${status} under ${filter}`,
-        ).toBe(true);
-      }
-    }
-  });
-
-  it("covers every status without throwing", () => {
-    const statuses: Workstream["status"][] = [
-      "active",
-      "working",
-      "blocked",
-      "in_review",
-      "archived",
-      "creating",
-      "create_failed",
-      "archiving",
-    ];
-    for (const status of statuses) {
-      for (const filter of LIST_FILTERS) {
-        expect(typeof matchesFilter(withStatus(status), filter, loaded)).toBe("boolean");
-      }
+      for (const loadedOnly of [true, false]) expect(matchesFilter(withStatus(status), loadedOnly, new Set()), `${status}`).toBe(true);
     }
   });
 
   it("treats a missing loaded set as nothing loaded", () => {
-    expect(matchesFilter(ws("a", "Alpha"), "loaded", undefined)).toBe(false);
-    expect(matchesFilter(ws("a", "Alpha"), "not_archived", undefined)).toBe(true);
-  });
-
-  it("exposes exactly three stops", () => {
-    const stops: ListFilter[] = [...LIST_FILTERS];
-    expect(stops).toEqual(["loaded", "not_archived", "all"]);
+    expect(matchesFilter(ws("a", "Alpha"), true, undefined)).toBe(false);
+    expect(matchesFilter(ws("a", "Alpha"), false, undefined)).toBe(true);
   });
 });
 

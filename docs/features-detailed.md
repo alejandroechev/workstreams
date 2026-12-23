@@ -1381,15 +1381,17 @@ left behind and you can start with a brief instead.
 
 **Finish…** in a workstream's menu asks its agent what the topic should remember.
 You choose which entries and links to keep, and it is archived. **Archive** saves
-nothing. A topic with an empty log is archived with its last workstream; one that
-knows something stays.
+nothing. A topic is archived with its last active workstream, even one that
+knows something, and then leaves every list ([ADR 065](adrs/065-sidebar-lists-live-work-only.md)).
+An archived workstream of a topic that still has active ones is on the topic's
+page, with **Reopen**.
 
 ### Finding things
 
-**Filter by text.** A box above the stops narrows the list as you type, matching
+**Filter by text.** A box above the chips narrows the list as you type, matching
 the workstream name **and** its repo name — so "waimea" finds every workstream
 in that repo even though none of them says "waimea". `Alt+K` focuses it from
-anywhere, `Esc` or the `×` clears it. It is not persisted: a stop is a standing
+anywhere, `Esc` or the `×` clears it. It is not persisted: a chip is a standing
 preference, a search is a question you asked once, and reopening the app to a
 list mysteriously missing most of its rows would be a bug.
 
@@ -1399,22 +1401,16 @@ other filter: it has no other signal, so a search that hides it hides the only
 evidence something is broken. A workstream that is merely `creating` gets no such
 exemption.
 
-If the text matches nothing under the current stop but *does* match elsewhere,
-the list says so and gives the count — otherwise searching for something you
-archived last week looks like the search is broken.
+If the text matches nothing with the current chips but *does* match a workstream
+they hide, the list says so and gives the count.
 
-The list is filtered by three stops:
-
-| Stop | Shows |
-| --- | --- |
-| **Loaded** | Workstreams you have open — including ones restored from the last session |
-| **Not archived** | Everything still in play (the default) |
-| **All** | Including archived, rendered dimmed |
-
-The labels name the axis deliberately. "Loaded" asks whether you have this
-workstream open; archived asks whether you have put it away. They are different
-questions — a workstream can be either, both, or neither — so calling the first
-stop "Live" would imply one scale across two different things.
+**The list shows work that isn't archived**, by topic. The **Loaded** chip at
+the start of the tag row (as on the phone) narrows it to the workstreams you
+have open, including ones restored from the last session; the choice is
+remembered. Archived workstreams never show here (search included), except a
+failed creation and a worktree that is still being removed or failed to be,
+which have nowhere else to show
+([ADR 065](adrs/065-sidebar-lists-live-work-only.md)).
 
 **The loaded set survives a restart** ([ADR 029](adrs/029-persisted-loaded-workstreams.md)).
 The workstreams you had open come back marked loaded, because that set is how

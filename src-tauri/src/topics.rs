@@ -12,9 +12,13 @@ use serde::{Deserialize, Serialize};
 const MIGRATED_KEY: &str = "topics.migrated";
 
 /// Follows every change to which workstreams a topic has, or their status.
-/// A topic with an empty log is archived with its last active workstream, and
-/// removed with its last workstream; a topic with a log stays.
+/// A topic is archived with its last active workstream, log or not, and so
+/// leaves every list; it is removed with its last workstream unless it has a
+/// log. The two settling triggers are recreated on every start, so a database
+/// made before the log stopped keeping a topic active follows the new rule.
 const TRIGGERS: &str = "
+    DROP TRIGGER IF EXISTS workstreams_settle_their_topic;
+    DROP TRIGGER IF EXISTS workstreams_leave_their_topic;
     CREATE TRIGGER IF NOT EXISTS workstreams_need_a_topic AFTER INSERT ON workstreams
     WHEN NEW.topic_id IS NULL
     BEGIN
@@ -48,8 +52,7 @@ const TRIGGERS: &str = "
         UPDATE topics SET status = 'archived'
         WHERE id IN (NEW.topic_id, OLD.topic_id) AND status = 'active'
           AND EXISTS (SELECT 1 FROM workstreams w WHERE w.topic_id = topics.id)
-          AND NOT EXISTS (SELECT 1 FROM workstreams w WHERE w.topic_id = topics.id AND w.status NOT IN ('archived', 'archiving'))
-          AND NOT EXISTS (SELECT 1 FROM topic_log l WHERE l.topic_id = topics.id);
+          AND NOT EXISTS (SELECT 1 FROM workstreams w WHERE w.topic_id = topics.id AND w.status NOT IN ('archived', 'archiving'));
         DELETE FROM topics
         WHERE id = OLD.topic_id AND id IS NOT NEW.topic_id
           AND NOT EXISTS (SELECT 1 FROM workstreams w WHERE w.topic_id = topics.id)
@@ -60,8 +63,7 @@ const TRIGGERS: &str = "
         UPDATE topics SET status = 'archived'
         WHERE id = OLD.topic_id AND status = 'active'
           AND EXISTS (SELECT 1 FROM workstreams w WHERE w.topic_id = topics.id)
-          AND NOT EXISTS (SELECT 1 FROM workstreams w WHERE w.topic_id = topics.id AND w.status NOT IN ('archived', 'archiving'))
-          AND NOT EXISTS (SELECT 1 FROM topic_log l WHERE l.topic_id = topics.id);
+          AND NOT EXISTS (SELECT 1 FROM workstreams w WHERE w.topic_id = topics.id AND w.status NOT IN ('archived', 'archiving'));
         DELETE FROM topics
         WHERE id = OLD.topic_id
           AND NOT EXISTS (SELECT 1 FROM workstreams w WHERE w.topic_id = topics.id)
@@ -181,7 +183,22 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         )?;
         tx.commit()?;
     }
-    conn.execute_batch(TRIGGERS)
+    conn.execute_batch(TRIGGERS)?;
+    archive_settled_topics(conn)
+}
+
+/// Archives every active topic whose workstreams are all archived: the ones
+/// left active by the earlier rule (a log kept them) or made before the
+/// triggers. Cheap and idempotent, so it runs on every start.
+pub fn archive_settled_topics(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE topics SET status = 'archived'
+         WHERE status = 'active'
+           AND EXISTS (SELECT 1 FROM workstreams w WHERE w.topic_id = topics.id)
+           AND NOT EXISTS (SELECT 1 FROM workstreams w WHERE w.topic_id = topics.id AND w.status NOT IN ('archived', 'archiving'))",
+        [],
+    )?;
+    Ok(())
 }
 
 fn validate_name(what: &str, name: &str) -> Result<String, String> {
@@ -845,7 +862,7 @@ mod tests {
     }
 
     #[test]
-    fn a_topic_is_archived_with_its_last_workstream_only_when_its_log_is_empty() {
+    fn a_topic_is_archived_with_its_last_workstream_even_with_a_log() {
         let db = db();
         add_ws(&db, "a", "One-off", "active");
         add_ws(&db, "b", "Known", "active");
@@ -854,12 +871,38 @@ mod tests {
         set_status(&db, "a", "archived");
         set_status(&db, "b", "archived");
         assert_eq!(status(&db, &one_off).as_deref(), Some("archived"));
-        assert_eq!(status(&db, &known).as_deref(), Some("active"));
+        assert_eq!(status(&db, &known).as_deref(), Some("archived"));
         set_status(&db, "a", "active");
         assert_eq!(status(&db, &one_off).as_deref(), Some("active"));
         assert!(set_topic_archived(&db, &one_off, true).is_err());
-        set_topic_archived(&db, &known, true).unwrap();
-        assert_eq!(status(&db, &known).as_deref(), Some("archived"));
+        // Deleting the last active one leaves only archived ones: archived too.
+        add_ws(&db, "c", "Third", "active");
+        move_workstream(&db, "c", &one_off).unwrap();
+        set_status(&db, "a", "archived");
+        db.execute("DELETE FROM workstreams WHERE id = 'c'", [])
+            .unwrap();
+        assert_eq!(status(&db, &one_off).as_deref(), Some("archived"));
+    }
+
+    #[test]
+    fn starting_archives_topics_left_active_with_only_archived_workstreams() {
+        let db = db();
+        add_ws(&db, "a", "Old", "active");
+        add_ws(&db, "b", "Live", "active");
+        let (old, live) = (topic_of(&db, "a").unwrap(), topic_of(&db, "b").unwrap());
+        add_log(&db, &old, "A fact", None, None).unwrap();
+        // As a database from before: the old trigger left it active.
+        db.execute_batch("DROP TRIGGER workstreams_settle_their_topic;")
+            .unwrap();
+        set_status(&db, "a", "archived");
+        assert_eq!(status(&db, &old).as_deref(), Some("active"));
+        migrate(&db).unwrap();
+        assert_eq!(status(&db, &old).as_deref(), Some("archived"));
+        assert_eq!(status(&db, &live).as_deref(), Some("active"));
+        // And the recreated trigger follows the new rule from then on.
+        set_status(&db, "a", "active");
+        set_status(&db, "a", "archived");
+        assert_eq!(status(&db, &old).as_deref(), Some("archived"));
     }
 
     #[test]

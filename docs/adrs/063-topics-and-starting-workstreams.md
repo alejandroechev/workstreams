@@ -31,7 +31,10 @@ There was also no good way to branch off. "Fork to new worktree" opened the
 - **The database guarantees it.** Around ten places insert workstreams, and one
   that forgot would make a row vanish. Triggers in `topics.rs` give each new
   workstream its topic, archive a topic with an empty log along with its last
-  workstream, and remove one that is emptied. The sidebar still shows a
+  workstream, and remove one that is emptied. *(Amended by
+  [ADR 065](065-sidebar-lists-live-work-only.md): a topic is archived with its
+  last active workstream even when its log has entries, and archived topics
+  leave every list.)* The sidebar still shows a
   workstream whose topic it can't find.
 - **Lanes became tags.** A topic can have several; the list is flat and tags
   filter it, because folders would show a topic with two tags twice.

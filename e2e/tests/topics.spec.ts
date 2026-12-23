@@ -293,26 +293,40 @@ test("AT-18: Finish keeps what you choose, and cancelling keeps nothing", async 
   await expect(topic.getByTestId("topic-archived")).toContainText("Flights · Booked");
 });
 
-test("AT-19: archived one-offs leave the list, topics with a log stay, and both reopen", async ({ page }) => {
+test("AT-19: archived topics leave every list, log or not; an archived workstream of an active topic reopens from its page", async ({ page }) => {
   await page.evaluate(async () => {
     const b = (window as unknown as AppWindow).__WS_BACKEND__;
     const madrid = (await b.listWorkstreams()).find((w) => w.name === "Madrid 2027")!;
     b.memoryTopics.addLog(madrid.topic_id, "Stay near a metro line");
   });
-  for (const name of ["Madrid 2027", "Flights"]) {
+  // Flights joins Madrid's topic; Editor stays alone.
+  await item(page, "Flights").dragTo(topicRow(page, "Madrid 2027"));
+  await expect(topicRow(page, "Flights")).toHaveCount(0);
+  // Archiving one of the two: the topic stays, the archived one is on its page only.
+  if (!(await item(page, "Flights").isVisible())) await topicRow(page, "Madrid 2027").locator('[data-testid^="ws-topic-toggle-"]').click();
+  await menu(page, "Flights", "action-archive");
+  await page.getByTestId("archive-confirm").click();
+  await expect(item(page, "Flights")).toHaveCount(0);
+  await expect(topicRow(page, "Madrid 2027")).toBeVisible();
+  page.on("dialog", (dialog) => void dialog.accept());
+  await menu(page, "Madrid 2027", "action-topic-archived");
+  await page.getByTestId("topic-archived").getByText("Reopen").click();
+  await expect(item(page, "Flights")).toHaveAttribute("data-active", "true");
+  // Archiving both: the topic is archived, log and all, and leaves every list.
+  for (const name of ["Flights", "Madrid 2027"]) {
     await menu(page, name, "action-archive");
     await page.getByTestId("archive-confirm").click();
     await expect(item(page, name)).toHaveCount(0);
   }
-  await expect(topicRow(page, "Madrid 2027")).toBeVisible();
-  await expect(topicRow(page, "Flights")).toHaveCount(0);
-  page.on("dialog", (dialog) => void dialog.accept());
-  await topicRow(page, "Madrid 2027").locator('[data-testid^="ws-topic-archived-"]').click();
-  await page.getByTestId("topic-archived").getByText("Reopen").click();
-  await expect(item(page, "Madrid 2027")).toHaveAttribute("data-active", "true");
-  await page.getByTestId("ws-list-filter-all").click();
-  await item(page, "Flights").click();
-  await expect(item(page, "Flights")).toHaveAttribute("data-active", "true");
+  await expect(topicRow(page, "Madrid 2027")).toHaveCount(0);
+  await page.getByTestId("ws-search-input").fill("madrid");
+  await expect(page.getByTestId("workstream-item")).toHaveCount(0);
+  await page.getByTestId("ws-search-input").fill("");
+  await page.getByTestId("new-workstream-button").click();
+  await expect(page.getByTestId("start-topic").locator("option", { hasText: "Madrid 2027" })).toHaveCount(0);
+  await page.getByTestId("start-cancel").click();
+  await menu(page, "Editor", "action-move-topic");
+  await expect(page.getByTestId("move-topic").locator("option", { hasText: "Madrid 2027" })).toHaveCount(0);
 });
 
 test("AT-21: no menu offers a fork to a worktree", async ({ page }) => {

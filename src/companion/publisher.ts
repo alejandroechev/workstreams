@@ -41,7 +41,7 @@ export function buildLaptopState(input: {
 }): LaptopState {
   const known = new Set(input.tags.map((tag) => tag.id));
   const visible = input.workstreams.filter((workstream) => workstream.status !== "archived");
-  const rows = topicRows({ topics: input.topics, workstreams: visible, filter: "all" }).filter((row) => row.workstreams.length > 0);
+  const rows = topicRows({ topics: input.topics, workstreams: visible }).filter((row) => row.workstreams.length > 0);
   const tagIds = (topic: Topic) => topic.tag_ids.filter((id) => known.has(id));
   return {
     workstreams: rows.flatMap((row) => row.workstreams.map((workstream) => ({

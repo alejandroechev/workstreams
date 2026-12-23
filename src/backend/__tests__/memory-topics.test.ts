@@ -35,6 +35,15 @@ describe("topics follow their workstreams", () => {
     await expect(topics.moveWorkstream(a.id, "nope")).rejects.toThrow(/No topic/);
   });
 
+  it("archives a topic with its last workstream even when it has a log", async () => {
+    const ws = await backend.createWorkstream("Madrid", "/w");
+    await topics.addLog(ws.topic_id, "Hotel booked");
+    await backend.updateWorkstream(ws.id, { status: "archived" });
+    expect((await topics.list()).find((t) => t.id === ws.topic_id)?.status).toBe("archived");
+    await backend.updateWorkstream(ws.id, { status: "active" });
+    expect((await topics.list()).find((t) => t.id === ws.topic_id)?.status).toBe("active");
+  });
+
   it("renames a topic with its only workstream until you name it yourself", async () => {
     const ws = await backend.createWorkstream("Old", "/w");
     await backend.updateWorkstream(ws.id, { name: "New" });

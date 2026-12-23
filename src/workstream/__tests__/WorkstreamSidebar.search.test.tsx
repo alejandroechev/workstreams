@@ -134,14 +134,17 @@ describe("workstream list search across filter stops", () => {
    * something archived, and the list empties with no clue that changing the
    * stop would find it.
    */
-  it("says so when the only matches are under another stop", () => {
+  it("says so when the only matches aren't loaded, and never counts archived ones", () => {
     renderSidebar([
-      mkWs("media store", { status: "archived" }),
+      mkWs("media store"),
+      mkWs("media archive", { status: "archived" }),
       mkWs("encoder"),
     ]);
+    fireEvent.click(screen.getByTestId("ws-filter-loaded"));
     type("media");
     expect(visibleNames()).toEqual([]);
-    expect(screen.getByTestId("ws-search-elsewhere")).toHaveTextContent("1");
+    expect(screen.getByTestId("ws-search-elsewhere")).toHaveTextContent("1 not loaded");
+    fireEvent.click(screen.getByTestId("ws-filter-loaded"));
   });
 
   it("stays quiet when nothing matches anywhere", () => {

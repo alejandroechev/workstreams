@@ -72,8 +72,7 @@ describe("archive cleanup in the unified list", () => {
       />,
     );
 
-    // Archived rows are hidden by default.
-    fireEvent.click(screen.getByTestId("ws-list-filter-all"));
+    // Archived rows are hidden, but not one whose worktree removal failed.
     expect(screen.getByTestId("ws-remove-warning-a")).toHaveTextContent("git said no");
     fireEvent.click(screen.getByTestId("ws-retry-remove-a"));
     expect(onRetryRemove).toHaveBeenCalledWith("a");
@@ -97,7 +96,6 @@ describe("archive cleanup in the unified list", () => {
       />,
     );
 
-    fireEvent.click(screen.getByTestId("ws-list-filter-all"));
     expect(screen.getByTestId("ws-archiving-a")).toBeInTheDocument();
   });
 });
@@ -188,12 +186,15 @@ describe("topics in the sidebar", () => {
     expect(handlers.onOpenTopic).toHaveBeenLastCalledWith("c", true);
   });
 
-  it("keeps a topic with a log when its workstreams are archived, and opens its page", () => {
-    const { onOpenTopic } = show({ topics: [topic("m", "Madrid", { log_count: 1 })], workstreams: [mkWs("Flights", { topic_id: "m", status: "archived" })] });
+  it("keeps an active topic with no workstreams left, and opens its page; an archived topic isn't listed", () => {
+    const { onOpenTopic } = show({
+      topics: [topic("m", "Madrid", { log_count: 1 }), topic("o", "Old", { status: "archived", log_count: 3 })],
+      workstreams: [mkWs("Gone", { topic_id: "o", status: "archived" })],
+    });
+    expect(screen.queryByTestId("ws-topic-o")).not.toBeInTheDocument();
+    expect(screen.queryByText("Gone")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("ws-topic-toggle-m"));
     expect(onOpenTopic).toHaveBeenCalledWith("m");
-    fireEvent.click(screen.getByTestId("ws-topic-archived-m"));
-    expect(onOpenTopic).toHaveBeenLastCalledWith("m", true);
   });
 
   it("shows on a collapsed topic that one of its agents is waiting", () => {

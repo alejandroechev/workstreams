@@ -164,8 +164,10 @@ instead of buried behind tabs.
 - **One Start dialog** — `+` in the sidebar opens it: a mode, a goal, a topic,
   and where it works: a new worktree, an **existing worktree** of the
   repository, the repository itself, or its own folder.
-- **A list that stays short** — filter by tag, by Loaded / Not archived / All, or
-  by typing (`Alt+K`). The set you had open comes back open on the next launch,
+- **A list that stays short** — only work that isn't archived; filter by tag,
+  by the **Loaded** chip, or by typing (`Alt+K`). A topic whose workstreams are
+  all archived leaves the list; an archived workstream of an active topic is on
+  its topic page. The set you had open comes back open on the next launch,
   without respawning everything in it.
 - **Workstreams without a repo** — pick *None* as the repo and a workstream
   gets a new empty folder of its own (default under `~/Workstreams`), with a

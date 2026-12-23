@@ -94,7 +94,8 @@ export class MemoryTopics {
     const known = (this.logs.get(topicId)?.length ?? 0) > 0;
     if (members.some((w) => !isArchived(w))) topic.status = "active";
     else if (members.length === 0 && !known) this.topics.delete(topicId);
-    else if (members.length > 0 && !known) topic.status = "archived";
+    // Its last active workstream went: archived, log or not, and out of every list.
+    else if (members.length > 0) topic.status = "archived";
   }
 
   renamed(ws: Workstream, before: string): void {

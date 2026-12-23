@@ -101,11 +101,11 @@ it("edits tags, repositories, links and the name", async () => {
   await waitFor(async () => expect((await backend.topics().list())[0]).toMatchObject({ links: [], tag_ids: [], project_ids: [projects[1].id] }));
 });
 
-it("archives and restores a topic with nothing active", async () => {
+it("archives a topic with its last workstream, log or not, and can restore it", async () => {
   await backend.topics().addLog(topicId, "known");
   for (const ws of await backend.listWorkstreams()) await backend.updateWorkstream(ws.id, { status: "archived" });
   await show();
-  fireEvent.click(screen.getByText("Archive topic"));
   fireEvent.click(await screen.findByText("Restore topic"));
-  expect(await screen.findByText("Archive topic")).toBeInTheDocument();
+  fireEvent.click(await screen.findByText("Archive topic"));
+  expect(await screen.findByText("Restore topic")).toBeInTheDocument();
 });
