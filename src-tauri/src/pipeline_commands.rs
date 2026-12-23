@@ -161,13 +161,34 @@ fn action(
     gate_id: Option<String>,
 ) -> Result<PipelineRun, String> {
     let mut notices = vec![];
-    let run = {
+    let (run, next) = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
-        pipelines::act(&db, id, action, gate_id.as_deref(), &mut notices)?
+        let run = pipelines::act(&db, id, action, gate_id.as_deref(), &mut notices)?;
+        // A run that ended lets the thread's queued events start the next one.
+        let next = if run.status == "done" || run.status == "stopped" {
+            crate::pipeline_events::settle(&db, &session_root(), &run.workstream_id, &mut notices)
+                .unwrap_or(None)
+        } else {
+            None
+        };
+        (run, next)
     };
     announce(app, notices);
     pipelines::kick(id);
+    if let Some(next) = next {
+        pipelines::kick(&next);
+    }
     Ok(run)
+}
+
+/// A thread's monitor events, newest first: queued, taken by a run, or skipped with why.
+#[tauri::command]
+pub(crate) fn pipeline_events(
+    state: State<'_, AppState>,
+    workstream_id: String,
+) -> Result<Vec<crate::pipeline_events::StoredEvent>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    crate::pipeline_events::events(&db, &workstream_id, 50)
 }
 
 #[tauri::command]
@@ -285,19 +306,27 @@ pub(crate) fn workstream_set_mode(
     config_json: String,
 ) -> Result<String, String> {
     let mut notices = vec![];
-    let switched = {
+    let (switched, next) = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
-        pipelines::set_mode(
+        let switched = pipelines::set_mode(
             &db,
             &workstream_id,
             &tile_id,
             &mode,
             &config_json,
             &mut notices,
-        )?
+        )?;
+        // Back in Pipeline: events queued meanwhile run as one batch.
+        let next = if mode == "pipeline" {
+            crate::pipeline_events::settle(&db, &session_root(), &workstream_id, &mut notices)
+                .unwrap_or(None)
+        } else {
+            None
+        };
+        (switched, next)
     };
     announce(&app, notices);
-    if let Some(run) = &switched.kick {
+    for run in switched.kick.iter().chain(next.iter()) {
         pipelines::kick(run);
     }
     Ok(switched.config_json)

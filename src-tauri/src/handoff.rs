@@ -109,7 +109,13 @@ pub fn pipeline_config(
             inputs.insert(main.id.clone(), text);
         }
     }
-    let config = crate::pipeline_templates::Config::new(template, inputs);
+    let mut config = crate::pipeline_templates::Config::new(template, inputs);
+    // Only "On an event" subscribes the thread to its template's events.
+    if chosen.when != "event" {
+        config.trigger = None;
+    } else if config.trigger.is_none() {
+        return Err("This template doesn't run on events.".into());
+    }
     let problems = crate::pipeline_templates::validate_config(&config);
     if !problems.is_empty() {
         return Err(problems.join(" "));
@@ -123,7 +129,7 @@ pub fn pipeline_config(
         }
     }
     match chosen.when.as_str() {
-        "" | "now" | "manual" => {}
+        "" | "now" | "manual" | "event" => {}
         "schedule" => crate::pipeline_schedule::validate_frequency(
             chosen
                 .frequency
@@ -132,7 +138,7 @@ pub fn pipeline_config(
         )?,
         other => {
             return Err(format!(
-                "Unknown time to run: {other}. Use now, manual or schedule."
+                "Unknown time to run: {other}. Use now, manual, schedule or event."
             ))
         }
     }
@@ -160,6 +166,8 @@ struct Repo {
 enum Destination {
     Topic(String),
     New(String),
+    /// A pipeline template's topic (monitors): an active one with that name, else a new one.
+    Named(String),
     /// Its own topic, named after it.
     Own,
 }
@@ -390,7 +398,7 @@ pub fn plan(db: &Connection, options: &StartOptions) -> Result<Plan, String> {
             options.work_mode()
         ));
     }
-    pipeline_config(options)?;
+    let pipeline = pipeline_config(options)?;
     let parent = load_parent(db, options)?;
     if options.is_fork()
         && parent
@@ -406,7 +414,13 @@ pub fn plan(db: &Connection, options: &StartOptions) -> Result<Plan, String> {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
+    // A monitor template's thread goes to its topic, whatever else was chosen.
+    let template_topic = pipeline
+        .as_ref()
+        .and_then(|c| c.template.topic.clone())
+        .filter(|t| !t.trim().is_empty());
     let destination = match (named(&options.topic_id), named(&options.new_topic), &parent) {
+        _ if template_topic.is_some() => Destination::Named(template_topic.clone().unwrap()),
         (Some(id), _, _) => Destination::Topic(topics::get_topic(db, &id)?.id),
         (None, Some(name), _) => Destination::New(name),
         (None, None, Some(parent)) => Destination::Topic(parent.topic_id.clone()),
@@ -783,6 +797,17 @@ fn first_prompt(
     Ok(parts.join("\n\n"))
 }
 
+/// The active topic named `name`, made when there is none (a monitor's topic).
+pub fn active_topic(db: &Connection, name: &str, project: Option<&str>) -> Result<String, String> {
+    let active = topics::find_topics(db, name)?
+        .into_iter()
+        .find(|t| t.status == "active" && t.name.trim().eq_ignore_ascii_case(name.trim()));
+    match active {
+        Some(topic) => Ok(topic.id),
+        None => Ok(topics::create_topic(db, name, project)?.id),
+    }
+}
+
 /// Saves the workstream, its session tile and its first message, together.
 pub fn record(
     db: &Connection,
@@ -799,6 +824,7 @@ pub fn record(
             Some(topic) => topic.id.clone(),
             None => topics::create_topic(&tx, name, project.as_deref())?.id,
         }),
+        Destination::Named(name) => Some(active_topic(&tx, name, project.as_deref())?),
         Destination::Own => None,
     };
     let workstream = crate::insert_workstream(

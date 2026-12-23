@@ -38,11 +38,23 @@ import {
 } from "../domain/pipeline-engine";
 import {
   BUILTIN_TEMPLATES,
+  capReason,
   configChanges,
+  DAY_MS,
+  DEFAULT_LIMITS,
+  effectiveLimits,
+  EVENT_SOURCES,
+  normalizeConfig,
+  normalizeSubject,
   render,
   stepLabel,
+  timedOutText,
   validateConfig,
   validateTemplate,
+  type BatchEvent,
+  type Delivery,
+  type MonitorEvent,
+  type StoredMonitorEvent,
   type PipelineConfig,
   type PipelineSettings,
   type PipelineTemplate,
@@ -154,7 +166,11 @@ export class MemoryPipelines implements PipelinesPort {
   private lastAt = 0;
   private nextPid = 50_000;
   private lastTick: number | null = null;
+  private monitorEvents: StoredMonitorEvent[] = [];
+  private eventSeq = 0;
   delayMs = 20;
+  /** The length of a minute for step timeouts, so tests can hit one. */
+  minuteMs = 60_000;
   /** A pause after each step before the next one begins, so tests can act between steps. */
   gapMs = 0;
 
@@ -234,8 +250,103 @@ export class MemoryPipelines implements PipelinesPort {
       }
       if (decision.action !== "wait") p.revision += 1;
     }
+    // Events queued while a thread couldn't run go on once it can.
+    started.push(...(await this.drainAll(now)));
     if (started.length > 0) this.host.emit("state-changed", { entity: "workstream", id: "", action: "updated" });
     return started;
+  }
+
+  // ── Monitor events (`pipeline_events.rs`) ───────────────────────────
+  /** The threads an event reaches: run "On an event" of its source and subject, not paused, not archived. */
+  subscribers(source: string, subject: string): string[] {
+    const wanted = normalizeSubject(source as MonitorEvent["source"], subject);
+    return [...this.settingsByWs.values()]
+      .filter((p) => !p.paused && p.config.trigger?.source === source && p.config.trigger.subject === wanted)
+      .filter((p) => { const ws = this.host.workstream(p.workstreamId); return !!ws && ws.status !== "archived"; })
+      .map((p) => p.workstreamId);
+  }
+
+  /** Routes one event, as a native source would (`deliver_event`): queued per thread, run when it can. */
+  async deliverEvent(event: MonitorEvent): Promise<Delivery> {
+    if (!(EVENT_SOURCES as readonly string[]).includes(event.source)) throw new Error(`Unknown event source “${event.source}”: ${EVENT_SOURCES.join(", ")}.`);
+    if (!event.dedupKey.trim() || !event.title.trim()) throw new Error("An event needs a dedup key and a title.");
+    const subject = normalizeSubject(event.source, event.subject);
+    const delivery: Delivery = { queued: [], started: [], skipped: [], duplicates: [] };
+    for (const workstreamId of this.subscribers(event.source, subject)) {
+      if (this.monitorEvents.some((e) => e.workstreamId === workstreamId && e.dedupKey === event.dedupKey.trim())) {
+        delivery.duplicates.push(workstreamId);
+        continue;
+      }
+      this.monitorEvents.push({
+        id: ++this.eventSeq, workstreamId, source: event.source, subject, dedupKey: event.dedupKey.trim(), title: event.title.trim(),
+        payload: structuredClone(event.payload ?? {}), receivedAt: event.at, runId: null, skipped: null,
+      });
+      const before = this.monitorEvents.filter((e) => e.workstreamId === workstreamId && e.skipped).length;
+      const run = await this.drain(workstreamId, event.at);
+      if (run) delivery.started.push(run);
+      else if (this.monitorEvents.filter((e) => e.workstreamId === workstreamId && e.skipped).length > before) delivery.skipped.push(workstreamId);
+      delivery.queued.push(workstreamId);
+    }
+    this.host.emit("state-changed", { entity: "workstream", id: "", action: "updated" });
+    return delivery;
+  }
+
+  /** A thread's events, newest first. */
+  async events(workstreamId: string): Promise<StoredMonitorEvent[]> {
+    return structuredClone(this.monitorEvents.filter((e) => e.workstreamId === workstreamId).sort((a, b) => b.id - a.id).slice(0, 50));
+  }
+
+  private runsInWindow(workstreamId: string, now: number): number {
+    return [...this.runsById.values()].filter((r) => r.workstreamId === workstreamId && r.trigger === "event" && r.createdAt > now - DAY_MS && r.createdAt <= now).length;
+  }
+
+  private skipQueued(workstreamId: string, reason: string, now: number): void {
+    for (const e of this.monitorEvents) if (e.workstreamId === workstreamId && !e.runId && !e.skipped) e.skipped = reason;
+    const p = this.settingsByWs.get(workstreamId);
+    if (p) Object.assign(p, { lastResult: "skipped", lastError: reason, lastRunAt: now, revision: p.revision + 1 });
+  }
+
+  /** Starts a run with every queued event when the thread can (`pipeline_events::drain`). */
+  async drain(workstreamId: string, now: number = Date.now()): Promise<string | null> {
+    const waiting = this.monitorEvents.filter((e) => e.workstreamId === workstreamId && !e.runId && !e.skipped).sort((a, b) => a.id - b.id);
+    if (waiting.length === 0) return null;
+    const p = this.settingsByWs.get(workstreamId);
+    if (!p?.config.trigger) return null;
+    const limits = effectiveLimits(p.config) ?? DEFAULT_LIMITS;
+    if (this.runsInWindow(workstreamId, now) >= limits.cap24h) {
+      this.skipQueued(workstreamId, capReason(limits.cap24h), now);
+      return null;
+    }
+    const ws = this.host.workstream(workstreamId);
+    if (!ws || p.paused || ws.status === "archived" || (ws.mode ?? "conversation") !== "pipeline" || this.current(workstreamId)) return null;
+    const batch: BatchEvent[] = waiting.map((e) => ({ id: e.id, source: e.source, subject: e.subject, dedupKey: e.dedupKey, title: e.title, payload: structuredClone(e.payload), at: e.receivedAt }));
+    try {
+      const run = await this.startRun(workstreamId, { ...structuredClone(p.config), batch }, null, "event", now);
+      return run.id;
+    } catch (e) {
+      this.skipQueued(workstreamId, `Skipped: the run couldn't start: ${e instanceof Error ? e.message : String(e)}`, now);
+      return null;
+    }
+  }
+
+  private async drainAll(now: number): Promise<string[]> {
+    const started: string[] = [];
+    for (const ws of new Set(this.monitorEvents.filter((e) => !e.runId && !e.skipped).map((e) => e.workstreamId))) {
+      const run = await this.drain(ws, now);
+      if (run) started.push(run);
+    }
+    return started;
+  }
+
+  /** Keeps a thread's newest runs: older finished ones go, with their logs. */
+  private trimRuns(workstreamId: string, keep: number): void {
+    const all = [...this.runsById.values()].filter((r) => r.workstreamId === workstreamId).sort((a, b) => b.createdAt - a.createdAt);
+    for (const run of all.slice(Math.max(keep, 1))) {
+      if (run.status !== "done" && run.status !== "stopped") continue;
+      this.runsById.delete(run.id);
+      this.logs.delete(run.id);
+      this.history.delete(run.id);
+    }
   }
 
   // ── Templates and settings ─────────────────────────────────────────
@@ -268,7 +379,8 @@ export class MemoryPipelines implements PipelinesPort {
     return p ? structuredClone(p) : null;
   }
 
-  async setSettings(workstreamId: string, config: PipelineConfig): Promise<void> {
+  async setSettings(workstreamId: string, input: PipelineConfig): Promise<void> {
+    const config = normalizeConfig(input);
     const problems = validateConfig(config);
     if (problems.length > 0) throw new Error(problems.join(" "));
     const p = this.settingsByWs.get(workstreamId);
@@ -406,7 +518,7 @@ export class MemoryPipelines implements PipelinesPort {
     return this.startRun(workstreamId, config, startAt ?? null, "manual");
   }
 
-  private async startRun(workstreamId: string, input: PipelineConfig, startAt: string | null, trigger: PipelineRun["trigger"]): Promise<PipelineRun> {
+  private async startRun(workstreamId: string, input: PipelineConfig, startAt: string | null, trigger: PipelineRun["trigger"], at?: number): Promise<PipelineRun> {
     const problems = validateConfig(input);
     if (problems.length > 0) throw new Error(problems.join(" "));
     if (this.current(workstreamId)) throw new Error("This workstream's pipeline is already running. Stop that run first.");
@@ -421,13 +533,21 @@ export class MemoryPipelines implements PipelinesPort {
     const session = this.sessionOf(workstreamId, true)!;
     const first = startAt ?? config.template.steps[0]?.id ?? "";
     const started = newEngine(config, { startAt, sessionStarted: this.startedSessions.has(session), existing: this.existing(session, config, first) });
-    const now = Date.now() + this.runsById.size;
+    const now = at ?? Date.now() + this.runsById.size;
     const run: PipelineRun = {
       id: genId(), workstreamId, directory: ws.directory, sessionId: session, trigger, config,
       engine: started.state, status: started.state.status, createdAt: now, updatedAt: now,
     };
     this.runsById.set(run.id, run);
-    this.log(run.id, first, "config", `Started “${config.template.name}” in ${run.directory}${trigger === "schedule" ? " on its schedule" : ""}.`);
+    const events = config.batch?.length ?? 0;
+    const why = trigger === "schedule" ? " on its schedule" : trigger === "event" ? ` for ${events} event${events === 1 ? "" : "s"}` : "";
+    this.log(run.id, first, "config", `Started “${config.template.name}” in ${run.directory}${why}.`);
+    for (const taken of config.batch ?? []) {
+      const stored = this.monitorEvents.find((e) => e.id === taken.id && e.workstreamId === workstreamId && !e.runId);
+      if (stored) stored.runId = run.id;
+    }
+    const limits = effectiveLimits(config);
+    if (limits) this.trimRuns(workstreamId, limits.keepRuns);
     await this.setSettings(workstreamId, config);
     await this.applyEffects(run, started.effects);
     this.announce(run.id);
@@ -467,12 +587,15 @@ export class MemoryPipelines implements PipelinesPort {
   resume(id: string, text: string, gateId: string) {
     return this.act(id, (run) => this.take(run, resumeWithInstructions(run.engine, run.config, text, requireGate(gateId))));
   }
-  stop(id: string) {
-    return this.act(id, (run) => {
-      const effects = this.take(run, stopRun(run.engine, run.config));
+  async stop(id: string) {
+    const run = await this.act(id, (r) => {
+      const effects = this.take(r, stopRun(r.engine, r.config));
       this.killProcess(id);
       return effects;
     });
+    // A run that ended lets the thread's queued events start the next one.
+    await this.drain(run.workstreamId);
+    return run;
   }
   continueRun(id: string) {
     const run = this.require(id);
@@ -483,7 +606,8 @@ export class MemoryPipelines implements PipelinesPort {
   }
   updateConfig(id: string, next: PipelineConfig) {
     return this.act(id, (run) => {
-      const config = { ...structuredClone(next), template: run.config.template, inputs: run.config.inputs, name: run.config.name };
+      const config = { ...structuredClone(next), template: run.config.template, inputs: run.config.inputs, name: run.config.name, batch: run.config.batch };
+      if (!config.batch) delete config.batch;
       const problems = validateConfig(config);
       if (problems.length > 0) throw new Error(problems.join(" "));
       const step = run.engine.running?.step ?? run.engine.gate?.step ?? "";
@@ -544,7 +668,9 @@ export class MemoryPipelines implements PipelinesPort {
   /** Back in Pipeline: a paused run goes on. */
   async continueAfterSwitch(workstreamId: string): Promise<string | null> {
     const run = this.current(workstreamId);
-    if (!run?.engine.paused) return null;
+    // Back in Pipeline with no run: events queued meanwhile run as one batch.
+    if (!run) return this.drain(workstreamId);
+    if (!run.engine.paused) return null;
     await this.act(run.id, (r) => this.take(r, resume(r.engine, r.config)));
     return run.id;
   }
@@ -601,12 +727,14 @@ export class MemoryPipelines implements PipelinesPort {
         continue;
       }
       const name = this.host.workstream(run.workstreamId)?.name ?? "pipeline";
-      const headline = effect.event === "finish" ? `“${name}” finished` : effect.event === "failure" ? `“${name}”: ${effect.title}` : `“${name}” is waiting: ${effect.title}`;
+      const headline = effect.event === "finish" ? `“${name}” finished` : effect.event === "failure" || effect.event === "notice" ? `“${name}”: ${effect.title}` : `“${name}” is waiting: ${effect.title}`;
       const text = clip(effect.text, NOTIFY_MAX);
       const tile = this.mainTile(run.workstreamId)?.id ?? `pipeline:${run.id}`;
       const body = `${stepLabel(run.config, effect.step)} · ${run.config.template.name}\n\n${text}`;
-      const finish = effect.event === "finish";
-      await this.host.postInbox(run.workstreamId, tile, finish ? "info" : "needs-you", clip(headline, 120), body, !finish);
+      // A step's notice and a run's result can be muted; gates, questions and failures can't.
+      const optional = effect.event === "finish" || effect.event === "notice";
+      const level = effect.event === "notice" ? ({ failure: "error", "needs-you": "needs-you" } as Record<string, string>)[effect.level ?? ""] ?? "info" : effect.event === "finish" ? "info" : "needs-you";
+      await this.host.postInbox(run.workstreamId, tile, level, clip(headline, 120), body, !optional);
       this.host.emit("state-changed", { entity: "agent_message", id: "", action: "added" });
       if (phoneWants(run.config.phone, effect.event)) {
         const reply = effect.event === "question" ? "\n\nReply to answer." : effect.event === "gate" ? "\n\nReply “approve” or “stop”." : "";
@@ -689,6 +817,8 @@ export class MemoryPipelines implements PipelinesPort {
           continue;
         }
         this.driving.delete(id);
+        // A run that ended lets the thread's queued events start the next one.
+        if (run.status === "done" || run.status === "stopped") await this.drain(run.workstreamId);
         return;
       }
       const spawn = begun.spawn;
@@ -735,7 +865,17 @@ export class MemoryPipelines implements PipelinesPort {
     const outcome = rule?.outcome ?? "ok";
     const tools = rule?.tools ?? ["bash"];
     const ended = new Promise<StepOutcome | null>((resolve) => this.pending.set(run.id, { pid, resolve }));
+    // A thread's limits stop a step that runs too long (its process is killed).
+    const limits = effectiveLimits(run.config);
+    const timer = limits ? setTimeout(() => {
+      const pending = this.pending.get(run.id);
+      if (pending?.pid !== pid) return;
+      this.pending.delete(run.id);
+      this.kills.push({ runId: run.id, pid });
+      pending.resolve({ status: "failed", error: timedOutText(limits.timeoutMinutes), noRetry: true, sessionStarted: true });
+    }, limits.timeoutMinutes * this.minuteMs) : null;
     const finish = <T,>(value: T): T => {
+      if (timer) clearTimeout(timer);
       if (this.pending.get(run.id)?.pid === pid) this.pending.delete(run.id);
       return value;
     };

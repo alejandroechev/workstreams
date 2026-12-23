@@ -17,12 +17,22 @@ import {
   validateEventPrompts,
   validateTemplate,
   whenOptions,
+  effectiveLimits,
+  eventSubject,
+  formatEvents,
+  normalizeConfig,
+  normalizeSubject,
+  quietFinish,
+  DEFAULT_LIMITS,
   type PipelineTemplate,
 } from "../pipelines";
 
 describe("templates", () => {
-  it("ships One task and Feature, both valid", () => {
-    expect(BUILTIN_TEMPLATES.map((t) => t.id)).toEqual(["one-task", "feature"]);
+  it("ships One task, Feature and the three monitors, all valid", () => {
+    expect(BUILTIN_TEMPLATES.map((t) => t.id)).toEqual(["one-task", "feature", "ado-pipeline-watch", "pr-reviews", "sync-server"]);
+    expect(BUILTIN_TEMPLATES.slice(2).map((t) => [t.topic, t.trigger?.event])).toEqual([
+      ["ADO pipelines", "ado_run_failed"], ["PR reviews", "pr_event"], ["Sync server", "sync_problem"],
+    ]);
     for (const template of BUILTIN_TEMPLATES) expect(validateTemplate(template)).toEqual([]);
     expect(mainInput(builtinTemplate("feature")!)?.id).toBe("idea");
   });
@@ -49,7 +59,7 @@ describe("templates", () => {
       "steps.a: the id is used twice.",
       "steps.a: give it a label.",
       "steps.a: say what the gate waits for.",
-      "steps.c: type must be prompt or gate.",
+      "steps.c: type must be prompt, gate or notify.",
       "steps.d: a step that can't be skipped can't be skipped by default.",
       "e runs after nope, which isn't a prompt step.",
     ]);
@@ -125,5 +135,108 @@ describe("event prompt editing", () => {
     expect(renameEventPromptAt(chained, 5, "z")).toBe(chained);
     const shared = [...chained, { id: "a", when: "run:wait" as const, text: "z" }];
     expect(renameEventPromptAt(shared, 0, "first")[1].when).toBe("event:a");
+  });
+});
+
+describe("monitor templates: triggers, notify-when, Notify steps and limits", () => {
+  const watch: PipelineTemplate = {
+    id: "watch", name: "Watch", topic: "ADO pipelines",
+    inputs: [
+      { id: "pipeline", label: "Pipeline link", main: false },
+      { id: "triage", label: "Triage", options: [{ value: "on", label: "On" }, { value: "off", label: "Off" }], default: "on" },
+    ],
+    trigger: { event: "ado_run_failed", subject: "{{inputs.pipeline}}" },
+    steps: [
+      { id: "triage", type: "prompt", label: "Triage", prompt: "{{events}}", notify: "marker", notify_marker: "ISSUE:", when_input: "triage=on" },
+      { id: "post", type: "notify", label: "Post", text: "{{event_count}}: {{events}}", when_input: "triage=off" },
+    ],
+  };
+  const link = "https://dev.azure.com/Contoso/My%20Project/_build?definitionId=42&_a=summary";
+
+  it("derives what an event trigger watches, an ADO link as org/project/definition", () => {
+    expect(normalizeSubject("ado_run_failed", link)).toBe("contoso/my project/42");
+    expect(normalizeSubject("ado_run_failed", " https://contoso.visualstudio.com/Proj/_build?definitionId=7 ")).toBe("contoso/proj/7");
+    expect(normalizeSubject("ado_run_failed", "https://example.com/x?definitionId=7")).toBe("https://example.com/x?definitionId=7");
+    expect(normalizeSubject("pr_event", " repo-1 ")).toBe("repo-1");
+    expect(eventSubject(watch, { pipeline: link })).toBe("contoso/my project/42");
+    expect(eventSubject({}, {})).toBeNull();
+  });
+
+  it("defaults the inputs, has no main input when the first says so, and subscribes to the trigger", () => {
+    const config = defaultConfig(watch, { pipeline: link });
+    expect(mainInput(watch)).toBeUndefined();
+    expect(config.inputs.triage).toBe("on");
+    expect(config.name).toBe("watch");
+    expect(config.trigger).toEqual({ source: "ado_run_failed", subject: "contoso/my project/42" });
+    expect(validateTemplate(watch)).toEqual([]);
+    expect(validateConfig(config)).toEqual([]);
+    expect(effectiveLimits(config)).toEqual(DEFAULT_LIMITS);
+    expect(effectiveLimits({ trigger: null })).toBeNull();
+    expect(effectiveLimits({ limits: { cap24h: 2, timeoutMinutes: 1, keepRuns: 3 } })).toEqual({ cap24h: 2, timeoutMinutes: 1, keepRuns: 3 });
+    expect(quietFinish(config)).toBe(true);
+    expect(quietFinish(defaultConfig(builtinTemplate("one-task")!, { prompt: "x" }))).toBe(false);
+  });
+
+  it("saves the subject from the inputs and leaves a run's events with the run", () => {
+    const config = { ...defaultConfig(watch, { pipeline: "" }), inputs: { pipeline: link, triage: "on" }, batch: [] };
+    expect(normalizeConfig(config)).toMatchObject({ trigger: { subject: "contoso/my project/42" } });
+    expect(normalizeConfig(config).batch).toBeUndefined();
+  });
+
+  it("names what is wrong with a trigger, a notify rule, a when_input, options and limits", () => {
+    const bad = {
+      ...watch, topic: " ",
+      inputs: [{ id: "x", label: "X", options: [{ value: "a", label: "A" }], default: "b", kind: "file" }],
+      trigger: { event: "mail", subject: "{{inputs.y}}" },
+      steps: [
+        { id: "a", type: "prompt", label: "A", prompt: "{{events}}", notify: "marker", level: "loud", when_input: "x=c" },
+        { id: "b", type: "gate", label: "B", text: "t", notify: "always", when_input: "nope" },
+        { id: "c", type: "notify", label: "C", text: " " },
+      ],
+    } as unknown as PipelineTemplate;
+    expect(validateTemplate(bad)).toEqual([
+      "topic: give the topic a name, or leave it out.",
+      "inputs.x: kind must be text or project.",
+      "inputs.x: the default isn't one of its options.",
+      "trigger: unknown event source “mail”: sync_problem, pr_event, ado_run_failed.",
+      "trigger: unknown placeholder {{inputs.y}}.",
+      "steps.a: say which marker notifies (notify_marker).",
+      "steps.a: level must be info, needs-you or failure.",
+      "steps.a: “c” isn't one of x's options.",
+      "steps.b: only a prompt step notifies when its answer says so.",
+      "steps.b: when_input must be <input id>=<value> with one of the template's inputs.",
+      "steps.c: say what it posts (text).",
+    ]);
+    const config = { ...defaultConfig(watch, { pipeline: link, triage: "maybe" }), limits: { cap24h: 0, timeoutMinutes: 2000, keepRuns: 1.5 }, stepNotify: { post: { when: "always" as const }, triage: { when: "marker" as const } } };
+    expect(validateConfig(config)).toEqual([
+      "Triage: choose one of On, Off.",
+      "The 24-hour cap must be a whole number from 1 to 1000.",
+      "The timeout must be 1 to 1440 minutes.",
+      "Keep 1 to 1000 past runs.",
+      "Notify: post isn't a prompt step.",
+      "Notify: say which marker makes Triage notify.",
+    ]);
+    expect(validateConfig({ ...defaultConfig(watch), inputs: { pipeline: " ", triage: "on" } })).toEqual(["Fill in what the event trigger watches."]);
+    expect(validateConfig({ ...defaultConfig(builtinTemplate("one-task")!, { prompt: "x" }), trigger: { source: "pr_event", subject: "r" } })).toEqual(["This template doesn't run on events."]);
+    expect(validateConfig({ ...defaultConfig(watch, { pipeline: link }), trigger: { source: "pr_event", subject: "r" } })).toEqual(["This template runs on a failed Azure DevOps pipeline run, not pr_event."]);
+  });
+
+  it("formats a run's events, and logs changes to the trigger, limits and notify rules", () => {
+    expect(formatEvents([])).toBe("(no events)");
+    expect(formatEvents([{ id: 1, source: "pr_event", subject: "r", dedupKey: "k", title: "A comment", payload: { detail: "a\nb" }, at: 1 }, { id: 2, source: "pr_event", subject: "r", dedupKey: "j", title: "A vote", payload: null, at: 2 }]))
+      .toBe("1. A comment\n   a\n   b\n2. A vote");
+    const before = defaultConfig(watch, { pipeline: link });
+    const after = { ...before, trigger: null, limits: { cap24h: 2, timeoutMinutes: 5, keepRuns: 3 }, stepNotify: { triage: { when: "never" as const } } };
+    expect(configChanges(before, after)).toEqual([
+      "No longer runs on events.",
+      "Limits set to 2 event runs a day, 5 minutes a step, 3 runs kept.",
+      "Triage notifies never.",
+    ]);
+    expect(configChanges(after, before)).toEqual([
+      "Runs on a failed Azure DevOps pipeline run.",
+      "Limits set to 10 event runs a day, 60 minutes a step, 10 runs kept.",
+      "Triage notifies when its answer starts with ISSUE:.",
+    ]);
+    expect(templateFromRun(before, "mine", "Mine")).toMatchObject({ topic: "ADO pipelines", trigger: watch.trigger });
   });
 });

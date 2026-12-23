@@ -420,6 +420,13 @@ pub fn tick(
             },
         }
     }
+    // Events queued while a thread couldn't run go on once it can.
+    started.extend(crate::pipeline_events::drain_all(
+        conn,
+        session_root,
+        now,
+        notices,
+    )?);
     if !started.is_empty() {
         notices.push(pipelines::Notice::Workstreams);
     }

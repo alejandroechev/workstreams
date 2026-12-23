@@ -14,14 +14,18 @@
  */
 import type { TodoTransition } from "./todo-history";
 import {
+  inputHolds,
   isSkipped,
+  quietFinish,
   render,
+  stepNotify,
   stepById,
   stepLabel,
   stepModel,
   whenLabel,
   type EventWhen,
   type GateStep,
+  type NotifyLevel,
   type PipelineConfig,
   type PromptStep,
   type StepState,
@@ -104,11 +108,12 @@ export interface LogEntryDraft {
   text: string;
 }
 
-export type NotifyEvent = "gate" | "question" | "failure" | "finish";
+/** `notice`: a step's own notice (notify-when, or a Notify step). */
+export type NotifyEvent = "gate" | "question" | "failure" | "finish" | "notice";
 
 export type Effect =
   | { kind: "log"; entry: LogEntryDraft }
-  | { kind: "notify"; event: NotifyEvent; step: string; title: string; text: string; gateId?: string };
+  | { kind: "notify"; event: NotifyEvent; step: string; title: string; text: string; gateId?: string; level?: NotifyLevel };
 
 interface Result {
   state: EngineState;
@@ -252,7 +257,32 @@ function afterTurn(state: EngineState, config: PipelineConfig, effects: Effect[]
     const detail = trimmed.slice(marker.length).replace(/^[\s*_]+/, "").trim() || "The step reported a failure.";
     return openFailure(state, effects, step, step.step, `${label(config, step.step)} reported a failure`, detail, true);
   }
+  if (def) notifyAnswer(config, effects, def, answer);
   completePrompt(state, config, step.step, step.unattended ?? false);
+}
+
+/** Whether a step's answer is posted (notify-when, B4): a marker notifies; a quiet marker doesn't; neither, with a quiet marker set, is inconclusive and notifies. */
+export function answerNotifies(config: PipelineConfig, def: TemplateStep, answer: string): boolean | null {
+  const rule = stepNotify(config, def);
+  if (!rule) return null;
+  if (rule.when !== "marker") return rule.when === "always";
+  const trimmed = answer.replace(/^[\s*_]+/, "");
+  const marker = rule.marker?.trim();
+  const quiet = rule.quiet?.trim();
+  if (marker && trimmed.startsWith(marker)) return true;
+  if (quiet && trimmed.startsWith(quiet)) return false;
+  return !!quiet;
+}
+
+function notifyAnswer(config: PipelineConfig, effects: Effect[], def: TemplateStep, answer: string): void {
+  const notifies = answerNotifies(config, def, answer);
+  if (notifies === null) return;
+  if (!notifies) {
+    log(effects, def.id, "step", "Nothing to report: no notice posted.");
+    return;
+  }
+  log(effects, def.id, "step", `Notice posted: ${def.label}.`);
+  effects.push({ kind: "notify", event: "notice", step: def.id, title: def.label, text: answer.slice(0, ANSWER_LIMIT), level: def.type === "prompt" ? def.level ?? "info" : "info" });
 }
 
 /** Applies every internal step at the front of the queue. */
@@ -299,16 +329,24 @@ export function advance(input: EngineState, config: PipelineConfig): Result {
     } else if (front.kind === "enter") {
       const step = stepById(config, front.step);
       const next = nextStepId(config, front.step);
-      const skipThis = !step || (isSkipped(config, step) && step.optional !== false) || (front.skipGate && step.type === "gate" && step.optional !== false);
+      const unmet = !!step && !inputHolds(config, step);
+      const skipThis = !step || unmet || (isSkipped(config, step) && step.optional !== false) || (front.skipGate && step.type === "gate" && step.optional !== false);
       if (skipThis) {
         if (step) {
           state.steps[step.id] = "skipped";
-          log(effects, step.id, "step", front.skipGate && !isSkipped(config, step) ? "Skipped: the step before it ran unattended." : "Skipped.");
+          const at = step.when_input?.indexOf("=") ?? -1;
+          log(effects, step.id, "step", unmet ? `Skipped: it runs only when ${step.when_input!.slice(0, at)} is ${step.when_input!.slice(at + 1)}.` : front.skipGate && !isSkipped(config, step) ? "Skipped: the step before it ran unattended." : "Skipped.");
         }
         if (next) state.queue.unshift({ kind: "enter", step: next });
         else finishSteps(state, front.step);
       } else if (step.type === "gate") {
         openGate(state, effects, "approve", step.id, config);
+      } else if (step.type === "notify") {
+        // No Copilot turn: it posts, and the run goes on.
+        state.steps[step.id] = "done";
+        log(effects, step.id, "step", `Notice posted: ${step.label}.`);
+        effects.push({ kind: "notify", event: "notice", step: step.id, title: step.label, text: render(step.text, config).slice(0, ANSWER_LIMIT), level: step.level ?? "info" });
+        state.queue.unshift({ kind: "step_done", step: step.id });
       } else {
         state.steps[step.id] = "running";
         state.queue.unshift({ kind: "turn", step: step.id });
@@ -319,7 +357,8 @@ export function advance(input: EngineState, config: PipelineConfig): Result {
       const last = order(config).slice(-1)[0] ?? "";
       log(effects, last, "step", "Run finished.");
       const answer = state.answer?.trim();
-      effects.push({ kind: "notify", event: "finish", step: last, title: "Finished", text: answer ? answer : `The run “${config.name}” finished.` });
+      // Steps that post their own notices replace the run's last answer (a quiet run posts nothing).
+      if (!quietFinish(config)) effects.push({ kind: "notify", event: "finish", step: last, title: "Finished", text: answer ? answer : `The run “${config.name}” finished.` });
     }
   }
   return { state, effects };
@@ -623,7 +662,7 @@ export function stopRun(input: EngineState, config: PipelineConfig, expected?: s
 
 export function phoneWants(setting: PipelineConfig["phone"], event: NotifyEvent): boolean {
   if (setting === "none") return false;
-  if (setting === "finish") return event === "failure" || event === "finish";
+  if (setting === "finish") return event === "failure" || event === "finish" || event === "notice";
   return true;
 }
 
@@ -646,7 +685,7 @@ export interface PipelineRun {
   directory: string;
   sessionId: string;
   /** What started it: you, its schedule, or another mode switching to it. */
-  trigger: "manual" | "schedule";
+  trigger: "manual" | "schedule" | "event";
   config: PipelineConfig;
   engine: EngineState;
   status: RunStatus;

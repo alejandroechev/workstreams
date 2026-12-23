@@ -18,13 +18,47 @@ export interface EventPrompt {
   text: string;
 }
 
+/** Where an event comes from (the native pollers): a sync server problem, a pull request event, a failed ADO pipeline run. */
+export type EventSource = "sync_problem" | "pr_event" | "ado_run_failed";
+export const EVENT_SOURCES: readonly EventSource[] = ["sync_problem", "pr_event", "ado_run_failed"];
+export const EVENT_SOURCE_LABELS: Record<EventSource, string> = {
+  sync_problem: "a sync server problem",
+  pr_event: "a pull request event",
+  ado_run_failed: "a failed Azure DevOps pipeline run",
+};
+
+/** A template's "On an event" trigger: the source, and what it watches (a template string over the inputs). */
+export interface TemplateTrigger {
+  event: EventSource;
+  subject: string;
+}
+
+export interface InputOption {
+  value: string;
+  label: string;
+}
+
 export interface TemplateInput {
   id: string;
   label: string;
   multiline?: boolean;
-  /** The input a brief, or the one box, fills. */
+  /** The input a brief, or the one box, fills. `false` on the first input: none does. */
   main?: boolean;
+  /** A choice among these values. */
+  options?: InputOption[];
+  /** Filled in when a run's settings are made. */
+  default?: string;
+  /** `project`: one of the app's repositories (its id). */
+  kind?: "text" | "project";
+  /** Shown as dots, like a password. */
+  secret?: boolean;
 }
+
+/** When a prompt step posts its answer: always, never, or when it starts with a marker. */
+export type NotifyWhen = "always" | "never" | "marker";
+export const NOTIFY_WHENS: readonly NotifyWhen[] = ["always", "never", "marker"];
+export type NotifyLevel = "info" | "needs-you" | "failure";
+export const NOTIFY_LEVELS: readonly NotifyLevel[] = ["info", "needs-you", "failure"];
 
 interface StepBase {
   id: string;
@@ -33,6 +67,8 @@ interface StepBase {
   optional?: boolean;
   /** Skipped unless a run turns it on. */
   skip?: boolean;
+  /** `<input id>=<value>`: runs only when that input has that value. */
+  when_input?: string;
 }
 
 export interface PromptStep extends StepBase {
@@ -53,6 +89,13 @@ export interface PromptStep extends StepBase {
   requires?: string[];
   /** Session files it writes: a run started after it shows whether they exist. */
   produces?: string[];
+  /** Posts its answer to the Inbox and phone: always, never, or when it starts with `notify_marker`. */
+  notify?: NotifyWhen;
+  notify_marker?: string;
+  /** With `notify: marker`: an answer starting with this stays quiet; one with neither marker notifies. */
+  quiet_marker?: string;
+  /** The Inbox level of its notices (default info). */
+  level?: NotifyLevel;
 }
 
 export interface GateStep extends StepBase {
@@ -62,7 +105,14 @@ export interface GateStep extends StepBase {
   review?: "grill" | "acceptance" | "plan" | "changes";
 }
 
-export type TemplateStep = PromptStep | GateStep;
+/** Posts `text` (with `{{events}}`) to the Inbox and phone, without a Copilot turn. */
+export interface NotifyStep extends StepBase {
+  type: "notify";
+  text: string;
+  level?: NotifyLevel;
+}
+
+export type TemplateStep = PromptStep | GateStep | NotifyStep;
 
 export interface PipelineTemplate {
   id: string;
@@ -71,6 +121,10 @@ export interface PipelineTemplate {
   inputs: TemplateInput[];
   steps: TemplateStep[];
   events?: EventPrompt[];
+  /** The topic a workstream started from it goes to (created when missing). */
+  topic?: string;
+  /** Runs "On an event". */
+  trigger?: TemplateTrigger;
   /** Shipped with the app: not edited in place. */
   builtin?: boolean;
   /** Where a template file lives. */
@@ -87,6 +141,44 @@ export interface TemplateEntry {
   errors: string[];
 }
 
+/** What a thread subscribes to: events of this source about this subject. */
+export interface EventTrigger {
+  source: EventSource;
+  subject: string;
+}
+
+/** Per-thread limits on event-triggered runs (one run at a time always holds). */
+export interface Limits {
+  /** Event-triggered runs in a rolling 24 hours. */
+  cap24h: number;
+  /** A step still going after this is stopped. */
+  timeoutMinutes: number;
+  /** Past runs kept (with their logs). */
+  keepRuns: number;
+}
+
+/** Today's triage limits (pipeline_triage::DEFAULT_CAP, periodic_runner::RUN_TIMEOUT_MS). */
+export const DEFAULT_LIMITS: Limits = { cap24h: 10, timeoutMinutes: 60, keepRuns: 10 };
+
+/** A step's notify-when, as a run's settings override it. */
+export interface StepNotify {
+  when: NotifyWhen;
+  marker?: string;
+  quiet?: string;
+}
+
+/** One event a run handles (`monitor_events` row). */
+export interface BatchEvent {
+  id: number;
+  source: EventSource;
+  subject: string;
+  dedupKey: string;
+  title: string;
+  /** Conventions: `detail` (text) and `url` are shown under the title. */
+  payload: unknown;
+  at: number;
+}
+
 /** One run's settings: the template as it was when the run started, and your choices. */
 export interface PipelineConfig {
   template: PipelineTemplate;
@@ -101,6 +193,14 @@ export interface PipelineConfig {
   agentMayAsk: boolean;
   phone: PhoneNotify;
   events: EventPrompt[];
+  /** "On an event": what it watches; absent or null when it doesn't. */
+  trigger?: EventTrigger | null;
+  /** Absent: the defaults, when it runs on events. */
+  limits?: Limits;
+  /** Per step, overriding the template's notify-when. */
+  stepNotify?: Record<string, StepNotify>;
+  /** A run's events (set when it starts; not part of the saved settings). */
+  batch?: BatchEvent[];
 }
 
 export const BUILTIN_TEMPLATES: readonly PipelineTemplate[] = (builtins.templates as PipelineTemplate[]).map((t) => ({ ...t, builtin: true, path: null }));
@@ -124,7 +224,7 @@ export const PHONE_LABELS: Record<PhoneNotify, string> = {
 export const builtinTemplate = (id: string): PipelineTemplate | undefined => BUILTIN_TEMPLATES.find((t) => t.id === id);
 
 export function mainInput(template: Pick<PipelineTemplate, "inputs">): TemplateInput | undefined {
-  return template.inputs.find((i) => i.main) ?? template.inputs[0];
+  return template.inputs.find((i) => i.main) ?? (template.inputs[0]?.main === false ? undefined : template.inputs[0]);
 }
 
 /** A slug from text's first words: a run's name and its feature folder. */
@@ -140,11 +240,14 @@ export function deriveName(text: string): string {
   return words.slice(0, 5).join("-") || "run";
 }
 
-export function defaultConfig(template: PipelineTemplate, inputs: Record<string, string> = {}): PipelineConfig {
+export function defaultConfig(template: PipelineTemplate, given: Record<string, string> = {}): PipelineConfig {
   const main = mainInput(template);
+  const inputs = { ...given };
+  for (const input of template.inputs) if (input.default !== undefined && !(inputs[input.id] ?? "").trim()) inputs[input.id] = input.default;
+  const subject = eventSubject(template, inputs);
   return {
     template: structuredClone(template),
-    inputs: { ...inputs },
+    inputs,
     name: deriveName((main && inputs[main.id]) || template.name),
     model: null,
     stepModels: {},
@@ -152,7 +255,83 @@ export function defaultConfig(template: PipelineTemplate, inputs: Record<string,
     agentMayAsk: true,
     phone: "every",
     events: structuredClone(template.events ?? []),
+    ...(template.trigger ? { trigger: { source: template.trigger.event, subject: subject ?? "" } } : {}),
   };
+}
+
+/** An ADO pipeline link as `org/project/definitionId` (lowercase); anything else as it is, trimmed. */
+export function normalizeSubject(source: EventSource, raw: string): string {
+  const text = raw.trim();
+  if (source !== "ado_run_failed") return text;
+  const match = /^https?:\/\/([^/?#]+)\/([^?#]*)(?:\?([^#]*))?/i.exec(text);
+  if (!match) return text;
+  const [, host, path, query = ""] = match;
+  const id = query.split("&").map((p) => p.split("=")).find(([k]) => k.toLowerCase() === "definitionid")?.[1];
+  const segments = path.split("/").filter(Boolean).map(percentDecode);
+  const lower = host.toLowerCase();
+  const [org, project] = lower === "dev.azure.com" ? [segments[0], segments[1]] : lower.endsWith(".visualstudio.com") ? [lower.slice(0, -".visualstudio.com".length), segments[0]] : [undefined, undefined];
+  if (!org || !project || !id || !/^\d+$/.test(id)) return text;
+  return `${org}/${project}/${id}`.toLowerCase();
+}
+
+function percentDecode(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
+/** What a template's event trigger watches, from the inputs; null when it has none. */
+export function eventSubject(template: Pick<PipelineTemplate, "trigger">, inputs: Record<string, string>): string | null {
+  if (!template.trigger) return null;
+  return normalizeSubject(template.trigger.event, render(template.trigger.subject, { inputs, name: "" }));
+}
+
+/** The settings as saved: the trigger's subject follows the inputs, and a run's events stay with the run. */
+export function normalizeConfig(config: PipelineConfig): PipelineConfig {
+  const next = structuredClone(config);
+  delete next.batch;
+  if (next.trigger) next.trigger = { source: next.trigger.source, subject: eventSubject(next.template, next.inputs) ?? next.trigger.subject };
+  return next;
+}
+
+/** The limits that apply: the thread's own, the defaults when it runs on events, else none. */
+export function effectiveLimits(config: Pick<PipelineConfig, "limits" | "trigger">): Limits | null {
+  if (config.limits) return { ...DEFAULT_LIMITS, ...config.limits };
+  return config.trigger ? { ...DEFAULT_LIMITS } : null;
+}
+
+/** A step's notify-when: the run's override, else the template's; null when it has none. */
+export function stepNotify(config: Pick<PipelineConfig, "stepNotify">, step: TemplateStep): StepNotify | null {
+  const own = config.stepNotify?.[step.id];
+  if (own) return own;
+  if (step.type !== "prompt" || !step.notify) return null;
+  return { when: step.notify, ...(step.notify_marker !== undefined ? { marker: step.notify_marker } : {}), ...(step.quiet_marker !== undefined ? { quiet: step.quiet_marker } : {}) };
+}
+
+/** Whether the steps post their own notices, so the run's end posts nothing. */
+export function quietFinish(config: Pick<PipelineConfig, "template" | "stepNotify">): boolean {
+  return config.template.steps.some((s) => s.type === "notify" || stepNotify(config, s) !== null);
+}
+
+/** Whether a step's `when_input` holds (`<input>=<value>`); a step without one always runs. */
+export function inputHolds(config: Pick<PipelineConfig, "inputs">, step: TemplateStep): boolean {
+  if (!step.when_input) return true;
+  const at = step.when_input.indexOf("=");
+  return (config.inputs[step.when_input.slice(0, at)] ?? "") === step.when_input.slice(at + 1);
+}
+
+/** A run's events as its prompts and notices show them: one numbered entry each, with its detail and link. */
+export function formatEvents(batch: readonly BatchEvent[] = []): string {
+  if (batch.length === 0) return "(no events)";
+  return batch.map((event, i) => {
+    const payload = (event.payload ?? {}) as { detail?: unknown; url?: unknown };
+    const lines = [`${i + 1}. ${event.title}`];
+    if (typeof payload.detail === "string" && payload.detail.trim()) lines.push(...payload.detail.trim().split("\n").map((l) => `   ${l}`));
+    if (typeof payload.url === "string" && payload.url.trim()) lines.push(`   ${payload.url.trim()}`);
+    return lines.join("\n");
+  }).join("\n");
 }
 
 export const stepById = (config: Pick<PipelineConfig, "template">, id: string): TemplateStep | undefined => config.template.steps.find((s) => s.id === id);
@@ -167,12 +346,14 @@ export function stepModel(config: PipelineConfig, step: TemplateStep): string | 
   return config.stepModels[step.id]?.trim() || (step.type === "prompt" ? step.model?.trim() : undefined) || config.model?.trim() || null;
 }
 
-const PLACEHOLDER = /\{\{\s*([a-z]+(?:\.[A-Za-z0-9_-]+)?)\s*\}\}/g;
+const PLACEHOLDER = /\{\{\s*([a-z][a-z_]*(?:\.[A-Za-z0-9_-]+)?)\s*\}\}/g;
 
 /** Fills a template's placeholders; unknown ones stay as they are (validation names them). */
-export function render(text: string, config: Pick<PipelineConfig, "inputs" | "name">, implementer: string | null = null): string {
+export function render(text: string, config: Pick<PipelineConfig, "inputs" | "name"> & { batch?: BatchEvent[] }, implementer: string | null = null): string {
   return text.replace(PLACEHOLDER, (whole, key: string) => {
     if (key === "name") return config.name;
+    if (key === "events") return formatEvents(config.batch);
+    if (key === "event_count") return String(config.batch?.length ?? 0);
     if (key === "dir") return `files/features/${config.name}/`;
     if (key === "implementer") return implementer ?? "this session's model";
     if (key.startsWith("inputs.")) return config.inputs[key.slice("inputs.".length)] ?? "";
@@ -183,17 +364,43 @@ export function render(text: string, config: Pick<PipelineConfig, "inputs" | "na
 const SLUG = /^[a-z0-9][a-z0-9-]*$/;
 const EVENT_ID = /^[A-Za-z0-9_-]+$/;
 
+const RUN_KEYS = ["name", "dir", "implementer", "events", "event_count"];
+
+function unknownPlaceholders(texts: Array<string | undefined>, inputs: Set<string>, keys: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const text of texts) {
+    for (const [, key] of (text ?? "").matchAll(PLACEHOLDER)) {
+      const known = keys.includes(key) || (key.startsWith("inputs.") && inputs.has(key.slice(7)));
+      if (!known) out.push(key);
+    }
+  }
+  return out;
+}
+
 /** Why a template can't be used; empty when it can (mirrors pipeline_templates.rs). */
 export function validateTemplate(template: PipelineTemplate): string[] {
   const problems: string[] = [];
   if (!SLUG.test(template.id ?? "")) problems.push("id: use lowercase letters, digits and dashes.");
   if (!template.name?.trim()) problems.push("name: give the template a name.");
+  if (template.topic !== undefined && !template.topic.trim()) problems.push("topic: give the topic a name, or leave it out.");
   const inputs = new Set<string>();
+  const byId = new Map<string, TemplateInput>();
   for (const input of template.inputs ?? []) {
     if (!SLUG.test(input.id ?? "")) problems.push(`inputs: “${input.id}” isn't a valid id.`);
     if (inputs.has(input.id)) problems.push(`inputs: “${input.id}” is used twice.`);
     inputs.add(input.id);
+    byId.set(input.id, input);
     if (!input.label?.trim()) problems.push(`inputs.${input.id}: give it a label.`);
+    if (input.kind !== undefined && input.kind !== "text" && input.kind !== "project") problems.push(`inputs.${input.id}: kind must be text or project.`);
+    if (input.options !== undefined) {
+      if (input.options.length === 0 || input.options.some((o) => !o.value?.trim() || !o.label?.trim())) problems.push(`inputs.${input.id}: every option needs a value and a label.`);
+      if (input.default !== undefined && !input.options.some((o) => o.value === input.default)) problems.push(`inputs.${input.id}: the default isn't one of its options.`);
+    }
+  }
+  if (template.trigger) {
+    if (!(EVENT_SOURCES as readonly string[]).includes(template.trigger.event)) problems.push(`trigger: unknown event source “${template.trigger.event}”: ${EVENT_SOURCES.join(", ")}.`);
+    if (!template.trigger.subject?.trim()) problems.push("trigger: say what it watches (subject).");
+    for (const key of unknownPlaceholders([template.trigger.subject], inputs, [])) problems.push(`trigger: unknown placeholder {{${key}}}.`);
   }
   if (!template.steps?.length) problems.push("steps: a template needs at least one step.");
   const ids = new Set<string>();
@@ -203,33 +410,64 @@ export function validateTemplate(template: PipelineTemplate): string[] {
     if (ids.has(step.id)) problems.push(`${where}: the id is used twice.`);
     ids.add(step.id);
     if (!step.label?.trim()) problems.push(`${where}: give it a label.`);
+    const loose = step as Partial<PromptStep>;
     if (step.type === "prompt") {
       if (!step.prompt?.trim()) problems.push(`${where}: the prompt is empty.`);
       if (step.retries !== undefined && !(Number.isInteger(step.retries) && step.retries >= 0 && step.retries <= 3)) problems.push(`${where}: retries must be 0 to 3.`);
-      for (const text of [step.prompt, step.unattended, ...(step.requires ?? []), ...(step.produces ?? [])]) {
-        for (const [, key] of (text ?? "").matchAll(PLACEHOLDER)) {
-          const known = key === "name" || key === "dir" || key === "implementer" || (key.startsWith("inputs.") && inputs.has(key.slice(7)));
-          if (!known) problems.push(`${where}: unknown placeholder {{${key}}}.`);
-        }
-      }
+      for (const key of unknownPlaceholders([step.prompt, step.unattended, ...(step.requires ?? []), ...(step.produces ?? [])], inputs, RUN_KEYS)) problems.push(`${where}: unknown placeholder {{${key}}}.`);
+      if (step.notify !== undefined && !NOTIFY_WHENS.includes(step.notify)) problems.push(`${where}: notify must be always, never or marker.`);
+      if (step.notify === "marker" && !step.notify_marker?.trim()) problems.push(`${where}: say which marker notifies (notify_marker).`);
     } else if (step.type === "gate") {
       if (!step.text?.trim()) problems.push(`${where}: say what the gate waits for.`);
-    } else problems.push(`${where}: type must be prompt or gate.`);
+    } else if (step.type === "notify") {
+      if (!step.text?.trim()) problems.push(`${where}: say what it posts (text).`);
+      for (const key of unknownPlaceholders([step.text], inputs, RUN_KEYS)) problems.push(`${where}: unknown placeholder {{${key}}}.`);
+    } else problems.push(`${where}: type must be prompt, gate or notify.`);
+    if (step.type !== "prompt" && (loose.notify !== undefined || loose.notify_marker !== undefined || loose.quiet_marker !== undefined)) problems.push(`${where}: only a prompt step notifies when its answer says so.`);
+    if ((step.type === "prompt" || step.type === "notify") && step.level !== undefined && !NOTIFY_LEVELS.includes(step.level)) problems.push(`${where}: level must be info, needs-you or failure.`);
+    if (step.when_input !== undefined) {
+      const at = step.when_input.indexOf("=");
+      const input = at > 0 ? byId.get(step.when_input.slice(0, at)) : undefined;
+      if (!input) problems.push(`${where}: when_input must be <input id>=<value> with one of the template's inputs.`);
+      else if (input.options && !input.options.some((o) => o.value === step.when_input!.slice(at + 1))) problems.push(`${where}: “${step.when_input.slice(at + 1)}” isn't one of ${input.id}'s options.`);
+    }
     if (step.skip && step.optional === false) problems.push(`${where}: a step that can't be skipped can't be skipped by default.`);
   }
   return [...problems, ...validateEventPrompts(template.events ?? [], template.steps ?? [])];
 }
+
+const whole = (n: unknown, min: number, max: number) => typeof n === "number" && Number.isInteger(n) && n >= min && n <= max;
 
 /** Why a run's settings can't be saved; empty when they can. */
 export function validateConfig(config: PipelineConfig): string[] {
   const problems: string[] = [];
   const main = mainInput(config.template);
   if (main && !config.inputs[main.id]?.trim()) problems.push(`Fill in “${main.label}”.`);
+  for (const input of config.template.inputs) {
+    const value = config.inputs[input.id];
+    if (input.options && value?.trim() && !input.options.some((o) => o.value === value)) problems.push(`${input.label}: choose one of ${input.options.map((o) => o.label).join(", ")}.`);
+  }
   if (!SLUG.test(config.name)) problems.push("The name may only use lowercase letters, digits and dashes.");
   for (const step of config.template.steps) {
     if (config.skip[step.id] && step.optional === false) problems.push(`${step.label} can't be skipped.`);
   }
   if (config.template.steps.every((s) => isSkipped(config, s))) problems.push("At least one step must run.");
+  if (config.trigger) {
+    if (!config.template.trigger) problems.push("This template doesn't run on events.");
+    else if (config.trigger.source !== config.template.trigger.event) problems.push(`This template runs on ${EVENT_SOURCE_LABELS[config.template.trigger.event]}, not ${config.trigger.source}.`);
+    else if (!(eventSubject(config.template, config.inputs) ?? "").trim()) problems.push("Fill in what the event trigger watches.");
+  }
+  if (config.limits) {
+    if (!whole(config.limits.cap24h, 1, 1000)) problems.push("The 24-hour cap must be a whole number from 1 to 1000.");
+    if (!whole(config.limits.timeoutMinutes, 1, 1440)) problems.push("The timeout must be 1 to 1440 minutes.");
+    if (!whole(config.limits.keepRuns, 1, 1000)) problems.push("Keep 1 to 1000 past runs.");
+  }
+  for (const [id, rule] of Object.entries(config.stepNotify ?? {})) {
+    const step = stepById(config, id);
+    if (step?.type !== "prompt") problems.push(`Notify: ${id} isn't a prompt step.`);
+    else if (!NOTIFY_WHENS.includes(rule.when)) problems.push(`Notify: ${step.label} must notify always, never or by marker.`);
+    else if (rule.when === "marker" && !rule.marker?.trim()) problems.push(`Notify: say which marker makes ${step.label} notify.`);
+  }
   return [...problems, ...validateEventPrompts(config.events, config.template.steps)];
 }
 
@@ -306,7 +544,24 @@ export function configChanges(before: PipelineConfig, after: PipelineConfig): st
     else if (old.when !== event.when || old.text !== event.text) out.push(`Event prompt ${event.id} changed.`);
   }
   for (const event of before.events) if (!after.events.some((e) => e.id === event.id)) out.push(`Event prompt ${event.id} removed.`);
+  if (!!before.trigger !== !!after.trigger) out.push(after.trigger ? `Runs on ${EVENT_SOURCE_LABELS[after.trigger.source]}.` : "No longer runs on events.");
+  const limits = (c: PipelineConfig) => JSON.stringify(effectiveLimits(c));
+  const now = effectiveLimits(after);
+  if (limits(before) !== limits(after) && now) out.push(`Limits set to ${now.cap24h} event runs a day, ${now.timeoutMinutes} minutes a step, ${now.keepRuns} runs kept.`);
+  for (const step of after.template.steps) {
+    const was = JSON.stringify(stepNotify(before, step));
+    const is = stepNotify(after, step);
+    if (was !== JSON.stringify(is)) out.push(`${step.label} notifies ${describeNotify(is)}.`);
+  }
   return out;
+}
+
+/** A step's notify-when in words. */
+export function describeNotify(rule: StepNotify | null): string {
+  if (!rule) return "only through the run's end";
+  if (rule.when === "always") return "always";
+  if (rule.when === "never") return "never";
+  return `when its answer starts with ${rule.marker ?? ""}${rule.quiet ? ` (quiet on ${rule.quiet})` : ""}`;
 }
 
 /** A run's steps as a template for "Save as template": your skips and models become its defaults. */
@@ -320,7 +575,11 @@ export function templateFromRun(config: PipelineConfig, id: string, name: string
     if (model && copy.type === "prompt") copy.model = model;
     return copy;
   });
-  return { id, name, description: config.template.description, inputs: structuredClone(config.template.inputs), steps, events: structuredClone(config.events) };
+  return {
+    id, name, description: config.template.description, inputs: structuredClone(config.template.inputs), steps, events: structuredClone(config.events),
+    ...(config.template.topic ? { topic: config.template.topic } : {}),
+    ...(config.template.trigger ? { trigger: structuredClone(config.template.trigger) } : {}),
+  };
 }
 
 /** A workstream's pipeline: what its next run starts with, and its schedule (`Pipeline` in Rust). */
@@ -384,4 +643,49 @@ export function renameEventPromptAt(events: EventPrompt[], index: number, to: st
     id: i === index ? to : e.id,
     when: !shared && e.when === `event:${from}` ? (`event:${to}` as EventWhen) : e.when,
   }));
+}
+
+/** What a native source delivers (`pipeline_events::Event`): `subject` names what is watched (an ADO pipeline link or org/project/definitionId, a repository's project id, `server`); `dedupKey` is unique per event. */
+export interface MonitorEvent {
+  source: EventSource;
+  subject: string;
+  dedupKey: string;
+  title: string;
+  /** `detail` and `url` are shown under the title. */
+  payload?: unknown;
+  at: number;
+}
+
+/** A thread's event as stored: queued, taken by `runId`, or `skipped` with why (`StoredEvent` in Rust). */
+export interface StoredMonitorEvent {
+  id: number;
+  workstreamId: string;
+  source: EventSource;
+  subject: string;
+  dedupKey: string;
+  title: string;
+  payload: unknown;
+  receivedAt: number;
+  runId: string | null;
+  skipped: string | null;
+}
+
+/** What a delivery did, by thread (`Delivery` in Rust). */
+export interface Delivery {
+  queued: string[];
+  started: string[];
+  skipped: string[];
+  duplicates: string[];
+}
+
+export const DAY_MS = 24 * 60 * 60 * 1000;
+
+export const capReason = (cap: number) => `Skipped: this thread's cap of ${cap} event-triggered runs in 24 hours was reached.`;
+
+/** Why a step was stopped at its thread's timeout (`pipelines::timed_out_text`). */
+export const timedOutText = (minutes: number) => `The step was still going after ${minutes} minute${minutes === 1 ? "" : "s"}, its thread's timeout, so it was stopped.`;
+
+/** An event's state for the run log: waiting, taken by a run, or skipped. */
+export function eventStatus(event: Pick<StoredMonitorEvent, "runId" | "skipped">): "queued" | "taken" | "skipped" {
+  return event.skipped ? "skipped" : event.runId ? "taken" : "queued";
 }

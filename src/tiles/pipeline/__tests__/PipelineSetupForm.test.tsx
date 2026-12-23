@@ -46,3 +46,30 @@ describe("PipelineSetupForm template files", () => {
     expect(onOpenFile.mock.calls).toEqual([[mine.path], [broken.path]]);
   });
 });
+
+describe("PipelineSetupForm monitor templates", () => {
+  it("chooses a monitor template with its defaults, offers On an event, and shows what it watches and its topic", () => {
+    const onChange = vi.fn();
+    const { rerender } = render(<PipelineSetupForm templates={templates} value={defaultSetup()} onChange={onChange} mainFromGoal />);
+    expect(screen.queryByTestId("pipeline-when-event")).toBeNull();
+    fireEvent.change(screen.getByTestId("pipeline-template"), { target: { value: "ado-pipeline-watch" } });
+    const chosen = onChange.mock.lastCall![0];
+    expect(chosen).toMatchObject({ templateId: "ado-pipeline-watch", when: "event", inputs: { triage: "on", branches: "default", mode: "failures" } });
+    rerender(<PipelineSetupForm templates={templates} value={{ ...chosen, inputs: { ...chosen.inputs, pipeline: "https://dev.azure.com/o/p/_build?definitionId=5" } }} onChange={onChange} mainFromGoal />);
+    expect((screen.getByTestId("pipeline-when-event") as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByTestId("pipeline-event-subject").textContent).toBe("o/p/5");
+    expect(screen.getByTestId("pipeline-template-topic").textContent).toMatch(/ADO pipelines/);
+    fireEvent.change(screen.getByTestId("pipeline-input-triage"), { target: { value: "off" } });
+    expect(onChange.mock.lastCall![0].inputs.triage).toBe("off");
+  });
+
+  it("chooses a repository for a project input and hides a secret", () => {
+    const onChange = vi.fn();
+    const prs = { ...defaultSetup(), templateId: "pr-reviews", when: "event" as const };
+    const { rerender } = render(<PipelineSetupForm templates={templates} value={prs} onChange={onChange} projects={[{ id: "repo-1", name: "App" }]} />);
+    fireEvent.change(screen.getByTestId("pipeline-input-repository"), { target: { value: "repo-1" } });
+    expect(onChange.mock.lastCall![0].inputs.repository).toBe("repo-1");
+    rerender(<PipelineSetupForm templates={templates} value={{ ...prs, templateId: "sync-server" }} onChange={onChange} />);
+    expect(screen.getByTestId("pipeline-input-key").getAttribute("type")).toBe("password");
+  });
+});

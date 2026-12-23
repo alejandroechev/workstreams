@@ -947,6 +947,80 @@ fn a_pipeline_workstream_takes_the_brief_as_its_main_input_and_waits_or_schedule
 }
 
 #[test]
+fn a_monitor_template_puts_its_thread_in_its_topic_reusing_an_active_one() {
+    let w = world();
+    let watch = |goal: &str, link: &str, when: &str| StartOptions {
+        work_mode: Some("pipeline".into()),
+        pipeline: Some(PipelineStart {
+            template_id: "ado-pipeline-watch".into(),
+            inputs: [("pipeline".to_string(), link.to_string())].into(),
+            when: when.into(),
+            ..Default::default()
+        }),
+        place: Some("folder".into()),
+        ..from_parent(goal)
+    };
+    let first = w
+        .start(&watch(
+            "Watch the build",
+            "https://dev.azure.com/o/p/_build?definitionId=1",
+            "event",
+        ))
+        .unwrap();
+    assert_eq!(first.topic, "ADO pipelines");
+    let saved = crate::pipelines::pipeline(&w.db, &first.workstream_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.config.trigger.unwrap().subject, "o/p/1");
+    assert!(crate::pipelines::list(&w.db, Some(&first.workstream_id))
+        .unwrap()
+        .is_empty());
+    let second = w
+        .start(&watch(
+            "Watch the release",
+            "https://dev.azure.com/o/p/_build?definitionId=2",
+            "manual",
+        ))
+        .unwrap();
+    assert_eq!(second.topic_id, first.topic_id, "one topic per source");
+    let saved = crate::pipelines::pipeline(&w.db, &second.workstream_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.config.trigger, None, "only On an event subscribes");
+    crate::topics::set_topic_archived(&w.db, &first.topic_id, true).ok();
+    w.db.execute(
+        "UPDATE topics SET status = 'archived' WHERE id = ?1",
+        [&first.topic_id],
+    )
+    .unwrap();
+    let third = w
+        .start(&watch(
+            "Watch nightly",
+            "https://dev.azure.com/o/p/_build?definitionId=3",
+            "event",
+        ))
+        .unwrap();
+    assert_ne!(
+        third.topic_id, first.topic_id,
+        "an archived topic isn't reused"
+    );
+    assert_eq!(third.topic, "ADO pipelines");
+    let one_task = StartOptions {
+        work_mode: Some("pipeline".into()),
+        pipeline: Some(PipelineStart {
+            when: "event".into(),
+            ..Default::default()
+        }),
+        place: Some("folder".into()),
+        ..from_parent("Summarise")
+    };
+    assert!(w
+        .start(&one_task)
+        .unwrap_err()
+        .contains("doesn't run on events"));
+}
+
+#[test]
 fn a_bad_mode_template_step_or_schedule_is_refused_before_anything_is_made() {
     let w = world();
     let with = |work_mode: &str, pipeline: PipelineStart| StartOptions {

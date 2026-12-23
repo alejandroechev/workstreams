@@ -2,16 +2,24 @@ import type { CSSProperties } from "react";
 import { PlusIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import {
   addEventPrompt,
+  DEFAULT_LIMITS,
+  effectiveLimits,
+  EVENT_SOURCE_LABELS,
+  eventSubject,
   isSkipped,
   MODEL_SUGGESTIONS,
   PHONE_LABELS,
   quickAdd,
   quickAddsFor,
   renameEventPromptAt,
+  stepNotify,
   whenOptions,
   type EventWhen,
   type PhoneNotify,
+  type Limits,
+  type NotifyWhen,
   type PipelineConfig,
+  type StepNotify,
   type StepState,
 } from "../../domain/pipelines";
 import { buttonStyle, inputStyle } from "../../schedules/styles";
@@ -27,10 +35,18 @@ interface Props {
   stepStates?: Record<string, StepState>;
 }
 
+const LIMIT_FIELDS: Array<[keyof Limits, string, string]> = [
+  ["cap24h", "Event-triggered runs in 24 hours", "cap"],
+  ["timeoutMinutes", "Minutes a step may run", "timeout"],
+  ["keepRuns", "Past runs kept", "keep"],
+];
+
 /**
  * A pipeline's settings (ADR 064, after ADR 049's run settings): which steps
  * run and which gates wait for you, each prompt step's model, whether the
- * agent may stop and ask, phone notices, and event prompts.
+ * agent may stop and ask, phone notices, and event prompts. A thread that
+ * runs on events also shows its trigger, its limits and each step's
+ * notify-when (monitors).
  */
 export function PipelineConfigForm({ config, onChange, stepStates = {} }: Props) {
   const set = (patch: Partial<PipelineConfig>) => onChange({ ...config, ...patch });
@@ -47,7 +63,7 @@ export function PipelineConfigForm({ config, onChange, stepStates = {} }: Props)
         {steps.map((step) => {
           const started = (stepStates[step.id] ?? "not_started") !== "not_started";
           const fixed = step.optional === false;
-          const label = step.type === "gate" ? `${step.label} — wait for me` : step.label;
+          const label = step.type === "gate" ? `${step.label} — wait for me` : step.type === "notify" ? `${step.label} — notice, no agent` : step.label;
           return (
             <div key={step.id} style={{ display: "contents" }} data-testid={`pipeline-config-step-${step.id}`}>
               <span>{label}</span>
@@ -79,6 +95,74 @@ export function PipelineConfigForm({ config, onChange, stepStates = {} }: Props)
         <input type="checkbox" data-testid="pipeline-config-may-ask" checked={config.agentMayAsk} onChange={(e) => set({ agentMayAsk: e.target.checked })} />
         Let the agent stop and ask me <span style={hintStyle}>— off: it decides, and logs the assumption</span>
       </label>
+
+      {config.template.trigger && (
+        <>
+          <span style={sectionLabel}>Trigger</span>
+          <label style={{ display: "flex", gap: 8, alignItems: "center", cursor: "pointer" }}>
+            <input type="checkbox" data-testid="pipeline-config-trigger" checked={!!config.trigger}
+              onChange={(e) => set({ trigger: e.target.checked ? { source: config.template.trigger!.event, subject: eventSubject(config.template, config.inputs) ?? "" } : null })} />
+            On an event: {EVENT_SOURCE_LABELS[config.template.trigger.event]} about <code>{eventSubject(config.template, config.inputs)}</code>
+          </label>
+        </>
+      )}
+      {(() => {
+        const limits = effectiveLimits(config);
+        if (!limits) return null;
+        return (
+          <>
+            <span style={sectionLabel}>Limits</span>
+            <div data-testid="pipeline-config-limits" style={{ ...cardStyle, display: "grid", gridTemplateColumns: "1fr 90px", gap: "4px 10px", alignItems: "center" }}>
+              <span>One run at a time</span><span style={hintStyle}>always</span>
+              {LIMIT_FIELDS.map(([key, text, id]) => (
+                <label key={key} style={{ display: "contents" }}>
+                  <span>{text}</span>
+                  <input type="number" min={1} data-testid={`pipeline-config-${id}`} aria-label={text} value={limits[key]}
+                    onChange={(e) => set({ limits: { ...DEFAULT_LIMITS, ...limits, [key]: Number(e.target.value) } })}
+                    onKeyDown={(e) => e.stopPropagation()} style={inputStyle} />
+                </label>
+              ))}
+            </div>
+          </>
+        );
+      })()}
+      {(config.template.trigger || Object.keys(config.stepNotify ?? {}).length > 0 || steps.some((st) => st.type === "prompt" && st.notify)) && (
+        <>
+          <span style={sectionLabel}>Notify</span>
+          <div style={{ ...hintStyle, marginBottom: 6 }}>When a step posts its answer to the Inbox and your phone. A run whose steps notify nothing ends quietly.</div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {steps.filter((st) => st.type === "prompt").map((step) => {
+              const rule = stepNotify(config, step);
+              const setRule = (next: StepNotify | null) => {
+                const all = { ...(config.stepNotify ?? {}) };
+                if (next) all[step.id] = next;
+                else delete all[step.id];
+                set({ stepNotify: all });
+              };
+              return (
+                <div key={step.id} style={{ display: "grid", gridTemplateColumns: "1fr 150px 110px 110px", gap: 6, alignItems: "center" }}>
+                  <span>{step.label}</span>
+                  <select aria-label={`Notify for ${step.label}`} data-testid={`pipeline-config-notify-${step.id}`} value={rule?.when ?? ""}
+                    onChange={(e) => setRule(e.target.value ? { ...(rule ?? {}), when: e.target.value as NotifyWhen } : null)} style={inputStyle}>
+                    <option value="">At the run's end</option>
+                    <option value="always">Always</option>
+                    <option value="never">Never</option>
+                    <option value="marker">When it starts with…</option>
+                  </select>
+                  {rule?.when === "marker" ? (
+                    <>
+                      <input aria-label={`Marker for ${step.label}`} data-testid={`pipeline-config-notify-marker-${step.id}`} placeholder="ISSUE:" value={rule.marker ?? ""}
+                        onChange={(e) => setRule({ ...rule, marker: e.target.value })} onKeyDown={(e) => e.stopPropagation()} style={inputStyle} />
+                      <input aria-label={`Quiet marker for ${step.label}`} data-testid={`pipeline-config-notify-quiet-${step.id}`} placeholder="Quiet: NO_ISSUE:" value={rule.quiet ?? ""}
+                        onChange={(e) => setRule({ ...rule, quiet: e.target.value || undefined })} onKeyDown={(e) => e.stopPropagation()} style={inputStyle} />
+                    </>
+                  ) : <><span /><span /></>}
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
 
       <span style={sectionLabel}>Phone notifications</span>
       <div role="radiogroup" aria-label="Phone notifications" style={{ display: "flex", flexDirection: "column", gap: 4 }}>

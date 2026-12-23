@@ -59,6 +59,14 @@ instead of buried behind tabs.
   - **Run now or on a schedule** (hourly, every N hours or minutes, daily or
     weekly; never more often than every 5 minutes, missed times not caught
     up), always in the same workstream and session.
+  - **On an event** (monitors, in progress): the **ADO pipeline watch**,
+    **PR reviews** and **Sync server** templates run on the native sources'
+    events, each thread in its source's topic. Events arriving during a run
+    or in another mode wait and run as one batch; a step can notify only when
+    its answer starts with a marker (`ISSUE:`), so a quiet run leaves no
+    trace; a **Notify** step posts without an agent; each thread has its own
+    24-hour cap, step timeout and run history (`pipeline.event` delivers one
+    by hand).
   - **The Pipeline view:** steps and their state, approve / answer / request
     changes / retry at a gate, the run's log, past runs, settings and the plan
     graph. Start from a later step when the grill or spec already exist.

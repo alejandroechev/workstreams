@@ -45,8 +45,9 @@ echo "Summarise the week's merged PRs" | workstreams agent call pipeline.start w
 
 - `template` defaults to `one-task`; `input` is its main input (the prompt,
   the idea), and with `ws.branch_off` the goal and brief fill it.
-- `when`: `now` (default), `manual` (waits for `pipeline.run_now`) or
-  `schedule` (with `frequency=`). Frequencies: `every:30m`, `hourly`,
+- `when`: `now` (default), `manual` (waits for `pipeline.run_now`),
+  `schedule` (with `frequency=`) or `event` (a template with an event
+  trigger, below). Frequencies: `every:30m`, `hourly`,
   `every:2h`, `daily:09:00`, `weekly:mon:09:00`; never more often than every
   5 minutes, and a time missed while the app was closed is not caught up.
 - `start_at=<step id>` skips the steps before it (for example `plan` when the
@@ -58,6 +59,35 @@ echo "Summarise the week's merged PRs" | workstreams agent call pipeline.start w
   `run:finish`, `event:<id>`.
 
 Ask the user before choosing gates for them: they decide where it waits.
+
+## Monitor threads (run on events)
+
+The templates `ado-pipeline-watch` (inputs `pipeline` = the pipeline's link,
+`branches` default|all, `mode` failures|failure_report, `triage` on|off),
+`pr-reviews` (`repository` = a repository's project id) and `sync-server`
+(`key` = the monitor key) run **on events** from the app's native sources
+(`when=event`, their default). Starting one moves the workstream to its topic
+(ADO pipelines, PR reviews, Sync server).
+
+```sh
+workstreams agent call pipeline.start workstream="App PRs" template=pr-reviews inputs='{"repository":"<project id>"}' config='{"limits":{"cap24h":5}}'
+workstreams agent call pipeline.schedule workstream="App PRs" paused=true     # pause its events
+workstreams agent call pipeline.get workstream="App PRs"                      # trigger, limits, notify, events
+workstreams agent call pipeline.event source=pr_event subject=<project id> title="A comment on PR 9" key=pr-9:c1 payload='{"detail":"One nit."}'
+```
+
+- Events arriving during a run, or while the thread is in another mode, wait
+  and run as one batch; a key the thread has seen is ignored.
+- `config.limits`: `cap24h` (event-triggered runs in 24 hours; an event over
+  it is skipped with the reason), `timeoutMinutes` (a step running longer is
+  stopped), `keepRuns` (past runs kept). Defaults 10, 60, 10.
+- `config.stepNotify`: `{"triage":{"when":"marker","marker":"ISSUE:","quiet":"NO_ISSUE:"}}`
+  — `always`, `never`, or when the answer starts with the marker (with a quiet
+  marker set, an answer with neither notifies too). A run whose steps notify
+  nothing ends quietly.
+- `pipeline.event` sources: `sync_problem` (subject `server`), `pr_event`
+  (subject: the repository's project id), `ado_run_failed` (subject: the
+  pipeline's link or `org/project/definitionId`).
 
 ## Follow it
 

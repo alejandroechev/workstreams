@@ -52,3 +52,33 @@ describe("PipelineConfigForm", () => {
     expect(last().events).toHaveLength(0);
   });
 });
+
+describe("PipelineConfigForm for a thread that runs on events", () => {
+  const watch = () => defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "ado-pipeline-watch")!, { pipeline: "https://dev.azure.com/o/p/_build?definitionId=5" });
+
+  it("shows and edits the trigger, the limits with today's defaults, and a step's notify-when", () => {
+    const { last } = show(watch());
+    expect(screen.getByTestId("pipeline-config-trigger")).toBeChecked();
+    expect(screen.getByTestId("pipeline-config-cap")).toHaveValue(10);
+    expect(screen.getByTestId("pipeline-config-timeout")).toHaveValue(60);
+    expect(screen.getByTestId("pipeline-config-keep")).toHaveValue(10);
+    expect(screen.getByTestId("pipeline-config-limits").textContent).toMatch(/One run at a time/);
+    fireEvent.change(screen.getByTestId("pipeline-config-cap"), { target: { value: "2" } });
+    expect(last().limits).toEqual({ cap24h: 2, timeoutMinutes: 60, keepRuns: 10 });
+    expect(screen.getByTestId("pipeline-config-notify-triage")).toHaveValue("marker");
+    expect(screen.getByTestId("pipeline-config-notify-marker-triage")).toHaveValue("ISSUE:");
+    fireEvent.change(screen.getByTestId("pipeline-config-notify-quiet-triage"), { target: { value: "FINE:" } });
+    expect(last().stepNotify?.triage).toEqual({ when: "marker", marker: "ISSUE:", quiet: "FINE:" });
+    fireEvent.change(screen.getByTestId("pipeline-config-notify-triage"), { target: { value: "" } });
+    expect(last().stepNotify).toEqual({});
+    fireEvent.click(screen.getByTestId("pipeline-config-trigger"));
+    expect(last().trigger).toBeNull();
+  });
+
+  it("shows no trigger, limits or notify for One task", () => {
+    show(defaultConfig(BUILTIN_TEMPLATES[0], { prompt: "x" }));
+    expect(screen.queryByTestId("pipeline-config-trigger")).toBeNull();
+    expect(screen.queryByTestId("pipeline-config-limits")).toBeNull();
+    expect(screen.queryByTestId("pipeline-config-notify-task")).toBeNull();
+  });
+});

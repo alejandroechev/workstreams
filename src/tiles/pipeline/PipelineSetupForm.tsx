@@ -1,6 +1,6 @@
 import { CheckCircleIcon, ExclamationTriangleIcon } from "@heroicons/react/24/outline";
-import type { TemplateEntry } from "../../domain/pipelines";
-import { WHEN_LABELS, type PipelineSetup, type PipelineWhen } from "../../domain/pipeline-setup";
+import { EVENT_SOURCE_LABELS, eventSubject, mainInput, type TemplateEntry, type TemplateInput } from "../../domain/pipelines";
+import { chooseTemplate, whenChoices, WHEN_LABELS, type PipelineSetup } from "../../domain/pipeline-setup";
 import { inputStyle } from "../../schedules/styles";
 import { FrequencyFields } from "./FrequencyFields";
 
@@ -16,6 +16,8 @@ interface Props {
   mainFromGoal?: boolean;
   /** Opens a template file in the app's file editor (D3). */
   onOpenFile?: (path: string) => void;
+  /** The repositories a `project` input chooses from. */
+  projects?: Array<{ id: string; name: string }>;
 }
 
 const label = { display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "#a6adc8" } as const;
@@ -26,11 +28,12 @@ const linkStyle = { background: "none", border: "none", padding: 0, color: "#89b
  * to start from, and when it runs. Invalid template files are listed with
  * their errors and can't be chosen.
  */
-export function PipelineSetupForm({ templates, value, onChange, startFrom = false, existing = {}, mainFromGoal = false, onOpenFile }: Props) {
+export function PipelineSetupForm({ templates, value, onChange, startFrom = false, existing = {}, mainFromGoal = false, onOpenFile, projects }: Props) {
   const entry = templates.find((t) => t.id === value.templateId);
   const template = entry?.template ?? null;
   const broken = templates.filter((t) => !t.template || t.errors.length > 0);
-  const inputs = (template?.inputs ?? []).filter((input, i) => !(mainFromGoal && (input.main || (i === 0 && !template!.inputs.some((x) => x.main)))));
+  const main = template ? mainInput(template) : undefined;
+  const inputs = (template?.inputs ?? []).filter((input) => !(mainFromGoal && input === main));
   const reachedStart = (id: string) => {
     if (!value.startAt || !template) return true;
     const ids = template.steps.map((s) => s.id);
@@ -41,7 +44,7 @@ export function PipelineSetupForm({ templates, value, onChange, startFrom = fals
       <label style={label}>
         Template
         <select data-testid="pipeline-template" value={value.templateId}
-          onChange={(e) => onChange({ ...value, templateId: e.target.value, startAt: null })} style={inputStyle}>
+          onChange={(e) => onChange(chooseTemplate(value, templates, e.target.value))} style={inputStyle}>
           {templates.filter((t) => t.template && t.errors.length === 0).map((t) => (
             <option key={t.id} value={t.id}>{t.name}{t.builtin ? " (built-in)" : ""}</option>
           ))}
@@ -65,17 +68,13 @@ export function PipelineSetupForm({ templates, value, onChange, startFrom = fals
       {inputs.map((input) => (
         <label key={input.id} style={label}>
           {input.label}
-          {input.multiline ? (
-            <textarea data-testid={`pipeline-input-${input.id}`} rows={3} value={value.inputs[input.id] ?? ""}
-              onChange={(e) => onChange({ ...value, inputs: { ...value.inputs, [input.id]: e.target.value } })}
-              onKeyDown={(e) => e.stopPropagation()} style={{ ...inputStyle, resize: "vertical" }} />
-          ) : (
-            <input data-testid={`pipeline-input-${input.id}`} value={value.inputs[input.id] ?? ""}
-              onChange={(e) => onChange({ ...value, inputs: { ...value.inputs, [input.id]: e.target.value } })}
-              onKeyDown={(e) => e.stopPropagation()} style={inputStyle} />
-          )}
+          <InputField input={input} value={value.inputs[input.id] ?? input.default ?? ""} projects={projects}
+            onChange={(text) => onChange({ ...value, inputs: { ...value.inputs, [input.id]: text } })} />
         </label>
       ))}
+      {template?.topic && (
+        <div data-testid="pipeline-template-topic" style={{ fontSize: 11, color: "#7f849c" }}>Its workstream goes to the topic “{template.topic}”.</div>
+      )}
       {startFrom && value.when === "now" && template && template.steps.length > 1 && (
         <div data-testid="pipeline-start-from" style={label}>
           Start from
@@ -105,7 +104,7 @@ export function PipelineSetupForm({ templates, value, onChange, startFrom = fals
       <div role="radiogroup" aria-label="When it runs" style={label}>
         When it runs
         <div style={{ display: "flex", gap: 12, color: "#cdd6f4", fontSize: 12 }}>
-          {(Object.keys(WHEN_LABELS) as PipelineWhen[]).map((when) => (
+          {whenChoices(template).map((when) => (
             <label key={when} style={{ display: "inline-flex", gap: 4, alignItems: "center", cursor: "pointer" }}>
               <input type="radio" data-testid={`pipeline-when-${when}`} name="pipeline-when" checked={value.when === when}
                 onChange={() => onChange({ ...value, when, startAt: when === "now" ? value.startAt : null })} />
@@ -115,6 +114,46 @@ export function PipelineSetupForm({ templates, value, onChange, startFrom = fals
         </div>
       </div>
       {value.when === "schedule" && <FrequencyFields value={value.frequency} onChange={(frequency) => onChange({ ...value, frequency })} />}
+      {value.when === "event" && template?.trigger && (
+        <div data-testid="pipeline-event-trigger" style={{ fontSize: 11, color: "#a6adc8" }}>
+          Runs on {EVENT_SOURCE_LABELS[template.trigger.event]}
+          {(() => {
+            const subject = eventSubject(template, Object.fromEntries(template.inputs.map((i) => [i.id, value.inputs[i.id] ?? i.default ?? ""])));
+            return subject ? <> about <code data-testid="pipeline-event-subject">{subject}</code></> : null;
+          })()}
+          , batched while a run goes or it is in another mode.
+        </div>
+      )}
     </div>
+  );
+}
+
+/** One input: a choice, a repository, a secret, or text. */
+function InputField({ input, value, onChange, projects }: { input: TemplateInput; value: string; onChange: (text: string) => void; projects?: Array<{ id: string; name: string }> }) {
+  const testId = `pipeline-input-${input.id}`;
+  if (input.options) {
+    return (
+      <select data-testid={testId} value={value} onChange={(e) => onChange(e.target.value)} style={inputStyle}>
+        {input.options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+      </select>
+    );
+  }
+  if (input.kind === "project" && projects) {
+    return (
+      <select data-testid={testId} value={value} onChange={(e) => onChange(e.target.value)} style={inputStyle}>
+        <option value="">Choose a repository</option>
+        {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+      </select>
+    );
+  }
+  if (input.multiline) {
+    return (
+      <textarea data-testid={testId} rows={3} value={value} onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => e.stopPropagation()} style={{ ...inputStyle, resize: "vertical" }} />
+    );
+  }
+  return (
+    <input data-testid={testId} type={input.secret ? "password" : "text"} value={value} onChange={(e) => onChange(e.target.value)}
+      onKeyDown={(e) => e.stopPropagation()} style={inputStyle} />
   );
 }

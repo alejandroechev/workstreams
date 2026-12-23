@@ -138,6 +138,31 @@ describe("StartDialog modes (ADR 064)", () => {
       pipeline: { templateId: "one-task", inputs: {}, startAt: null, when: "schedule", frequency: { kind: "interval", minutes: 30 } },
     })));
   });
+
+  it("offers the monitor templates, each with its inputs and topic, and starts one on events", async () => {
+    const onStart = show();
+    fireEvent.click(screen.getByTestId("start-work-mode-pipeline"));
+    const select = await screen.findByTestId("pipeline-template");
+    expect([...(select as HTMLSelectElement).options].map((o) => o.value)).toEqual(["one-task", "feature", "ado-pipeline-watch", "pr-reviews", "sync-server"]);
+    type("pipeline-template", "pr-reviews");
+    expect(screen.getByTestId("pipeline-input-repository")).toBeTruthy();
+    expect(screen.getByTestId("start-template-topic")).toHaveTextContent("PR reviews");
+    type("pipeline-template", "sync-server");
+    expect(screen.getByTestId("pipeline-input-key")).toBeTruthy();
+    type("pipeline-template", "ado-pipeline-watch");
+    expect(screen.getByTestId("start-template-topic")).toHaveTextContent("ADO pipelines");
+    expect(screen.queryByTestId("start-topic")).toBeNull();
+    expect(screen.getByTestId("pipeline-when-event")).toBeChecked();
+    expect(screen.getByTestId("start-goal-label")).toHaveTextContent("Goal");
+    type("start-goal", "Watch the build");
+    expect(await screen.findByTestId("start-pipeline-problem")).toHaveTextContent("Fill in Pipeline link.");
+    type("pipeline-input-pipeline", "https://dev.azure.com/o/p/_build?definitionId=5");
+    await submit();
+    await waitFor(() => expect(onStart).toHaveBeenCalledWith(expect.objectContaining({
+      workMode: "pipeline",
+      pipeline: expect.objectContaining({ templateId: "ado-pipeline-watch", when: "event", inputs: expect.objectContaining({ pipeline: "https://dev.azure.com/o/p/_build?definitionId=5", triage: "on" }) }),
+    })));
+  });
 });
 
 describe("StartDialog from the sidebar (ADR 064)", () => {

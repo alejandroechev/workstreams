@@ -1,13 +1,16 @@
 /** Pipelines over the native `pipeline_*` commands (ADR 064). */
 import { invoke } from "@tauri-apps/api/core";
 import type { PipelineRun, PipelineRunDetail } from "../domain/pipeline-engine";
-import type { PipelineConfig, PipelineSettings, PipelineTemplate, TemplateEntry } from "../domain/pipelines";
+import type { PipelineConfig, PipelineSettings, PipelineTemplate, StoredMonitorEvent, TemplateEntry } from "../domain/pipelines";
 import type { ScheduleFrequency } from "../domain/schedules";
 import type { PipelinesPort } from "./types";
 
 export class TauriPipelines implements PipelinesPort {
   templates(): Promise<TemplateEntry[]> {
     return invoke<TemplateEntry[]>("pipeline_templates");
+  }
+  events(workstreamId: string): Promise<StoredMonitorEvent[]> {
+    return invoke<StoredMonitorEvent[]>("pipeline_events", { workstreamId });
   }
   saveTemplate(template: PipelineTemplate): Promise<string> {
     return invoke<string>("pipeline_template_save", { template });

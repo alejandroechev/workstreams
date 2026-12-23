@@ -17,6 +17,36 @@ pub struct EventPrompt {
     pub text: String,
 }
 
+/// Where an event comes from (the native pollers).
+pub const EVENT_SOURCES: [&str; 3] = ["sync_problem", "pr_event", "ado_run_failed"];
+pub const NOTIFY_WHENS: [&str; 3] = ["always", "never", "marker"];
+pub const NOTIFY_LEVELS: [&str; 3] = ["info", "needs-you", "failure"];
+
+pub fn event_source_label(source: &str) -> &'static str {
+    match source {
+        "sync_problem" => "a sync server problem",
+        "pr_event" => "a pull request event",
+        "ado_run_failed" => "a failed Azure DevOps pipeline run",
+        _ => "an event",
+    }
+}
+
+/// A template's "On an event" trigger: the source, and what it watches (a
+/// template string over the inputs).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateTrigger {
+    pub event: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputOption {
+    pub value: String,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateInput {
@@ -26,6 +56,15 @@ pub struct TemplateInput {
     pub multiline: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<InputOption>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// text or project (one of the app's repositories, by id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<bool>,
 }
 
 /// A step: a prompt turn or a gate. One struct with the fields of both, so a
@@ -64,6 +103,19 @@ pub struct TemplateStep {
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<String>,
+    /// `<input id>=<value>`: runs only when that input has that value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_input: Option<String>,
+    /// always, never or marker: when a prompt step posts its answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_marker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_marker: Option<String>,
+    /// info, needs-you or failure: the Inbox level of its notices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
 }
 
 impl TemplateStep {
@@ -72,6 +124,9 @@ impl TemplateStep {
     }
     pub fn is_prompt(&self) -> bool {
         self.kind == "prompt"
+    }
+    pub fn is_notify(&self) -> bool {
+        self.kind == "notify"
     }
 }
 
@@ -88,6 +143,11 @@ pub struct PipelineTemplate {
     pub steps: Vec<TemplateStep>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<EventPrompt>,
+    /// The topic a workstream started from it goes to (created when missing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<TemplateTrigger>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,12 +158,64 @@ impl PipelineTemplate {
     pub fn step(&self, id: &str) -> Option<&TemplateStep> {
         self.steps.iter().find(|s| s.id == id)
     }
+    /// The input marked main, else the first, unless it is marked `main: false`.
     pub fn main_input(&self) -> Option<&TemplateInput> {
         self.inputs
             .iter()
             .find(|i| i.main == Some(true))
-            .or_else(|| self.inputs.first())
+            .or_else(|| self.inputs.first().filter(|i| i.main != Some(false)))
     }
+}
+
+/// What a thread subscribes to: events of this source about this subject.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventTrigger {
+    pub source: String,
+    pub subject: String,
+}
+
+/// Per-thread limits on event-triggered runs (`Limits` in TS).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Limits {
+    #[serde(rename = "cap24h")]
+    pub cap_24h: i64,
+    pub timeout_minutes: i64,
+    pub keep_runs: i64,
+}
+
+/// Today's triage limits (pipeline_triage::DEFAULT_CAP, periodic_runner::RUN_TIMEOUT_MS).
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            cap_24h: crate::pipeline_triage::DEFAULT_CAP,
+            timeout_minutes: (crate::periodic_runner::RUN_TIMEOUT_MS / 60_000) as i64,
+            keep_runs: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepNotify {
+    pub when: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet: Option<String>,
+}
+
+/// One event a run handles (a `monitor_events` row).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchEvent {
+    pub id: i64,
+    pub source: String,
+    pub subject: String,
+    pub dedup_key: String,
+    pub title: String,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    pub at: i64,
 }
 
 /// A template as listed: valid, or with why it can't start (`TemplateEntry` in TS).
@@ -137,15 +249,40 @@ pub struct Config {
     pub phone: String,
     #[serde(default)]
     pub events: Vec<EventPrompt>,
+    /// "On an event": what it watches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<EventTrigger>,
+    /// None: the defaults, when it runs on events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Limits>,
+    /// Per step, overriding the template's notify-when.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub step_notify: BTreeMap<String, StepNotify>,
+    /// A run's events (set when it starts; not part of the saved settings).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batch: Vec<BatchEvent>,
 }
 
 impl Config {
-    pub fn new(template: PipelineTemplate, inputs: BTreeMap<String, String>) -> Config {
+    pub fn new(template: PipelineTemplate, given: BTreeMap<String, String>) -> Config {
+        let mut inputs = given;
+        for input in &template.inputs {
+            if let Some(default) = &input.default {
+                if inputs.get(&input.id).is_none_or(|v| v.trim().is_empty()) {
+                    inputs.insert(input.id.clone(), default.clone());
+                }
+            }
+        }
         let main = template
             .main_input()
             .and_then(|i| inputs.get(&i.id))
+            .filter(|v| !v.is_empty())
             .cloned()
             .unwrap_or_else(|| template.name.clone());
+        let trigger = template.trigger.as_ref().map(|t| EventTrigger {
+            source: t.event.clone(),
+            subject: event_subject(&template, &inputs).unwrap_or_default(),
+        });
         Config {
             events: template.events.clone(),
             name: derive_name(&main),
@@ -156,7 +293,65 @@ impl Config {
             skip: BTreeMap::new(),
             agent_may_ask: true,
             phone: "every".into(),
+            trigger,
+            limits: None,
+            step_notify: BTreeMap::new(),
+            batch: vec![],
         }
+    }
+
+    /// The settings as saved: the trigger's subject follows the inputs, and a
+    /// run's events stay with the run (`normalizeConfig` in TS).
+    pub fn normalized(&self) -> Config {
+        let mut next = self.clone();
+        next.batch.clear();
+        if let Some(trigger) = next.trigger.as_mut() {
+            if let Some(subject) = event_subject(&self.template, &self.inputs) {
+                trigger.subject = subject;
+            }
+        }
+        next
+    }
+
+    /// The limits that apply: its own, the defaults when it runs on events, else none.
+    pub fn limits_in_force(&self) -> Option<Limits> {
+        match (&self.limits, &self.trigger) {
+            (Some(limits), _) => Some(limits.clone()),
+            (None, Some(_)) => Some(Limits::default()),
+            _ => None,
+        }
+    }
+
+    /// A step's notify-when: the run's override, else the template's.
+    pub fn step_notify(&self, step: &TemplateStep) -> Option<StepNotify> {
+        if let Some(own) = self.step_notify.get(&step.id) {
+            return Some(own.clone());
+        }
+        if !step.is_prompt() {
+            return None;
+        }
+        step.notify.as_ref().map(|when| StepNotify {
+            when: when.clone(),
+            marker: step.notify_marker.clone(),
+            quiet: step.quiet_marker.clone(),
+        })
+    }
+
+    /// Whether the steps post their own notices, so the run's end posts nothing.
+    pub fn quiet_finish(&self) -> bool {
+        self.template
+            .steps
+            .iter()
+            .any(|s| s.is_notify() || self.step_notify(s).is_some())
+    }
+
+    /// Whether a step's `when_input` holds.
+    pub fn input_holds(&self, step: &TemplateStep) -> bool {
+        let Some(rule) = &step.when_input else {
+            return true;
+        };
+        let (id, value) = rule.split_once('=').unwrap_or((rule.as_str(), ""));
+        self.inputs.get(id).map(String::as_str).unwrap_or("") == value
     }
 
     pub fn step(&self, id: &str) -> Option<&TemplateStep> {
@@ -283,6 +478,8 @@ fn placeholder(key: &str, config: &Config, implementer: Option<&str>) -> Option<
         "name" => Some(config.name.clone()),
         "dir" => Some(format!("files/features/{}/", config.name)),
         "implementer" => Some(implementer.unwrap_or("this session's model").to_string()),
+        "events" => Some(format_events(&config.batch)),
+        "event_count" => Some(config.batch.len().to_string()),
         _ => key
             .strip_prefix("inputs.")
             .map(|id| config.inputs.get(id).cloned().unwrap_or_default()),
@@ -308,6 +505,125 @@ fn placeholders(text: &str) -> Vec<String> {
     found
 }
 
+/// A run's events as its prompts and notices show them (`formatEvents` in TS).
+pub fn format_events(batch: &[BatchEvent]) -> String {
+    if batch.is_empty() {
+        return "(no events)".into();
+    }
+    batch
+        .iter()
+        .enumerate()
+        .map(|(i, event)| {
+            let mut lines = vec![format!("{}. {}", i + 1, event.title)];
+            if let Some(detail) = event.payload.get("detail").and_then(|d| d.as_str()) {
+                if !detail.trim().is_empty() {
+                    lines.extend(detail.trim().split('\n').map(|l| format!("   {l}")));
+                }
+            }
+            if let Some(url) = event.payload.get("url").and_then(|d| d.as_str()) {
+                if !url.trim().is_empty() {
+                    lines.push(format!("   {}", url.trim()));
+                }
+            }
+            lines.join("\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Some(b) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// An ADO pipeline link as `org/project/definitionId` (lowercase); anything
+/// else as it is, trimmed (`normalizeSubject` in TS).
+pub fn normalize_subject(source: &str, raw: &str) -> String {
+    let text = raw.trim();
+    if source != "ado_run_failed" {
+        return text.to_string();
+    }
+    let lower = text.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return text.to_string();
+    };
+    let offset = text.len() - rest.len();
+    let rest = &text[offset..];
+    let rest = rest.split('#').next().unwrap_or_default();
+    let (before_query, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (host, path) = before_query.split_once('/').unwrap_or((before_query, ""));
+    let host = host.to_ascii_lowercase();
+    let id = query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        k.eq_ignore_ascii_case("definitionid").then_some(v)
+    });
+    let segments: Vec<String> = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(percent_decode)
+        .collect();
+    let (org, project) = if host == "dev.azure.com" {
+        (segments.first().cloned(), segments.get(1).cloned())
+    } else if let Some(org) = host.strip_suffix(".visualstudio.com") {
+        (Some(org.to_string()), segments.first().cloned())
+    } else {
+        (None, None)
+    };
+    match (org, project, id) {
+        (Some(org), Some(project), Some(id))
+            if !org.is_empty() && !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            format!("{org}/{project}/{id}").to_lowercase()
+        }
+        _ => text.to_string(),
+    }
+}
+
+/// What a template's event trigger watches, from the inputs.
+pub fn event_subject(
+    template: &PipelineTemplate,
+    inputs: &BTreeMap<String, String>,
+) -> Option<String> {
+    let trigger = template.trigger.as_ref()?;
+    let mut out = String::new();
+    let mut rest = trigger.subject.as_str();
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        match after[..end].trim().strip_prefix("inputs.") {
+            Some(id) => out.push_str(inputs.get(id).map(String::as_str).unwrap_or("")),
+            None => out.push_str(&rest[start..start + 2 + end + 2]),
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    Some(normalize_subject(&trigger.event, &out))
+}
+
 fn slug_ok(id: &str) -> bool {
     let mut chars = id.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
@@ -323,6 +639,28 @@ fn event_id_ok(id: &str) -> bool {
 
 const RUN_WHEN: [&str; 3] = ["run:wait", "run:fail", "run:finish"];
 
+const RUN_KEYS: [&str; 5] = ["name", "dir", "implementer", "events", "event_count"];
+
+fn unknown_placeholders<'a>(
+    texts: impl IntoIterator<Item = &'a str>,
+    inputs: &BTreeSet<String>,
+    keys: &[&str],
+) -> Vec<String> {
+    let mut out = vec![];
+    for text in texts {
+        for key in placeholders(text) {
+            let known = keys.contains(&key.as_str())
+                || key
+                    .strip_prefix("inputs.")
+                    .is_some_and(|id| inputs.contains(id));
+            if !known {
+                out.push(key);
+            }
+        }
+    }
+    out
+}
+
 /// Why a template can't be used; empty when it can.
 pub fn validate_template(template: &PipelineTemplate) -> Vec<String> {
     let mut problems = Vec::new();
@@ -331,6 +669,13 @@ pub fn validate_template(template: &PipelineTemplate) -> Vec<String> {
     }
     if template.name.trim().is_empty() {
         problems.push("name: give the template a name.".to_string());
+    }
+    if template
+        .topic
+        .as_deref()
+        .is_some_and(|t| t.trim().is_empty())
+    {
+        problems.push("topic: give the topic a name, or leave it out.".to_string());
     }
     let mut inputs = BTreeSet::new();
     for input in &template.inputs {
@@ -342,6 +687,51 @@ pub fn validate_template(template: &PipelineTemplate) -> Vec<String> {
         }
         if input.label.trim().is_empty() {
             problems.push(format!("inputs.{}: give it a label.", input.id));
+        }
+        if input
+            .kind
+            .as_deref()
+            .is_some_and(|k| k != "text" && k != "project")
+        {
+            problems.push(format!(
+                "inputs.{}: kind must be text or project.",
+                input.id
+            ));
+        }
+        if let Some(options) = &input.options {
+            if options.is_empty()
+                || options
+                    .iter()
+                    .any(|o| o.value.trim().is_empty() || o.label.trim().is_empty())
+            {
+                problems.push(format!(
+                    "inputs.{}: every option needs a value and a label.",
+                    input.id
+                ));
+            }
+            if let Some(default) = &input.default {
+                if !options.iter().any(|o| o.value == *default) {
+                    problems.push(format!(
+                        "inputs.{}: the default isn't one of its options.",
+                        input.id
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(trigger) = &template.trigger {
+        if !EVENT_SOURCES.contains(&trigger.event.as_str()) {
+            problems.push(format!(
+                "trigger: unknown event source “{}”: {}.",
+                trigger.event,
+                EVENT_SOURCES.join(", ")
+            ));
+        }
+        if trigger.subject.trim().is_empty() {
+            problems.push("trigger: say what it watches (subject).".to_string());
+        }
+        for key in unknown_placeholders([trigger.subject.as_str()], &inputs, &[]) {
+            problems.push(format!("trigger: unknown placeholder {{{{{key}}}}}."));
         }
     }
     if template.steps.is_empty() {
@@ -371,21 +761,33 @@ pub fn validate_template(template: &PipelineTemplate) -> Vec<String> {
                         problems.push(format!("{at}: retries must be 0 to 3."));
                     }
                 }
-                let texts = [step.prompt.clone(), step.unattended.clone()]
+                let texts: Vec<String> = [step.prompt.clone(), step.unattended.clone()]
                     .into_iter()
                     .flatten()
                     .chain(step.requires.clone().unwrap_or_default())
-                    .chain(step.produces.clone().unwrap_or_default());
-                for text in texts {
-                    for key in placeholders(&text) {
-                        let known = matches!(key.as_str(), "name" | "dir" | "implementer")
-                            || key
-                                .strip_prefix("inputs.")
-                                .is_some_and(|id| inputs.contains(id));
-                        if !known {
-                            problems.push(format!("{at}: unknown placeholder {{{{{key}}}}}."));
-                        }
-                    }
+                    .chain(step.produces.clone().unwrap_or_default())
+                    .collect();
+                for key in
+                    unknown_placeholders(texts.iter().map(String::as_str), &inputs, &RUN_KEYS)
+                {
+                    problems.push(format!("{at}: unknown placeholder {{{{{key}}}}}."));
+                }
+                if step
+                    .notify
+                    .as_deref()
+                    .is_some_and(|n| !NOTIFY_WHENS.contains(&n))
+                {
+                    problems.push(format!("{at}: notify must be always, never or marker."));
+                }
+                if step.notify.as_deref() == Some("marker")
+                    && step
+                        .notify_marker
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty()
+                {
+                    problems.push(format!("{at}: say which marker notifies (notify_marker)."));
                 }
             }
             "gate" => {
@@ -393,7 +795,60 @@ pub fn validate_template(template: &PipelineTemplate) -> Vec<String> {
                     problems.push(format!("{at}: say what the gate waits for."));
                 }
             }
-            _ => problems.push(format!("{at}: type must be prompt or gate.")),
+            "notify" => {
+                let text = step.text.as_deref().unwrap_or("");
+                if text.trim().is_empty() {
+                    problems.push(format!("{at}: say what it posts (text)."));
+                }
+                for key in unknown_placeholders([text], &inputs, &RUN_KEYS) {
+                    problems.push(format!("{at}: unknown placeholder {{{{{key}}}}}."));
+                }
+            }
+            _ => problems.push(format!("{at}: type must be prompt, gate or notify.")),
+        }
+        if !step.is_prompt()
+            && (step.notify.is_some()
+                || step.notify_marker.is_some()
+                || step.quiet_marker.is_some())
+        {
+            problems.push(format!(
+                "{at}: only a prompt step notifies when its answer says so."
+            ));
+        }
+        if (step.is_prompt() || step.is_notify())
+            && step
+                .level
+                .as_deref()
+                .is_some_and(|l| !NOTIFY_LEVELS.contains(&l))
+        {
+            problems.push(format!("{at}: level must be info, needs-you or failure."));
+        }
+        if let Some(rule) = &step.when_input {
+            let found = rule
+                .split_once('=')
+                .filter(|(id, _)| !id.is_empty())
+                .and_then(|(id, value)| {
+                    template
+                        .inputs
+                        .iter()
+                        .find(|i| i.id == id)
+                        .map(|i| (i, value))
+                });
+            match found {
+                None => problems.push(format!(
+                    "{at}: when_input must be <input id>=<value> with one of the template's inputs."
+                )),
+                Some((input, value)) => {
+                    if let Some(options) = &input.options {
+                        if !options.iter().any(|o| o.value == value) {
+                            problems.push(format!(
+                                "{at}: “{value}” isn't one of {}'s options.",
+                                input.id
+                            ));
+                        }
+                    }
+                }
+            }
         }
         if step.skip == Some(true) && step.optional == Some(false) {
             problems.push(format!(
@@ -417,6 +872,18 @@ pub fn validate_config(config: &Config) -> Vec<String> {
             problems.push(format!("Fill in “{}”.", main.label));
         }
     }
+    for input in &config.template.inputs {
+        if let (Some(options), Some(value)) = (&input.options, config.inputs.get(&input.id)) {
+            if !value.trim().is_empty() && !options.iter().any(|o| o.value == *value) {
+                let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+                problems.push(format!(
+                    "{}: choose one of {}.",
+                    input.label,
+                    labels.join(", ")
+                ));
+            }
+        }
+    }
     if !slug_ok(&config.name) {
         problems.push("The name may only use lowercase letters, digits and dashes.".to_string());
     }
@@ -427,6 +894,55 @@ pub fn validate_config(config: &Config) -> Vec<String> {
     }
     if config.template.steps.iter().all(|s| config.is_skipped(s)) {
         problems.push("At least one step must run.".to_string());
+    }
+    if let Some(trigger) = &config.trigger {
+        match &config.template.trigger {
+            None => problems.push("This template doesn't run on events.".to_string()),
+            Some(own) if own.event != trigger.source => problems.push(format!(
+                "This template runs on {}, not {}.",
+                event_source_label(&own.event),
+                trigger.source
+            )),
+            Some(_) => {
+                if event_subject(&config.template, &config.inputs)
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+                {
+                    problems.push("Fill in what the event trigger watches.".to_string());
+                }
+            }
+        }
+    }
+    if let Some(limits) = &config.limits {
+        if !(1..=1000).contains(&limits.cap_24h) {
+            problems.push("The 24-hour cap must be a whole number from 1 to 1000.".to_string());
+        }
+        if !(1..=1440).contains(&limits.timeout_minutes) {
+            problems.push("The timeout must be 1 to 1440 minutes.".to_string());
+        }
+        if !(1..=1000).contains(&limits.keep_runs) {
+            problems.push("Keep 1 to 1000 past runs.".to_string());
+        }
+    }
+    for (id, rule) in &config.step_notify {
+        match config.step(id).filter(|s| s.is_prompt()) {
+            None => problems.push(format!("Notify: {id} isn't a prompt step.")),
+            Some(step) if !NOTIFY_WHENS.contains(&rule.when.as_str()) => problems.push(format!(
+                "Notify: {} must notify always, never or by marker.",
+                step.label
+            )),
+            Some(step)
+                if rule.when == "marker"
+                    && rule.marker.as_deref().unwrap_or("").trim().is_empty() =>
+            {
+                problems.push(format!(
+                    "Notify: say which marker makes {} notify.",
+                    step.label
+                ))
+            }
+            _ => {}
+        }
     }
     problems.extend(validate_events(&config.events, &config.template.steps));
     problems
@@ -740,7 +1256,30 @@ mod tests {
         let all = builtins();
         assert_eq!(
             all.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
-            ["one-task", "feature"]
+            [
+                "one-task",
+                "feature",
+                "ado-pipeline-watch",
+                "pr-reviews",
+                "sync-server"
+            ]
+        );
+        let monitors: Vec<(Option<&str>, Option<&str>)> = all[2..]
+            .iter()
+            .map(|t| {
+                (
+                    t.topic.as_deref(),
+                    t.trigger.as_ref().map(|g| g.event.as_str()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            monitors,
+            [
+                (Some("ADO pipelines"), Some("ado_run_failed")),
+                (Some("PR reviews"), Some("pr_event")),
+                (Some("Sync server"), Some("sync_problem"))
+            ]
         );
         for t in &all {
             assert_eq!(validate_template(t), Vec::<String>::new(), "{}", t.id);
@@ -778,7 +1317,7 @@ mod tests {
             by("feature").errors,
             ["id: feature is a built-in template's id."]
         );
-        assert_eq!(entries.len(), 6);
+        assert_eq!(entries.len(), 9);
         assert!(find(Some(&dir), "broken")
             .unwrap_err()
             .contains("can't be used"));
@@ -820,5 +1359,186 @@ mod tests {
             validate_config(&bad),
             ["Fill in “Idea”.", "Before ship can't be skipped."]
         );
+    }
+
+    fn watch() -> PipelineTemplate {
+        serde_json::from_value(serde_json::json!({
+            "id": "watch", "name": "Watch", "topic": "ADO pipelines",
+            "inputs": [
+                { "id": "pipeline", "label": "Pipeline link", "main": false },
+                { "id": "triage", "label": "Triage", "options": [{ "value": "on", "label": "On" }, { "value": "off", "label": "Off" }], "default": "on" }
+            ],
+            "trigger": { "event": "ado_run_failed", "subject": "{{inputs.pipeline}}" },
+            "steps": [
+                { "id": "triage", "type": "prompt", "label": "Triage", "prompt": "{{events}}", "notify": "marker", "notify_marker": "ISSUE:", "when_input": "triage=on" },
+                { "id": "post", "type": "notify", "label": "Post", "text": "{{event_count}}: {{events}}", "when_input": "triage=off" }
+            ]
+        }))
+        .unwrap()
+    }
+
+    const LINK: &str =
+        "https://dev.azure.com/Contoso/My%20Project/_build?definitionId=42&_a=summary";
+
+    #[test]
+    fn an_event_trigger_watches_what_its_inputs_name_an_ado_link_as_org_project_definition() {
+        assert_eq!(
+            normalize_subject("ado_run_failed", LINK),
+            "contoso/my project/42"
+        );
+        assert_eq!(
+            normalize_subject(
+                "ado_run_failed",
+                " https://contoso.visualstudio.com/Proj/_build?definitionId=7 "
+            ),
+            "contoso/proj/7"
+        );
+        assert_eq!(
+            normalize_subject("ado_run_failed", "https://example.com/x?definitionId=7"),
+            "https://example.com/x?definitionId=7"
+        );
+        assert_eq!(normalize_subject("pr_event", " repo-1 "), "repo-1");
+        let config = Config::new(watch(), [("pipeline".to_string(), LINK.to_string())].into());
+        assert!(watch().main_input().is_none());
+        assert_eq!(config.inputs["triage"], "on");
+        assert_eq!(config.name, "watch");
+        assert_eq!(
+            config.trigger,
+            Some(EventTrigger {
+                source: "ado_run_failed".into(),
+                subject: "contoso/my project/42".into()
+            })
+        );
+        assert_eq!(validate_template(&watch()), Vec::<String>::new());
+        assert_eq!(validate_config(&config), Vec::<String>::new());
+        assert_eq!(config.limits_in_force(), Some(Limits::default()));
+        assert_eq!(
+            (
+                Limits::default().cap_24h,
+                Limits::default().timeout_minutes,
+                Limits::default().keep_runs
+            ),
+            (10, 60, 10)
+        );
+        assert!(config.quiet_finish());
+        let mut moved = config.clone();
+        moved.inputs.insert(
+            "pipeline".into(),
+            "https://dev.azure.com/a/b/_build?definitionId=9".into(),
+        );
+        moved.batch = vec![BatchEvent {
+            id: 1,
+            source: "x".into(),
+            subject: "y".into(),
+            dedup_key: "k".into(),
+            title: "t".into(),
+            payload: serde_json::Value::Null,
+            at: 1,
+        }];
+        let saved = moved.normalized();
+        assert_eq!(saved.trigger.unwrap().subject, "a/b/9");
+        assert!(saved.batch.is_empty());
+        let json = serde_json::to_value(Limits {
+            cap_24h: 2,
+            timeout_minutes: 1,
+            keep_runs: 3,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "cap24h": 2, "timeoutMinutes": 1, "keepRuns": 3 })
+        );
+        let partial: Limits = serde_json::from_value(serde_json::json!({ "cap24h": 2 })).unwrap();
+        assert_eq!(partial.timeout_minutes, 60);
+    }
+
+    #[test]
+    fn a_monitor_templates_mistakes_are_named_as_in_typescript() {
+        let bad: PipelineTemplate = serde_json::from_value(serde_json::json!({
+            "id": "watch", "name": "Watch", "topic": " ",
+            "inputs": [{ "id": "x", "label": "X", "options": [{ "value": "a", "label": "A" }], "default": "b", "kind": "file" }],
+            "trigger": { "event": "mail", "subject": "{{inputs.y}}" },
+            "steps": [
+                { "id": "a", "type": "prompt", "label": "A", "prompt": "{{events}}", "notify": "marker", "level": "loud", "when_input": "x=c" },
+                { "id": "b", "type": "gate", "label": "B", "text": "t", "notify": "always", "when_input": "nope" },
+                { "id": "c", "type": "notify", "label": "C", "text": " " }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            validate_template(&bad),
+            [
+                "topic: give the topic a name, or leave it out.",
+                "inputs.x: kind must be text or project.",
+                "inputs.x: the default isn't one of its options.",
+                "trigger: unknown event source “mail”: sync_problem, pr_event, ado_run_failed.",
+                "trigger: unknown placeholder {{inputs.y}}.",
+                "steps.a: say which marker notifies (notify_marker).",
+                "steps.a: level must be info, needs-you or failure.",
+                "steps.a: “c” isn't one of x's options.",
+                "steps.b: only a prompt step notifies when its answer says so.",
+                "steps.b: when_input must be <input id>=<value> with one of the template's inputs.",
+                "steps.c: say what it posts (text).",
+            ]
+        );
+        let mut config = Config::new(
+            watch(),
+            [
+                ("pipeline".to_string(), LINK.to_string()),
+                ("triage".to_string(), "maybe".to_string()),
+            ]
+            .into(),
+        );
+        config.limits = Some(Limits {
+            cap_24h: 0,
+            timeout_minutes: 2000,
+            keep_runs: 0,
+        });
+        config.step_notify.insert(
+            "post".into(),
+            StepNotify {
+                when: "always".into(),
+                marker: None,
+                quiet: None,
+            },
+        );
+        config.step_notify.insert(
+            "triage".into(),
+            StepNotify {
+                when: "marker".into(),
+                marker: None,
+                quiet: None,
+            },
+        );
+        assert_eq!(
+            validate_config(&config),
+            [
+                "Triage: choose one of On, Off.",
+                "The 24-hour cap must be a whole number from 1 to 1000.",
+                "The timeout must be 1 to 1440 minutes.",
+                "Keep 1 to 1000 past runs.",
+                "Notify: post isn't a prompt step.",
+                "Notify: say which marker makes Triage notify.",
+            ]
+        );
+        let mut empty = Config::new(watch(), BTreeMap::new());
+        empty.inputs.insert("pipeline".into(), " ".into());
+        assert_eq!(
+            validate_config(&empty),
+            ["Fill in what the event trigger watches."]
+        );
+        let mut wrong = Config::new(
+            builtins().remove(0),
+            [("prompt".to_string(), "x".to_string())].into(),
+        );
+        wrong.trigger = Some(EventTrigger {
+            source: "pr_event".into(),
+            subject: "r".into(),
+        });
+        assert_eq!(
+            validate_config(&wrong),
+            ["This template doesn't run on events."]
+        );
+        assert_eq!(format_events(&[]), "(no events)");
     }
 }

@@ -352,7 +352,7 @@ test("AT-12: templates are files: built-ins listed, a broken file named with its
   await page.evaluate(() => (window as unknown as { __WS_EMIT__: (e: string) => void }).__WS_EMIT__("state-changed"));
   await page.getByTestId("pipeline-template").selectOption("feature");
   await page.getByTestId("pipeline-template").selectOption("one-task");
-  await expect(page.locator('[data-testid="pipeline-template"] option')).toHaveText(["One task (built-in)", "Feature (built-in)"]);
+  await expect(page.locator('[data-testid="pipeline-template"] option')).toHaveText(["One task (built-in)", "Feature (built-in)", "ADO pipeline watch (built-in)", "PR reviews (built-in)", "Sync server (built-in)"]);
   await expect(page.getByTestId("pipeline-template-error-broken")).toContainText("steps[0].type");
   await page.getByTestId("pipeline-input-prompt").fill("Summarise");
   await page.getByTestId("pipeline-setup-save").click();

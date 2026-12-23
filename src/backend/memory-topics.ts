@@ -76,9 +76,9 @@ export class MemoryTopics {
   }
 
   /** Another request may have made the topic meanwhile. */
-  private reuseOrCreate(name: string, projectId: string | null): Topic {
+  private reuseOrCreate(name: string, projectId: string | null, activeOnly = false): Topic {
     const same = [...this.topics.values()].filter((t) => t.name.trim().toLowerCase() === name.trim().toLowerCase());
-    return same.find((t) => t.status === "active") ?? same[0] ?? this.create(name, projectId);
+    return same.find((t) => t.status === "active") ?? (activeOnly ? undefined : same[0]) ?? this.create(name, projectId);
   }
 
   /** As the `workstreams_need_a_topic` trigger: a workstream without one gets its own. */
@@ -276,7 +276,10 @@ export class MemoryTopics {
     if (place === "existing" && !existing) throw new Error(`${options.worktreePath} isn't one of ${project!.name}'s worktrees.`);
     const branch = place === "worktree" ? `alejandroe/${slug}` : existing ? existing.branch : null;
     const directory = existing ? existing.path : place === "folder" ? `/home/user/Workstreams/${slug}` : place === "repo" ? project!.directory : `${project!.directory}-${slug}`;
-    const topicId = options.topicId ?? (options.newTopic ? this.reuseOrCreate(options.newTopic, project?.id ?? null).id : parent?.topic_id);
+    // A monitor template's thread goes to its topic (an active one with that name, else a new one).
+    const templateTopic = pipeline?.template.topic?.trim();
+    const topicId = templateTopic ? this.reuseOrCreate(templateTopic, null, true).id
+      : options.topicId ?? (options.newTopic ? this.reuseOrCreate(options.newTopic, project?.id ?? null).id : parent?.topic_id);
     const ws = this.host.addWorkstream(name, directory, {
       project_id: project?.id ?? null, worktree_branch: branch, parent_id: parent?.id ?? null,
       workstream_type: place === "worktree" ? "worktree" : place === "existing" ? "import_worktree" : place === "repo" ? "base_repo" : "standalone",

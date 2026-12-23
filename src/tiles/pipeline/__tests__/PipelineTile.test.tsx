@@ -153,7 +153,7 @@ describe("PipelineTile (ADR 064)", () => {
     const ws = await backend.createWorkstream("w", "/w");
     render(<BackendProvider backend={backend}><PipelineTile tileId="t" workstreamId={ws.id} /></BackendProvider>);
     expect((await screen.findByTestId("pipeline-template-error-broken")).textContent).toMatch(/steps\[0\]\.type/);
-    expect([...(screen.getByTestId("pipeline-template") as HTMLSelectElement).options].map((o) => o.value)).toEqual(["one-task", "feature"]);
+    expect([...(screen.getByTestId("pipeline-template") as HTMLSelectElement).options].map((o) => o.value)).toEqual(["one-task", "feature", "ado-pipeline-watch", "pr-reviews", "sync-server"]);
   });
 });
 
@@ -178,5 +178,26 @@ describe("PipelineTile settings (ADR 064)", () => {
     p.setScript([]);
     p.release(runId);
     await waitFor(() => expect(p.spawnLog(runId).some((s) => s.eventId === "prompt-1")).toBe(true));
+  });
+});
+
+describe("PipelineTile for a monitor thread", () => {
+  it("shows what it watches, its events with a skip's reason, and pauses its events", async () => {
+    const { p, ws } = await setup();
+    const config = { ...defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "pr-reviews")!, { repository: "repo-1" }), limits: { cap24h: 1, timeoutMinutes: 60, keepRuns: 10 } };
+    await p.setSettings(ws.id, config);
+    const at = Date.now();
+    await act(async () => {
+      await p.deliverEvent({ source: "pr_event", subject: "repo-1", dedupKey: "c1", title: "A comment on PR 9", at });
+      await p.deliverEvent({ source: "pr_event", subject: "repo-1", dedupKey: "c2", title: "A vote on PR 9", at: at + 1 });
+    });
+    await waitFor(() => expect(screen.getByTestId("pipeline-schedule").textContent).toMatch(/On a pull request event about repo-1/));
+    await waitFor(() => expect(screen.getByTestId("pipeline-events").textContent).toMatch(/A vote on PR 9/));
+    const events = await p.events(ws.id);
+    expect(screen.getByTestId(`pipeline-event-${events[0].id}`).getAttribute("data-status")).toBe("skipped");
+    expect(screen.getByTestId(`pipeline-event-${events[0].id}`).textContent).toMatch(/cap of 1/);
+    fireEvent.click(screen.getByTestId("pipeline-pause-schedule"));
+    await waitFor(async () => expect((await p.settings(ws.id))?.paused).toBe(true));
+    expect(screen.getByTestId("pipeline-pause-schedule").textContent).toMatch(/Resume events/);
   });
 });

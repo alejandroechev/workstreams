@@ -35,7 +35,8 @@ graph TB
             CompanionMsgRS["companion_messages.rs (ADR 033, 044)<br/>phone sessions + prompts + agent messages<br/>any session opens a thread on first send, 20/hour per tile<br/>200 per session, pruned after 3 days"]
             PipelinesRS["pipelines.rs + pipeline_engine.rs + pipeline_templates.rs (ADR 064)<br/>workstreams.mode; set_mode pauses / continues a run<br/>one run per workstream on its own session; busy session → pause<br/>templates: built-ins JSON + ~/.workstreams/pipelines/*.yaml<br/>gates, NEEDS INPUT, retries, event prompts, start at a step<br/>Inbox + phone thread pipeline:&lt;ws&gt;; retires old run tables after a backup"]
             ImageRS["diagram_image.rs (ADR 048)<br/>Prompt image: headless copilot -p via periodic_runner<br/>temp folder, 3-min timeout, ≤3 per tile, cancel by PID<br/>ok / not_available / blocked / timed_out / error<br/>PNG ≤ 1024 (image crate)"]
-            ScheduleRS["pipeline_schedule.rs (ADR 064)<br/>20 s tick: presets ≥ 5 min, local time<br/>missed → planned afresh, busy → skipped<br/>3 failed starts → pause + Inbox"]
+            ScheduleRS["pipeline_schedule.rs (ADR 064)<br/>20 s tick: presets ≥ 5 min, local time<br/>missed → planned afresh, busy → skipped<br/>3 failed starts → pause + Inbox<br/>then drains queued monitor events"]
+            EventsRS["pipeline_events.rs (monitors, Phase 1)<br/>deliver_event: route by (source, subject) to subscribed threads<br/>monitor_events queue, dedup per thread<br/>batch into one run ({{events}}); 24 h cap → skipped with reason<br/>keepRuns trim; drained when a run ends or the thread is back in Pipeline"]
             PairPilotRS["pair_pilot.rs (ADR 051)<br/>copilot-sdk 2.0.11, installed Copilot CLI over stdio<br/>one session per tile, each with its own CLI client; explicit model, resume by id<br/>view/glob/grep + 15 custom tools relayed to the tile (incl. delete_file ADR 059, show_file ADR 060, board tools ADR 062;<br/>read_board's PNG as a binary tool result); web, MCP, sub-agents,<br/>bash and built-in edits (ADR 057) behind the tile's gate (writes typed by the tile),<br/>serialized per tile (FIFO); run_command by process group + PID kill<br/>pair.* CLI relay to the tile after the DB lock<br/>release (ADR 053): returns once the session's CLI has stopped"]
             NativeSpeechRS["native_speech.rs (ADR 054, macOS)<br/>AVSpeechSynthesizer via objc2-avf-audio, on the main thread<br/>voices (Premium / Enhanced / default), speak / stop / pause / resume<br/>delegate → pair-speech events (start / finish / cancel)"]
             RunnerRS["periodic_runner.rs (ADR 046)<br/>headless copilot -p child process, JSONL parser<br/>ok / failed / needs_input; kill process group<br/>runs pipeline steps, triage and prompt images"]
@@ -113,6 +114,9 @@ graph TB
     PipelinesRS -- "execute + kill_tree" --> RunnerRS
     PipelinesRS -- "pipelines / pipeline_runs / pipeline_run_log, agent_messages, companion threads" --> AppDB
     ScheduleRS -- "pipeline_schedule::tick → pipelines::start" --> PipelinesRS
+    EventsRS -- "drain → pipelines::start_at_time (trigger event, batch)" --> PipelinesRS
+    EventsRS -- "monitor_events" --> AppDB
+    AgentRegistryRS -- "pipeline.event" --> EventsRS
     AgentRegistryRS -- "pipeline.* / ws.mode (relayed to the UI)<br/>ws.branch_off work_mode=" --> PipelinesRS
     HandoffRS -- "record: main tile of the chosen mode + pipeline settings" --> PipelinesRS
     CompanionMsgRS -- "companion_sessions / companion_messages" --> AppDB

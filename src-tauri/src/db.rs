@@ -775,6 +775,24 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
 
     crate::topics::migrate(conn)?;
     crate::pipelines::init_schema(conn)?;
+    // A Pipeline thread's monitor events (monitors as pipelines): queued,
+    // taken by a run, or skipped with why; one per dedup key per thread.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS monitor_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
+            source TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            dedup_key TEXT NOT NULL,
+            title TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            received_at INTEGER NOT NULL,
+            run_id TEXT,
+            skipped TEXT,
+            UNIQUE (workstream_id, dedup_key)
+        );
+        CREATE INDEX IF NOT EXISTS monitor_events_queue_idx ON monitor_events (workstream_id, run_id, skipped);",
+    )?;
     // Feature runs, Periodic sessions and goal loops became pipelines (ADR 064).
     match crate::pipelines::retire_old_runs(conn) {
         Ok(Some(backup)) => eprintln!("[pipeline] retired the old run tables; backup at {backup}"),

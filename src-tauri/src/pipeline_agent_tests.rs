@@ -324,3 +324,64 @@ fn ws_mode_relays_to_the_app_and_refuses_what_it_cant_switch() {
         "SWITCH_BUSY"
     );
 }
+
+#[test]
+fn a_monitor_thread_is_made_configured_fed_and_read_through_the_cli() {
+    let db = db();
+    let saved = call(
+        &db,
+        "pipeline.start",
+        json!({ "workstream": "digest", "template": "pr-reviews", "inputs": "{\"repository\":\"repo-1\"}",
+                "config": { "limits": { "cap24h": 2 }, "phone": "none" } }),
+    )
+    .unwrap();
+    assert_eq!(
+        saved.data["config"]["trigger"]["subject"], "repo-1",
+        "{}",
+        saved.data
+    );
+    assert!(
+        crate::pipelines::list(&db, Some("w2")).unwrap().is_empty(),
+        "it waits for events"
+    );
+    let topic: String = db
+        .query_row(
+            "SELECT t.name FROM workstreams w JOIN topics t ON t.id = w.topic_id WHERE w.id = 'w2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(topic, "PR reviews");
+    let delivered = call(
+        &db,
+        "pipeline.event",
+        json!({ "source": "pr_event", "subject": "repo-1", "title": "A vote on PR 9", "key": "v9",
+                "payload": "{\"detail\":\"Approved\"}" }),
+    )
+    .unwrap();
+    assert_eq!(delivered.data["queued"], json!(["w2"]));
+    assert_eq!(delivered.data["started"].as_array().unwrap().len(), 1);
+    let got = call(&db, "pipeline.get", json!({ "workstream": "w2" })).unwrap();
+    assert_eq!(got.data["trigger"]["source"], "pr_event");
+    assert_eq!(
+        got.data["limits"],
+        json!({ "cap24h": 2, "timeoutMinutes": 60, "keepRuns": 10 })
+    );
+    assert_eq!(got.data["events"][0]["title"], "A vote on PR 9");
+    assert_eq!(got.data["runs"][0]["trigger"], "event");
+    let bad = call(
+        &db,
+        "pipeline.event",
+        json!({ "source": "mail", "subject": "x", "title": "t" }),
+    );
+    assert!(bad.is_err());
+    let manual = call(
+        &db,
+        "pipeline.start",
+        json!({ "workstream": "w2", "template": "one-task", "input": "x", "when": "event" }),
+    );
+    assert!(manual
+        .unwrap_err()
+        .message
+        .contains("doesn't run on events"));
+}

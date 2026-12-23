@@ -4,20 +4,35 @@
  * Pipeline view; applying it stores the settings, then starts or schedules.
  */
 import type { PipelineRun } from "./pipeline-engine";
-import { defaultConfig, DEFAULT_TEMPLATE_ID, mainInput, type PipelineConfig, type TemplateEntry } from "./pipelines";
+import { defaultConfig, DEFAULT_TEMPLATE_ID, mainInput, type PipelineConfig, type PipelineTemplate, type TemplateEntry } from "./pipelines";
 import { validateFrequency, type ScheduleFrequency } from "./schedules";
 
 /** A later start step belongs to a run that starts now (C3); Run now and schedules start at the first. */
 export const START_AT_NEEDS_NOW = "Starting from a later step needs the run to start now.";
 
-/** Now; when I press Run; on a schedule. */
-export type PipelineWhen = "now" | "manual" | "schedule";
+/** Now; when I press Run; on a schedule; on an event (a template with an event trigger). */
+export type PipelineWhen = "now" | "manual" | "schedule" | "event";
 
 export const WHEN_LABELS: Record<PipelineWhen, string> = {
   now: "Now",
   manual: "When I press Run",
   schedule: "On a schedule",
+  event: "On an event",
 };
+
+/** The choices a template offers: "On an event" only when it declares a trigger. */
+export function whenChoices(template: PipelineTemplate | null | undefined): PipelineWhen[] {
+  return template?.trigger ? ["now", "manual", "schedule", "event"] : ["now", "manual", "schedule"];
+}
+
+/** Chooses a template: its input defaults are filled, and one with an event trigger runs on events. */
+export function chooseTemplate(setup: PipelineSetup, entries: TemplateEntry[], templateId: string): PipelineSetup {
+  const template = entries.find((e) => e.id === templateId)?.template;
+  const inputs = { ...setup.inputs };
+  for (const input of template?.inputs ?? []) if (input.default !== undefined && !(inputs[input.id] ?? "").trim()) inputs[input.id] = input.default;
+  const when: PipelineWhen = template?.trigger ? "event" : setup.when === "event" ? "now" : setup.when;
+  return { ...setup, templateId, inputs, startAt: null, when };
+}
 
 export interface PipelineSetup {
   templateId: string;
@@ -48,8 +63,9 @@ export function withMainInput(setup: PipelineSetup, entries: TemplateEntry[], te
 export function setupProblem(setup: PipelineSetup, entries: TemplateEntry[]): string | null {
   const template = entries.find((e) => e.id === setup.templateId)?.template;
   if (!template) return "Choose a template.";
-  const empty = template.inputs.find((i) => !(setup.inputs[i.id] ?? "").trim());
+  const empty = template.inputs.find((i) => !(setup.inputs[i.id] ?? i.default ?? "").trim());
   if (empty) return `Fill in ${empty.label}.`;
+  if (setup.when === "event" && !template.trigger) return "This template doesn't run on events.";
   if (setup.startAt && !template.steps.some((s) => s.id === setup.startAt)) return `The template has no step “${setup.startAt}”.`;
   if (setup.startAt && setup.when !== "now") return START_AT_NEEDS_NOW;
   return setup.when === "schedule" ? validateFrequency(setup.frequency) : null;
@@ -59,7 +75,10 @@ export function configOf(setup: PipelineSetup, entries: TemplateEntry[]): Pipeli
   const template = entries.find((e) => e.id === setup.templateId)?.template;
   if (!template) throw new Error("Choose a template.");
   const inputs = Object.fromEntries(template.inputs.map((i) => [i.id, (setup.inputs[i.id] ?? "").trim()]));
-  return defaultConfig(template, inputs);
+  const config = defaultConfig(template, inputs);
+  // Only "On an event" subscribes the thread to its template's events.
+  if (setup.when !== "event") delete config.trigger;
+  return config;
 }
 
 export interface SetupPort {
@@ -77,5 +96,6 @@ export async function applySetup(port: SetupPort, workstreamId: string, setup: P
   if (problem) throw new Error(problem);
   const config = configOf(setup, entries);
   await port.configure(workstreamId, config, setup.when === "schedule" ? setup.frequency : null);
+  // "On an event" waits for one: events start its runs.
   return setup.when === "now" ? port.start(workstreamId, config, setup.startAt) : null;
 }

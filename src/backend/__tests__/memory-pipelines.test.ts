@@ -219,7 +219,7 @@ describe("memory pipelines (mirror of pipelines.rs)", () => {
     p.seedTemplateFile({ id: "broken", name: "broken", builtin: false, path: "~/.workstreams/pipelines/broken.yaml", template: null, errors: ["steps[0].type: must be prompt or gate"] });
     p.seedTemplateFile({ id: "feature", name: "Feature copy", builtin: false, path: "x", template: BUILTIN_TEMPLATES[1], errors: [] });
     const list = await p.templates();
-    expect(list.filter((t) => t.builtin).map((t) => t.id)).toEqual(["one-task", "feature"]);
+    expect(list.filter((t) => t.builtin).map((t) => t.id)).toEqual(["one-task", "feature", "ado-pipeline-watch", "pr-reviews", "sync-server"]);
     expect(list.find((t) => t.id === "broken")!.errors[0]).toMatch(/type/);
     expect(list.find((t) => !t.builtin && t.id === "feature")!.template).toBeNull();
     const mine = { ...BUILTIN_TEMPLATES[0], id: "digest", name: "Digest", builtin: undefined, path: undefined };
@@ -296,5 +296,123 @@ describe("memory pipelines on the phone (D11)", () => {
     await until(() => p.spawnLog(run.id), (s) => s.length === 1);
     await expect(p.phoneReply(ws.id, "run now", null)).rejects.toThrow(/already running/);
     await expect(p.phoneReply(ws.id, "stop", "g9")).rejects.toThrow();
+  });
+});
+
+describe("monitor events (mirror of pipeline_events.rs)", () => {
+  const X = "https://dev.azure.com/contoso/app/_build?definitionId=11";
+  const watch = (link = X, triage = "on") => ({ ...defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "ado-pipeline-watch")!, { pipeline: link, triage }) });
+  const prs = () => defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "pr-reviews")!, { repository: "repo-1" });
+  const failed = (n: number, at = Date.now()) => ({ source: "ado_run_failed" as const, subject: "contoso/app/11", dedupKey: `11:${n}`, title: `Run ${n} failed on main`, payload: { detail: "Branch: main" }, at });
+  const inbox = async (backend: MemoryBackend) => (await backend.getPrInbox()).agent_messages ?? [];
+
+  async function thread(config: PipelineConfig) {
+    const s = await setup();
+    await s.p.setSettings(s.ws.id, config);
+    return s;
+  }
+
+  it("runs only the thread that watches the event, with the event in its first prompt, and ignores a repeat", async () => {
+    const { backend, ws, p } = await thread(watch());
+    const other = await backend.createWorkstream("other", "/other");
+    await backend.createTile(other.id, "pipeline" as never, "Main", "{}");
+    (await backend.listWorkstreams()).find((w) => w.id === other.id)!.mode = "pipeline";
+    await p.setSettings(other.id, watch("https://dev.azure.com/contoso/app/_build?definitionId=22"));
+    p.setScript([{ outcome: "hold" }]);
+    const delivery = await p.deliverEvent(failed(7));
+    expect(delivery).toMatchObject({ queued: [ws.id], skipped: [], duplicates: [] });
+    expect(await p.runs(other.id)).toEqual([]);
+    const spawned = await until(() => p.spawnLog(delivery.started[0]), (s) => s.length > 0);
+    expect(spawned[0].prompt).toContain("1. Run 7 failed on main\n   Branch: main");
+    expect((await p.deliverEvent(failed(7))).duplicates).toEqual([ws.id]);
+    expect((await p.events(ws.id))[0]).toMatchObject({ runId: delivery.started[0], skipped: null });
+    await expect(p.deliverEvent({ ...failed(8), source: "mail" as never })).rejects.toThrow(/Unknown event source/);
+  });
+
+  it("batches events that arrive during a run, and those that arrive in another mode, into one run each", async () => {
+    const { backend, ws, tile, p } = await thread(watch());
+    p.setScript([{ outcome: "hold" }]);
+    const first = (await p.deliverEvent(failed(1))).started[0];
+    await until(() => p.spawnLog(first), (s) => s.length > 0);
+    for (const n of [2, 3, 4]) expect((await p.deliverEvent(failed(n))).started).toEqual([]);
+    p.setScript([{ outcome: "ok", text: "NO_ISSUE: flaky" }]);
+    p.release(first);
+    const runs = await until(() => p.runs(ws.id), (r) => r.length === 2 && r.every((x) => x.status === "done"));
+    expect(runs[0].config.batch?.map((e) => e.title)).toEqual(["Run 2 failed on main", "Run 3 failed on main", "Run 4 failed on main"]);
+    const config = (await backend.listTiles(ws.id)).find((t) => t.id === tile.id)!.config_json;
+    await backend.setWorkstreamMode(ws.id, tile.id, "conversation", config);
+    for (const n of [5, 6]) expect((await p.deliverEvent(failed(n))).started).toEqual([]);
+    expect(await p.runs(ws.id)).toHaveLength(2);
+    const back = (await backend.listTiles(ws.id)).find((t) => t.id === tile.id)!.config_json;
+    await backend.setWorkstreamMode(ws.id, tile.id, "pipeline", back);
+    const all = await until(() => p.runs(ws.id), (r) => r.length === 3);
+    expect(all[0].config.batch).toHaveLength(2);
+    expect(all[0].trigger).toBe("event");
+  });
+
+  it("posts a NO_ISSUE triage nowhere and an ISSUE once, with no finish notice", async () => {
+    const { backend, p } = await thread(watch());
+    p.setScript([{ outcome: "ok", times: 1, text: "NO_ISSUE: flaky network" }, { outcome: "ok", text: "ISSUE: the build script broke" }]);
+    const quiet = (await p.deliverEvent(failed(1))).started[0];
+    await until(() => runOf(p, quiet), (r) => r.status === "done");
+    expect(await inbox(backend)).toHaveLength(0);
+    const loud = (await p.deliverEvent(failed(2))).started[0];
+    await until(() => runOf(p, loud), (r) => r.status === "done");
+    const items = await inbox(backend);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ level: "needs-you" });
+    expect(items[0].body).toContain("ISSUE: the build script broke");
+  });
+
+  it("runs a Notify-only thread without spawning Copilot", async () => {
+    const { backend, ws, p } = await thread(prs());
+    const run = (await p.deliverEvent({ source: "pr_event", subject: "repo-1", dedupKey: "c1", title: "New comment on PR 9", payload: { detail: "One nit." }, at: Date.now() })).started[0];
+    await until(() => runOf(p, run), (r) => r.status === "done");
+    expect(p.spawnLog(run)).toEqual([]);
+    const items = (await inbox(backend)).filter((m) => m.workstream_id === ws.id);
+    expect(items).toHaveLength(1);
+    expect(items[0].body).toContain("1. New comment on PR 9\n   One nit.");
+  });
+
+  it("skips an event over the 24-hour cap with the reason, trims old runs, and stops a step at the timeout", async () => {
+    const { ws, p } = await thread({ ...watch(), limits: { cap24h: 2, timeoutMinutes: 1, keepRuns: 10 } });
+    p.setScript([{ outcome: "ok", text: "NO_ISSUE: fine" }]);
+    const hour = 60 * 60 * 1000;
+    const t0 = Date.now();
+    for (const n of [1, 2]) {
+      const run = (await p.deliverEvent(failed(n, t0 + n * hour))).started[0];
+      await until(() => runOf(p, run), (r) => r.status === "done");
+    }
+    const third = await p.deliverEvent(failed(3, t0 + 3 * hour));
+    expect(third).toMatchObject({ started: [], skipped: [ws.id] });
+    expect((await p.events(ws.id))[0].skipped).toMatch(/cap of 2 event-triggered runs/);
+    expect((await p.settings(ws.id))?.lastError).toMatch(/cap of 2/);
+    const { ws: w2, p: p2 } = await thread({ ...prs(), limits: { cap24h: 100, timeoutMinutes: 60, keepRuns: 2 } });
+    for (const n of [1, 2, 3, 4]) {
+      const run = (await p2.deliverEvent({ source: "pr_event", subject: "repo-1", dedupKey: `c${n}`, title: `C${n}`, at: Date.now() + n })).started[0];
+      await until(() => runOf(p2, run), (r) => r.status === "done");
+    }
+    expect(await p2.runs(w2.id)).toHaveLength(2);
+    const { p: p3 } = await thread({ ...watch(), limits: { cap24h: 10, timeoutMinutes: 1, keepRuns: 10 } });
+    p3.minuteMs = 20;
+    p3.setScript([{ outcome: "hang" }]);
+    const hung = (await p3.deliverEvent(failed(1))).started[0];
+    const failedRun = await until(() => runOf(p3, hung), (r) => r.status === "failed");
+    expect(failedRun.engine.gate?.text).toMatch(/after 1 minute, its thread's timeout/);
+    expect(p3.killLog().map((k) => k.runId)).toEqual([hung]);
+  });
+
+  it("starts a monitor thread in its template's topic from the Start dialog's options", async () => {
+    const backend = new MemoryBackend();
+    const started = await backend.topics().start({
+      goal: "Watch the build", workMode: "pipeline", place: "folder",
+      pipeline: { templateId: "ado-pipeline-watch", inputs: { pipeline: X }, when: "event" },
+    });
+    expect(started.topic).toBe("ADO pipelines");
+    const again = await backend.topics().start({ goal: "Watch PRs", workMode: "pipeline", place: "folder", pipeline: { templateId: "pr-reviews", inputs: { repository: "repo-1" } } });
+    expect(again.topic).toBe("PR reviews");
+    expect((await backend.pipelines().settings(started.workstreamId))?.config.trigger).toEqual({ source: "ado_run_failed", subject: "contoso/app/11" });
+    expect((await backend.pipelines().settings(again.workstreamId))?.config.trigger).toBeUndefined();
+    expect(await backend.pipelines().runs(again.workstreamId)).toHaveLength(1);
   });
 });

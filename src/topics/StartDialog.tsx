@@ -73,6 +73,7 @@ export function StartDialog({ parent, topicId, topics, projects, preview, onStar
   // The goal is the pipeline's main input (B2), named as the template names it; a brief joins it when it arrives.
   const chosenTemplate = entries.find((e) => e.id === setup.templateId)?.template;
   const goalLabel = workMode === "pipeline" && chosenTemplate ? (mainInput(chosenTemplate)?.label ?? "Goal") : "Goal";
+  const templateTopic = workMode === "pipeline" ? chosenTemplate?.topic : undefined;
   const pipelineProblem = workMode === "pipeline" ? setupProblem(withMainInput(setup, entries, goal.trim() || "goal"), entries) : null;
 
   const options = useMemo<StartOptions>(() => ({
@@ -122,7 +123,7 @@ export function StartDialog({ parent, topicId, topics, projects, preview, onStar
   const listed = repoWorktrees?.projectId === repoId ? repoWorktrees.list : null;
   // What stays behind must be on screen before you can start.
   const settled = !!shown && previewed?.key === whereKey;
-  const ready = settled && !!goal.trim() && (topic !== NEW || !!newTopic.trim()) && !busy && !pipelineProblem;
+  const ready = settled && !!goal.trim() && (!!templateTopic || topic !== NEW || !!newTopic.trim()) && !busy && !pipelineProblem;
   const start = async (chosen: StartOptions) => {
     setBusy(true);
     setError(null);
@@ -173,17 +174,22 @@ export function StartDialog({ parent, topicId, topics, projects, preview, onStar
         )}
         {workMode === "pipeline" && (
           <div style={{ marginTop: 12 }}>
-            <PipelineSetupForm templates={entries} value={setup} onChange={setSetup} mainFromGoal />
+            <PipelineSetupForm templates={entries} value={setup} onChange={setSetup} mainFromGoal projects={selectableRepositories(projects).map((p) => ({ id: p.id, name: p.name }))} />
             {pipelineProblem && goal.trim() && <div data-testid="start-pipeline-problem" style={{ marginTop: 6, fontSize: 11, color: colors.yellow }}>{pipelineProblem}</div>}
           </div>
         )}
         <label style={labelStyle} htmlFor="start-topic">Topic</label>
+        {templateTopic ? (
+          // A monitor template's thread goes to its topic (one per source).
+          <div id="start-topic" data-testid="start-template-topic" style={{ ...fieldStyle, color: colors.faint }}>{templateTopic}</div>
+        ) : (
         <select id="start-topic" data-testid="start-topic" value={topic} onChange={(e) => { setTopic(e.target.value); }} style={fieldStyle}>
           {!parent && <option value="">Its own topic</option>}
           {topics.filter((t) => t.status === "active" || t.id === topicId).sort((a, b) => compareNames(a.name, b.name)).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
           <option value={NEW}>New topic…</option>
         </select>
-        {topic === NEW && (
+        )}
+        {!templateTopic && topic === NEW && (
           <input data-testid="start-new-topic" aria-label="New topic's name" value={newTopic} placeholder="Topic name" onChange={(e) => setNewTopic(e.target.value)} style={{ ...fieldStyle, marginTop: 6 }} />
         )}
         <label style={labelStyle} htmlFor="start-place">Works in</label>

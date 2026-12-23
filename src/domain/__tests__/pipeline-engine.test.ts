@@ -25,7 +25,7 @@ import {
   type Effect,
   type StepOutcome,
 } from "../pipeline-engine";
-import { builtinTemplate, defaultConfig, type PipelineConfig } from "../pipelines";
+import { builtinTemplate, defaultConfig, type PipelineConfig, type PipelineTemplate } from "../pipelines";
 
 const feature = (over: Partial<PipelineConfig> = {}) => ({ ...defaultConfig(builtinTemplate("feature")!, { idea: "Add a --version flag" }), ...over });
 const oneTask = () => defaultConfig(builtinTemplate("one-task")!, { prompt: "Summarise this week's PRs" });
@@ -311,5 +311,59 @@ describe("edge cases (mirrored by pipeline_engine.rs)", () => {
     expect(eventStartText(config, "post", "run:finish")).toContain("Post it");
     expect(eventStartText(config, "gone", "run:finish")).toContain("“gone”");
     expect([phoneWants("none", "finish"), phoneWants("finish", "gate"), phoneWants("finish", "failure"), phoneWants("every", "gate")]).toEqual([false, false, true, true]);
+  });
+});
+
+describe("monitors: notify-when, the Notify step and events (mirrored by pipeline_engine.rs)", () => {
+  const triage: PipelineTemplate = {
+    id: "watch", name: "Watch", inputs: [{ id: "triage", label: "Triage", main: false, options: [{ value: "on", label: "On" }, { value: "off", label: "Off" }], default: "on" }],
+    trigger: { event: "ado_run_failed", subject: "org/proj/1" },
+    steps: [
+      { id: "triage", type: "prompt", label: "Triage", prompt: "Triage:\n{{events}}", notify: "marker", notify_marker: "ISSUE:", quiet_marker: "NO_ISSUE:", level: "needs-you", when_input: "triage=on" },
+      { id: "post", type: "notify", label: "Failed runs", text: "{{event_count}} failed:\n{{events}}", level: "failure", when_input: "triage=off" },
+    ],
+  };
+  const batch = [{ id: 1, source: "ado_run_failed" as const, subject: "org/proj/1", dedupKey: "run-7", title: "Run 7 failed on main", payload: { detail: "Step: Build", url: "https://x/7" }, at: 1 }];
+  const notices = (effects: Effect[]) => effects.filter((e) => e.kind === "notify");
+
+  it("posts an ISSUE answer and an inconclusive one, and stays quiet on NO_ISSUE, with no finish notice", () => {
+    const config = { ...defaultConfig(triage), batch };
+    const quiet = drive(config, newEngine(config).state, () => ({ status: "ok", answer: "NO_ISSUE: flaky network" }));
+    expect(quiet.state.status).toBe("done");
+    expect(quiet.turns).toEqual(["triage"]);
+    expect(quiet.state.steps.post).toBe("skipped");
+    expect(notices(quiet.effects)).toEqual([]);
+    const issue = drive(config, newEngine(config).state, () => ({ status: "ok", answer: "**ISSUE:** the build script broke" }));
+    expect(notices(issue.effects)).toEqual([{ kind: "notify", event: "notice", step: "triage", title: "Triage", text: "**ISSUE:** the build script broke", level: "needs-you" }]);
+    const unsure = drive(config, newEngine(config).state, () => ({ status: "ok", answer: "I couldn't read the logs." }));
+    expect(notices(unsure.effects)).toHaveLength(1);
+  });
+
+  it("renders the run's events into the step's prompt", () => {
+    const config = { ...defaultConfig(triage), batch };
+    const begun = beginStep(advance(newEngine(config).state, config).state, config)!;
+    expect(begun.spawn.prompt).toContain("Triage:\n1. Run 7 failed on main\n   Step: Build\n   https://x/7");
+  });
+
+  it("runs a Notify step without a turn and posts its text", () => {
+    const config = { ...defaultConfig(triage, { triage: "off" }), batch };
+    const run = drive(config, newEngine(config).state);
+    expect(run.turns).toEqual([]);
+    expect(run.state.status).toBe("done");
+    expect(run.state.steps).toEqual({ triage: "skipped", post: "done" });
+    expect(notices(run.effects)).toEqual([{ kind: "notify", event: "notice", step: "post", title: "Failed runs", text: "1 failed:\n1. Run 7 failed on main\n   Step: Build\n   https://x/7", level: "failure" }]);
+  });
+
+  it("follows the run's notify override: always, never", () => {
+    const always = { ...defaultConfig(triage), stepNotify: { triage: { when: "always" as const } } };
+    expect(notices(drive(always, newEngine(always).state, () => ({ status: "ok", answer: "NO_ISSUE: fine" })).effects)).toHaveLength(1);
+    const never = { ...defaultConfig(triage), stepNotify: { triage: { when: "never" as const } } };
+    expect(notices(drive(never, newEngine(never).state, () => ({ status: "ok", answer: "ISSUE: broke" })).effects)).toEqual([]);
+    const plain = { ...defaultConfig(triage), stepNotify: { triage: { when: "marker" as const, marker: "ISSUE:" } } };
+    expect(notices(drive(plain, newEngine(plain).state, () => ({ status: "ok", answer: "Unsure." })).effects)).toEqual([]);
+  });
+
+  it("sends a notice to the phone unless it is set to none", () => {
+    expect([phoneWants("every", "notice"), phoneWants("finish", "notice"), phoneWants("none", "notice")]).toEqual([true, true, false]);
   });
 });

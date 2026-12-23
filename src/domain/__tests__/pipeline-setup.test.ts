@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { applySetup, configOf, defaultSetup, setupProblem, usableTemplates, withMainInput } from "../pipeline-setup";
+import { applySetup, chooseTemplate, configOf, defaultSetup, setupProblem, usableTemplates, whenChoices, withMainInput } from "../pipeline-setup";
 import { BUILTIN_TEMPLATES, type TemplateEntry } from "../pipelines";
 
 const entries: TemplateEntry[] = [
@@ -16,7 +16,7 @@ describe("pipeline setup", () => {
     expect(withMainInput(setup, entries, "Summarise").inputs).toEqual({ prompt: "Summarise" });
     expect(withMainInput({ ...setup, templateId: "feature" }, entries, "Dark mode").inputs).toEqual({ idea: "Dark mode" });
     expect(withMainInput({ ...setup, templateId: "broken" }, entries, "x").inputs).toEqual({});
-    expect(usableTemplates(entries).map((e) => e.id)).toEqual(["one-task", "feature"]);
+    expect(usableTemplates(entries).map((e) => e.id)).toEqual(["one-task", "feature", "ado-pipeline-watch", "pr-reviews", "sync-server"]);
   });
 
   it("names what is missing: a template, an input, a step, a schedule", () => {
@@ -44,5 +44,25 @@ describe("pipeline setup", () => {
     expect(scheduled.configure).toHaveBeenCalledWith("w", expect.anything(), frequency);
     expect(scheduled.start).not.toHaveBeenCalled();
     await expect(applySetup(port(), "w", defaultSetup(), entries)).rejects.toThrow("Fill in Prompt.");
+  });
+});
+
+describe("monitor templates in the setup", () => {
+  it("fills a template's defaults, offers On an event and subscribes only then", async () => {
+    const watch = chooseTemplate(defaultSetup(), entries, "ado-pipeline-watch");
+    expect(watch).toMatchObject({ templateId: "ado-pipeline-watch", when: "event", inputs: { branches: "default", mode: "failures", triage: "on" } });
+    expect(whenChoices(entries[2].template)).toEqual(["now", "manual", "schedule", "event"]);
+    expect(whenChoices(entries[0].template)).toEqual(["now", "manual", "schedule"]);
+    expect(setupProblem(watch, entries)).toBe("Fill in Pipeline link.");
+    const link = { ...watch, inputs: { ...watch.inputs, pipeline: "https://dev.azure.com/o/p/_build?definitionId=3" } };
+    expect(setupProblem(link, entries)).toBeNull();
+    expect(configOf(link, entries).trigger).toEqual({ source: "ado_run_failed", subject: "o/p/3" });
+    expect(configOf({ ...link, when: "manual" }, entries).trigger).toBeUndefined();
+    expect(setupProblem({ ...defaultSetup({ prompt: "x" }), when: "event" }, entries)).toBe("This template doesn't run on events.");
+    expect(chooseTemplate(watch, entries, "one-task").when).toBe("now");
+    const p = port();
+    expect(await applySetup(p, "w", link, entries)).toBeNull();
+    expect(p.configure).toHaveBeenCalledWith("w", expect.objectContaining({ trigger: { source: "ado_run_failed", subject: "o/p/3" } }), null);
+    expect(p.start).not.toHaveBeenCalled();
   });
 });

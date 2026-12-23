@@ -374,3 +374,139 @@ fn the_state_round_trips_as_the_frontend_reads_it() {
     let back: EngineState = serde_json::from_value(json).unwrap();
     assert_eq!(back, state);
 }
+
+// ── Monitors: notify-when, the Notify step and events (as in TS) ─────
+
+fn watch() -> crate::pipeline_templates::PipelineTemplate {
+    serde_json::from_value(serde_json::json!({
+        "id": "watch", "name": "Watch",
+        "inputs": [{ "id": "triage", "label": "Triage", "main": false,
+            "options": [{ "value": "on", "label": "On" }, { "value": "off", "label": "Off" }], "default": "on" }],
+        "trigger": { "event": "ado_run_failed", "subject": "org/proj/1" },
+        "steps": [
+            { "id": "triage", "type": "prompt", "label": "Triage", "prompt": "Triage:\n{{events}}", "notify": "marker",
+              "notify_marker": "ISSUE:", "quiet_marker": "NO_ISSUE:", "level": "needs-you", "when_input": "triage=on" },
+            { "id": "post", "type": "notify", "label": "Failed runs", "text": "{{event_count}} failed:\n{{events}}",
+              "level": "failure", "when_input": "triage=off" }
+        ]
+    }))
+    .unwrap()
+}
+
+fn watch_config(triage: &str) -> Config {
+    let mut config = Config::new(watch(), [("triage".to_string(), triage.to_string())].into());
+    config.batch = vec![crate::pipeline_templates::BatchEvent {
+        id: 1,
+        source: "ado_run_failed".into(),
+        subject: "org/proj/1".into(),
+        dedup_key: "run-7".into(),
+        title: "Run 7 failed on main".into(),
+        payload: serde_json::json!({ "detail": "Step: Build", "url": "https://x/7" }),
+        at: 1,
+    }];
+    config
+}
+
+fn notices(effects: &[Effect]) -> Vec<&Effect> {
+    effects
+        .iter()
+        .filter(|e| matches!(e, Effect::Notify { .. }))
+        .collect()
+}
+
+#[test]
+fn a_marked_answer_and_an_inconclusive_one_notify_and_no_issue_stays_quiet_with_no_finish_notice() {
+    let config = watch_config("on");
+    let mut quiet = fresh(&config);
+    let (turns, effects) = drive(&config, &mut quiet, |_| ok("NO_ISSUE: flaky network"));
+    assert_eq!(quiet.status, "done");
+    assert_eq!(turns, ["triage"]);
+    assert_eq!(quiet.steps["post"], StepState::Skipped);
+    assert!(notices(&effects).is_empty(), "{effects:?}");
+    let mut issue = fresh(&config);
+    let (_, effects) = drive(&config, &mut issue, |_| {
+        ok("**ISSUE:** the build script broke")
+    });
+    assert_eq!(
+        notices(&effects),
+        [&Effect::Notify {
+            event: "notice",
+            step: "triage".into(),
+            title: "Triage".into(),
+            text: "**ISSUE:** the build script broke".into(),
+            gate_id: None,
+            level: Some("needs-you".into()),
+        }]
+    );
+    let mut unsure = fresh(&config);
+    let (_, effects) = drive(&config, &mut unsure, |_| ok("I couldn't read the logs."));
+    assert_eq!(notices(&effects).len(), 1);
+}
+
+#[test]
+fn the_runs_events_are_rendered_into_the_steps_prompt() {
+    let config = watch_config("on");
+    let mut state = fresh(&config);
+    advance(&mut state, &config);
+    let spawn = begin_step(&mut state, &config).unwrap();
+    assert!(
+        spawn
+            .prompt
+            .contains("Triage:\n1. Run 7 failed on main\n   Step: Build\n   https://x/7"),
+        "{}",
+        spawn.prompt
+    );
+}
+
+#[test]
+fn a_notify_step_posts_its_text_without_a_turn() {
+    let config = watch_config("off");
+    let mut state = fresh(&config);
+    let (turns, effects) = drive(&config, &mut state, |_| ok("unused"));
+    assert!(turns.is_empty());
+    assert_eq!(state.status, "done");
+    assert_eq!(state.steps["triage"], StepState::Skipped);
+    assert_eq!(state.steps["post"], StepState::Done);
+    assert_eq!(
+        notices(&effects),
+        [&Effect::Notify {
+            event: "notice",
+            step: "post".into(),
+            title: "Failed runs".into(),
+            text: "1 failed:\n1. Run 7 failed on main\n   Step: Build\n   https://x/7".into(),
+            gate_id: None,
+            level: Some("failure".into()),
+        }]
+    );
+}
+
+#[test]
+fn a_runs_notify_override_wins_always_or_never() {
+    let rule = |when: &str, marker: Option<&str>| {
+        let mut config = watch_config("on");
+        config.step_notify.insert(
+            "triage".into(),
+            crate::pipeline_templates::StepNotify {
+                when: when.into(),
+                marker: marker.map(str::to_string),
+                quiet: None,
+            },
+        );
+        config
+    };
+    let count = |config: Config, answer: &'static str| {
+        let mut state = fresh(&config);
+        notices(&drive(&config, &mut state, move |_| ok(answer)).1).len()
+    };
+    assert_eq!(count(rule("always", None), "NO_ISSUE: fine"), 1);
+    assert_eq!(count(rule("never", None), "ISSUE: broke"), 0);
+    assert_eq!(count(rule("marker", Some("ISSUE:")), "Unsure."), 0);
+    assert_eq!(
+        (
+            phone_wants("every", "notice"),
+            phone_wants("finish", "notice"),
+            phone_wants("none", "notice")
+        ),
+        (true, true, false)
+    );
+}

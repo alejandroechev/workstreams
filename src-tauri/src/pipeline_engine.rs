@@ -216,12 +216,14 @@ pub enum Effect {
         text: String,
     },
     Notify {
-        /// gate, question, failure or finish.
+        /// gate, question, failure, finish or notice (a step's own notice).
         event: &'static str,
         step: String,
         title: String,
         text: String,
         gate_id: Option<String>,
+        /// A notice's level: info, needs-you or failure.
+        level: Option<String>,
     },
 }
 
@@ -468,6 +470,7 @@ fn open_gate(
         title,
         text,
         gate_id: Some(id),
+        level: None,
     });
 }
 
@@ -511,6 +514,7 @@ fn open_failure(
         title: title.into(),
         text: text.into(),
         gate_id: Some(id),
+        level: None,
     });
 }
 
@@ -556,7 +560,66 @@ fn after_turn(
             return open_failure(state, effects, Some(step), id, &title, detail, true);
         }
     }
+    if let Some(def) = config.step(id) {
+        notify_answer(config, effects, def, answer);
+    }
     complete_prompt(state, config, id, unattended.unwrap_or(false));
+}
+
+/// Whether a step's answer is posted (notify-when, B4): a marker notifies; a
+/// quiet marker doesn't; neither, with a quiet marker set, is inconclusive
+/// and notifies. None when the step has no notify-when.
+pub fn answer_notifies(config: &Config, def: &TemplateStep, answer: &str) -> Option<bool> {
+    let rule = config.step_notify(def)?;
+    if rule.when != "marker" {
+        return Some(rule.when == "always");
+    }
+    let trimmed = trim_lead(answer);
+    let marker = rule
+        .marker
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let quiet = rule
+        .quiet
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    if marker.is_some_and(|m| trimmed.starts_with(m)) {
+        return Some(true);
+    }
+    if quiet.is_some_and(|q| trimmed.starts_with(q)) {
+        return Some(false);
+    }
+    Some(quiet.is_some())
+}
+
+fn notify_answer(config: &Config, effects: &mut Vec<Effect>, def: &TemplateStep, answer: &str) {
+    match answer_notifies(config, def, answer) {
+        None => {}
+        Some(false) => log(
+            effects,
+            &def.id,
+            "step",
+            "Nothing to report: no notice posted.",
+        ),
+        Some(true) => {
+            log(
+                effects,
+                &def.id,
+                "step",
+                format!("Notice posted: {}.", def.label),
+            );
+            effects.push(Effect::Notify {
+                event: "notice",
+                step: def.id.clone(),
+                title: def.label.clone(),
+                text: answer.chars().take(ANSWER_LIMIT).collect(),
+                gate_id: None,
+                level: Some(def.level.clone().unwrap_or_else(|| "info".into())),
+            });
+        }
+    }
 }
 
 fn done(state: &EngineState) -> bool {
@@ -671,20 +734,25 @@ pub fn advance(state: &mut EngineState, config: &Config) -> Vec<Effect> {
             Step::Enter { step, skip_gate } => {
                 let def = config.step(&step).cloned();
                 let next = next_step_id(config, &step);
+                let unmet = def.as_ref().is_some_and(|d| !config.input_holds(d));
                 let skip_this = match &def {
                     None => true,
                     Some(d) => {
                         let can = d.optional != Some(false);
-                        (config.is_skipped(d) && can) || (skip_gate && d.is_gate() && can)
+                        unmet || (config.is_skipped(d) && can) || (skip_gate && d.is_gate() && can)
                     }
                 };
                 if skip_this {
                     if let Some(d) = &def {
                         state.steps.insert(d.id.clone(), StepState::Skipped);
-                        let why = if skip_gate && !config.is_skipped(d) {
-                            "Skipped: the step before it ran unattended."
+                        let why = if unmet {
+                            let rule = d.when_input.clone().unwrap_or_default();
+                            let (id, value) = rule.split_once('=').unwrap_or((&rule, ""));
+                            format!("Skipped: it runs only when {id} is {value}.")
+                        } else if skip_gate && !config.is_skipped(d) {
+                            "Skipped: the step before it ran unattended.".into()
                         } else {
-                            "Skipped."
+                            "Skipped.".into()
                         };
                         log(&mut effects, &d.id, "step", why);
                     }
@@ -700,6 +768,33 @@ pub fn advance(state: &mut EngineState, config: &Config) -> Vec<Effect> {
                     }
                 } else if def.as_ref().is_some_and(|d| d.is_gate()) {
                     open_gate(state, &mut effects, "approve", &step, config, None, None);
+                } else if let Some(d) = def.as_ref().filter(|d| d.is_notify()) {
+                    // No Copilot turn: it posts, and the run goes on.
+                    state.steps.insert(step.clone(), StepState::Done);
+                    log(
+                        &mut effects,
+                        &step,
+                        "step",
+                        format!("Notice posted: {}.", d.label),
+                    );
+                    effects.push(Effect::Notify {
+                        event: "notice",
+                        step: step.clone(),
+                        title: d.label.clone(),
+                        text: render(d.text.as_deref().unwrap_or(""), config, None)
+                            .chars()
+                            .take(ANSWER_LIMIT)
+                            .collect(),
+                        gate_id: None,
+                        level: Some(d.level.clone().unwrap_or_else(|| "info".into())),
+                    });
+                    prepend(
+                        state,
+                        vec![Step::StepDone {
+                            step,
+                            skip_next_gate: false,
+                        }],
+                    );
                 } else {
                     state.steps.insert(step.clone(), StepState::Running);
                     prepend(
@@ -725,15 +820,19 @@ pub fn advance(state: &mut EngineState, config: &Config) -> Vec<Effect> {
                     .as_deref()
                     .map(str::trim)
                     .filter(|a| !a.is_empty());
-                effects.push(Effect::Notify {
-                    event: "finish",
-                    step: last,
-                    title: "Finished".into(),
-                    text: answer
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("The run “{}” finished.", config.name)),
-                    gate_id: None,
-                });
+                // Steps that post their own notices replace the run's last answer.
+                if !config.quiet_finish() {
+                    effects.push(Effect::Notify {
+                        event: "finish",
+                        step: last,
+                        title: "Finished".into(),
+                        text: answer
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("The run “{}” finished.", config.name)),
+                        gate_id: None,
+                        level: None,
+                    });
+                }
             }
             Step::Turn { .. } | Step::Event { .. } | Step::Check { .. } => unreachable!(),
         }
@@ -1529,7 +1628,7 @@ pub fn stop_run(
 pub fn phone_wants(setting: &str, event: &str) -> bool {
     match setting {
         "none" => false,
-        "finish" => event == "failure" || event == "finish",
+        "finish" => event == "failure" || event == "finish" || event == "notice",
         _ => true,
     }
 }

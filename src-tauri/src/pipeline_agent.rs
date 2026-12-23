@@ -161,7 +161,29 @@ pub fn pipeline_start(
     if let (Some(text), Some(main)) = (optional_str(params, "input"), template.main_input()) {
         inputs.insert(main.id.clone(), text);
     }
-    let config = merge_config(&Config::new(template, inputs), params)?;
+    let has_trigger = template.trigger.is_some();
+    let topic = template.topic.clone().filter(|t| !t.trim().is_empty());
+    let mut config = merge_config(&Config::new(template, inputs), params)?;
+    let frequency = frequency_param(params)?;
+    let when = optional_str(params, "when").unwrap_or_else(|| {
+        if frequency.is_some() {
+            "schedule".into()
+        } else if has_trigger {
+            "event".into()
+        } else {
+            "now".into()
+        }
+    });
+    // Only "On an event" subscribes the thread to its template's events.
+    if when != "event" {
+        config.trigger = None;
+    } else if !has_trigger {
+        return Err(AgentError::new(
+            "BAD_PARAM",
+            "This template doesn't run on events.",
+            "Use when=now, manual or schedule, or a template with an event trigger.",
+        ));
+    }
     let problems = templates::validate_config(&config);
     if !problems.is_empty() {
         return Err(AgentError::new(
@@ -170,14 +192,15 @@ pub fn pipeline_start(
             "Fill in every input the template declares.",
         ));
     }
-    let frequency = frequency_param(params)?;
-    let when = optional_str(params, "when").unwrap_or_else(|| {
-        if frequency.is_some() {
-            "schedule".into()
-        } else {
-            "now".into()
+    // A monitor template's thread lives in its topic (one per source).
+    if let Some(name) = topic {
+        let topic_id =
+            crate::handoff::active_topic(context.db, &name, None).map_err(pipeline_error)?;
+        if crate::topics::topic_of(context.db, &workstream).map_err(pipeline_error)? != topic_id {
+            crate::topics::move_workstream(context.db, &workstream, &topic_id)
+                .map_err(pipeline_error)?;
         }
-    });
+    }
     let start_at = optional_str(params, "start_at").filter(|s| !s.is_empty());
     if start_at.is_some() && when != "now" {
         return Err(AgentError::new(
@@ -203,7 +226,7 @@ pub fn pipeline_start(
             .map_err(pipeline_error)?;
             Ok(changed(&run, notices, "created"))
         }
-        "manual" | "schedule" => {
+        "manual" | "schedule" | "event" => {
             let frequency = if when == "schedule" {
                 Some(frequency.ok_or_else(|| {
                     AgentError::new(
@@ -231,7 +254,7 @@ pub fn pipeline_start(
         other => Err(AgentError::new(
             "BAD_PARAMS",
             format!("Unknown when: {other}"),
-            "Use when=now, manual or schedule.",
+            "Use when=now, manual, schedule or event.",
         )),
     }
 }
@@ -285,11 +308,74 @@ pub fn pipeline_get(
         None => None,
     };
     let mode = pipelines::mode_of(context.db, &workstream).map_err(pipeline_error)?;
+    let events =
+        crate::pipeline_events::events(context.db, &workstream, 20).map_err(pipeline_error)?;
+    let notify: serde_json::Map<String, Value> = settings
+        .as_ref()
+        .map(|p| {
+            p.config
+                .template
+                .steps
+                .iter()
+                .filter_map(|s| {
+                    p.config
+                        .step_notify(s)
+                        .map(|n| (s.id.clone(), serde_json::to_value(n).unwrap_or_default()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(CommandOutcome::read(json!({
         "workstreamId": workstream, "mode": mode, "pipeline": settings, "run": run,
         "headline": shown.map(|r| crate::pipeline_engine::headline(&r.status, &r.engine, &r.config)),
+        "trigger": settings.as_ref().and_then(|p| p.config.trigger.clone()),
+        "limits": settings.as_ref().and_then(|p| p.config.limits_in_force()),
+        "notify": notify,
+        "events": events,
         "runs": runs.iter().map(|r| json!({ "id": r.id, "status": r.status, "trigger": r.trigger, "createdAt": r.created_at })).collect::<Vec<_>>(),
     })))
+}
+
+/// Delivers an event to the Pipeline threads that watch it, as a native
+/// source would (for agents and tests while the sources move to threads).
+pub fn pipeline_event(
+    context: &CommandContext,
+    params: &Value,
+) -> Result<CommandOutcome, AgentError> {
+    context.caller()?;
+    let source = required_str(params, "source")?;
+    let subject = required_str(params, "subject")?;
+    let title = required_str(params, "title")?;
+    let event = crate::pipeline_events::Event {
+        dedup_key: optional_str(params, "key").unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        payload: json_param(params, "payload")?.unwrap_or_else(|| json!({})),
+        at: pipelines::now_ms(),
+        source,
+        subject,
+        title,
+    };
+    let mut notices = vec![];
+    let delivery = crate::pipeline_events::deliver_event(
+        context.db,
+        &crate::pipeline_commands::session_root(),
+        &event,
+        &mut notices,
+    )
+    .map_err(|e| {
+        AgentError::new(
+            "BAD_PARAMS",
+            e,
+            "source = sync_problem | pr_event | ado_run_failed; key and title are required.",
+        )
+    })?;
+    pipelines::announce(notices);
+    for run in &delivery.started {
+        pipelines::kick(run);
+    }
+    Ok(CommandOutcome::changed(
+        serde_json::to_value(&delivery).unwrap_or_default(),
+        StateChange::new("pipeline_event", &event.dedup_key, "delivered"),
+    ))
 }
 
 pub fn pipeline_run_now(
@@ -371,6 +457,17 @@ fn act(
     let mut notices = vec![];
     let run = pipelines::act(context.db, &run.id, action, gate.as_deref(), &mut notices)
         .map_err(pipeline_error)?;
+    // A run that ended lets the thread's queued events start the next one.
+    if run.status == "done" || run.status == "stopped" {
+        if let Ok(Some(next)) = crate::pipeline_events::settle(
+            context.db,
+            &crate::pipeline_commands::session_root(),
+            &run.workstream_id,
+            &mut notices,
+        ) {
+            pipelines::kick(&next);
+        }
+    }
     Ok(changed(&run, notices, label))
 }
 

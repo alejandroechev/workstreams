@@ -46,6 +46,13 @@ describe("pipelineStartConfig (mirror of handoff::pipeline_config)", () => {
     expect(pipelineStartConfig({ goal: "x", workMode: "pipeline", pipeline: { templateId: "one-task", inputs: { prompt: "own" } } }, entries)!.inputs.prompt).toBe("own");
   });
 
+  it("subscribes a monitor template's thread only when it runs on events", () => {
+    const watch = (when: "event" | "manual") => pipelineStartConfig({ goal: "Watch", workMode: "pipeline", pipeline: { templateId: "pr-reviews", inputs: { repository: "repo-1" }, when } }, entries)!;
+    expect(watch("event").trigger).toEqual({ source: "pr_event", subject: "repo-1" });
+    expect(watch("manual").trigger).toBeUndefined();
+    expect(() => pipelineStartConfig({ goal: "x", workMode: "pipeline", pipeline: { templateId: "one-task", when: "event" } }, entries)).toThrow(/doesn't run on events/);
+  });
+
   it("refuses an unknown or broken template, a missing step and a bad schedule", () => {
     const start = (pipeline: Record<string, unknown>) => () => pipelineStartConfig({ goal: "x", workMode: "pipeline", pipeline: { templateId: "one-task", ...pipeline } }, entries);
     expect(start({ templateId: "nope" })).toThrow(/nope/);

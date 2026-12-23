@@ -5,7 +5,7 @@ import type { ScheduleFrequency } from "../domain/schedules";
 import type { DiagramAddition, DiagramBoard, PromptImageQuality, PromptImageShape } from "../diagram/types";
 import type { TopicsPort } from "./topics-port";
 import type { PipelineRun, PipelineRunDetail } from "../domain/pipeline-engine";
-import type { PipelineConfig, PipelineSettings, PipelineTemplate, TemplateEntry } from "../domain/pipelines";
+import type { PipelineConfig, PipelineSettings, PipelineTemplate, StoredMonitorEvent, TemplateEntry } from "../domain/pipelines";
 import type { PairBoardsPort, PairPilotPort } from "../domain/pair-pilot/types";
 import type { PrInboxMute, PrInboxSnapshot, PrWatchMode } from "../domain/pr-inbox";
 import type { BranchScope, PipelineMode, PipelineStatus } from "../domain/pipeline-inbox";
@@ -489,6 +489,8 @@ export interface SessionFeaturesPayload {
 export interface PipelinesPort {
   /** Built-ins, then the files in ~/.workstreams/pipelines/, each valid or with its errors. */
   templates(): Promise<TemplateEntry[]>;
+  /** A thread's monitor events, newest first: queued, taken by a run, or skipped with why. */
+  events(workstreamId: string): Promise<StoredMonitorEvent[]>;
   /** Save as template: writes `<id>.yaml`; refuses a built-in's id or an existing file. Returns its path. */
   saveTemplate(template: PipelineTemplate): Promise<string>;
   settings(workstreamId: string): Promise<PipelineSettings | null>;

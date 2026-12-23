@@ -451,8 +451,10 @@ pub fn pipelines(conn: &Connection) -> Result<Vec<Pipeline>, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Saves the settings a workstream's next run starts with.
+/// Saves the settings a workstream's next run starts with (the trigger's
+/// subject follows the inputs; a run's events stay with the run).
 pub fn set_config(conn: &Connection, workstream: &str, config: &Config) -> Result<(), String> {
+    let config = &config.normalized();
     let problems = templates::validate_config(config);
     if !problems.is_empty() {
         return Err(problems.join(" "));
@@ -561,11 +563,12 @@ fn store_effects(
                 title,
                 text,
                 gate_id,
+                level,
             } => {
                 let name = workstream_name(conn, &run.workstream_id);
                 let headline = match *event {
                     "finish" => format!("“{name}” finished"),
-                    "failure" => format!("“{name}”: {title}"),
+                    "failure" | "notice" => format!("“{name}”: {title}"),
                     _ => format!("“{name}” is waiting: {title}"),
                 };
                 let text = clip(text, NOTIFY_MAX);
@@ -577,7 +580,22 @@ fn store_effects(
                     run.config.label(step),
                     run.config.template.name
                 );
-                if *event == "finish" {
+                if *event == "notice" {
+                    // A step's own notice (notify-when, a Notify step); muting silences it.
+                    let level = match level.as_deref() {
+                        Some("failure") => "error",
+                        Some("needs-you") => "needs-you",
+                        _ => "info",
+                    };
+                    crate::inbox_messages::post_from_app(
+                        conn,
+                        &run.workstream_id,
+                        &tile,
+                        level,
+                        &clip(&headline, 120),
+                        &body,
+                    )?;
+                } else if *event == "finish" {
                     // A run's result is always in the Inbox (One task); muting silences it.
                     crate::inbox_messages::post_from_app(
                         conn,
@@ -749,6 +767,32 @@ pub fn start(
     trigger: &str,
     notices: &mut Vec<Notice>,
 ) -> Result<PipelineRun, String> {
+    start_at_time(
+        conn,
+        session_root,
+        workstream,
+        config,
+        start_at,
+        trigger,
+        now_ms(),
+        notices,
+    )
+}
+
+/// `start` at a given time (a controlled clock in tests). A run with events
+/// (`config.batch`, trigger `event`) takes them from the queue in the same
+/// transaction; with limits in force, runs beyond `keepRuns` are trimmed.
+#[allow(clippy::too_many_arguments)]
+pub fn start_at_time(
+    conn: &Connection,
+    session_root: &Path,
+    workstream: &str,
+    config: Config,
+    start_at: Option<&str>,
+    trigger: &str,
+    now: i64,
+    notices: &mut Vec<Notice>,
+) -> Result<PipelineRun, String> {
     let problems = templates::validate_config(&config);
     if !problems.is_empty() {
         return Err(problems.join(" "));
@@ -791,7 +835,6 @@ pub fn start(
         .unwrap_or_default();
     let existing = existing_files(session_root, &session, &config, &first);
     let (state, effects) = engine::new_engine(&config, start_at, started, &existing);
-    let now = now_ms();
     let mut run = PipelineRun {
         id: uuid::Uuid::new_v4().to_string(),
         workstream_id: workstream.into(),
@@ -806,16 +849,22 @@ pub fn start(
         updated_at: now,
     };
     insert(&tx, &run)?;
+    let events = config.batch.len();
     let start_text = format!(
         "Started “{}” in {}{}.",
         config.template.name,
         run.directory,
-        if trigger == "schedule" {
-            " on its schedule"
-        } else {
-            ""
+        match trigger {
+            "schedule" => " on its schedule".to_string(),
+            "event" if events == 1 => " for 1 event".to_string(),
+            "event" => format!(" for {events} events"),
+            _ => String::new(),
         }
     );
+    crate::pipeline_events::take(&tx, workstream, &run.id, &config.batch)?;
+    if let Some(limits) = config.limits_in_force() {
+        crate::pipeline_events::trim_runs(&tx, workstream, limits.keep_runs)?;
+    }
     append_log(&tx, &run.id, &first, "config", &start_text, &[])?;
     store_effects(&tx, &run, &effects, notices, &mut vec![])?;
     save(&tx, &mut run)?;
@@ -884,10 +933,11 @@ pub fn act(
         Action::Continue => engine::resume(&mut run.engine, &run.config),
         Action::UpdateConfig(config) => {
             let mut next = *config;
-            // What a run is, and its name, are fixed once it started.
+            // What a run is, its name and its events are fixed once it started.
             next.template = run.config.template.clone();
             next.inputs = run.config.inputs.clone();
             next.name = run.config.name.clone();
+            next.batch = run.config.batch.clone();
             let problems = templates::validate_config(&next);
             if !problems.is_empty() {
                 return Err(problems.join(" "));
@@ -1488,6 +1538,14 @@ pub fn turn_argv(
     Ok((program, args))
 }
 
+/// Why a step was stopped at its thread's timeout.
+pub fn timed_out_text(minutes: i64) -> String {
+    format!(
+        "The step was still going after {minutes} minute{}, its thread's timeout, so it was stopped.",
+        if minutes == 1 { "" } else { "s" }
+    )
+}
+
 pub const SESSION_BUSY: &str = "Paused: the session is open in another tile. Switch the workstream to Pipeline, or close that tile, to go on.";
 
 struct Turn {
@@ -1804,6 +1862,40 @@ impl Runtime {
         }
     }
 
+    /// A run that ended lets the thread's queued events start the next one.
+    fn after_run(self: &Arc<Self>, id: &str) {
+        if self.quitting() {
+            return;
+        }
+        let mut notices = vec![];
+        let started = match self.db.lock() {
+            Ok(db) => match get(&db, id) {
+                Ok(Some(run)) if run.status == "done" || run.status == "stopped" => {
+                    crate::pipeline_events::drain(
+                        &db,
+                        &self.hooks.session_root,
+                        &run.workstream_id,
+                        now_ms(),
+                        &mut notices,
+                    )
+                    .unwrap_or_else(|error| {
+                        eprintln!(
+                            "[pipeline] couldn't start the queued events of {}: {error}",
+                            run.workstream_id
+                        );
+                        None
+                    })
+                }
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        self.emit(notices);
+        if let Some(next) = started {
+            self.kick(&next);
+        }
+    }
+
     fn drive(self: Arc<Self>, id: &str) {
         loop {
             let Some(Turn {
@@ -1813,17 +1905,24 @@ impl Runtime {
                 launch,
             }) = self.next_turn(id)
             else {
-                let mut active = self.active.lock().unwrap();
-                match active.get_mut(id) {
-                    Some(entry) if entry.dirty && !self.quitting() => {
-                        entry.dirty = false;
-                        continue;
+                let again = {
+                    let mut active = self.active.lock().unwrap();
+                    match active.get_mut(id) {
+                        Some(entry) if entry.dirty && !self.quitting() => {
+                            entry.dirty = false;
+                            true
+                        }
+                        _ => {
+                            active.remove(id);
+                            false
+                        }
                     }
-                    _ => {
-                        active.remove(id);
-                        return;
-                    }
+                };
+                if again {
+                    continue;
                 }
+                self.after_run(id);
+                return;
             };
             let events = self.hooks.events_root.join(format!("{}.jsonl", run.id));
             let mut logged_messages = 0usize;
@@ -1837,11 +1936,16 @@ impl Runtime {
                 id,
                 turn,
             };
+            // A thread's limits stop a step that runs too long (monitors); others run to their end.
+            let timeout_minutes = run
+                .config
+                .limits_in_force()
+                .map(|l| l.timeout_minutes.max(1));
             let result = periodic_runner::execute(
                 &guarded,
                 self.clock.as_ref(),
                 &launch,
-                u64::MAX,
+                timeout_minutes.map_or(u64::MAX, |m| m as u64 * 60_000),
                 Some(&events),
                 &mut |progress| match progress {
                     Progress::Spawned(pid) => {
@@ -1903,6 +2007,11 @@ impl Runtime {
                 "needs_input" => Outcome::NeedsInput {
                     answer: result.answer.clone().unwrap_or_default(),
                     question: result.question.clone().unwrap_or_default(),
+                },
+                "timed_out" => Outcome::Failed {
+                    error: timed_out_text(timeout_minutes.unwrap_or(0)),
+                    no_retry: true,
+                    session_started: result.session_started || evidence,
                 },
                 _ => Outcome::Failed {
                     error: result

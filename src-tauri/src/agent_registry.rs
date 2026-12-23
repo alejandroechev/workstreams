@@ -799,7 +799,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "ws.branch_off",
         log_params: &["ask", "mode"],
-        summary: "Start a new workstream from this one, with its own agent (params: goal; brief=@- up to 400 words: what its agent needs, with only what matters for the goal; mode=brief|fork, where fork copies this whole conversation instead of a brief; topic= a topic's name or id, default this one's, a new name creates it; repo=, place=worktree|existing|repo|folder (existing: worktree=<path> of one of the repo's worktrees) and name= to override where it works; work_mode=conversation|pairing|pipeline, default conversation; with pipeline: template= (default one-task, its main input the goal and brief), when=now|manual|schedule, frequency=every:30m|daily:09:00…, start_at=<step>; ask= when the app asked for the brief). Only when the user asks for it",
+        summary: "Start a new workstream from this one, with its own agent (params: goal; brief=@- up to 400 words: what its agent needs, with only what matters for the goal; mode=brief|fork, where fork copies this whole conversation instead of a brief; topic= a topic's name or id, default this one's, a new name creates it; repo=, place=worktree|existing|repo|folder (existing: worktree=<path> of one of the repo's worktrees) and name= to override where it works; work_mode=conversation|pairing|pipeline, default conversation; with pipeline: template= (default one-task, its main input the goal and brief; a monitor template (ado-pipeline-watch, pr-reviews, sync-server) puts it in its topic), inputs= JSON, when=now|manual|schedule|event, frequency=every:30m|daily:09:00…, start_at=<step>; ask= when the app asked for the brief). Only when the user asks for it",
         requires_identity: true,
         destructive: false,
         handler: ws_branch_off,
@@ -1117,7 +1117,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pipeline.start",
         log_params: &["workstream", "template", "when", "start_at"],
-        summary: "Choose a workstream's pipeline and start it (params: workstream = id or name, default yours; template = id, default one-task; input = its main input (the prompt, the idea; input=@- reads stdin); inputs = JSON of the others; start_at = a step id, earlier steps skipped; when = now (default) | manual (waits for pipeline.run_now) | schedule; frequency = every:30m | hourly | daily:09:00 | weekly:mon:09:00 (at least every 5 minutes); config = JSON of settings: skip {step: true}, stepModels, model, agentMayAsk, phone none|finish|every, events [{id, when, text}]). Runs on the workstream's own session; returns the run or the saved pipeline",
+        summary: "Choose a workstream's pipeline and start it (params: workstream = id or name, default yours; template = id, default one-task (monitors: ado-pipeline-watch, pr-reviews, sync-server, which move the workstream to their topic); input = its main input (the prompt, the idea; input=@- reads stdin); inputs = JSON of the others; start_at = a step id, earlier steps skipped; when = now (default) | manual (waits for pipeline.run_now) | schedule | event (default for a template with an event trigger: runs on each batch of events it watches); frequency = every:30m | hourly | daily:09:00 | weekly:mon:09:00 (at least every 5 minutes); config = JSON of settings: skip {step: true}, stepModels, model, agentMayAsk, phone none|finish|every, events [{id, when, text}], limits {cap24h, timeoutMinutes, keepRuns}, stepNotify {step: {when: always|never|marker, marker, quiet}}). Runs on the workstream's own session; returns the run or the saved pipeline",
         requires_identity: true,
         destructive: false,
         handler: crate::pipeline_agent::pipeline_start,
@@ -1133,7 +1133,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pipeline.get",
         log_params: &["id", "workstream"],
-        summary: "One run with its steps, gate and typed log (params: id), or a workstream's pipeline: its mode, settings, schedule, current or latest run and past runs (params: workstream = id or name, default yours)",
+        summary: "One run with its steps, gate and typed log (params: id), or a workstream's pipeline: its mode, settings, schedule, event trigger, limits, notify-when per step, recent events (queued, taken by a run, or skipped with why), current or latest run and past runs (params: workstream = id or name, default yours)",
         requires_identity: true,
         destructive: false,
         handler: crate::pipeline_agent::pipeline_get,
@@ -1221,10 +1221,18 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pipeline.update_config",
         log_params: &["id"],
-        summary: "Change a running pipeline's Skip, models, asking, phone notifications and event prompts; applies to steps and prompts not started yet, each change logged (params: id, config = JSON as in pipeline.start; config=@- reads stdin)",
+        summary: "Change a running pipeline's Skip, models, asking, phone notifications, event prompts, limits and notify-when; applies to steps and prompts not started yet, each change logged (params: id, config = JSON as in pipeline.start; config=@- reads stdin). The thread's saved settings change with pipeline.start when=… config=…",
         requires_identity: true,
         destructive: false,
         handler: crate::pipeline_agent::pipeline_update_config,
+    },
+    Command {
+        id: "pipeline.event",
+        log_params: &["source", "subject", "key"],
+        summary: "Deliver an event to the Pipeline threads that watch it, as a native source would: each queues it (a key it has seen is ignored) and runs at once when idle, in Pipeline mode and under its 24-hour cap (params: source = sync_problem | pr_event | ado_run_failed, subject = what it is about (an ADO pipeline link or org/project/definitionId, a repository's project id, server), title, key = dedup key, payload = JSON with detail and url). Returns the threads that queued, started, skipped or had seen it",
+        requires_identity: true,
+        destructive: false,
+        handler: crate::pipeline_agent::pipeline_event,
     },
 ];
 
@@ -3216,6 +3224,18 @@ fn pipeline_start_params(
     let when = optional_str(params, "when");
     let frequency = optional_str(params, "frequency");
     let start_at = optional_str(params, "start_at");
+    let inputs: std::collections::BTreeMap<String, String> = match params.get("inputs") {
+        None | Some(serde_json::Value::Null) => Ok(Default::default()),
+        Some(serde_json::Value::String(text)) => serde_json::from_str(text),
+        Some(other) => serde_json::from_value(other.clone()),
+    }
+    .map_err(|e| {
+        AgentError::new(
+            "BAD_PARAM",
+            format!("inputs: {e}"),
+            "Pass inputs as a JSON object of strings.",
+        )
+    })?;
     if template.is_none() && when.is_none() && frequency.is_none() && start_at.is_none() {
         return Ok(None);
     }
@@ -3231,16 +3251,25 @@ fn pipeline_start_params(
         ),
         None => None,
     };
+    let template_id = template.unwrap_or_else(|| "one-task".into());
+    // A monitor template runs on its events unless told otherwise.
+    let has_trigger = crate::pipeline_templates::find(
+        crate::pipeline_templates::templates_dir().as_deref(),
+        &template_id,
+    )
+    .is_ok_and(|t| t.trigger.is_some());
     let when = when.unwrap_or_else(|| {
         if frequency.is_some() {
             "schedule".into()
+        } else if has_trigger {
+            "event".into()
         } else {
             "now".into()
         }
     });
     Ok(Some(crate::handoff::PipelineStart {
-        template_id: template.unwrap_or_else(|| "one-task".into()),
-        inputs: Default::default(),
+        template_id,
+        inputs,
         start_at,
         when,
         frequency,

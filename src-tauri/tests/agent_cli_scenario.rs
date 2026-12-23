@@ -501,6 +501,121 @@ fn pipelines_are_chosen_scheduled_run_and_switched_through_the_cli() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Monitor threads (monitors as pipelines, Phase 1) through the real
+/// CLI/socket/database path: made from a template on events, fed an event,
+/// capped, paused and read back.
+#[test]
+fn monitor_threads_are_made_fed_capped_and_paused_through_the_cli() {
+    let dir = scratch_dir("monitors");
+    let path = socket_path_in(&dir, 31);
+    let db_path = dir.join("ws.db");
+    let db = workstreams_lib::db::open_db(&db_path).expect("db");
+    db.execute_batch(
+        "INSERT INTO workstreams (id, name, directory, status, created_at, updated_at)
+           VALUES ('ws-1','Home','/home-ws','active','2026-01-01','2026-01-01');
+         INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at)
+           VALUES ('tile-1','ws-1','copilot_session','{}','x','x');
+         INSERT INTO workstreams (id, name, directory, status, mode, created_by_session, created_at, updated_at)
+           VALUES ('ws-2','App PRs','/prs','active','pipeline','tile-1','2026-01-01','2026-01-01');
+         INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at)
+           VALUES ('tile-2','ws-2','pipeline','{}','x','x');",
+    )
+    .expect("seed");
+    drop(db);
+    let identities = std::sync::Arc::new(IdentityRegistry::new());
+    let token = identities.issue("tile-1", "ws-1");
+    let server = AgentSocketServer::start(
+        path.clone(),
+        serve_with_db(std::sync::Arc::clone(&identities), db_path.clone()),
+    )
+    .expect("start server");
+    let run = |args: &[&str]| {
+        let output = cli()
+            .args(["agent", "call"])
+            .args(args)
+            .env(SOCKET_ENV_VAR, &path)
+            .env(TOKEN_ENV_VAR, &token)
+            .output()
+            .expect("run the CLI");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("parse stdout")
+    };
+
+    let saved = run(&[
+        "pipeline.start",
+        "workstream=ws-2",
+        "template=pr-reviews",
+        r#"inputs={"repository":"repo-1"}"#,
+        r#"config={"limits":{"cap24h":1},"phone":"none"}"#,
+    ]);
+    assert_eq!(
+        saved["data"]["config"]["trigger"]["subject"], "repo-1",
+        "{saved}"
+    );
+    let first = run(&[
+        "pipeline.event",
+        "source=pr_event",
+        "subject=repo-1",
+        "title=Ana commented on PR 9",
+        "key=pr-9:c1",
+        r#"payload={"detail":"One nit."}"#,
+    ]);
+    assert_eq!(first["data"]["queued"][0], "ws-2", "{first}");
+    assert_eq!(first["data"]["started"].as_array().map(Vec::len), Some(1));
+    let again = run(&[
+        "pipeline.event",
+        "source=pr_event",
+        "subject=repo-1",
+        "title=Ana commented on PR 9",
+        "key=pr-9:c1",
+    ]);
+    assert_eq!(again["data"]["duplicates"][0], "ws-2", "{again}");
+    let capped = run(&[
+        "pipeline.event",
+        "source=pr_event",
+        "subject=repo-1",
+        "title=Bo voted on PR 9",
+        "key=pr-9:v1",
+    ]);
+    assert_eq!(capped["data"]["skipped"][0], "ws-2", "{capped}");
+    let paused = run(&["pipeline.schedule", "workstream=ws-2", "paused=true"]);
+    assert_eq!(paused["data"]["paused"], true, "{paused}");
+    let ignored = run(&[
+        "pipeline.event",
+        "source=pr_event",
+        "subject=repo-1",
+        "title=Closed",
+        "key=pr-9:closed",
+    ]);
+    assert_eq!(
+        ignored["data"]["queued"],
+        serde_json::json!([]),
+        "a paused thread gets nothing"
+    );
+    let got = run(&["pipeline.get", "workstream=ws-2"]);
+    assert_eq!(
+        got["data"]["pipeline"]["config"]["template"]["id"],
+        "pr-reviews"
+    );
+    assert_eq!(got["data"]["trigger"]["source"], "pr_event");
+    assert_eq!(got["data"]["limits"]["cap24h"], 1);
+    assert_eq!(got["data"]["pipeline"]["paused"], true);
+    assert!(
+        got["data"]["events"][0]["skipped"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cap of 1"),
+        "{got}"
+    );
+    assert_eq!(got["data"]["runs"][0]["trigger"], "event");
+    assert_eq!(
+        run(&["pipeline.event", "source=mail", "subject=x", "title=t"])["code"],
+        "BAD_PARAMS"
+    );
+
+    drop(server);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Archives and restores a repository through the real CLI/socket/database path.
 #[test]
 fn repositories_archive_and_restore_through_the_cli() {

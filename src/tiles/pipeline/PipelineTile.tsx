@@ -11,7 +11,7 @@ import { AdjustmentsHorizontalIcon, ArrowPathIcon, BookmarkSquareIcon, PauseIcon
 import { useBackend } from "../../backend/context";
 import type { SessionTodo, SessionTodoDep } from "../../backend/types";
 import { runHeadline, type PipelineRun, type PipelineRunDetail } from "../../domain/pipeline-engine";
-import { defaultConfig, STEP_STATE_LABELS, templateFromRun, validateConfig, type PipelineConfig, type PipelineSettings, type TemplateEntry } from "../../domain/pipelines";
+import { defaultConfig, EVENT_SOURCE_LABELS, eventStatus, STEP_STATE_LABELS, templateFromRun, validateConfig, type PipelineConfig, type PipelineSettings, type StoredMonitorEvent, type TemplateEntry } from "../../domain/pipelines";
 import { applySetup, defaultSetup, setupProblem, type PipelineSetup } from "../../domain/pipeline-setup";
 import { describeFrequency, formatNextRun } from "../../domain/schedules";
 import { buttonStyle } from "../../schedules/styles";
@@ -49,6 +49,8 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
   const [templates, setTemplates] = useState<TemplateEntry[]>([]);
   const [settings, setSettings] = useState<PipelineSettings | null | undefined>(undefined);
   const [runs, setRuns] = useState<PipelineRun[]>([]);
+  const [events, setEvents] = useState<StoredMonitorEvent[]>([]);
+  const [projects, setProjects] = useState<Array<{ id: string; name: string }>>([]);
   const [shown, setShown] = useState<string | null>(null);
   const [detail, setDetail] = useState<PipelineRunDetail | null>(null);
   const [editing, setEditing] = useState(false);
@@ -66,12 +68,21 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
   const [templateName, setTemplateName] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    const [list, s, r] = await Promise.all([port.templates(), port.settings(workstreamId), port.runs(workstreamId)]);
+    const [list, s, r, e] = await Promise.all([port.templates(), port.settings(workstreamId), port.runs(workstreamId), port.events(workstreamId)]);
     setNow(Date.now());
     setTemplates(list);
     setSettings(s);
     setRuns(r);
+    setEvents(e);
   }, [port, workstreamId]);
+
+  useEffect(() => {
+    let live = true;
+    void backend.listProjects().then((list) => live && setProjects(list.map((p) => ({ id: p.id, name: p.name })))).catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [backend]);
 
   useEffect(() => {
     void load().catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)));
@@ -132,7 +143,7 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
         templateId: settings.config.template.id,
         inputs: settings.config.inputs,
         startAt: null,
-        when: settings.frequency ? "schedule" : "manual",
+        when: settings.config.trigger ? "event" : settings.frequency ? "schedule" : "manual",
         frequency: settings.frequency ?? defaultSetup().frequency,
       });
     }
@@ -150,7 +161,7 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
     return (
       <div data-testid={`pipeline-tile-${tileId}`} style={{ height: "100%", overflow: "auto", padding: 14, color: "#cdd6f4", boxSizing: "border-box" }}>
         <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 10 }}>{settings ? "Change the pipeline" : "Choose a pipeline"}</div>
-        <PipelineSetupForm templates={templates} value={setup} onChange={setSetup} startFrom existing={existing} onOpenFile={onOpenFile} />
+        <PipelineSetupForm templates={templates} value={setup} onChange={setSetup} startFrom existing={existing} onOpenFile={onOpenFile} projects={projects} />
         {error && <div role="alert" style={{ color: "#f38ba8", fontSize: 12, marginTop: 8 }}>{error}</div>}
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
           {settings && <button type="button" onClick={() => setEditing(false)} style={buttonStyle}>Cancel</button>}
@@ -174,9 +185,11 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
         <b style={{ fontSize: 13 }} data-testid="pipeline-template-name">{settings!.config.template.name}</b>
         <span data-testid="pipeline-headline" style={{ fontSize: 11, color: run?.status === "waiting" ? "#f9e2af" : "#a6adc8" }}>{headline}</span>
         <span data-testid="pipeline-schedule" style={{ fontSize: 11, color: "#7f849c" }}>
-          {settings!.frequency
-            ? `${describeFrequency(settings!.frequency)} · ${settings!.paused ? "paused" : `next ${formatNextRun(settings!.nextRunAt, now)}`}${settings!.lastResult === "skipped" && settings!.lastError ? ` · ${settings!.lastError}` : ""}`
-            : "Runs when you press Run"}
+          {settings!.config.trigger
+            ? `On ${EVENT_SOURCE_LABELS[settings!.config.trigger.source]} about ${settings!.config.trigger.subject}${settings!.paused ? " · paused" : ""}${settings!.lastResult === "skipped" && settings!.lastError ? ` · ${settings!.lastError}` : ""}`
+            : settings!.frequency
+              ? `${describeFrequency(settings!.frequency)} · ${settings!.paused ? "paused" : `next ${formatNextRun(settings!.nextRunAt, now)}`}${settings!.lastResult === "skipped" && settings!.lastError ? ` · ${settings!.lastError}` : ""}`
+              : "Runs when you press Run"}
         </span>
         <span style={{ flex: 1 }} />
         {!current && (
@@ -194,9 +207,9 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
             <StopIcon style={icon} /> Stop run
           </button>
         )}
-        {settings!.frequency && (
+        {(settings!.frequency || settings!.config.trigger) && (
           <button type="button" data-testid="pipeline-pause-schedule" onClick={() => void act(() => port.pauseSchedule(workstreamId, !settings!.paused))} style={toolbarButton}>
-            {settings!.paused ? <PlayIcon style={icon} /> : <PauseIcon style={icon} />} {settings!.paused ? "Resume schedule" : "Pause schedule"}
+            {settings!.paused ? <PlayIcon style={icon} /> : <PauseIcon style={icon} />} {settings!.paused ? "Resume" : "Pause"} {settings!.frequency ? "schedule" : "events"}
           </button>
         )}
         <button type="button" data-testid="pipeline-settings" title="Steps, gates, models, phone and event prompts"
@@ -275,7 +288,7 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
                 <li key={step.id} data-testid={`pipeline-step-${step.id}`} data-state={state}
                   style={{ display: "flex", gap: 6, alignItems: "center", padding: "3px 10px", fontSize: 12 }}>
                   <span style={{ color: "#585b70", width: 16, textAlign: "right" }}>{i + 1}</span>
-                  <span style={{ flex: 1, color: state === "skipped" ? "#6c7086" : "#cdd6f4" }}>{step.label}{step.type === "gate" ? " ◆" : ""}</span>
+                  <span style={{ flex: 1, color: state === "skipped" ? "#6c7086" : "#cdd6f4" }}>{step.label}{step.type === "gate" ? " ◆" : step.type === "notify" ? " (notice)" : ""}</span>
                   <span style={{ fontSize: 10, color: STATE_COLORS[state] }}>{STEP_STATE_LABELS[state]}</span>
                 </li>
               );
@@ -287,10 +300,24 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
               {runs.map((r) => (
                 <button key={r.id} type="button" data-testid={`pipeline-run-${r.id}`} data-status={r.status} onClick={() => setShown(r.id)}
                   style={{ display: "flex", width: "100%", gap: 6, background: r.id === viewing?.id ? "#313244" : "none", border: "none", color: "#cdd6f4", fontSize: 11, padding: "2px 4px", cursor: "pointer", textAlign: "left", borderRadius: 3 }}>
-                  <span style={{ flex: 1 }}>{new Date(r.createdAt).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}{r.trigger === "schedule" ? " · scheduled" : ""}</span>
+                  <span style={{ flex: 1 }}>{new Date(r.createdAt).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}{r.trigger === "schedule" ? " · scheduled" : r.trigger === "event" ? ` · ${r.config.batch?.length ?? 0} event${r.config.batch?.length === 1 ? "" : "s"}` : ""}</span>
                   <span style={{ color: r.status === "done" ? "#a6e3a1" : r.status === "stopped" || r.status === "failed" ? "#f38ba8" : "#f9e2af" }}>{r.status}</span>
                 </button>
               ))}
+            </div>
+          )}
+          {events.length > 0 && (
+            <div data-testid="pipeline-events" style={{ marginTop: 12, borderTop: "1px solid #313244", padding: "8px 10px 0" }}>
+              <div style={{ fontSize: 10, color: "#a6adc8", textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 4 }}>Events</div>
+              {events.map((e) => {
+                const status = eventStatus(e);
+                return (
+                  <div key={e.id} data-testid={`pipeline-event-${e.id}`} data-status={status} title={e.skipped ?? undefined} style={{ fontSize: 11, padding: "2px 0" }}>
+                    <div style={{ color: "#cdd6f4" }}>{e.title}</div>
+                    <div style={{ color: status === "skipped" ? "#f38ba8" : status === "queued" ? "#f9e2af" : "#7f849c" }}>{e.skipped ?? (status === "queued" ? "waiting for a run" : "handled")}</div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
