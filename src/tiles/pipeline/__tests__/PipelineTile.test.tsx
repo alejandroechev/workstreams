@@ -142,3 +142,27 @@ describe("PipelineTile (ADR 064)", () => {
     expect([...(screen.getByTestId("pipeline-template") as HTMLSelectElement).options].map((o) => o.value)).toEqual(["one-task", "feature"]);
   });
 });
+
+describe("PipelineTile settings (ADR 064)", () => {
+  it("adds an event prompt after Implement to the current run and the next ones", async () => {
+    const { p, ws } = await setup();
+    p.setScript([{ outcome: "hold" }]);
+    const config = feature();
+    config.skip = { grill: true, "grill-gate": true, spec: true, "acceptance-gate": true, plan: true };
+    let runId = "";
+    await act(async () => {
+      runId = (await p.start(ws.id, config)).id;
+    });
+    fireEvent.click(await screen.findByTestId("pipeline-settings"));
+    fireEvent.click(screen.getByTestId("pipeline-config-add-event"));
+    fireEvent.change(screen.getByLabelText("When"), { target: { value: "after:implement" } });
+    fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "Post a summary" } });
+    fireEvent.click(screen.getByTestId("pipeline-settings-save"));
+    await waitFor(() => expect(screen.queryByTestId("pipeline-settings-panel")).toBeNull());
+    expect((await p.run(runId)).run.config.events).toEqual([{ id: "prompt-1", when: "after:implement", text: "Post a summary" }]);
+    expect((await p.settings(ws.id))!.config.events).toHaveLength(1);
+    p.setScript([]);
+    p.release(runId);
+    await waitFor(() => expect(p.spawnLog(runId).some((s) => s.eventId === "prompt-1")).toBe(true));
+  });
+});

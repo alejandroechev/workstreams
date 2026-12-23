@@ -337,3 +337,51 @@ export interface PipelineSettings {
   failures: number;
   revision: number;
 }
+
+/** Models offered for a run and its steps (any name can be typed). */
+export const MODEL_SUGGESTIONS = ["claude-opus-5.5", "claude-sonnet-5.5", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"];
+
+function uniqueEventId(events: EventPrompt[], base: string): string {
+  if (!events.some((e) => e.id === base)) return base;
+  let n = 2;
+  while (events.some((e) => e.id === `${base}-${n}`)) n += 1;
+  return `${base}-${n}`;
+}
+
+export function addEventPrompt(events: EventPrompt[]): EventPrompt[] {
+  let n = events.length + 1;
+  while (events.some((e) => e.id === `prompt-${n}`)) n += 1;
+  return [...events, { id: `prompt-${n}`, when: "run:finish", text: "" }];
+}
+
+/** The event prompts feature runs offered (ADR 049), for a run's settings. */
+export const QUICK_ADD: readonly EventPrompt[] = [
+  { id: "draft-pr", when: "after:plan", text: "Create a draft PR for this branch, with spec.md as its description." },
+  { id: "push", when: "run:finish", text: "Push the branch." },
+  { id: "ready", when: "run:finish", text: "Mark the PR for this branch ready for review." },
+  { id: "deploy", when: "run:finish", text: "Run the repo's release workflow and report its result." },
+  { id: "phone-summary", when: "run:finish", text: "Send me a short summary of this run on my phone (companion-reply skill)." },
+];
+
+/** Quick adds that fit a template: an "after" one only when it has that step. */
+export function quickAddsFor(steps: readonly TemplateStep[]): EventPrompt[] {
+  return QUICK_ADD.filter((q) => !q.when.startsWith("after:") || steps.some((s) => s.type === "prompt" && s.id === q.when.slice(6)));
+}
+
+export function quickAdd(events: EventPrompt[], key: string): EventPrompt[] {
+  const template = QUICK_ADD.find((q) => q.id === key);
+  if (!template) return events;
+  return [...events, { ...template, id: uniqueEventId(events, template.id) }];
+}
+
+/** Renames the prompt at `index`; prompts chained to it follow unless another prompt still has the old id. */
+export function renameEventPromptAt(events: EventPrompt[], index: number, to: string): EventPrompt[] {
+  const from = events[index]?.id;
+  if (from === undefined) return events;
+  const shared = events.some((e, i) => i !== index && e.id === from);
+  return events.map((e, i) => ({
+    ...e,
+    id: i === index ? to : e.id,
+    when: !shared && e.when === `event:${from}` ? (`event:${to}` as EventWhen) : e.when,
+  }));
+}

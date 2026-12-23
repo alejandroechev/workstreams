@@ -234,6 +234,15 @@ fn a_finished_run_puts_its_answer_in_the_inbox() {
     assert!(title.contains("finished"), "{title}");
     assert!(body.contains("Three findings."), "{body}");
     assert_eq!(tile, "t1", "it opens the workstream's tile");
+    let phone: Vec<String> = conn
+        .prepare("SELECT text FROM companion_messages WHERE tile_id = ?1")
+        .unwrap()
+        .query_map([phone_thread(&run.id)], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(phone.len(), 1, "one phone message");
+    assert!(phone[0].contains("Three findings."), "{phone:?}");
     assert!(current(&conn, "w1").unwrap().is_none());
     std::fs::remove_dir_all(&root).ok();
 }

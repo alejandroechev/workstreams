@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  addEventPrompt,
+  quickAdd,
+  quickAddsFor,
+  renameEventPromptAt,
   BUILTIN_TEMPLATES,
   builtinTemplate,
   configChanges,
@@ -102,5 +106,24 @@ describe("a run's settings", () => {
     expect(saved.steps.find((s) => s.id === "review")).toMatchObject({ model: "gpt-6" });
     expect(saved.events).toEqual(after.events);
     expect(saved.builtin).toBeUndefined();
+  });
+});
+
+describe("event prompt editing", () => {
+  it("adds prompts with fresh ids, quick-adds that fit the template, and renames chains", () => {
+    const one = addEventPrompt(addEventPrompt([]));
+    expect(one.map((e) => e.id)).toEqual(["prompt-1", "prompt-2"]);
+    const feature = BUILTIN_TEMPLATES.find((t) => t.id === "feature")!;
+    const oneTask = BUILTIN_TEMPLATES.find((t) => t.id === "one-task")!;
+    expect(quickAddsFor(feature.steps).map((q) => q.id)).toContain("draft-pr");
+    expect(quickAddsFor(oneTask.steps).map((q) => q.id)).not.toContain("draft-pr");
+    const pushed = quickAdd(quickAdd([], "push"), "push");
+    expect(pushed.map((e) => e.id)).toEqual(["push", "push-2"]);
+    expect(quickAdd(pushed, "nope")).toBe(pushed);
+    const chained = [{ id: "a", when: "run:finish" as const, text: "x" }, { id: "b", when: "event:a" as const, text: "y" }];
+    expect(renameEventPromptAt(chained, 0, "first")[1].when).toBe("event:first");
+    expect(renameEventPromptAt(chained, 5, "z")).toBe(chained);
+    const shared = [...chained, { id: "a", when: "run:wait" as const, text: "z" }];
+    expect(renameEventPromptAt(shared, 0, "first")[1].when).toBe("event:a");
   });
 });

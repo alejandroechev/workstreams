@@ -7,17 +7,18 @@
  */
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowPathIcon, BookmarkSquareIcon, PauseIcon, PlayIcon, StopIcon, PencilSquareIcon } from "@heroicons/react/24/outline";
+import { AdjustmentsHorizontalIcon, ArrowPathIcon, BookmarkSquareIcon, PauseIcon, PlayIcon, StopIcon, PencilSquareIcon } from "@heroicons/react/24/outline";
 import { useBackend } from "../../backend/context";
 import type { SessionTodo, SessionTodoDep } from "../../backend/types";
 import { runHeadline, type PipelineRun, type PipelineRunDetail } from "../../domain/pipeline-engine";
-import { defaultConfig, STEP_STATE_LABELS, templateFromRun, type PipelineSettings, type TemplateEntry } from "../../domain/pipelines";
+import { defaultConfig, STEP_STATE_LABELS, templateFromRun, validateConfig, type PipelineConfig, type PipelineSettings, type TemplateEntry } from "../../domain/pipelines";
 import { applySetup, defaultSetup, setupProblem, type PipelineSetup } from "../../domain/pipeline-setup";
 import { describeFrequency, formatNextRun } from "../../domain/schedules";
 import { buttonStyle } from "../../schedules/styles";
 import { PipelineGateBanner } from "./PipelineGateBanner";
 import { PipelineRunLog } from "./PipelineRunLog";
 import { PipelineSetupForm } from "./PipelineSetupForm";
+import { PipelineConfigForm } from "./PipelineConfigForm";
 
 const FeatureGraph = lazy(() => import("../feature-run/FeatureGraph"));
 
@@ -55,6 +56,8 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  /** The settings being edited: the current run's, else the next run's. */
+  const [draft, setDraft] = useState<PipelineConfig | null>(null);
 
   const load = useCallback(async () => {
     const [list, s, r] = await Promise.all([port.templates(), port.settings(workstreamId), port.runs(workstreamId)]);
@@ -187,6 +190,10 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview }: Props) {
             {settings!.paused ? <PlayIcon style={icon} /> : <PauseIcon style={icon} />} {settings!.paused ? "Resume schedule" : "Pause schedule"}
           </button>
         )}
+        <button type="button" data-testid="pipeline-settings" title="Steps, gates, models, phone and event prompts"
+          onClick={() => setDraft(structuredClone(current?.config ?? settings!.config))} style={toolbarButton}>
+          <AdjustmentsHorizontalIcon style={icon} /> Settings
+        </button>
         <button type="button" data-testid="pipeline-edit" disabled={!!current} title={current ? "Stop the current run first." : "Change the template, inputs or schedule"} onClick={startEditing} style={{ ...toolbarButton, opacity: current ? 0.5 : 1 }}>
           <PencilSquareIcon style={icon} /> Change
         </button>
@@ -203,6 +210,25 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview }: Props) {
         )}
       </div>
       {error && <div role="alert" style={{ color: "#f38ba8", fontSize: 12, padding: "6px 10px" }}>{error}</div>}
+      {draft && (
+        <div data-testid="pipeline-settings-panel" style={{ padding: "4px 12px 10px", borderBottom: "1px solid #313244", maxHeight: "55%", overflow: "auto" }}>
+          <PipelineConfigForm config={draft} onChange={setDraft} stepStates={current?.engine.steps} />
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 10 }}>
+            <button type="button" onClick={() => setDraft(null)} style={buttonStyle}>Cancel</button>
+            <button type="button" data-testid="pipeline-settings-save" style={{ ...buttonStyle, background: "#89b4fa", color: "#11111b" }}
+              onClick={() => void act(async () => {
+                const problems = validateConfig(draft);
+                if (problems.length > 0) throw new Error(problems.join(" "));
+                // The current run takes the change now; the next run starts with it too.
+                if (current) await port.updateConfig(current.id, draft);
+                await port.setSettings(workstreamId, draft);
+                setDraft(null);
+              })}>
+              Save
+            </button>
+          </div>
+        </div>
+      )}
       {notice && <div data-testid="pipeline-notice" style={{ color: "#a6e3a1", fontSize: 12, padding: "6px 10px" }}>{notice}</div>}
       {run?.engine.gate && run.id === current?.id && (
         <PipelineGateBanner
