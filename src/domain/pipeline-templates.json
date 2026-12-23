@@ -1,0 +1,81 @@
+{
+  "_comment": "Built-in pipeline templates (ADR 064), shared by src/domain/pipelines.ts and src-tauri/src/pipeline_templates.rs. Prompts use {{inputs.<id>}}, {{name}}, {{dir}} and {{implementer}}.",
+  "templates": [
+    {
+      "id": "one-task",
+      "name": "One task",
+      "description": "Hands one task to an agent in the background; its result reaches the Inbox and your phone.",
+      "inputs": [{ "id": "prompt", "label": "Prompt", "multiline": true, "main": true }],
+      "steps": [
+        { "id": "task", "type": "prompt", "label": "Do the task", "prompt": "{{inputs.prompt}}" }
+      ]
+    },
+    {
+      "id": "feature",
+      "name": "Feature",
+      "description": "Grill, spec and acceptance tests, plan, implement, cross-model review, validate, then ship, with gates where you decide.",
+      "inputs": [{ "id": "idea", "label": "Idea", "multiline": true, "main": true }],
+      "steps": [
+        {
+          "id": "grill",
+          "type": "prompt",
+          "label": "Grill",
+          "skill": "grill-me",
+          "optional": true,
+          "produces": ["{{dir}}grill-me.md"],
+          "prompt": "You are building the feature \"{{name}}\" as a Workstreams pipeline, one step at a time in this session. Keep its feature files (grill-me.md, spec.md, acceptance.md, plan.md) in this session's {{dir}} folder.\n\nStep: Grill. Use the grill-me skill to grill this idea:\n\n{{inputs.idea}}\n\nWrite grill-me.md with the first round of questions, then stop: the user answers them, and the pipeline goes on when they approve the grill.",
+          "unattended": "You are building the feature \"{{name}}\" as a Workstreams pipeline, one step at a time in this session. Keep its feature files (grill-me.md, spec.md, acceptance.md, plan.md) in this session's {{dir}} folder.\n\nStep: Grill. Use the grill-me skill to grill this idea:\n\n{{inputs.idea}}\n\nNobody answers the grill in this run: answer every question yourself with its Recommendation, Blocking questions included, and record each answer as `reco (auto)`. Then converge the grill."
+        },
+        { "id": "grill-gate", "type": "gate", "label": "Grill", "review": "grill", "optional": true, "text": "Answer the grill in the Plan tile's Answer mode, then approve here." },
+        {
+          "id": "spec",
+          "type": "prompt",
+          "label": "Spec · Acceptance",
+          "skill": "after-grill",
+          "optional": true,
+          "requires": ["{{dir}}acceptance.md"],
+          "produces": ["{{dir}}spec.md", "{{dir}}acceptance.md"],
+          "prompt": "You are building the feature \"{{name}}\" as a Workstreams pipeline, one step at a time in this session. Keep its feature files in this session's {{dir}} folder.\n\nStep: Spec · Acceptance. If {{dir}}grill-me.md exists, use the after-grill skill on it, but write only spec.md and acceptance.md in this step. If it doesn't (the Grill step was skipped), write them yourself from the idea, following the formats after-grill uses. The idea:\n\n{{inputs.idea}}\n\nThen stop: the user reviews the acceptance tests, and the pipeline goes on when they approve them.",
+          "unattended": "You are building the feature \"{{name}}\" as a Workstreams pipeline, one step at a time in this session. Keep its feature files in this session's {{dir}} folder.\n\nStep: Spec · Acceptance. If {{dir}}grill-me.md exists, use the after-grill skill on it, but write only spec.md and acceptance.md in this step. If it doesn't (the Grill step was skipped), write them yourself from the idea, following the formats after-grill uses. The idea:\n\n{{inputs.idea}}\n\nNobody reviews the acceptance tests in this run: mark acceptance.md approved yourself."
+        },
+        { "id": "acceptance-gate", "type": "gate", "label": "Acceptance tests", "review": "acceptance", "optional": true, "text": "Review the acceptance tests in the Plan tile's Acceptance Review, then approve here." },
+        {
+          "id": "plan",
+          "type": "prompt",
+          "label": "Plan",
+          "skill": "feature-plan",
+          "optional": true,
+          "requires": ["{{dir}}acceptance.md"],
+          "produces": ["{{dir}}plan.md"],
+          "prompt": "You are building the feature \"{{name}}\" as a Workstreams pipeline, one step at a time in this session. Keep its feature files in this session's {{dir}} folder.\n\nStep: Plan. The acceptance tests are approved: make sure {{dir}}acceptance.md says so, then write {{dir}}plan.md and its todos (tracked in SQL), following the after-grill and feature-plan skills."
+        },
+        { "id": "plan-gate", "type": "gate", "label": "Plan", "review": "plan", "optional": true, "skip": true, "text": "Look at the plan in the plan graph, then approve it." },
+        {
+          "id": "implement",
+          "type": "prompt",
+          "label": "Implement",
+          "optional": true,
+          "prompt": "You are building the feature \"{{name}}\" as a Workstreams pipeline, one step at a time in this session. Keep its feature files in this session's {{dir}} folder.\n\nStep: Implement. Implement the plan in {{dir}}plan.md, todo by todo, following this repository's AGENTS.md. Commit your work as you complete each todo (git commit), and include the todo id in each commit message."
+        },
+        {
+          "id": "review",
+          "type": "prompt",
+          "label": "Review",
+          "skill": "adversarial-review",
+          "optional": true,
+          "fail_marker": "REVIEW FAILED:",
+          "prompt": "You are building the feature \"{{name}}\" as a Workstreams pipeline, one step at a time in this session. Keep its feature files in this session's {{dir}} folder.\n\nStep: Review. Use the adversarial-review skill on this feature's changes, at most 3 rounds. The reviewer must be a model from the other model family than the one that wrote the code ({{implementer}}). If findings are still open after round 3, begin your final reply with REVIEW FAILED: followed by the open findings."
+        },
+        {
+          "id": "validate",
+          "type": "prompt",
+          "label": "Validate",
+          "skill": "validate-acceptance",
+          "optional": true,
+          "prompt": "You are building the feature \"{{name}}\" as a Workstreams pipeline, one step at a time in this session. Keep its feature files in this session's {{dir}} folder.\n\nStep: Validate. Use the validate-acceptance skill to run every acceptance test in {{dir}}acceptance.md and record the results."
+        },
+        { "id": "ship-gate", "type": "gate", "label": "Before ship", "review": "changes", "optional": false, "text": "Look at the changes, then approve to run the ship prompts." }
+      ]
+    }
+  ]
+}
