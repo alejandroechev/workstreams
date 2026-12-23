@@ -1,0 +1,227 @@
+import { describe, expect, it } from "vitest";
+import { MemoryBackend } from "../memory-backend";
+import { pipelineNote, SESSION_BUSY, GATE_REQUIRED } from "../memory-pipelines";
+import { BUILTIN_TEMPLATES, defaultConfig, type PipelineConfig } from "../../domain/pipelines";
+import { STALE_GATE } from "../../domain/pipeline-engine";
+
+const oneTask = (prompt = "Summarise the PRs"): PipelineConfig => defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "one-task")!, { prompt });
+const feature = (): PipelineConfig => defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "feature")!, { idea: "Dark mode" });
+
+async function setup(mode: "conversation" | "pipeline" = "pipeline", tileType = "pipeline") {
+  const backend = new MemoryBackend();
+  const ws = await backend.createWorkstream("research", "/work");
+  const tile = await backend.createTile(ws.id, tileType as never, "Main", "{}");
+  if (mode === "pipeline") (await backend.listWorkstreams()).find((w) => w.id === ws.id)!.mode = mode;
+  const p = backend.pipelines();
+  p.delayMs = 1;
+  return { backend, ws, tile, p };
+}
+
+async function until<T>(read: () => Promise<T> | T, ok: (v: T) => boolean): Promise<T> {
+  for (let i = 0; i < 200; i++) {
+    const v = await read();
+    if (ok(v)) return v;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error("timed out");
+}
+
+const runOf = (p: ReturnType<MemoryBackend["pipelines"]>, id: string) => p.run(id).then((d) => d.run);
+
+describe("memory pipelines (mirror of pipelines.rs)", () => {
+  it("runs One task on the workstream's own session and puts its answer in the Inbox and on the phone", async () => {
+    const { backend, ws, tile, p } = await setup();
+    p.setScript([{ step: "task", outcome: "ok", text: "Three PRs need you." }]);
+    const run = await p.start(ws.id, oneTask());
+    const config = JSON.parse((await backend.listTiles(ws.id)).find((t) => t.id === tile.id)!.config_json);
+    expect(config.copilot_session_id).toBe(run.sessionId);
+    const done = await until(() => runOf(p, run.id), (r) => r.status === "done");
+    expect(done.engine.answer).toBe("Three PRs need you.");
+    const inbox = (await backend.getPrInbox()).agent_messages ?? [];
+    expect(inbox.some((m) => m.body.includes("Three PRs need you.") && m.tile_id === tile.id)).toBe(true);
+    expect(p.spawnLog(run.id)[0]).toMatchObject({ first: true, sessionId: run.sessionId, cwd: "/work" });
+    expect(await p.runs(ws.id)).toHaveLength(1);
+    expect((await p.settings(ws.id))?.config.template.id).toBe("one-task");
+  });
+
+  it("refuses a second run, an unknown start step, and a workstream with no folder", async () => {
+    const { ws, p } = await setup();
+    p.setScript([{ outcome: "hold" }]);
+    const run = await p.start(ws.id, oneTask());
+    await expect(p.start(ws.id, oneTask())).rejects.toThrow(/already running/);
+    await p.stop(run.id);
+    await expect(p.start(ws.id, feature(), "nope")).rejects.toThrow(/nope/);
+    const { backend: b2, ws: w2, p: p2 } = await setup();
+    await b2.updateWorkstream(w2.id, { directory: "" } as never).catch(() => undefined);
+    const stored = (await b2.listWorkstreams()).find((w) => w.id === w2.id)!;
+    stored.directory = "";
+    await expect(p2.start(w2.id, oneTask())).rejects.toThrow(/no folder/);
+  });
+
+  it("starts from a later step, skipping the earlier ones and naming their files", async () => {
+    const { ws, p } = await setup();
+    const session = p.sessionOf(ws.id, true)!;
+    p.seedSessionFile(session, "files/features/dark-mode/grill-me.md");
+    expect(await p.existingFiles(ws.id, feature())).toEqual({ grill: ["files/features/dark-mode/grill-me.md"] });
+    p.setScript([{ outcome: "hold" }]);
+    const run = await p.start(ws.id, feature(), "spec");
+    expect(run.engine.steps.grill).toBe("skipped");
+    const detail = await p.run(run.id);
+    expect(detail.log.some((e) => e.text.includes("grill-me.md"))).toBe(true);
+    const spawned = await until(() => p.spawnLog(run.id), (s) => s.length > 0);
+    expect(spawned[0]).toMatchObject({ step: "spec", first: false });
+  });
+
+  it("acts on gates by id, asks for changes, answers questions and replies from the phone", async () => {
+    const { ws, p } = await setup();
+    const config = feature();
+    config.skip = { grill: true, "grill-gate": true };
+    p.setScript([{ step: "spec", times: 1, outcome: "needs_input" }]);
+    const run = await p.start(ws.id, config);
+    const asked = await until(() => runOf(p, run.id), (r) => r.engine.gate?.kind === "question");
+    await expect(p.answer(run.id, "Use the dark palette", "")).rejects.toThrow(GATE_REQUIRED);
+    await p.phoneReply(run.id, "Use the dark palette", asked.engine.gate!.id);
+    const gated = await until(() => runOf(p, run.id), (r) => r.engine.gate?.kind === "approve");
+    expect(p.spawnLog(run.id).map((s) => s.prompt).some((pr) => pr.includes("Use the dark palette"))).toBe(true);
+    await expect(p.phoneReply(run.id, "maybe", gated.engine.gate!.id)).rejects.toThrow(/approve/);
+    await p.requestChanges(run.id, "Add a test for contrast", gated.engine.gate!.id);
+    const again = await until(() => runOf(p, run.id), (r) => r.engine.gate?.kind === "approve" && r.engine.gate.id !== gated.engine.gate!.id);
+    expect(again.engine.gate!.step).toBe(gated.engine.gate!.step);
+    await expect(p.approve(run.id, gated.engine.gate!.id)).rejects.toThrow(STALE_GATE);
+    await p.phoneReply(run.id, "approve", again.engine.gate!.id);
+    await until(() => runOf(p, run.id), (r) => r.engine.steps.plan !== "not_started");
+    await expect(p.phoneReply(run.id, "hi", null)).rejects.toThrow(/which gate/);
+  });
+
+  it("retries a failing step once, then stops at a failure gate offering Retry", async () => {
+    const { ws, p } = await setup();
+    p.setScript([{ step: "task", times: 2, outcome: "crash" }]);
+    const run = await p.start(ws.id, oneTask());
+    const failed = await until(() => runOf(p, run.id), (r) => r.engine.gate?.kind === "failure");
+    expect(p.spawnLog(run.id)).toHaveLength(2);
+    await p.retry(run.id, failed.engine.gate!.id);
+    await until(() => runOf(p, run.id), (r) => r.status === "done");
+  });
+
+  it("stops at the gate when the agent reports its step's fail marker", async () => {
+    const { ws, p } = await setup();
+    const config = feature();
+    config.skip = Object.fromEntries(config.template.steps.filter((s) => s.id !== "review" && s.id !== "ship-gate").map((s) => [s.id, true]));
+    p.setScript([{ step: "review", outcome: "fail_marker" }]);
+    const run = await p.start(ws.id, config, "review");
+    const failed = await until(() => runOf(p, run.id), (r) => r.engine.gate?.kind === "failure");
+    expect(failed.engine.gate!.step).toBe("review");
+  });
+
+  it("pauses for another mode, refuses a switch mid-step, and goes on with a note when back", async () => {
+    const { backend, ws, tile, p } = await setup();
+    p.setScript([{ outcome: "hold" }]);
+    const run = await p.start(ws.id, feature());
+    await until(() => p.spawnLog(run.id), (s) => s.length === 1);
+    await expect(backend.setWorkstreamMode(ws.id, tile.id, "conversation", "{}")).rejects.toThrow(/finish its turn/);
+    p.release(run.id);
+    const gate = await until(() => runOf(p, run.id), (r) => r.engine.gate?.kind === "approve");
+    await backend.setWorkstreamMode(ws.id, tile.id, "conversation", (await backend.listTiles(ws.id))[0].config_json);
+    expect((await runOf(p, run.id)).engine.paused).toBe(true);
+    await p.approve(run.id, gate.engine.gate!.id);
+    await backend.setWorkstreamMode(ws.id, tile.id, "pairing", (await backend.listTiles(ws.id))[0].config_json).catch(() => undefined);
+    const ws2 = (await backend.listWorkstreams()).find((w) => w.id === ws.id)!;
+    expect(ws2.mode).toBe("pairing");
+    const before = p.spawnLog(run.id).length;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(p.spawnLog(run.id)).toHaveLength(before);
+    await backend.setWorkstreamMode(ws.id, tile.id, "pipeline", (await backend.listTiles(ws.id))[0].config_json);
+    const next = await until(() => p.spawnLog(run.id), (s) => s.length > before);
+    expect(next[before].prompt.startsWith(pipelineNote((await runOf(p, run.id)).config, next[before].step))).toBe(true);
+    await expect(backend.setWorkstreamMode(ws.id, tile.id, "pipeline", "{}")).rejects.toThrow(/already/);
+    await expect(backend.setWorkstreamMode(ws.id, "nope", "conversation", "{}")).rejects.toThrow(/isn't in this workstream/);
+  });
+
+  it("pauses instead of spawning while the session is open in another tile", async () => {
+    const { ws, p } = await setup();
+    const session = p.sessionOf(ws.id, true)!;
+    p.setSessionOpen(session, true);
+    const run = await p.start(ws.id, oneTask());
+    const paused = await until(() => p.run(run.id), (d) => d.run.engine.paused);
+    expect(paused.log.some((e) => e.text === SESSION_BUSY)).toBe(true);
+    expect(p.spawnLog(run.id)).toHaveLength(0);
+  });
+
+  it("logs config changes, kills a step and stops a run left mid-step at startup", async () => {
+    const { ws, p } = await setup();
+    p.setScript([{ outcome: "hang" }]);
+    const run = await p.start(ws.id, oneTask());
+    const running = await until(() => runOf(p, run.id), (r) => !!r.engine.running);
+    await p.updateConfig(run.id, { ...running.config, phone: "none" });
+    expect((await p.run(run.id)).log.some((e) => e.text.startsWith("Phone notifications"))).toBe(true);
+    await p.killStep(run.id, running.engine.execution);
+    expect(p.killLog()).toHaveLength(1);
+    await until(() => runOf(p, run.id), (r) => r.engine.gate?.kind === "failure");
+    await expect(p.killStep(run.id, 1)).rejects.toThrow(/No step/);
+    const { ws: w2, p: p2 } = await setup();
+    p2.setScript([{ outcome: "hang" }]);
+    const stale = await p2.start(w2.id, oneTask());
+    await until(() => runOf(p2, stale.id), (r) => !!r.engine.running);
+    await p2.interruptAll();
+    expect((await runOf(p2, stale.id)).engine.gate?.kind).toBe("failure");
+  });
+
+  it("schedules: runs when due in the same session, skips while busy, never catches up, pauses after 3 failures", async () => {
+    const { backend, ws, p } = await setup();
+    await expect(p.setSchedule(ws.id, { kind: "interval", minutes: 10 })).rejects.toThrow(/template/);
+    await p.setSettings(ws.id, oneTask());
+    await expect(p.setSchedule(ws.id, { kind: "interval", minutes: 1 })).rejects.toThrow("A schedule can't run more often than every 5 minutes.");
+    const t0 = Date.now();
+    await p.setSchedule(ws.id, { kind: "interval", minutes: 10 });
+    const settings = (await p.settings(ws.id))!;
+    const due = settings.nextRunAt!;
+    expect(await p.tick(due - 1, t0)).toEqual([]);
+    const [first] = await p.tick(due, due - 1);
+    await until(() => runOf(p, first), (r) => r.status === "done");
+    const [second] = await p.tick(due + 600_000, due + 599_000);
+    await until(() => runOf(p, second), (r) => r.status === "done");
+    expect((await runOf(p, first)).sessionId).toBe((await runOf(p, second)).sessionId);
+    expect((await runOf(p, second)).trigger).toBe("schedule");
+    expect(await p.tick(due + 3_600_000, null)).toEqual([]);
+    const session = p.sessionOf(ws.id, false)!;
+    p.setSessionOpen(session, true);
+    const next = (await p.settings(ws.id))!.nextRunAt!;
+    expect(await p.tick(next, next - 1)).toEqual([]);
+    expect((await p.settings(ws.id))!.lastResult).toBe("skipped");
+    p.setSessionOpen(session, false);
+    (await backend.listWorkstreams()).find((w) => w.id === ws.id)!.directory = "";
+    for (let k = 0; k < 3; k++) {
+      const at = (await p.settings(ws.id))!.nextRunAt!;
+      await p.tick(at, at - 1);
+    }
+    const paused = (await p.settings(ws.id))!;
+    expect([paused.paused, paused.failures]).toEqual([true, 3]);
+    await p.pauseSchedule(ws.id, false);
+    expect((await p.settings(ws.id))!.failures).toBe(0);
+    (await backend.listWorkstreams()).find((w) => w.id === ws.id)!.directory = "/work";
+    const now = await p.runNow(ws.id);
+    expect(now.trigger).toBe("manual");
+  });
+
+  it("lists built-in and file templates, refuses invalid ones and saves new ones", async () => {
+    const { p } = await setup();
+    p.seedTemplateFile({ id: "broken", name: "broken", builtin: false, path: "~/.workstreams/pipelines/broken.yaml", template: null, errors: ["steps[0].type: must be prompt or gate"] });
+    p.seedTemplateFile({ id: "feature", name: "Feature copy", builtin: false, path: "x", template: BUILTIN_TEMPLATES[1], errors: [] });
+    const list = await p.templates();
+    expect(list.filter((t) => t.builtin).map((t) => t.id)).toEqual(["one-task", "feature"]);
+    expect(list.find((t) => t.id === "broken")!.errors[0]).toMatch(/type/);
+    expect(list.find((t) => !t.builtin && t.id === "feature")!.template).toBeNull();
+    const mine = { ...BUILTIN_TEMPLATES[0], id: "digest", name: "Digest", builtin: undefined, path: undefined };
+    expect(await p.saveTemplate(mine)).toBe("~/.workstreams/pipelines/digest.yaml");
+    await expect(p.saveTemplate(mine)).rejects.toThrow(/already exists/);
+    await expect(p.saveTemplate({ ...mine, id: "one-task" })).rejects.toThrow(/built-in/);
+    await expect(p.saveTemplate({ ...mine, id: "x2", steps: [] })).rejects.toThrow();
+  });
+
+  it("gives a Pair Pilot tile's session to the run", async () => {
+    const { backend, ws, p } = await setup("conversation", "pair_pilot");
+    const tile = (await backend.listTiles(ws.id))[0];
+    await backend.updateTileConfig(tile.id, JSON.stringify({ pair: { sessionId: "11111111-1111-4111-8111-111111111111" } }));
+    expect(p.sessionOf(ws.id, true)).toBe("11111111-1111-4111-8111-111111111111");
+  });
+});

@@ -429,6 +429,8 @@ function createBackend(): Backend {
     topics: () => topicsPort,
     listSessionAcceptanceTests: vi.fn(async () => []),
     setSessionAcceptanceStatus: vi.fn(),
+    pipelines: vi.fn(),
+    setWorkstreamMode: vi.fn(),
   } as Backend;
 }
 

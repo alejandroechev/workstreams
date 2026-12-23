@@ -4,6 +4,7 @@
  * YAML files in ~/.workstreams/pipelines/ and checks them with the same rules
  * (`src-tauri/src/pipeline_templates.rs`). The built-ins are shared JSON.
  */
+import type { ScheduleFrequency } from "./schedules";
 import builtins from "./pipeline-templates.json";
 
 export type StepState = "not_started" | "running" | "waiting" | "done" | "failed" | "skipped";
@@ -320,4 +321,19 @@ export function templateFromRun(config: PipelineConfig, id: string, name: string
     return copy;
   });
   return { id, name, description: config.template.description, inputs: structuredClone(config.template.inputs), steps, events: structuredClone(config.events) };
+}
+
+/** A workstream's pipeline: what its next run starts with, and its schedule (`Pipeline` in Rust). */
+export interface PipelineSettings {
+  workstreamId: string;
+  config: PipelineConfig;
+  frequency: ScheduleFrequency | null;
+  paused: boolean;
+  nextRunAt: number | null;
+  lastRunAt: number | null;
+  /** ok, skipped or failed. */
+  lastResult: string | null;
+  lastError: string | null;
+  failures: number;
+  revision: number;
 }

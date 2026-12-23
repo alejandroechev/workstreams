@@ -97,7 +97,7 @@ export interface MemoryPipelineRun {
   /** The failing step its ADO timeline names (Daily failures fetches it). */
   step?: string;
 }
-import type { Project, Workstream, Tile, TileType, WorkstreamLayout, CopilotConfigItem } from "../domain/types";
+import type { Project, Workstream, Tile, TileType, WorkstreamLayout, CopilotConfigItem, WorkstreamMode } from "../domain/types";
 import type { SessionFileComment } from "../domain/file-comments";
 import type { Review, ReviewComment, ChangedFile, DiffSides } from "../domain/code-review";
 import { CONTENT_SEARCH_MAX_PER_FILE } from "../domain/content-search";
@@ -130,6 +130,7 @@ import { resolveLabelNames } from "../domain/task-labels";
 import { isGeneratedByUs } from "../domain/devlog-render";
 import { parseTraceFile, type TraceFile } from "../domain/trace-format";
 import { rewriteTileCwd } from "../domain/worktree-change";
+import { MemoryPipelines, MODE_LABELS } from "./memory-pipelines";
 import { MemoryFeatureRuns, type FakeCopilotRule, type FeatureRunSpawn } from "./memory-feature-runs";
 import { MemoryPairPilot } from "./memory-pair-pilot";
 import { MemoryPairBoards } from "./memory-pair-boards";
@@ -217,6 +218,64 @@ export class MemoryBackend implements Backend {
       (window as unknown as { __WS_EMIT__?: (e: string, p?: unknown) => void }).__WS_EMIT__?.(event, payload);
     },
   });
+
+  // ── Pipelines and modes (mirror of src-tauri/src/pipelines.rs, ADR 064) ──
+  private memoryPipelines = new MemoryPipelines({
+    workstream: (id) => this.workstreams.get(id),
+    tiles: (wsId) => [...this.tiles.values()].filter((t) => t.workstream_id === wsId).sort((a, b) => a.created_at.localeCompare(b.created_at)),
+    setTileConfig: (tileId, configJson) => {
+      const tile = this.tiles.get(tileId);
+      if (tile) tile.config_json = configJson;
+    },
+    postInbox: async (ws, tile, level, title, body, mandatory) => {
+      if (mandatory) this.postMandatoryInboxMessage(ws, tile, level, title, body);
+      else await this.postAppInboxMessage(ws, tile, level, title, body);
+    },
+    postPhone: async (thread, ws, text, title) => {
+      await this.companionPostAppMessage(thread, ws, "result", text, Date.now());
+      const session = this.companionSessions.get(thread);
+      if (session) session.prompt = title;
+    },
+    sessionTodos: (sessionId) => (this.sessionTodos.get(sessionId) ?? []).map((t) => ({ id: t.id, status: t.status })),
+    copilotCommand: (wsId) => {
+      const projectId = this.workstreams.get(wsId)?.project_id;
+      return (projectId ? this.projects.get(projectId)?.copilot_command : null) ?? null;
+    },
+    emit: (event, payload) => {
+      if (typeof window === "undefined") return;
+      (window as unknown as { __WS_EMIT__?: (e: string, p?: unknown) => void }).__WS_EMIT__?.(event, payload);
+    },
+  });
+
+  pipelines(): MemoryPipelines {
+    return this.memoryPipelines;
+  }
+
+  /** As pipelines::set_mode: pause (refused mid-step), switch the tile, record the mode, go on in Pipeline. */
+  async setWorkstreamMode(workstreamId: string, tileId: string, mode: WorkstreamMode, configJson: string): Promise<void> {
+    const ws = this.workstreams.get(workstreamId);
+    if (!ws) throw new Error(`No workstream ${workstreamId}`);
+    if (!(mode in MODE_LABELS)) throw new Error(`Unknown mode “${mode}”: conversation, pairing or pipeline.`);
+    const from = ws.mode ?? "conversation";
+    if (from === mode) throw new Error(`This workstream is already in ${MODE_LABELS[mode]} mode.`);
+    const tile = this.tiles.get(tileId);
+    if (!tile || tile.workstream_id !== workstreamId) throw new Error(`Tile ${tileId} isn't in this workstream.`);
+    if (!["copilot_session", "pair_pilot", "pipeline"].includes(tile.tile_type)) throw new Error(`No Copilot session, Pair Pilot or Pipeline tile ${tileId} to switch to ${mode}`);
+    const config = JSON.parse(configJson) as Record<string, unknown>;
+    if (mode === "pipeline") config.switch_note = true;
+    const paused = from === "pipeline" ? await this.memoryPipelines.pauseForSwitch(workstreamId) : false;
+    try {
+      tile.tile_type = ({ conversation: "copilot_session", pairing: "pair_pilot", pipeline: "pipeline" } as const)[mode];
+      tile.config_json = JSON.stringify(config);
+      tile.updated_at = new Date().toISOString();
+      ws.mode = mode;
+    } catch (e) {
+      if (paused) await this.memoryPipelines.continueAfterSwitch(workstreamId);
+      throw e;
+    }
+    if (mode === "pipeline") await this.memoryPipelines.continueAfterSwitch(workstreamId);
+    this.memoryPipelines.kickCurrent(workstreamId);
+  }
 
   startFeatureRun(originWorkstreamId: string, planTileId: string | null, config: FeatureRunConfig): Promise<FeatureRun> {
     return this.featureRuns.start(originWorkstreamId, planTileId, config);
@@ -1992,6 +2051,7 @@ export class MemoryBackend implements Backend {
       workstream_type: "standalone",
       worktree_branch: null,
       topic_id: "",
+      mode: "conversation",
       created_at: now(),
       updated_at: now(),
       ...over,

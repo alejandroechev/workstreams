@@ -4,6 +4,8 @@ import type { DiffOrderView } from "../domain/diff-reading-order";
 import type { PeriodicRun, PeriodicRunKind, PeriodicSchedule, ScheduleFrequency } from "../domain/periodic-schedules";
 import type { DiagramAddition, DiagramBoard, PromptImageQuality, PromptImageShape } from "../diagram/types";
 import type { TopicsPort } from "./topics-port";
+import type { PipelineRun, PipelineRunDetail } from "../domain/pipeline-engine";
+import type { PipelineConfig, PipelineSettings, PipelineTemplate, TemplateEntry } from "../domain/pipelines";
 import type { FeatureRun, FeatureRunDetail, FeatureRunWorkspace } from "../domain/feature-run-engine";
 import type { FeatureRunConfig } from "../domain/feature-runs";
 import type { PairBoardsPort, PairPilotPort } from "../domain/pair-pilot/types";
@@ -13,7 +15,7 @@ import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem, SyncThreshold
 import type { InboxMuteState } from "../domain/inbox-mute";
 import type { TriageOpened, TriageSetting } from "../domain/pipeline-triage";
 import type { Change, KtloFeature, OrphanHidden, OrphanReport, PlanningConnection, PlanningData, PlanningState, PublishResult } from "../domain/planning";
-import type { Project, Workstream, Tile, TileType, WorkstreamLayout, CopilotConfigItem } from "../domain/types";
+import type { Project, Workstream, Tile, TileType, WorkstreamLayout, CopilotConfigItem, WorkstreamMode } from "../domain/types";
 import type { SessionFileComment } from "../domain/file-comments";
 import type { TraceFile } from "../domain/trace-format";
 import type { Review, ReviewComment, ChangedFile, DiffSides } from "../domain/code-review";
@@ -370,6 +372,14 @@ export interface Backend {
   /** A phone reply to a run's notification: an answer, "approve" or "stop"; refused without the gate it answers. */
   featureRunPhoneReply(id: string, text: string, gateId: string | null): Promise<FeatureRun>;
   featureRunWorkspace(workstreamId: string): Promise<FeatureRunWorkspace>;
+  /** Pipelines and their templates (ADR 064). */
+  pipelines(): PipelinesPort;
+  /**
+   * Records a mode switch once the session was handed over (ADR 064): pauses
+   * a pipeline run (refused mid-step), changes the main tile in place, and
+   * lets a paused run go on when entering Pipeline.
+   */
+  setWorkstreamMode(workstreamId: string, tileId: string, mode: WorkstreamMode, configJson: string): Promise<void>;
   /** The saved reading order for a diff and its freshness, or null (ADR 032). */
   getDiffOrder(workstreamId: string, directory: string, mode: string, baseRef?: string | null): Promise<DiffOrderView | null>;
   /** Pair Pilot's engine, files and commands (ADR 051): native, or the fake pair agent in memory. */
@@ -786,4 +796,36 @@ export interface SessionFeaturesPayload {
    * the user can have legacy non-feature plans active.
    */
   currentPlanId: string | null;
+}
+
+/** Pipelines (ADR 064): templates, a workstream's settings and schedule, and its runs. */
+export interface PipelinesPort {
+  /** Built-ins, then the files in ~/.workstreams/pipelines/, each valid or with its errors. */
+  templates(): Promise<TemplateEntry[]>;
+  /** Save as template: writes `<id>.yaml`; refuses a built-in's id or an existing file. Returns its path. */
+  saveTemplate(template: PipelineTemplate): Promise<string>;
+  settings(workstreamId: string): Promise<PipelineSettings | null>;
+  setSettings(workstreamId: string, config: PipelineConfig): Promise<void>;
+  /** Files the template's steps produce that the workstream's session already has, by step. */
+  existingFiles(workstreamId: string, config: PipelineConfig): Promise<Record<string, string[]>>;
+  /** Starts a run on the workstream's session, from `startAt` (earlier steps skipped). */
+  start(workstreamId: string, config: PipelineConfig, startAt?: string | null): Promise<PipelineRun>;
+  /** Runs, newest first; only the workstream's when given. */
+  runs(workstreamId?: string | null): Promise<PipelineRun[]>;
+  run(id: string): Promise<PipelineRunDetail>;
+  /** Gate actions name the gate they were made for (`engine.gate.id`). */
+  approve(id: string, gateId: string): Promise<PipelineRun>;
+  requestChanges(id: string, text: string, gateId: string): Promise<PipelineRun>;
+  answer(id: string, text: string, gateId: string): Promise<PipelineRun>;
+  retry(id: string, gateId: string): Promise<PipelineRun>;
+  resume(id: string, text: string, gateId: string): Promise<PipelineRun>;
+  stop(id: string): Promise<PipelineRun>;
+  updateConfig(id: string, config: PipelineConfig): Promise<PipelineRun>;
+  /** Kills the running step (named by `engine.execution`); the run stops at a failure gate. */
+  killStep(id: string, execution: number): Promise<PipelineRun>;
+  /** Sets (or clears, with null) the schedule; at least every 5 minutes. */
+  setSchedule(workstreamId: string, frequency: ScheduleFrequency | null): Promise<PipelineSettings>;
+  pauseSchedule(workstreamId: string, paused: boolean): Promise<void>;
+  /** Starts the saved pipeline now. */
+  runNow(workstreamId: string): Promise<PipelineRun>;
 }

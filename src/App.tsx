@@ -2064,6 +2064,7 @@ export default function App() {
       const typeLabels: Record<TileType, string> = {
         terminal: terminalTileLabel(),
         copilot_session: "Copilot",
+        pipeline: "Pipeline",
         file_viewer: "Viewer",
         file_explorer: "Repo",
         code_viewer: "Code",

@@ -488,8 +488,13 @@ export function pause(input: EngineState, config: PipelineConfig): Result {
   if (input.running) throw new Error("Wait for the agent to finish its turn before switching.");
   const state = clone(input);
   const effects: Effect[] = [];
-  if (state.status === "running" && !state.paused) {
+  // A run at a gate pauses too: approved meanwhile, it still waits for Pipeline mode.
+  if (state.status !== "done" && state.status !== "stopped" && !state.paused) {
     state.paused = true;
+    if (state.gate) {
+      log(effects, state.gate.step, "step", `Paused; ${label(config, state.gate.step)} waits for you.`);
+      return { state, effects };
+    }
     const next = state.queue.find((s) => s.kind === "turn" || s.kind === "enter" || s.kind === "event");
     log(effects, (next && "step" in next ? next.step : null) ?? order(config)[0], "step", next && "step" in next ? `Paused before ${label(config, next.step)}.` : "Paused.");
   }

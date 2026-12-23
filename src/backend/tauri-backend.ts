@@ -1,3 +1,4 @@
+import { TauriPipelines } from "./tauri-pipelines";
 import { TauriNativeSpeech, isMacPlatform } from "./tauri-native-speech";
 import type { NativeSpeechPort } from "../domain/pair-pilot/native-speech";
 import type { DiffOrderView } from "../domain/diff-reading-order";
@@ -17,7 +18,7 @@ import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem, SyncThreshold
 import type { InboxMuteState } from "../domain/inbox-mute";
 import type { TriageOpened, TriageSetting } from "../domain/pipeline-triage";
 import type { Change, KtloFeature, OrphanHidden, OrphanReport, PlanningConnection, PlanningData, PlanningState, PublishResult } from "../domain/planning";
-import type { Project, Workstream, Tile, TileType, WorkstreamLayout, CopilotConfigItem } from "../domain/types";
+import type { Project, Workstream, Tile, TileType, WorkstreamLayout, CopilotConfigItem, WorkstreamMode } from "../domain/types";
 import type { SessionFileComment } from "../domain/file-comments";
 import type { Review, ReviewComment, ChangedFile, DiffSides } from "../domain/code-review";
 import { parseTraceFile, type TraceFile } from "../domain/trace-format";
@@ -32,6 +33,7 @@ import type {
   PeriodicSchedulePatch,
   StartPeriodicRun,
   TodoCommit,
+  PipelinesPort,
 } from "./types";
 import type {
   Task,
@@ -649,6 +651,16 @@ export class TauriBackend implements Backend {
 
   pairPilot(): PairPilotPort {
     return (this.pair ??= new TauriPairPilot());
+  }
+
+  private pipelinePort: TauriPipelines | null = null;
+
+  pipelines(): PipelinesPort {
+    return (this.pipelinePort ??= new TauriPipelines());
+  }
+
+  setWorkstreamMode(workstreamId: string, tileId: string, mode: WorkstreamMode, configJson: string): Promise<void> {
+    return invoke("workstream_set_mode", { workstreamId, tileId, mode, configJson });
   }
 
   private speech: TauriNativeSpeech | null = null;

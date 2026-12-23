@@ -186,11 +186,15 @@ describe("stepping in from another mode", () => {
     expect(resumed.spawn.step).toBe("review");
   });
 
-  it("leaves a run waiting at a gate as it is", () => {
+  it("keeps a run at a gate waiting; approved meanwhile, it starts nothing until it is back", () => {
     const config = feature();
     const run = drive(config, newEngine(config).state);
-    expect(pause(run.state, config).state.paused).toBeFalsy();
-    expect(runHeadline({ status: "waiting", engine: run.state, config })).toBe("Waiting for you");
+    const paused = pause(run.state, config).state;
+    expect([paused.paused, paused.status]).toEqual([true, "waiting"]);
+    expect(runHeadline({ status: "waiting", engine: paused, config })).toBe("Waiting for you");
+    const approved = advance(approveGate(paused, config, paused.gate!.id).state, config).state;
+    expect(beginStep(approved, config)).toBeNull();
+    expect(beginStep(advance(resume(approved, config).state, config).state, config)!.spawn.step).toBe("spec");
   });
 
   it("names the step it is on", () => {

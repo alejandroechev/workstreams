@@ -30,6 +30,9 @@ export type WorkstreamStatus =
   | 'create_failed'
   | 'archiving';
 
+/** Conversation, Pairing or Pipeline: what drives the workstream's one session (ADR 064). */
+export type WorkstreamMode = "conversation" | "pairing" | "pipeline";
+
 export interface Workstream {
   id: string;
   name: string;
@@ -47,6 +50,8 @@ export interface Workstream {
   parent_id?: string | null;
   /** What it achieved, kept when it is finished. */
   outcome?: string | null;
+  /** How it is worked on (ADR 064); optional so fixtures read as Conversation. */
+  mode?: WorkstreamMode;
   /**
    * Whether this workstream was open when the app last closed.
    *
@@ -69,7 +74,7 @@ export interface Tile {
   updated_at: string;
 }
 
-export type TileType = "terminal" | "copilot_session" | "file_viewer" | "file_explorer" | "code_viewer" | "doc_viewer" | "session_meta" | "workbench" | "plan" | "code_review" | "debug_walkthrough" | "loop_control" | "diagram" | "periodic_session" | "pair_pilot";
+export type TileType = "terminal" | "copilot_session" | "file_viewer" | "file_explorer" | "code_viewer" | "doc_viewer" | "session_meta" | "workbench" | "plan" | "code_review" | "debug_walkthrough" | "loop_control" | "diagram" | "periodic_session" | "pair_pilot" | "pipeline";
 
 export interface CopilotConfigItem {
   name: string;

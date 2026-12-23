@@ -1192,8 +1192,14 @@ pub fn pause(state: &mut EngineState, config: &Config) -> Result<Vec<Effect>, St
         return Err(BUSY.into());
     }
     let mut effects = vec![];
-    if state.status == "running" && !state.paused {
+    // A run at a gate pauses too: approved meanwhile, it still waits for Pipeline mode.
+    if !matches!(state.status.as_str(), "done" | "stopped") && !state.paused {
         state.paused = true;
+        if let Some(gate) = &state.gate {
+            let text = format!("Paused; {} waits for you.", config.label(&gate.step));
+            log(&mut effects, &gate.step.clone(), "step", text);
+            return Ok(effects);
+        }
         let next = state
             .queue
             .iter()

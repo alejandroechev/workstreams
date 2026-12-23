@@ -316,8 +316,19 @@ fn a_run_at_a_gate_keeps_waiting_and_the_headline_names_the_step() {
     assert_eq!(headline("running", &state, &config), "Step 1/10: Grill");
     drive(&config, &mut state, |_| ok("Done."));
     pause(&mut state, &config).unwrap();
-    assert!(!state.paused);
+    assert!(
+        state.paused,
+        "approved meanwhile, it still waits for Pipeline mode"
+    );
+    assert_eq!(state.status, "waiting");
     assert_eq!(headline("waiting", &state, &config), "Waiting for you");
+    let gate = state.gate.clone().unwrap().id;
+    approve_gate(&mut state, &config, Some(&gate)).unwrap();
+    advance(&mut state, &config);
+    assert!(begin_step(&mut state, &config).is_none());
+    resume(&mut state, &config);
+    advance(&mut state, &config);
+    assert_eq!(begin_step(&mut state, &config).unwrap().step, "spec");
 }
 
 #[test]

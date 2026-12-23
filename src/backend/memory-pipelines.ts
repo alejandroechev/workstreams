@@ -1,0 +1,712 @@
+/**
+ * Pipelines in memory (ADR 064): the engine of `src/domain/pipeline-engine.ts`
+ * driven by a fake Copilot that replays scripted outcomes per step or event
+ * prompt, with a spawn log (argv, session, model, prompt) and a kill log for
+ * E2E. Mirrors what `src-tauri/src/pipelines.rs` and `pipeline_schedule.rs`
+ * store, schedule and notify.
+ */
+import {
+  advance,
+  answerQuestion,
+  approveGate,
+  beginStep,
+  checkExecution,
+  completeStep,
+  eventStartText,
+  interrupt,
+  newEngine,
+  pause,
+  pendingCheck,
+  phoneWants,
+  requestChanges,
+  requiresGuard,
+  resolveCheck,
+  resume,
+  resumeWithInstructions,
+  retryStep,
+  runningRequires,
+  STALE_GATE,
+  stopRun,
+  type Effect,
+  type LogKind,
+  type PipelineRun,
+  type PipelineRunDetail,
+  type PipelineRunLogEntry,
+  type Spawn,
+  type StepOutcome,
+} from "../domain/pipeline-engine";
+import {
+  BUILTIN_TEMPLATES,
+  configChanges,
+  render,
+  stepLabel,
+  validateConfig,
+  validateTemplate,
+  type PipelineConfig,
+  type PipelineSettings,
+  type PipelineTemplate,
+  type TemplateEntry,
+} from "../domain/pipelines";
+import { decidePipelineDue, MAX_CONSECUTIVE_FAILURES, nextRunAfter, validateFrequency, type ScheduleFrequency } from "../domain/schedules";
+import { headlessArgv, needsInputQuestion } from "../domain/headless-turn";
+import { clip, NOTIFY_MAX } from "../domain/notify-clip";
+import { recordTodoStatuses, type TodoTransition } from "../domain/todo-history";
+import type { Tile, Workstream, WorkstreamMode } from "../domain/types";
+import type { PipelinesPort } from "./types";
+
+/** What a scripted turn does. */
+export interface FakePipelineRule {
+  step?: string;
+  eventId?: string;
+  /** How many turns it answers; unlimited when absent. */
+  times?: number;
+  /** ok, crash (exit 1), needs_input, hang (until killed), hold (until released), fail_marker (the step's marker), no_answer. */
+  outcome: "ok" | "crash" | "needs_input" | "hang" | "hold" | "fail_marker" | "no_answer";
+  /** The final message; defaults per outcome. */
+  text?: string;
+  tools?: string[];
+  /** Session files an ok turn writes; by default the step's `produces`. */
+  writes?: string[];
+}
+
+export interface PipelineSpawn {
+  runId: string;
+  workstreamId: string;
+  kind: Spawn["kind"];
+  step: string;
+  eventId: string | null;
+  prompt: string;
+  model: string | null;
+  first: boolean;
+  sessionId: string;
+  program: string;
+  args: string[];
+  cwd: string;
+  pid: number;
+}
+
+/** What the pipelines need from the rest of the memory backend. */
+export interface PipelineHost {
+  workstream(id: string): Workstream | undefined;
+  tiles(workstreamId: string): Tile[];
+  setTileConfig(tileId: string, configJson: string): void;
+  /** An Inbox item; `mandatory` ones stay while the Inbox is muted. */
+  postInbox(workstreamId: string, tileId: string, level: string, title: string, body: string, mandatory: boolean): Promise<void>;
+  postPhone(thread: string, workstreamId: string, text: string, title: string): Promise<void>;
+  sessionTodos(sessionId: string): Array<{ id: string; status: string }>;
+  copilotCommand(workstreamId: string): string | null;
+  emit(event: string, payload: unknown): void;
+}
+
+interface Pending {
+  pid: number;
+  resolve: (outcome: StepOutcome | null) => void;
+}
+
+export const GATE_REQUIRED = "Say which gate you are acting on: pass its id (engine.gate.id in pipeline.get).";
+export const SESSION_BUSY = "Paused: the session is open in another tile. Switch the workstream to Pipeline, or close that tile, to go on.";
+const MAIN_TILES = ["pipeline", "copilot_session", "pair_pilot"];
+export const MODE_LABELS: Record<WorkstreamMode, string> = { conversation: "Conversation", pairing: "Pairing", pipeline: "Pipeline" };
+
+function requireGate(gateId: string | null | undefined): string {
+  if (!gateId) throw new Error(GATE_REQUIRED);
+  return gateId;
+}
+
+const genId = () => (typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `id-${Math.random().toString(36).slice(2)}`);
+const isUuid = (s: unknown): s is string => typeof s === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
+
+function parse(json: string): Record<string, unknown> {
+  try {
+    const value = JSON.parse(json || "{}");
+    return value && typeof value === "object" ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+/** The note a step's prompt opens with after a switch into Pipeline (`pipeline_note` in Rust). */
+export function pipelineNote(config: PipelineConfig, step: string): string {
+  const ids = config.template.steps.map((s) => s.id);
+  const n = Math.max(ids.indexOf(step), 0) + 1;
+  return `[Workstreams: this workstream just switched to Pipeline mode. You are running unattended as step ${n} of ${ids.length} of the ${config.template.name} pipeline: ${stepLabel(config, step)}. The interactive CLI's and Pair Pilot's tools are not available here.]`;
+}
+
+export class MemoryPipelines implements PipelinesPort {
+  private runsById = new Map<string, PipelineRun>();
+  private logs = new Map<string, PipelineRunLogEntry[]>();
+  private history = new Map<string, TodoTransition[]>();
+  private settingsByWs = new Map<string, PipelineSettings>();
+  private userTemplates = new Map<string, TemplateEntry>();
+  private files = new Set<string>();
+  private startedSessions = new Set<string>();
+  private openSessions = new Set<string>();
+  private spawns: PipelineSpawn[] = [];
+  private kills: Array<{ runId: string; pid: number }> = [];
+  private rules: FakePipelineRule[] = [];
+  private pending = new Map<string, Pending>();
+  private driving = new Map<string, { dirty: boolean }>();
+  private seq = 0;
+  private lastAt = 0;
+  private nextPid = 50_000;
+  private lastTick: number | null = null;
+  delayMs = 20;
+
+  constructor(private host: PipelineHost) {}
+
+  // ── Test seams ──────────────────────────────────────────────────────
+  setScript(rules: FakePipelineRule[]): void {
+    this.rules = structuredClone(rules);
+  }
+  spawnLog(runId?: string): PipelineSpawn[] {
+    return structuredClone(this.spawns.filter((s) => !runId || s.runId === runId));
+  }
+  killLog(): Array<{ runId: string; pid: number }> {
+    return structuredClone(this.kills);
+  }
+  /** A file in a session's folder (relative to it), as an earlier conversation left it. */
+  seedSessionFile(sessionId: string, path: string): void {
+    this.files.add(`${sessionId}/${path}`);
+    this.startedSessions.add(sessionId);
+  }
+  hasSessionFile(sessionId: string, path: string): boolean {
+    return this.files.has(`${sessionId}/${path}`);
+  }
+  /** A session with history (its events.jsonl exists). */
+  seedSession(sessionId: string): void {
+    this.startedSessions.add(sessionId);
+  }
+  /** Another process holds the session (an interactive tile). */
+  setSessionOpen(sessionId: string, open: boolean): void {
+    if (open) this.openSessions.add(sessionId);
+    else this.openSessions.delete(sessionId);
+  }
+  /** A template file in ~/.workstreams/pipelines/, valid or not. */
+  seedTemplateFile(entry: TemplateEntry): void {
+    this.userTemplates.set(entry.id, structuredClone(entry));
+  }
+  /** Ends a `hold` turn with an ok answer. */
+  release(runId: string): void {
+    const pending = this.pending.get(runId);
+    if (!pending) throw new Error(`No step is running in ${runId}`);
+    this.pending.delete(runId);
+    pending.resolve({ status: "ok", answer: "Done." });
+  }
+  /** One scheduler pass at `now` (the native scheduler ticks every 20 s). */
+  async tick(now: number, activeSince: number | null = this.lastTick): Promise<string[]> {
+    this.lastTick = now;
+    const started: string[] = [];
+    for (const p of this.settingsByWs.values()) {
+      if (!p.frequency) continue;
+      const ws = this.host.workstream(p.workstreamId);
+      if (!ws) continue;
+      const current = this.current(p.workstreamId);
+      const session = this.sessionOf(p.workstreamId, false);
+      const decision = decidePipelineDue(p, now, activeSince, {
+        archived: ws.status === "archived",
+        otherMode: (ws.mode ?? "conversation") !== "pipeline",
+        running: !!current,
+        sessionOpen: !current && !!session && this.openSessions.has(session),
+      });
+      const next = nextRunAfter(p.frequency, p.nextRunAt ?? now, now);
+      if (decision.action === "plan" || decision.action === "missed") p.nextRunAt = next;
+      else if (decision.action === "skip") Object.assign(p, { nextRunAt: next, lastResult: "skipped", lastError: decision.why, lastRunAt: now });
+      else if (decision.action === "run") {
+        try {
+          const run = await this.startRun(p.workstreamId, p.config, null, "schedule");
+          Object.assign(p, { nextRunAt: next, lastResult: "ok", lastError: null, failures: 0, lastRunAt: now });
+          started.push(run.id);
+        } catch (e) {
+          const failures = p.failures + 1;
+          const error = e instanceof Error ? e.message : String(e);
+          Object.assign(p, { nextRunAt: next, lastResult: "failed", lastError: error, failures, lastRunAt: now, paused: failures >= MAX_CONSECUTIVE_FAILURES });
+          if (p.paused) {
+            await this.host.postInbox(p.workstreamId, this.mainTile(p.workstreamId)?.id ?? "", "needs-you", "A scheduled pipeline paused itself",
+              `It couldn't start ${MAX_CONSECUTIVE_FAILURES} times in a row. Last error: ${error}`, true);
+          }
+        }
+      }
+      if (decision.action !== "wait") p.revision += 1;
+    }
+    if (started.length > 0) this.host.emit("state-changed", { entity: "workstream", id: "", action: "updated" });
+    return started;
+  }
+
+  // ── Templates and settings ─────────────────────────────────────────
+  async templates(): Promise<TemplateEntry[]> {
+    const builtins: TemplateEntry[] = BUILTIN_TEMPLATES.map((t) => ({ id: t.id, name: t.name, builtin: true, path: null, template: structuredClone(t), errors: [] }));
+    const files = [...this.userTemplates.values()].sort((a, b) => a.id.localeCompare(b.id)).map((e) => {
+      const entry = structuredClone(e);
+      if (BUILTIN_TEMPLATES.some((b) => b.id === entry.id)) {
+        entry.template = null;
+        entry.errors.push(`id: ${entry.id} is a built-in template's id.`);
+      }
+      return entry;
+    });
+    return [...builtins, ...files];
+  }
+
+  async saveTemplate(input: PipelineTemplate): Promise<string> {
+    const template: PipelineTemplate = { ...structuredClone(input), builtin: undefined, path: undefined };
+    const problems = validateTemplate(template);
+    if (problems.length > 0) throw new Error(problems.join(" "));
+    if (BUILTIN_TEMPLATES.some((b) => b.id === template.id)) throw new Error(`${template.id} is a built-in template's id.`);
+    if (this.userTemplates.has(template.id)) throw new Error(`A template named ${template.id} already exists.`);
+    const path = `~/.workstreams/pipelines/${template.id}.yaml`;
+    this.userTemplates.set(template.id, { id: template.id, name: template.name, builtin: false, path, template: { ...template, path }, errors: [] });
+    return path;
+  }
+
+  async settings(workstreamId: string): Promise<PipelineSettings | null> {
+    const p = this.settingsByWs.get(workstreamId);
+    return p ? structuredClone(p) : null;
+  }
+
+  async setSettings(workstreamId: string, config: PipelineConfig): Promise<void> {
+    const problems = validateConfig(config);
+    if (problems.length > 0) throw new Error(problems.join(" "));
+    const p = this.settingsByWs.get(workstreamId);
+    if (p) {
+      p.config = structuredClone(config);
+      p.revision += 1;
+    } else {
+      this.settingsByWs.set(workstreamId, {
+        workstreamId, config: structuredClone(config), frequency: null, paused: false, nextRunAt: null,
+        lastRunAt: null, lastResult: null, lastError: null, failures: 0, revision: 0,
+      });
+    }
+  }
+
+  async existingFiles(workstreamId: string, config: PipelineConfig): Promise<Record<string, string[]>> {
+    return this.existing(this.sessionOf(workstreamId, true)!, config, null);
+  }
+
+  private existing(session: string, config: PipelineConfig, before: string | null): Record<string, string[]> {
+    const found: Record<string, string[]> = {};
+    for (const step of config.template.steps) {
+      if (step.id === before) break;
+      const present = ((step as { produces?: string[] }).produces ?? []).map((f) => render(f, config)).filter((f) => this.files.has(`${session}/${f}`));
+      if (present.length > 0) found[step.id] = present;
+    }
+    return found;
+  }
+
+  async setSchedule(workstreamId: string, frequency: ScheduleFrequency | null): Promise<PipelineSettings> {
+    const p = this.settingsByWs.get(workstreamId);
+    if (!p) throw new Error("Choose the pipeline's template and inputs first.");
+    if (frequency) {
+      const problem = validateFrequency(frequency);
+      if (problem) throw new Error(problem);
+    }
+    const now = Date.now();
+    Object.assign(p, { frequency, nextRunAt: frequency ? nextRunAfter(frequency, now, now) : null, paused: false, failures: 0, revision: p.revision + 1 });
+    this.host.emit("state-changed", { entity: "workstream", id: workstreamId, action: "updated" });
+    return structuredClone(p);
+  }
+
+  async pauseSchedule(workstreamId: string, paused: boolean): Promise<void> {
+    const p = this.settingsByWs.get(workstreamId);
+    if (!p) throw new Error("This workstream has no pipeline.");
+    const now = Date.now();
+    if (!paused && p.frequency) p.nextRunAt = nextRunAfter(p.frequency, now, now);
+    p.paused = paused;
+    if (!paused) p.failures = 0;
+    p.revision += 1;
+    this.host.emit("state-changed", { entity: "workstream", id: workstreamId, action: "updated" });
+  }
+
+  async runNow(workstreamId: string): Promise<PipelineRun> {
+    const p = this.settingsByWs.get(workstreamId);
+    if (!p) throw new Error("Choose the pipeline's template and inputs first.");
+    return this.startRun(workstreamId, p.config, null, "manual");
+  }
+
+  // ── Reads ───────────────────────────────────────────────────────────
+  async runs(workstreamId?: string | null): Promise<PipelineRun[]> {
+    return [...this.runsById.values()]
+      .filter((r) => !workstreamId || r.workstreamId === workstreamId)
+      .sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
+      .map((r) => structuredClone(r));
+  }
+
+  async run(id: string): Promise<PipelineRunDetail> {
+    const run = this.require(id);
+    return structuredClone({ run, log: this.logs.get(id) ?? [], todoHistory: this.history.get(id) ?? [] });
+  }
+
+  /** The run a workstream is on (not done or stopped). */
+  current(workstreamId: string): PipelineRun | undefined {
+    return [...this.runsById.values()]
+      .filter((r) => r.workstreamId === workstreamId && r.status !== "done" && r.status !== "stopped")
+      .sort((a, b) => b.createdAt - a.createdAt)[0];
+  }
+
+  private require(id: string): PipelineRun {
+    const run = this.runsById.get(id);
+    if (!run) throw new Error(`No pipeline run ${id}`);
+    return run;
+  }
+
+  // ── The session every mode drives ───────────────────────────────────
+  mainTile(workstreamId: string): Tile | undefined {
+    const tiles = this.host.tiles(workstreamId).filter((t) => MAIN_TILES.includes(t.tile_type));
+    return tiles.find((t) => t.tile_type === "pipeline") ?? tiles[0];
+  }
+
+  /** The main tile's session, giving it one when `assign` and it has none (A2). */
+  sessionOf(workstreamId: string, assign: boolean): string | null {
+    const tile = this.mainTile(workstreamId);
+    if (!tile) {
+      if (assign) throw new Error("This workstream has no Conversation, Pairing or Pipeline tile.");
+      return null;
+    }
+    const config = parse(tile.config_json);
+    const pair = (config.pair ?? {}) as Record<string, unknown>;
+    const found = [config.copilot_session_id, config.resume_by_id, pair.sessionId].find(isUuid);
+    if (found || !assign) return found ?? null;
+    const session = genId();
+    if (tile.tile_type === "pair_pilot") config.pair = { ...pair, sessionId: session };
+    else Object.assign(config, { copilot_session_id: session, resume_by_id: session });
+    this.host.setTileConfig(tile.id, JSON.stringify(config));
+    return session;
+  }
+
+  // ── Start ───────────────────────────────────────────────────────────
+  start(workstreamId: string, config: PipelineConfig, startAt?: string | null): Promise<PipelineRun> {
+    return this.startRun(workstreamId, config, startAt ?? null, "manual");
+  }
+
+  private async startRun(workstreamId: string, input: PipelineConfig, startAt: string | null, trigger: PipelineRun["trigger"]): Promise<PipelineRun> {
+    const problems = validateConfig(input);
+    if (problems.length > 0) throw new Error(problems.join(" "));
+    if (this.current(workstreamId)) throw new Error("This workstream's pipeline is already running. Stop that run first.");
+    const ws = this.host.workstream(workstreamId);
+    if (!ws) throw new Error(`No workstream ${workstreamId}`);
+    if (!ws.directory?.trim()) throw new Error("This workstream has no folder to work in.");
+    if (startAt && !input.template.steps.some((s) => s.id === startAt)) throw new Error(`The template has no step “${startAt}”.`);
+    const config = structuredClone(input);
+    const session = this.sessionOf(workstreamId, true)!;
+    const first = startAt ?? config.template.steps[0]?.id ?? "";
+    const started = newEngine(config, { startAt, sessionStarted: this.startedSessions.has(session), existing: this.existing(session, config, first) });
+    const now = Date.now() + this.runsById.size;
+    const run: PipelineRun = {
+      id: genId(), workstreamId, directory: ws.directory, sessionId: session, trigger, config,
+      engine: started.state, status: started.state.status, createdAt: now, updatedAt: now,
+    };
+    this.runsById.set(run.id, run);
+    this.log(run.id, first, "config", `Started “${config.template.name}” in ${run.directory}${trigger === "schedule" ? " on its schedule" : ""}.`);
+    await this.applyEffects(run, started.effects);
+    await this.setSettings(workstreamId, config);
+    this.announce(run.id);
+    this.kick(run.id);
+    return structuredClone(run);
+  }
+
+  // ── Actions ─────────────────────────────────────────────────────────
+  private async act(id: string, apply: (run: PipelineRun) => Effect[]): Promise<PipelineRun> {
+    const run = this.require(id);
+    const effects = apply(run);
+    run.status = run.engine.status;
+    run.updatedAt = Date.now();
+    await this.applyEffects(run, effects);
+    this.announce(id);
+    this.kick(id);
+    return structuredClone(run);
+  }
+
+  private take(run: PipelineRun, result: { state: PipelineRun["engine"]; effects: Effect[] }): Effect[] {
+    run.engine = result.state;
+    return result.effects;
+  }
+
+  approve(id: string, gateId: string) {
+    return this.act(id, (run) => this.take(run, approveGate(run.engine, run.config, requireGate(gateId))));
+  }
+  requestChanges(id: string, text: string, gateId: string) {
+    return this.act(id, (run) => this.take(run, requestChanges(run.engine, run.config, text, requireGate(gateId))));
+  }
+  answer(id: string, text: string, gateId: string) {
+    return this.act(id, (run) => this.take(run, answerQuestion(run.engine, run.config, text, requireGate(gateId))));
+  }
+  retry(id: string, gateId: string) {
+    return this.act(id, (run) => this.take(run, retryStep(run.engine, run.config, requireGate(gateId))));
+  }
+  resume(id: string, text: string, gateId: string) {
+    return this.act(id, (run) => this.take(run, resumeWithInstructions(run.engine, run.config, text, requireGate(gateId))));
+  }
+  stop(id: string) {
+    return this.act(id, (run) => {
+      const effects = this.take(run, stopRun(run.engine, run.config));
+      this.killProcess(id);
+      return effects;
+    });
+  }
+  updateConfig(id: string, next: PipelineConfig) {
+    return this.act(id, (run) => {
+      const config = { ...structuredClone(next), template: run.config.template, inputs: run.config.inputs, name: run.config.name };
+      const problems = validateConfig(config);
+      if (problems.length > 0) throw new Error(problems.join(" "));
+      const step = run.engine.running?.step ?? run.engine.gate?.step ?? "";
+      const effects: Effect[] = configChanges(run.config, config).map((text) => ({ kind: "log", entry: { step, kind: "config", text } }));
+      run.config = config;
+      return effects;
+    });
+  }
+
+  async killStep(id: string, execution: number): Promise<PipelineRun> {
+    const run = this.require(id);
+    if (!run.engine.running) throw new Error("No step is running.");
+    checkExecution(run.engine, execution);
+    if (!this.killProcess(id)) return this.act(id, (r) => this.take(r, completeStep(r.engine, r.config, { status: "killed", sessionStarted: false })));
+    return structuredClone(run);
+  }
+
+  async phoneReply(id: string, text: string, gateId?: string | null): Promise<PipelineRun> {
+    const run = this.require(id);
+    if (!gateId) throw new Error("This reply doesn't say which gate it answers: reply to the run's latest message.");
+    const word = text.trim().replace(/[.!]+$/, "").toLowerCase();
+    if (word === "stop") {
+      if (run.engine.gate?.id !== gateId) throw new Error(STALE_GATE);
+      return this.stop(id);
+    }
+    const kind = run.engine.gate?.kind;
+    if (kind === "question") return this.answer(id, text.trim(), gateId);
+    if (kind === "approve") {
+      if (word === "approve") return this.approve(id, gateId);
+      throw new Error("This run is waiting at a gate: reply “approve” or “stop”.");
+    }
+    throw new Error("This run isn't waiting for a reply.");
+  }
+
+  /** Left for another mode (C2): no new step starts. Refused mid-step. */
+  async pauseForSwitch(workstreamId: string): Promise<boolean> {
+    const run = this.current(workstreamId);
+    if (!run || run.engine.paused) return false;
+    await this.act(run.id, (r) => this.take(r, pause(r.engine, r.config)));
+    return true;
+  }
+
+  /** Back in Pipeline: a paused run goes on. */
+  async continueAfterSwitch(workstreamId: string): Promise<string | null> {
+    const run = this.current(workstreamId);
+    if (!run?.engine.paused) return null;
+    await this.act(run.id, (r) => this.take(r, resume(r.engine, r.config)));
+    return run.id;
+  }
+
+  /** As the app starting: a run left mid-step stops at a failure gate. */
+  async interruptAll(): Promise<void> {
+    for (const run of this.runsById.values()) {
+      if (!run.engine.running && run.engine.status !== "running") continue;
+      this.pending.delete(run.id);
+      const result = interrupt(run.engine, run.config);
+      if (result.effects.length === 0) continue;
+      run.engine = result.state;
+      run.status = run.engine.status;
+      await this.applyEffects(run, result.effects);
+      this.announce(run.id);
+    }
+  }
+
+  private killProcess(id: string): boolean {
+    const pending = this.pending.get(id);
+    if (!pending) return false;
+    this.pending.delete(id);
+    this.kills.push({ runId: id, pid: pending.pid });
+    pending.resolve({ status: "killed" });
+    return true;
+  }
+
+  // ── Effects and notifications ───────────────────────────────────────
+  private log(runId: string, step: string, kind: LogKind, text: string, tools: string[] = []): void {
+    const list = this.logs.get(runId) ?? [];
+    list.push({ seq: ++this.seq, step, kind, text, tools, at: this.now() });
+    this.logs.set(runId, list);
+  }
+
+  private now(): number {
+    this.lastAt = Math.max(Date.now(), this.lastAt + 1);
+    return this.lastAt;
+  }
+
+  private observeTodos(runId: string): boolean {
+    const run = this.runsById.get(runId);
+    if (!run) return false;
+    const history = this.history.get(runId) ?? [];
+    const changes = recordTodoStatuses(history, this.host.sessionTodos(run.sessionId), this.now());
+    if (changes.length === 0) return false;
+    this.history.set(runId, [...history, ...changes]);
+    return true;
+  }
+
+  private async applyEffects(run: PipelineRun, effects: Effect[]): Promise<void> {
+    for (const effect of effects) {
+      if (effect.kind === "log") {
+        this.log(run.id, effect.entry.step, effect.entry.kind, effect.entry.text);
+        continue;
+      }
+      const name = this.host.workstream(run.workstreamId)?.name ?? "pipeline";
+      const headline = effect.event === "finish" ? `“${name}” finished` : effect.event === "failure" ? `“${name}”: ${effect.title}` : `“${name}” is waiting: ${effect.title}`;
+      const text = clip(effect.text, NOTIFY_MAX);
+      const tile = this.mainTile(run.workstreamId)?.id ?? `pipeline:${run.id}`;
+      const body = `${stepLabel(run.config, effect.step)} · ${run.config.template.name}\n\n${text}`;
+      const finish = effect.event === "finish";
+      await this.host.postInbox(run.workstreamId, tile, finish ? "info" : "needs-you", clip(headline, 120), body, !finish);
+      this.host.emit("state-changed", { entity: "agent_message", id: "", action: "added" });
+      if (phoneWants(run.config.phone, effect.event)) {
+        const reply = effect.event === "question" ? "\n\nReply to answer." : effect.event === "gate" ? "\n\nReply “approve” or “stop”." : "";
+        const tag = effect.gateId ? ` [${effect.gateId}]` : "";
+        await this.host.postPhone(`pipeline:${run.id}`, run.workstreamId, clip(`${headline}${tag}\n${text}${reply}`, NOTIFY_MAX), `Pipeline: ${name}`);
+        this.host.emit("state-changed", { entity: "companion_message", id: "", action: "added" });
+      }
+    }
+  }
+
+  private announce(id: string): void {
+    this.host.emit("pipeline-run", { id });
+  }
+
+  // ── The runner ──────────────────────────────────────────────────────
+  /** Lets the workstream's run go on, if it has one. */
+  kickCurrent(workstreamId: string): void {
+    const run = this.current(workstreamId);
+    if (run) this.kick(run.id);
+  }
+
+  kick(id: string): void {
+    const active = this.driving.get(id);
+    if (active) {
+      active.dirty = true;
+      return;
+    }
+    this.driving.set(id, { dirty: false });
+    void this.drive(id);
+  }
+
+  private missing(run: PipelineRun, files: string[]): string[] {
+    return files.filter((f) => !this.files.has(`${run.sessionId}/${f}`));
+  }
+
+  /** Takes the main tile's switch mark, if set. */
+  private takeSwitchNote(workstreamId: string): boolean {
+    const tile = this.mainTile(workstreamId);
+    if (!tile) return false;
+    const config = parse(tile.config_json);
+    if (config.switch_note !== true) return false;
+    delete config.switch_note;
+    this.host.setTileConfig(tile.id, JSON.stringify(config));
+    return true;
+  }
+
+  private async drive(id: string): Promise<void> {
+    for (;;) {
+      const run = this.runsById.get(id);
+      if (!run) break;
+      if (run.engine.running) break;
+      const advanced = advance(run.engine, run.config);
+      run.engine = advanced.state;
+      for (let check = pendingCheck(run.engine, run.config); check; check = pendingCheck(run.engine, run.config)) {
+        const resolved = resolveCheck(run.engine, run.config, this.missing(run, check.files));
+        const next = advance(resolved.state, run.config);
+        run.engine = next.state;
+        advanced.effects.push(...resolved.effects, ...next.effects);
+      }
+      const head = run.engine.queue[0];
+      const wouldSpawn = !run.engine.paused && !run.engine.gate && (head?.kind === "turn" || head?.kind === "event");
+      if (wouldSpawn && this.openSessions.has(run.sessionId)) {
+        const paused = pause(run.engine, run.config);
+        run.engine = paused.state;
+        advanced.effects.push(...paused.effects, { kind: "log", entry: { step: run.config.template.steps[0]?.id ?? "", kind: "error", text: SESSION_BUSY } });
+      }
+      const begun = beginStep(run.engine, run.config);
+      if (begun) {
+        run.engine = begun.state;
+        if (this.takeSwitchNote(run.workstreamId)) begun.spawn.prompt = `${pipelineNote(run.config, begun.spawn.step)}\n\n${begun.spawn.prompt}`;
+      }
+      run.status = run.engine.status;
+      run.updatedAt = Date.now();
+      await this.applyEffects(run, advanced.effects);
+      if (!begun) {
+        this.announce(id);
+        const active = this.driving.get(id);
+        if (active?.dirty) {
+          active.dirty = false;
+          continue;
+        }
+        this.driving.delete(id);
+        return;
+      }
+      const spawn = begun.spawn;
+      const model = spawn.model ? ` (model ${spawn.model})` : "";
+      this.log(id, spawn.step, spawn.kind === "event" ? "event" : "step",
+        spawn.eventId ? eventStartText(run.config, spawn.eventId, "run:finish") : `${stepLabel(run.config, spawn.step)} started${model}.`);
+      this.observeTodos(id);
+      const outcome = await this.execute(run, spawn);
+      const current = this.runsById.get(id);
+      if (!current) break;
+      if (outcome.status !== "failed" || outcome.sessionStarted) this.startedSessions.add(current.sessionId);
+      const guarded = outcome.status === "killed" ? outcome : requiresGuard(current.engine, current.config, outcome, this.missing(current, runningRequires(current.engine, current.config)));
+      const done = completeStep(current.engine, current.config, guarded);
+      current.engine = done.state;
+      current.status = current.engine.status;
+      current.updatedAt = Date.now();
+      this.observeTodos(id);
+      await this.applyEffects(current, done.effects);
+      this.announce(id);
+    }
+    this.driving.delete(id);
+  }
+
+  private matchRule(spawn: Spawn): FakePipelineRule | null {
+    const rule = this.rules.find((r) =>
+      (r.times === undefined || r.times > 0)
+      && (r.eventId ? r.eventId === spawn.eventId : spawn.kind === "turn" && (!r.step || r.step === spawn.step)));
+    if (rule && rule.times !== undefined) rule.times -= 1;
+    return rule ?? null;
+  }
+
+  private async execute(run: PipelineRun, spawn: Spawn): Promise<StepOutcome> {
+    const command = this.host.copilotCommand(run.workstreamId);
+    const { program, args } = headlessArgv(command, spawn.prompt, run.sessionId, spawn.first);
+    if (spawn.model && !/(^|\s)--model(=|\s|$)/.test(command ?? "")) args.push("--model", spawn.model);
+    const pid = ++this.nextPid;
+    this.spawns.push({
+      runId: run.id, workstreamId: run.workstreamId, kind: spawn.kind, step: spawn.step, eventId: spawn.eventId ?? null, prompt: spawn.prompt,
+      model: spawn.model, first: spawn.first, sessionId: run.sessionId, program, args, cwd: run.directory, pid,
+    });
+    this.announce(run.id);
+    const rule = this.matchRule(spawn);
+    const outcome = rule?.outcome ?? "ok";
+    const tools = rule?.tools ?? ["bash"];
+    const ended = new Promise<StepOutcome | null>((resolve) => this.pending.set(run.id, { pid, resolve }));
+    const finish = <T,>(value: T): T => {
+      if (this.pending.get(run.id)?.pid === pid) this.pending.delete(run.id);
+      return value;
+    };
+    const writes = () => {
+      const step = run.config.template.steps.find((s) => s.id === spawn.step) as { produces?: string[] } | undefined;
+      const files = rule?.writes ?? (spawn.kind === "turn" ? step?.produces ?? [] : []);
+      for (const f of files) this.files.add(`${run.sessionId}/${render(f, run.config)}`);
+    };
+    if (outcome === "hang" || outcome === "hold") {
+      const early = (await ended)!;
+      if (early.status === "ok") {
+        this.log(run.id, spawn.step, "message", "Done.", tools);
+        writes();
+      }
+      return finish(early);
+    }
+    const early = await Promise.race([new Promise<null>((r) => setTimeout(() => r(null), this.delayMs)), ended]);
+    if (early) return finish(early);
+    if (outcome === "crash") return finish({ status: "failed", error: "The run ended with exit code 1: Error: network unreachable", sessionStarted: false });
+    if (outcome === "no_answer") return finish({ status: "ok", answer: null });
+    const marker = (run.config.template.steps.find((s) => s.id === spawn.step) as { fail_marker?: string } | undefined)?.fail_marker ?? "FAILED:";
+    const text = rule?.text ?? (outcome === "needs_input" ? "NEEDS INPUT: Which one should I use?" : outcome === "fail_marker" ? `${marker} 1 finding still open.` : spawn.kind === "event" ? `Done: ${spawn.eventId}.` : `${stepLabel(run.config, spawn.step)} done.`);
+    this.log(run.id, spawn.step, "message", text, tools);
+    if (outcome === "ok") writes();
+    finish(null);
+    const question = needsInputQuestion(text);
+    if (question !== null) return { status: "needs_input", answer: text, question };
+    return { status: "ok", answer: text };
+  }
+}
