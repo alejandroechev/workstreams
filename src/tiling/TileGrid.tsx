@@ -5,6 +5,7 @@ import type { Tile } from "../workstream/types";
 import type { WorkstreamMode } from "../domain/types";
 import { computeLayout, computeSideBySideLayout } from "../domain/layout";
 import TileWrapper from "./Tile";
+import { mainTileId } from "../domain/session-switch";
 
 interface Props {
   tiles: Tile[];
@@ -109,6 +110,7 @@ function TileGridImpl({
   // Repo Explorer tiles are the only valid targets a walkthrough can drive.
   // Derived here rather than threaded from App because TileGrid already knows
   // every tile in the workstream.
+  const mainTile = useMemo(() => mainTileId(tiles), [tiles]);
   const explorerCandidates = useMemo(
     () => tiles.filter((t) => t.tile_type === "file_explorer").map((t) => ({ id: t.id, title: t.title })),
     [tiles],
@@ -242,7 +244,7 @@ function TileGridImpl({
             onAutoLink={onAutoLink}
             onRestart={onRestart}
             onUpdateTileConfig={onUpdateTileConfig}
-            onSwitchMode={onSwitchMode}
+            onSwitchMode={tile.id === mainTile ? onSwitchMode : undefined}
             onBranchOff={onBranchOff}
             workstreamDir={workstreamDir}
             workstreamId={workstreamId}

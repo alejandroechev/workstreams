@@ -63,7 +63,11 @@ in use, no feature runs, and a handful of loop runs.
   in place (`session-switch.ts::switchMode`, generalising ADR 053): refuse
   while the side being left is mid-turn, stop its process (close the
   terminal, release Pair Pilot), wait until no process holds the session, then
-  `pipelines::set_mode` records it. Pausing the run, switching the tile and
+  `pipelines::set_mode` records it. Only the workstream's **main tile** (its
+  Pipeline tile, else its oldest Copilot session or Pair Pilot tile) has the
+  control and may switch: a helper Copilot tile would change the mode without
+  pausing the run. One switch at a time per tile, until the new side's process
+  has launched; a second one meanwhile is refused. Pausing the run, switching the tile and
   recording the mode are one transaction, and the stored session id survives
   a config the UI built from an older copy of the tile. Leaving Pipeline stops
   nothing in the UI: the backend **pauses** the run, refusing while a step is

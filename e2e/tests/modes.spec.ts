@@ -278,8 +278,12 @@ test("AT-8: stepping into a running pipeline pauses it; back, it goes on at the 
   await expect.poll(async () => (await spawnLog(page)).map((s) => s.step).slice(0, 2)).toEqual(["implement", "review"]);
   // The ship gate: switching away and back leaves it waiting; approving finishes the run.
   await expect.poll(async () => (await runState()).status).toBe("waiting");
+  const launched = async () => (await invokeLog(page)).filter((c) => c.cmd === "spawn_copilot_session" && c.args.tileId === id).length;
+  const before = await launched();
   await page.getByTestId(`tile-mode-conversation-${id}`).click();
   await expect.poll(async () => (await wsNamed(page, "Pair")).mode).toBe("conversation");
+  // The switch is done once Conversation's CLI has launched.
+  await expect.poll(launched).toBe(before + 1);
   expect((await runState()).status).toBe("waiting");
   await page.getByTestId(`tile-mode-pipeline-${id}`).click();
   await expect.poll(async () => (await wsNamed(page, "Pair")).mode).toBe("pipeline");
@@ -403,4 +407,22 @@ test("AT-16: no feature runs, Periodic sessions or goal loops are offered; the P
   await expect(page.locator('[data-testid="add-tile-item-plan"]')).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(page.getByText(/New feature run|Schedules/)).toHaveCount(0);
+});
+
+test("a second switch while the first is still launching is refused, and only the main tile has the mode control", async ({ page }) => {
+  await start(page, { tiles: [{ type: "pipeline", title: "Pipeline", config: {} }, sessionTile] });
+  const [main, helper] = (await tiles(page, (await wsNamed(page, "Pair")).id)).map((t) => t.id);
+  await expect(page.getByTestId(`tile-mode-conversation-${main}`)).toBeVisible();
+  await expect(page.locator(`[data-testid^="tile-mode-"][data-testid$="-${helper}"]`)).toHaveCount(0);
+  let refusal = "";
+  page.on("dialog", (d) => {
+    refusal = d.message();
+    void d.accept();
+  });
+  await page.getByTestId(`tile-mode-conversation-${main}`).click();
+  // The Conversation side launches its CLI after the tile has mounted; until then the switch isn't done.
+  await page.getByTestId(`tile-mode-pipeline-${main}`).click();
+  await expect.poll(() => refusal).toMatch(/still switching/);
+  await expect.poll(async () => (await wsNamed(page, "Pair")).mode).toBe("conversation");
+  await expect.poll(async () => (await invokeLog(page)).filter((c) => c.cmd === "spawn_copilot_session" && c.args.tileId === main).length).toBe(1);
 });

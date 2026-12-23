@@ -97,9 +97,12 @@ test("a session tile switches to Pair Pilot on the same session and back, refusi
   expect(back.config).toMatchObject({ copilot_session_id: SESSION, session_name: "Design", cwd: ROOT, is_resumed: true });
   expect(back.config.pair.model).toBe("claude-sonnet-5.5");
 
-  // And to Pair Pilot again: both notes, and what it learned there is still known.
-  await modeButton(page, id, "pairing").click();
-  await expect(tile(page)).toBeVisible();
+  // And to Pair Pilot again (once the Conversation switch has finished launching):
+  // both notes, and what it learned there is still known.
+  await expect(async () => {
+    await modeButton(page, id, "pairing").click();
+    await expect(tile(page)).toBeVisible({ timeout: 1_000 });
+  }).toPass();
   await openPane(page, "chat");
   expect(await transcriptTexts(page, "system")).toEqual(["Continued from a Copilot session", "Continued from a Copilot session"]);
   await ask(page, "what was the codeword?");

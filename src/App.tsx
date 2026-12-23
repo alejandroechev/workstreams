@@ -815,8 +815,9 @@ export default function App() {
    * tiles' Switch button, `pair.switch` and `ws.mode`; refusals are
    * SwitchRefused with a code, or the backend's error (a pipeline mid-step).
    */
-  const switchWorkstreamMode = useCallback(
-    async (tileId: string, to: WorkstreamMode, force = false): Promise<SwitchResult> => {
+  /** One switch, from the stored tile through launching the new side's process. */
+  const switchNow = useCallback(
+    async (tileId: string, to: WorkstreamMode, force: boolean): Promise<SwitchResult> => {
       let found: { wsId: string; tile: Tile } | null = null;
       for (const [wsId, state] of wsStatesRef.current) {
         const tile = state.tiles.find((t) => t.id === tileId);
@@ -866,6 +867,22 @@ export default function App() {
       return result;
     },
     [backend, commandForWsId, upsertTileLocally],
+  );
+  /** Tiles mid-switch: a second switch is refused until the first, launch included, is done. */
+  const switchingTiles = useRef(new Set<string>());
+  const switchWorkstreamMode = useCallback(
+    async (tileId: string, to: WorkstreamMode, force = false): Promise<SwitchResult> => {
+      if (switchingTiles.current.has(tileId)) {
+        throw new SwitchRefused("SWITCH_BUSY", "This workstream is still switching. Wait a moment, then switch again.");
+      }
+      switchingTiles.current.add(tileId);
+      try {
+        return await switchNow(tileId, to, force);
+      } finally {
+        switchingTiles.current.delete(tileId);
+      }
+    },
+    [switchNow],
   );
   const switchTileSide = useCallback(
     (tileId: string, force = false): Promise<SwitchResult> => {

@@ -1048,6 +1048,9 @@ pub fn phone_reply(
 /// scheduled runs always start at the first step.
 pub const START_AT_NEEDS_NOW: &str = "Starting from a later step needs the run to start now.";
 
+pub const NOT_MAIN_TILE: &str =
+    "Only the workstream's main tile switches its mode: this is a helper tile.";
+
 pub const STALE_RUN: &str = "That run has moved on since the phone saw it. Look at it again.";
 
 /// A reply in a Pipeline workstream's phone thread: "run now" starts its
@@ -1231,6 +1234,11 @@ pub fn set_mode(
         .ok_or_else(|| {
             format!("A {current_type} tile can't switch: only a workstream's Conversation, Pairing or Pipeline tile does.")
         })?;
+    // A helper Copilot tile switching would change the workstream's mode
+    // without pausing its run: only the main tile carries the mode.
+    if main_tile(conn, workstream)?.is_some_and(|(main, _, _)| main != tile) {
+        return Err(NOT_MAIN_TILE.into());
+    }
     if from == mode {
         return Err(format!(
             "This workstream is already in {} mode.",

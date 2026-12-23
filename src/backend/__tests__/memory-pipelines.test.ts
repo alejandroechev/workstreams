@@ -143,6 +143,9 @@ describe("memory pipelines (mirror of pipelines.rs)", () => {
     await expect(backend.setWorkstreamMode("nope", tile.id, "conversation", "{}")).rejects.toThrow(/No workstream/);
     await expect(backend.setWorkstreamMode(ws.id, tile.id, "bogus" as never, "{}")).rejects.toThrow(/Unknown mode/);
     await expect(backend.setWorkstreamMode(ws.id, terminal.id, "conversation", "{}")).rejects.toThrow(/can't switch/);
+    // A helper Copilot tile doesn't carry the mode: switching it would leave the run going.
+    const helper = await backend.createTile(ws.id, "copilot_session", "Helper", "{}");
+    await expect(backend.setWorkstreamMode(ws.id, helper.id, "pairing", "{}")).rejects.toThrow(/main tile/);
   });
 
   it("pauses instead of spawning while the session is open in another tile", async () => {

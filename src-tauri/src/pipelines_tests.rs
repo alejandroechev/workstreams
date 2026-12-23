@@ -356,6 +356,20 @@ fn a_refused_switch_changes_nothing_and_a_stale_config_keeps_the_session() {
 }
 
 #[test]
+fn only_the_main_tile_switches_the_workstreams_mode() {
+    let conn = db();
+    conn.execute(
+        "INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at)
+           VALUES ('helper', 'w1', 'copilot_session', '{}', 'y', 'y')",
+        [],
+    )
+    .unwrap();
+    let refused = set_mode(&conn, "w1", "helper", "pairing", "{}", &mut vec![]);
+    assert_eq!(refused.unwrap_err(), NOT_MAIN_TILE);
+    assert_eq!(mode_of(&conn, "w1").unwrap(), "pipeline");
+}
+
+#[test]
 fn the_phone_stops_a_run_mid_turn_and_a_reply_for_another_run_is_refused() {
     let conn = db();
     let root = temp_root();

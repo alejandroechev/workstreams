@@ -8,6 +8,7 @@ import {
   toPairConfig,
   type SwitchDeps,
   switchMode,
+  mainTileId,
   modeOfTile,
   sessionOfConfig,
 } from "../session-switch";
@@ -190,6 +191,15 @@ describe("switchTile", () => {
     await expect(switchTile(d, { id: "t1", tile_type: "terminal", config_json: "{}" }, { workspace: "/ws" })).rejects.toMatchObject({ code: "BAD_TILE" });
     await expect(switchTile(d, { id: "t1", tile_type: "copilot_session", config_json: "{}" }, { workspace: "/ws" })).rejects.toMatchObject({ code: "NO_SESSION" });
     expect(d.calls).toEqual([]);
+  });
+});
+
+describe("mainTileId", () => {
+  it("is the Pipeline tile, else the oldest Copilot session or Pair Pilot tile; helpers aren't", () => {
+    const t = (id: string, tile_type: string, created_at: string) => ({ id, tile_type, created_at });
+    expect(mainTileId([t("a", "terminal", "1"), t("b", "copilot_session", "3"), t("c", "pair_pilot", "2")])).toBe("c");
+    expect(mainTileId([t("b", "copilot_session", "1"), t("p", "pipeline", "9")])).toBe("p");
+    expect(mainTileId([t("a", "terminal", "1")])).toBeNull();
   });
 });
 

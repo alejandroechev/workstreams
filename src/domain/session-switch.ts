@@ -53,6 +53,16 @@ export function modeOfTile(tileType: string): WorkstreamMode | null {
   return (Object.keys(MODE_TILE) as WorkstreamMode[]).find((m) => MODE_TILE[m] === tileType) ?? null;
 }
 
+/** As `pipelines::main_tile`: the Pipeline tile, else the oldest Copilot session or Pair Pilot tile. */
+export function mainTileId(tiles: ReadonlyArray<{ id: string; tile_type: string; created_at: string }>): string | null {
+  const main = tiles.filter((t) => modeOfTile(t.tile_type));
+  const pipeline = main.find((t) => t.tile_type === "pipeline");
+  if (pipeline) return pipeline.id;
+  return [...main].sort((a, b) => a.created_at.localeCompare(b.created_at))[0]?.id ?? null;
+}
+
+export const NOT_MAIN_TILE = "Only the workstream's main tile switches its mode: this is a helper tile.";
+
 export interface HandoffState {
   /** A turn is in flight. */
   open: boolean;

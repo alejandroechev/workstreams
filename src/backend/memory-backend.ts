@@ -128,7 +128,7 @@ import { isGeneratedByUs } from "../domain/devlog-render";
 import { parseTraceFile, type TraceFile } from "../domain/trace-format";
 import { rewriteTileCwd } from "../domain/worktree-change";
 import { MemoryPipelines, MODE_LABELS } from "./memory-pipelines";
-import { sessionOfConfig } from "../domain/session-switch";
+import { NOT_MAIN_TILE, sessionOfConfig } from "../domain/session-switch";
 import { pipelineStartConfig } from "../domain/start-workstream";
 import { MemoryPairPilot } from "./memory-pair-pilot";
 import { MemoryPairBoards } from "./memory-pair-boards";
@@ -214,6 +214,7 @@ export class MemoryBackend implements Backend {
     // The main tile says which mode it is in; the field follows it.
     const from = ({ copilot_session: "conversation", pair_pilot: "pairing", pipeline: "pipeline" } as Record<string, WorkstreamMode>)[tile.tile_type];
     if (!from) throw new Error(`A ${tile.tile_type} tile can't switch: only a workstream's Conversation, Pairing or Pipeline tile does.`);
+    if (this.memoryPipelines.mainTile(workstreamId)?.id !== tileId) throw new Error(NOT_MAIN_TILE);
     if (from === mode) throw new Error(`This workstream is already in ${MODE_LABELS[mode]} mode.`);
     const config = JSON.parse(configJson) as Record<string, unknown>;
     if (mode === "pipeline") config.switch_note = true;
