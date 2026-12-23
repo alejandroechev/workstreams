@@ -2456,7 +2456,7 @@ pub const CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// How long `cmd` waits for the app: a `pair.switch` waits for one side's
 /// process to stop before the other starts (ADR 053).
 pub fn cli_timeout(cmd: &str) -> std::time::Duration {
-    if cmd == "pair.switch" {
+    if cmd == "pair.switch" || cmd == "ws.mode" {
         std::time::Duration::from_secs(60)
     } else {
         CLI_TIMEOUT

@@ -456,6 +456,119 @@ fn topics_are_read_logged_and_moved_through_the_cli() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Pipelines and modes (ADR 064) through the real CLI/socket/database path.
+#[test]
+fn pipelines_are_chosen_scheduled_run_and_switched_through_the_cli() {
+    use std::io::Write;
+    let dir = scratch_dir("pipe");
+    let path = socket_path_in(&dir, 8);
+    let db_path = dir.join("ws.db");
+    let db = workstreams_lib::db::open_db(&db_path).expect("db");
+    db.execute_batch(
+        "INSERT INTO workstreams (id, name, directory, status, created_at, updated_at)
+           VALUES ('ws-1','Home','/home-ws','active','2026-01-01','2026-01-01');
+         INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at)
+           VALUES ('tile-1','ws-1','copilot_session','{}','x','x');
+         INSERT INTO workstreams (id, name, directory, status, mode, created_by_session, created_at, updated_at)
+           VALUES ('ws-2','Digest','/digest','active','pipeline','tile-1','2026-01-01','2026-01-01');
+         INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at)
+           VALUES ('tile-2','ws-2','pipeline','{}','x','x');",
+    )
+    .expect("seed");
+    drop(db);
+
+    let identities = std::sync::Arc::new(IdentityRegistry::new());
+    let token = identities.issue("tile-1", "ws-1");
+    let server = AgentSocketServer::start(
+        path.clone(),
+        serve_with_db(std::sync::Arc::clone(&identities), db_path.clone()),
+    )
+    .expect("start server");
+    let run_with = |stdin: &str, args: &[&str]| {
+        let mut child = cli()
+            .args(["agent", "call"])
+            .args(args)
+            .env(SOCKET_ENV_VAR, &path)
+            .env(TOKEN_ENV_VAR, &token)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run the CLI");
+        let _ = child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(stdin.as_bytes());
+        let output = child.wait_with_output().expect("wait");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("parse stdout")
+    };
+    let run = |args: &[&str]| run_with("", args);
+
+    let templates = run(&["pipeline.templates"]);
+    assert_eq!(
+        templates["data"]["templates"][0]["id"], "one-task",
+        "{templates}"
+    );
+    let saved = run_with(
+        "Summarise the week's \"merged\" PRs",
+        &[
+            "pipeline.start",
+            "workstream=Digest",
+            "input=@-",
+            "when=manual",
+        ],
+    );
+    assert_eq!(
+        saved["data"]["config"]["inputs"]["prompt"], "Summarise the week's \"merged\" PRs",
+        "{saved}"
+    );
+    let fast = run(&["pipeline.schedule", "workstream=ws-2", "frequency=every:2m"]);
+    assert_eq!(fast["code"], "BAD_PARAMS");
+    assert!(
+        fast.to_string()
+            .contains("A schedule can't run more often than every 5 minutes."),
+        "{fast}"
+    );
+    let scheduled = run(&[
+        "pipeline.schedule",
+        "workstream=ws-2",
+        "frequency=every:30m",
+    ]);
+    assert_eq!(scheduled["data"]["frequency"]["minutes"], 30, "{scheduled}");
+    let started = run(&["pipeline.run_now", "workstream=ws-2"]);
+    let id = started["data"]["id"]
+        .as_str()
+        .expect("a run id")
+        .to_string();
+    let got = run(&["pipeline.get", "workstream=ws-2"]);
+    assert_eq!(got["data"]["mode"], "pipeline");
+    assert_eq!(got["data"]["run"]["run"]["id"], id.as_str());
+    assert_eq!(
+        run(&["pipeline.list"])["data"]["runs"][0]["id"],
+        id.as_str()
+    );
+    assert_eq!(
+        run(&["pipeline.approve", &format!("id={id}")])["code"],
+        "MISSING_PARAM"
+    );
+    assert_eq!(
+        run(&["pipeline.stop", &format!("id={id}")])["data"]["status"],
+        "stopped"
+    );
+    // ws.mode resolves the tile and hands the switch to the app's UI.
+    assert_eq!(
+        run(&["ws.mode", "workstream=ws-2", "mode=pipeline"])["code"],
+        "SAME_MODE"
+    );
+    assert_eq!(run(&["ws.mode", "mode=pairing"])["code"], "SWITCH_SELF");
+    let relayed = run(&["ws.mode", "workstream=ws-2", "mode=conversation"]);
+    assert_eq!(relayed["data"]["relay"]["cmd"], "ws.mode", "{relayed}");
+
+    drop(server);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Archives and restores a repository through the real CLI/socket/database path.
 #[test]
 fn repositories_archive_and_restore_through_the_cli() {
@@ -1171,6 +1284,7 @@ fn the_skill_only_documents_error_codes_that_are_reachable() {
         TOKEN_ENV_VAR,
         "WORKSTREAMS_ACTIVE_WS",
         "WORKSTREAMS_ACTIVE_TILE",
+        "WORKSTREAMS_PIPELINES_DIR",
     ];
     assert!(
         known.len() > 5,

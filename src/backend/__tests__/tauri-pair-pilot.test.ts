@@ -193,6 +193,21 @@ describe("TauriPairPilot switching (ADR 053)", () => {
     await flush();
     expect(invoke.mock.calls.filter((c) => c[0] === "pair_cli_reply")).toHaveLength(4);
   });
+
+  it("relays ws.mode to the switch handler with its mode (ADR 064)", async () => {
+    const port = new TauriPairPilot();
+    const seen: unknown[] = [];
+    const off = port.onSwitchRequest(async (req) => {
+      seen.push(req);
+      return { tile_id: req.tileId, mode: req.mode };
+    });
+    await flush();
+    emit("pair-pilot-cli", { requestId: "m1", tileId: "t7", cmd: "ws.mode", params: { mode: "pipeline", force: false } });
+    await flush();
+    expect(seen).toEqual([{ requestId: "m1", tileId: "t7", to: "pair", mode: "pipeline" }]);
+    expect(invoke).toHaveBeenCalledWith("pair_cli_reply", { requestId: "m1", ok: true, data: { tile_id: "t7", mode: "pipeline" }, error: null, code: null });
+    off();
+  });
 });
 
 describe("TauriPairPilot edge cases", () => {

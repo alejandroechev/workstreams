@@ -949,13 +949,18 @@ export default function App() {
   useEffect(
     () =>
       backend.pairPilot().onSwitchRequest(async (req) => {
+        if (req.mode) {
+          // `ws.mode` (ADR 064): what the mode control does.
+          const result = await switchWorkstreamMode(req.tileId, req.mode, req.force === true);
+          return { tile_id: result.tile_id, tile_type: result.tile_type, mode: result.mode, session_id: result.session_id };
+        }
         const tile = [...wsStatesRef.current.values()].flatMap((st) => st.tiles).find((t) => t.id === req.tileId);
         const want = req.to === "pair" ? "copilot_session" : "pair_pilot";
         if (tile && tile.tile_type !== want) throw new SwitchRefused("BAD_TILE", `Tile ${req.tileId} is already a ${tile.tile_type} tile.`);
         const result = await switchTileSide(req.tileId, req.force === true);
         return { tile_id: result.tile_id, tile_type: result.tile_type, session_id: result.session_id };
       }),
-    [backend, switchTileSide],
+    [backend, switchTileSide, switchWorkstreamMode],
   );
   // An agent added or removed a Periodic session tile: bring loaded workstreams in line with the store.
   useEffect(() => {

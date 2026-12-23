@@ -1,0 +1,531 @@
+//! The agent CLI's `pipeline.*` and `ws.mode` commands (ADR 064): parity with
+//! the Pipeline view, the Start dialog's pipeline choice and the mode control.
+
+use crate::agent_protocol::AgentError;
+use crate::agent_registry::{
+    may_act_on, optional_str, required_str, Caller, CommandContext, CommandOutcome, StateChange,
+};
+use crate::pipeline_templates::{self as templates, Config};
+use crate::pipelines::{self, Action, PipelineRun};
+use serde_json::{json, Value};
+
+fn pipeline_error(error: String) -> AgentError {
+    AgentError::new(
+        "PIPELINE",
+        error,
+        "Read it with pipeline.get to see what it waits for.",
+    )
+}
+
+fn changed(run: &PipelineRun, notices: Vec<pipelines::Notice>, action: &str) -> CommandOutcome {
+    pipelines::announce(notices);
+    pipelines::kick(&run.id);
+    CommandOutcome::changed(
+        serde_json::to_value(run).unwrap_or_default(),
+        StateChange::new("pipeline_run", &run.id, action),
+    )
+}
+
+/// The workstream named by `workstream=` (an id or an exact name), else the caller's.
+fn target_workstream(context: &CommandContext, params: &Value) -> Result<String, AgentError> {
+    let caller = context.caller()?;
+    let id = match optional_str(params, "workstream") {
+        Some(wanted) => {
+            let found: Vec<String> = context
+                .db
+                .prepare("SELECT id FROM workstreams WHERE (id = ?1 OR name = ?1) AND status <> 'archived'")
+                .and_then(|mut s| s.query_map([&wanted], |r| r.get(0))?.collect())
+                .map_err(|e| AgentError::new("DB", e.to_string(), "Retry in a moment."))?;
+            match found.as_slice() {
+                [one] => one.clone(),
+                [] => {
+                    return Err(AgentError::new(
+                        "NO_WORKSTREAM",
+                        format!("No workstream {wanted}"),
+                        "Use ws.list to find it.",
+                    ))
+                }
+                _ => {
+                    return Err(AgentError::new(
+                        "AMBIGUOUS",
+                        format!("Several workstreams are named {wanted}"),
+                        "Pass its id instead.",
+                    ))
+                }
+            }
+        }
+        None => caller.workstream_id().map(str::to_string).ok_or_else(|| {
+            AgentError::new(
+                "NO_WORKSTREAM",
+                "Say which workstream",
+                "Pass workstream=<id or name>.",
+            )
+        })?,
+    };
+    may_act_on(context.db, caller, &id)?;
+    Ok(id)
+}
+
+fn target_run(context: &CommandContext, params: &Value) -> Result<PipelineRun, AgentError> {
+    let caller = context.caller()?;
+    let id = required_str(params, "id")?;
+    let run = pipelines::get(context.db, &id)
+        .map_err(pipeline_error)?
+        .ok_or_else(|| {
+            AgentError::new(
+                "NO_SUCH_RUN",
+                format!("No pipeline run {id}"),
+                "Use pipeline.list to see the runs.",
+            )
+        })?;
+    may_act_on(context.db, caller, &run.workstream_id)?;
+    Ok(run)
+}
+
+/// `value` as JSON: an object as given, or JSON text (`config=@-`).
+fn json_param(params: &Value, key: &str) -> Result<Option<Value>, AgentError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => serde_json::from_str(text).map(Some).map_err(|e| {
+            AgentError::new(
+                "BAD_PARAM",
+                format!("{key} is not JSON: {e}"),
+                format!("Pass {key} as a JSON object."),
+            )
+        }),
+        Some(other) => Ok(Some(other.clone())),
+    }
+}
+
+/// Merges `config=` (JSON) over a base config: the run's or the template's defaults.
+fn merge_config(base: &Config, params: &Value) -> Result<Config, AgentError> {
+    let mut merged = serde_json::to_value(base).unwrap_or_default();
+    if let (Some(given), Some(target)) = (json_param(params, "config")?, merged.as_object_mut()) {
+        for (key, value) in given.as_object().into_iter().flatten() {
+            if key != "template" {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    serde_json::from_value(merged).map_err(|e| {
+        AgentError::new(
+            "BAD_PARAM",
+            format!("config doesn't fit a pipeline: {e}"),
+            "See pipeline.start's summary for its fields.",
+        )
+    })
+}
+
+fn frequency_param(params: &Value) -> Result<Option<Value>, AgentError> {
+    optional_str(params, "frequency")
+        .map(|text| {
+            crate::pipeline_schedule::parse_frequency(&text).map_err(|e| {
+                AgentError::new(
+                    "BAD_PARAMS",
+                    e,
+                    "Use frequency=every:30m, hourly, daily:09:00 or weekly:mon:09:00.",
+                )
+            })
+        })
+        .transpose()
+}
+
+pub fn pipeline_templates(_: &CommandContext, _: &Value) -> Result<CommandOutcome, AgentError> {
+    let entries = templates::list(templates::templates_dir().as_deref());
+    Ok(CommandOutcome::read(
+        json!({ "templates": entries, "folder": templates::templates_dir() }),
+    ))
+}
+
+/// Chooses a workstream's pipeline (template, inputs, settings) and starts it
+/// now, leaves it for Run now, or schedules it.
+pub fn pipeline_start(
+    context: &CommandContext,
+    params: &Value,
+) -> Result<CommandOutcome, AgentError> {
+    let workstream = target_workstream(context, params)?;
+    let id = optional_str(params, "template").unwrap_or_else(|| "one-task".into());
+    let template = templates::find(templates::templates_dir().as_deref(), &id)
+        .map_err(|e| AgentError::new("NO_TEMPLATE", e, "Use pipeline.templates to see them."))?;
+    let mut inputs: std::collections::BTreeMap<String, String> = match json_param(params, "inputs")?
+    {
+        Some(v) => serde_json::from_value(v).map_err(|e| {
+            AgentError::new(
+                "BAD_PARAM",
+                format!("inputs: {e}"),
+                "Pass inputs as a JSON object of strings.",
+            )
+        })?,
+        None => Default::default(),
+    };
+    if let (Some(text), Some(main)) = (optional_str(params, "input"), template.main_input()) {
+        inputs.insert(main.id.clone(), text);
+    }
+    let config = merge_config(&Config::new(template, inputs), params)?;
+    let problems = templates::validate_config(&config);
+    if !problems.is_empty() {
+        return Err(AgentError::new(
+            "BAD_PARAM",
+            problems.join(" "),
+            "Fill in every input the template declares.",
+        ));
+    }
+    let frequency = frequency_param(params)?;
+    let when = optional_str(params, "when").unwrap_or_else(|| {
+        if frequency.is_some() {
+            "schedule".into()
+        } else {
+            "now".into()
+        }
+    });
+    let start_at = optional_str(params, "start_at");
+    let now = pipelines::now_ms();
+    let mut notices = vec![];
+    match when.as_str() {
+        "now" => {
+            let root = crate::pipeline_commands::session_root();
+            let run = pipelines::start(
+                context.db,
+                &root,
+                &workstream,
+                config,
+                start_at.as_deref(),
+                "manual",
+                &mut notices,
+            )
+            .map_err(pipeline_error)?;
+            Ok(changed(&run, notices, "created"))
+        }
+        "manual" | "schedule" => {
+            pipelines::set_config(context.db, &workstream, &config).map_err(pipeline_error)?;
+            let frequency = if when == "schedule" {
+                Some(frequency.ok_or_else(|| {
+                    AgentError::new(
+                        "MISSING_PARAM",
+                        "A schedule needs frequency=",
+                        "Pass frequency=every:30m, hourly, daily:09:00 or weekly:mon:09:00.",
+                    )
+                })?)
+            } else {
+                None
+            };
+            let saved = crate::pipeline_schedule::set_schedule(
+                context.db,
+                &workstream,
+                frequency.as_ref(),
+                now,
+            )
+            .map_err(pipeline_error)?;
+            Ok(CommandOutcome::changed(
+                serde_json::to_value(saved).unwrap_or_default(),
+                StateChange::new("workstream", &workstream, "updated"),
+            ))
+        }
+        other => Err(AgentError::new(
+            "BAD_PARAMS",
+            format!("Unknown when: {other}"),
+            "Use when=now, manual or schedule.",
+        )),
+    }
+}
+
+pub fn pipeline_list(
+    context: &CommandContext,
+    params: &Value,
+) -> Result<CommandOutcome, AgentError> {
+    let caller = context.caller()?;
+    let only = match optional_str(params, "workstream") {
+        Some(_) => Some(target_workstream(context, params)?),
+        None => None,
+    };
+    let runs: Vec<Value> = pipelines::list(context.db, only.as_deref())
+        .map_err(pipeline_error)?
+        .into_iter()
+        .filter(|run| may_act_on(context.db, caller, &run.workstream_id).is_ok())
+        .map(|run| {
+            json!({
+                "id": run.id, "workstreamId": run.workstream_id, "template": run.config.template.id, "status": run.status,
+                "headline": crate::pipeline_engine::headline(&run.status, &run.engine, &run.config),
+                "gate": run.engine.gate.as_ref().map(|g| json!({ "id": g.id, "kind": g.kind, "step": g.step, "title": g.title })),
+                "trigger": run.trigger, "createdAt": run.created_at,
+            })
+        })
+        .collect();
+    Ok(CommandOutcome::read(json!({ "runs": runs })))
+}
+
+/// A run (`id=`), or a workstream's pipeline: its settings, schedule and current or latest run.
+pub fn pipeline_get(
+    context: &CommandContext,
+    params: &Value,
+) -> Result<CommandOutcome, AgentError> {
+    if optional_str(params, "id").is_some() {
+        let run = target_run(context, params)?;
+        let detail = pipelines::detail(context.db, &run.id).map_err(pipeline_error)?;
+        return Ok(CommandOutcome::read(
+            serde_json::to_value(detail).unwrap_or_default(),
+        ));
+    }
+    let workstream = target_workstream(context, params)?;
+    let settings = pipelines::pipeline(context.db, &workstream).map_err(pipeline_error)?;
+    let runs = pipelines::list(context.db, Some(&workstream)).map_err(pipeline_error)?;
+    let shown = runs
+        .iter()
+        .find(|r| r.status != "done" && r.status != "stopped")
+        .or(runs.first());
+    let run = match shown {
+        Some(r) => Some(pipelines::detail(context.db, &r.id).map_err(pipeline_error)?),
+        None => None,
+    };
+    let mode = pipelines::mode_of(context.db, &workstream).map_err(pipeline_error)?;
+    Ok(CommandOutcome::read(json!({
+        "workstreamId": workstream, "mode": mode, "pipeline": settings, "run": run,
+        "headline": shown.map(|r| crate::pipeline_engine::headline(&r.status, &r.engine, &r.config)),
+        "runs": runs.iter().map(|r| json!({ "id": r.id, "status": r.status, "trigger": r.trigger, "createdAt": r.created_at })).collect::<Vec<_>>(),
+    })))
+}
+
+pub fn pipeline_run_now(
+    context: &CommandContext,
+    params: &Value,
+) -> Result<CommandOutcome, AgentError> {
+    let workstream = target_workstream(context, params)?;
+    let mut notices = vec![];
+    let run = crate::pipeline_schedule::run_now(
+        context.db,
+        &crate::pipeline_commands::session_root(),
+        &workstream,
+        &mut notices,
+    )
+    .map_err(pipeline_error)?;
+    Ok(changed(&run, notices, "created"))
+}
+
+/// Sets (`frequency=`), clears (`frequency=off`), pauses or resumes (`paused=`) a schedule.
+pub fn pipeline_schedule(
+    context: &CommandContext,
+    params: &Value,
+) -> Result<CommandOutcome, AgentError> {
+    let workstream = target_workstream(context, params)?;
+    let now = pipelines::now_ms();
+    if optional_str(params, "frequency").as_deref() == Some("off") {
+        crate::pipeline_schedule::set_schedule(context.db, &workstream, None, now)
+            .map_err(pipeline_error)?;
+    } else if let Some(frequency) = frequency_param(params)? {
+        crate::pipeline_schedule::set_schedule(context.db, &workstream, Some(&frequency), now)
+            .map_err(pipeline_error)?;
+    }
+    if let Some(paused) = optional_str(params, "paused") {
+        let paused = match paused.as_str() {
+            "true" | "yes" | "1" => true,
+            "false" | "no" | "0" => false,
+            other => {
+                return Err(AgentError::new(
+                    "BAD_PARAMS",
+                    format!("paused={other}"),
+                    "Use paused=true or paused=false.",
+                ))
+            }
+        };
+        crate::pipeline_schedule::set_paused(context.db, &workstream, paused, now)
+            .map_err(pipeline_error)?;
+    }
+    let saved = pipelines::pipeline(context.db, &workstream)
+        .map_err(pipeline_error)?
+        .ok_or_else(|| {
+            AgentError::new(
+                "NO_PIPELINE",
+                "This workstream has no pipeline",
+                "Choose one with pipeline.start first.",
+            )
+        })?;
+    Ok(CommandOutcome::changed(
+        serde_json::to_value(saved).unwrap_or_default(),
+        StateChange::new("workstream", &workstream, "updated"),
+    ))
+}
+
+fn act(
+    context: &CommandContext,
+    params: &Value,
+    action: Action,
+    label: &str,
+) -> Result<CommandOutcome, AgentError> {
+    let run = target_run(context, params)?;
+    let gate_bound = !matches!(
+        action,
+        Action::Stop | Action::UpdateConfig(_) | Action::Pause | Action::Continue
+    );
+    let gate = if gate_bound {
+        Some(required_str(params, "gate")?)
+    } else {
+        None
+    };
+    let mut notices = vec![];
+    let run = pipelines::act(context.db, &run.id, action, gate.as_deref(), &mut notices)
+        .map_err(pipeline_error)?;
+    Ok(changed(&run, notices, label))
+}
+
+pub fn pipeline_approve(
+    context: &CommandContext,
+    params: &Value,
+) -> Result<CommandOutcome, AgentError> {
+    act(context, params, Action::Approve, "approved")
+}
+
+pub fn pipeline_request_changes(
+    context: &CommandContext,
+    params: &Value,
+) -> Result<CommandOutcome, AgentError> {
+    let text = required_str(params, "text")?;
+    act(
+        context,
+        params,
+        Action::RequestChanges(text),
+        "changes_requested",
+    )
+}
+
+pub fn pipeline_answer(
+    context: &CommandContext,
+    params: &Value,
+) -> Result<CommandOutcome, AgentError> {
+    let text = required_str(params, "text")?;
+    act(context, params, Action::Answer(text), "answered")
+}
+
+pub fn pipeline_retry(
+    context: &CommandContext,
+    params: &Value,
+) -> Result<CommandOutcome, AgentError> {
+    act(context, params, Action::Retry, "retried")
+}
+
+pub fn pipeline_resume(
+    context: &CommandContext,
+    params: &Value,
+) -> Result<CommandOutcome, AgentError> {
+    let text = required_str(params, "text")?;
+    act(context, params, Action::Resume(text), "resumed")
+}
+
+pub fn pipeline_stop(
+    context: &CommandContext,
+    params: &Value,
+) -> Result<CommandOutcome, AgentError> {
+    act(context, params, Action::Stop, "stopped")
+}
+
+pub fn pipeline_continue(
+    context: &CommandContext,
+    params: &Value,
+) -> Result<CommandOutcome, AgentError> {
+    act(context, params, Action::Continue, "continued")
+}
+
+pub fn pipeline_update_config(
+    context: &CommandContext,
+    params: &Value,
+) -> Result<CommandOutcome, AgentError> {
+    let run = target_run(context, params)?;
+    if params.get("config").is_none() {
+        return Err(AgentError::new(
+            "MISSING_PARAM",
+            "config is required",
+            "Pass config as a JSON object of the run's settings.",
+        ));
+    }
+    let config = merge_config(&run.config, params)?;
+    act(
+        context,
+        params,
+        Action::UpdateConfig(Box::new(config)),
+        "config_changed",
+    )
+}
+
+pub fn pipeline_kill_step(
+    context: &CommandContext,
+    params: &Value,
+) -> Result<CommandOutcome, AgentError> {
+    let run = target_run(context, params)?;
+    let execution = params
+        .get("execution")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })
+        .ok_or_else(|| {
+            AgentError::new(
+                "MISSING_PARAM",
+                "Missing required parameter: execution",
+                "Add execution=<engine.execution from pipeline.get>: the turn you mean to kill.",
+            )
+        })?;
+    let mut notices = vec![];
+    let run = pipelines::kill_step(context.db, &run.id, execution, &mut notices)
+        .map_err(pipeline_error)?;
+    Ok(changed(&run, notices, "killed"))
+}
+
+/// `ws.mode`: switches a workstream's main tile to another mode. The app's UI
+/// does the switch (it owns the tile's process), so this resolves the tile and
+/// relays; a session can't switch its own workstream mid-turn.
+pub fn ws_mode(context: &CommandContext, params: &Value) -> Result<CommandOutcome, AgentError> {
+    let workstream = target_workstream(context, params)?;
+    let to = required_str(params, "mode")?;
+    if !pipelines::MODES.contains(&to.as_str()) {
+        return Err(AgentError::new(
+            "BAD_PARAMS",
+            format!("Unknown mode {to}"),
+            "Use mode=conversation, pairing or pipeline.",
+        ));
+    }
+    let (tile, tile_type, _) = pipelines::main_tile(context.db, &workstream)
+        .map_err(pipeline_error)?
+        .ok_or_else(|| {
+            AgentError::new(
+                "NO_MAIN_TILE",
+                "This workstream has no Conversation, Pairing or Pipeline tile",
+                "Start one with ws.branch_off or the Start dialog.",
+            )
+        })?;
+    if pipelines::tile_type_of(&to) == Some(tile_type.as_str()) {
+        return Err(AgentError::new(
+            "SAME_MODE",
+            format!(
+                "The workstream is already in {} mode",
+                pipelines::mode_label(&to)
+            ),
+            "Nothing to switch.",
+        ));
+    }
+    if let Caller::Agent { tile_id, .. } = context.caller()? {
+        if *tile_id == tile {
+            return Err(AgentError::new(
+                "SWITCH_SELF",
+                "A session can't switch its own workstream: it is mid-turn running this command",
+                "Ask the human to use the mode control once your turn is over.",
+            ));
+        }
+    }
+    // A pipeline mid-step refuses here already, before the UI stops anything.
+    if let Some(run) = pipelines::current(context.db, &workstream).map_err(pipeline_error)? {
+        if tile_type == "pipeline" && run.engine.running.is_some() {
+            return Err(AgentError::new(
+                "SWITCH_BUSY",
+                crate::pipeline_engine::BUSY,
+                "Try again once the step ended.",
+            ));
+        }
+    }
+    let force = optional_str(params, "force").is_some_and(|f| f == "true");
+    Ok(CommandOutcome::read(
+        json!({ "relay": { "tile_id": tile, "cmd": "ws.mode", "params": { "mode": to, "force": force } } }),
+    ))
+}
+
+#[cfg(test)]
+#[path = "pipeline_agent_tests.rs"]
+mod tests;

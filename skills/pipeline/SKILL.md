@@ -1,0 +1,106 @@
+---
+name: pipeline
+description: 'Drive Workstreams pipelines and modes (ADR 064) from a Copilot session running inside Workstreams: choose a workstream''s pipeline (One task, Feature or a template file), run it now or on a schedule, act on its gates and questions, and switch a workstream between Conversation, Pairing and Pipeline on its one Copilot session. Uses the `workstreams agent` CLI over a local socket; no MCP, no secrets. Only works inside a Workstreams session tile, gated on $WORKSTREAMS_SOCKET. Trigger phrases - "/pipeline", "run this as a pipeline", "run it in the background", "schedule this", "approve the pipeline", "what is my pipeline waiting for", "switch it to pairing", "stop the pipeline".'
+---
+
+# Pipelines and modes (agent side)
+
+A workstream works in one of three **modes**, all on the same Copilot session:
+**Conversation** (the Copilot CLI), **Pairing** (Pair Pilot) and **Pipeline**
+(a template's steps run one at a time as headless turns, stopping at gates
+where the user decides). A pipeline replaces the old feature runs and Periodic
+sessions: the built-in templates are `one-task` (one prompt in the background,
+its answer to the Inbox and the phone) and `feature` (Grill, Spec · Acceptance,
+Plan, Implement, Review, Validate, then Before ship). Template files live in
+`~/.workstreams/pipelines/` (the `create-pipeline` skill writes them).
+
+## First: are you inside Workstreams?
+
+```sh
+[ -n "$WORKSTREAMS_SOCKET" ] && echo inside || echo outside
+```
+
+If that prints `outside`, you can't reach pipelines. Say so.
+
+## Start one
+
+A pipeline runs on its workstream's own session, so **not on yours while you
+are using it**: start a new Pipeline workstream with `ws.branch_off`, or act on
+another workstream you created.
+
+```sh
+# A new workstream that runs a One task in the background:
+workstreams agent call ws.branch_off goal="Summarise this week's merged PRs" work_mode=pipeline brief=@- <<'END_OF_BRIEF'
+The repos are app and kaksin; the user wants a short list per repo.
+END_OF_BRIEF
+
+# The Feature template, waiting for the user to press Run:
+workstreams agent call ws.branch_off goal="Dark mode" work_mode=pipeline template=feature when=manual brief=@- <<'END_OF_BRIEF'
+…
+END_OF_BRIEF
+
+# On an existing Pipeline workstream (an id or name):
+echo "Summarise the week's merged PRs" | workstreams agent call pipeline.start workstream=Digest input=@- frequency=daily:09:00
+```
+
+- `template` defaults to `one-task`; `input` is its main input (the prompt,
+  the idea), and with `ws.branch_off` the goal and brief fill it.
+- `when`: `now` (default), `manual` (waits for `pipeline.run_now`) or
+  `schedule` (with `frequency=`). Frequencies: `every:30m`, `hourly`,
+  `every:2h`, `daily:09:00`, `weekly:mon:09:00`; never more often than every
+  5 minutes, and a time missed while the app was closed is not caught up.
+- `start_at=<step id>` skips the steps before it (for example `plan` when the
+  grill and spec already exist in the session's files).
+- `config` (JSON, or `config=@-`) sets the rest: `{"skip":{"plan-gate":false},
+  "stepModels":{"review":"gpt-6.2-sol"},"agentMayAsk":true,"phone":"every",
+  "events":[{"id":"push","when":"run:finish","text":"Push the branch."}]}`.
+  `when` values: `after:<prompt step id>`, `run:wait`, `run:fail`,
+  `run:finish`, `event:<id>`.
+
+Ask the user before choosing gates for them: they decide where it waits.
+
+## Follow it
+
+```sh
+workstreams agent call pipeline.templates
+workstreams agent call pipeline.list
+workstreams agent call pipeline.get workstream=Digest     # its settings, schedule and current run
+workstreams agent call pipeline.get id=<run id>           # one run: steps, gate, log
+```
+
+`status` is `running`, `waiting` (a gate or a question: `engine.gate`),
+`failed` (a failure gate), `stopped` or `done`; `headline` reads like the
+sidebar ("Step 3/10: Spec · Acceptance", "Waiting for you", "Paused").
+
+## Act on it (only when the user asked you to)
+
+```sh
+workstreams agent call pipeline.approve id=<id> gate=<gate id>
+echo "Add a test for the empty state" | workstreams agent call pipeline.request_changes id=<id> gate=<gate id> text=@-
+echo "Reuse it" | workstreams agent call pipeline.answer id=<id> gate=<gate id> text=@-
+workstreams agent call pipeline.retry id=<id> gate=<gate id>
+echo "Use the smaller fixture" | workstreams agent call pipeline.resume id=<id> gate=<gate id> text=@-
+workstreams agent call pipeline.continue id=<id>          # paused because its session was open elsewhere
+workstreams agent call pipeline.run_now workstream=Digest
+workstreams agent call pipeline.schedule workstream=Digest frequency=every:2h
+workstreams agent call pipeline.schedule workstream=Digest paused=true
+workstreams agent call pipeline.update_config id=<id> config='{"phone":"finish"}'
+workstreams agent call pipeline.kill_step id=<id> execution=<n>
+workstreams agent call pipeline.stop id=<id>
+```
+
+Gate actions need the gate's id from `pipeline.get` (`engine.gate.id`) as
+`gate=<id>`: refused without it, or when the run moved on since you read it.
+Stopping and killing are destructive: confirm with the user first.
+
+## Switch modes
+
+```sh
+workstreams agent call ws.mode workstream=Digest mode=conversation
+```
+
+Modes: `conversation`, `pairing`, `pipeline`. The session (and its history)
+stays; the agent's next turn opens with a note naming the mode. Refused while
+the agent or a pipeline step is mid-turn (`SWITCH_BUSY`), and for your own
+workstream (`SWITCH_SELF`): ask the user to use the mode control on its tile.
+Leaving Pipeline pauses the run; coming back goes on at the next step.

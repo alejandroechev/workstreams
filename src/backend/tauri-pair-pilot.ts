@@ -157,15 +157,18 @@ export class TauriPairPilot implements PairPilotPort {
 
   onSwitchRequest(handler: (req: PairSwitchRequest) => Promise<unknown>): () => void {
     return subscribe<Tagged<PairCliRequest>>(PAIR_CLI_EVENT, (p) => {
-      if (p.cmd !== SWITCH_CMD) return;
+      if (p.cmd !== SWITCH_CMD && p.cmd !== MODE_CMD) return;
       const to = p.params?.to === "copilot" ? "copilot" : "pair";
       const force = p.params?.force === true || p.params?.force === "true";
-      reply(p.requestId, handler({ requestId: p.requestId, tileId: p.tileId, to, ...(force ? { force } : {}) }));
+      const mode = p.cmd === MODE_CMD ? (p.params?.mode as PairSwitchRequest["mode"]) : undefined;
+      reply(p.requestId, handler({ requestId: p.requestId, tileId: p.tileId, to, ...(mode ? { mode } : {}), ...(force ? { force } : {}) }));
     });
   }
 }
 
 const SWITCH_CMD = "pair.switch";
+/** `ws.mode` (ADR 064) rides the same relay: the app switches the workstream's main tile. */
+const MODE_CMD = "ws.mode";
 
 /** Sends a CLI request's answer back to the waiting command. */
 function reply(requestId: string, answer: Promise<unknown>): void {

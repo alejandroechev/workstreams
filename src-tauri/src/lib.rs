@@ -42,6 +42,7 @@ pub mod pair_pilot;
 pub mod periodic_runner;
 pub mod periodic_runs;
 pub mod periodic_schedules;
+pub mod pipeline_agent;
 mod pipeline_commands;
 pub mod pipeline_digest;
 pub mod pipeline_engine;

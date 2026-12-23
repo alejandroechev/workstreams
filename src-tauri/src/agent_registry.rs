@@ -793,7 +793,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "ws.branch_off",
         log_params: &["ask", "mode"],
-        summary: "Start a new workstream from this one, with its own agent (params: goal; brief=@- up to 400 words: what its agent needs, with only what matters for the goal; mode=brief|fork, where fork copies this whole conversation instead of a brief; topic= a topic's name or id, default this one's, a new name creates it; repo=, place=worktree|repo|folder and name= to override where it works; ask= when the app asked for the brief). Only when the user asks for it",
+        summary: "Start a new workstream from this one, with its own agent (params: goal; brief=@- up to 400 words: what its agent needs, with only what matters for the goal; mode=brief|fork, where fork copies this whole conversation instead of a brief; topic= a topic's name or id, default this one's, a new name creates it; repo=, place=worktree|repo|folder and name= to override where it works; work_mode=conversation|pairing|pipeline, default conversation; with pipeline: template= (default one-task, its main input the goal and brief), when=now|manual|schedule, frequency=every:30m|daily:09:00…, start_at=<step>; ask= when the app asked for the brief). Only when the user asks for it",
         requires_identity: true,
         destructive: false,
         handler: ws_branch_off,
@@ -1200,6 +1200,134 @@ pub const COMMANDS: &[Command] = &[
         handler: ws_update,
     },
     Command {
+        id: "ws.mode",
+        log_params: &["workstream", "mode"],
+        summary: "Switch a workstream to another mode on the same Copilot session (ADR 064): conversation (the Copilot CLI), pairing (Pair Pilot) or pipeline (its pipeline's steps run in the background). Refused while its agent or a pipeline step is mid-turn; leaving a pipeline pauses it and coming back goes on at the next step (params: mode, workstream = id or name, default yours (your own session can't switch itself), force=true stops a busy Pair Pilot first)",
+        requires_identity: true,
+        destructive: false,
+        handler: crate::pipeline_agent::ws_mode,
+    },
+    Command {
+        id: "pipeline.templates",
+        log_params: &[],
+        summary: "Pipeline templates (ADR 064): the built-ins (one-task, feature) and the YAML files in ~/.workstreams/pipelines, each with its inputs and steps, or the errors that keep it from starting",
+        requires_identity: true,
+        destructive: false,
+        handler: crate::pipeline_agent::pipeline_templates,
+    },
+    Command {
+        id: "pipeline.start",
+        log_params: &["workstream", "template", "when", "start_at"],
+        summary: "Choose a workstream's pipeline and start it (params: workstream = id or name, default yours; template = id, default one-task; input = its main input (the prompt, the idea; input=@- reads stdin); inputs = JSON of the others; start_at = a step id, earlier steps skipped; when = now (default) | manual (waits for pipeline.run_now) | schedule; frequency = every:30m | hourly | daily:09:00 | weekly:mon:09:00 (at least every 5 minutes); config = JSON of settings: skip {step: true}, stepModels, model, agentMayAsk, phone none|finish|every, events [{id, when, text}]). Runs on the workstream's own session; returns the run or the saved pipeline",
+        requires_identity: true,
+        destructive: false,
+        handler: crate::pipeline_agent::pipeline_start,
+    },
+    Command {
+        id: "pipeline.list",
+        log_params: &["workstream"],
+        summary: "Pipeline runs you may act on, newest first: id, workstream, template, status (running, waiting, failed, stopped, done), headline (\"Step 3/10: Spec\" or \"Waiting for you\"), the waiting gate (params: workstream= to narrow)",
+        requires_identity: true,
+        destructive: false,
+        handler: crate::pipeline_agent::pipeline_list,
+    },
+    Command {
+        id: "pipeline.get",
+        log_params: &["id", "workstream"],
+        summary: "One run with its steps, gate and typed log (params: id), or a workstream's pipeline: its mode, settings, schedule, current or latest run and past runs (params: workstream = id or name, default yours)",
+        requires_identity: true,
+        destructive: false,
+        handler: crate::pipeline_agent::pipeline_get,
+    },
+    Command {
+        id: "pipeline.run_now",
+        log_params: &["workstream"],
+        summary: "Start a workstream's saved pipeline now (params: workstream = id or name, default yours)",
+        requires_identity: true,
+        destructive: false,
+        handler: crate::pipeline_agent::pipeline_run_now,
+    },
+    Command {
+        id: "pipeline.schedule",
+        log_params: &["workstream", "frequency", "paused"],
+        summary: "Set, clear, pause or resume a pipeline's schedule; runs happen in the same workstream and session, never more often than every 5 minutes, and a missed time is not caught up (params: workstream, frequency = every:30m | hourly | daily:09:00 | weekly:mon:09:00 | off, paused = true|false)",
+        requires_identity: true,
+        destructive: false,
+        handler: crate::pipeline_agent::pipeline_schedule,
+    },
+    Command {
+        id: "pipeline.approve",
+        log_params: &["id"],
+        summary: "Approve the gate a pipeline run waits at so it goes on (params: id, gate = engine.gate.id from pipeline.get; refused when another gate is open now)",
+        requires_identity: true,
+        destructive: false,
+        handler: crate::pipeline_agent::pipeline_approve,
+    },
+    Command {
+        id: "pipeline.request_changes",
+        log_params: &["id"],
+        summary: "At a gate: re-run the step before it with your text, then come back to the gate (params: id, text, gate as in approve; text=@- reads stdin)",
+        requires_identity: true,
+        destructive: false,
+        handler: crate::pipeline_agent::pipeline_request_changes,
+    },
+    Command {
+        id: "pipeline.answer",
+        log_params: &["id"],
+        summary: "Answer the agent's NEEDS INPUT question; the step resumes with it (params: id, text, gate as in approve; text=@- reads stdin)",
+        requires_identity: true,
+        destructive: false,
+        handler: crate::pipeline_agent::pipeline_answer,
+    },
+    Command {
+        id: "pipeline.retry",
+        log_params: &["id"],
+        summary: "At a failure gate: run the failed step or event prompt again (params: id, gate as in approve)",
+        requires_identity: true,
+        destructive: false,
+        handler: crate::pipeline_agent::pipeline_retry,
+    },
+    Command {
+        id: "pipeline.resume",
+        log_params: &["id"],
+        summary: "At a failure gate: resume the session with your instructions (params: id, text, gate as in approve; text=@- reads stdin)",
+        requires_identity: true,
+        destructive: false,
+        handler: crate::pipeline_agent::pipeline_resume,
+    },
+    Command {
+        id: "pipeline.continue",
+        log_params: &["id"],
+        summary: "Go on with a run paused because its session was open in another tile (params: id)",
+        requires_identity: true,
+        destructive: false,
+        handler: crate::pipeline_agent::pipeline_continue,
+    },
+    Command {
+        id: "pipeline.stop",
+        log_params: &["id"],
+        summary: "Stop a pipeline run, whatever it is doing (params: id)",
+        requires_identity: true,
+        destructive: true,
+        handler: crate::pipeline_agent::pipeline_stop,
+    },
+    Command {
+        id: "pipeline.kill_step",
+        log_params: &["id"],
+        summary: "Kill the running step's process group; the run waits at a failure gate (params: id, execution = engine.execution from pipeline.get: refused when that turn already ended)",
+        requires_identity: true,
+        destructive: true,
+        handler: crate::pipeline_agent::pipeline_kill_step,
+    },
+    Command {
+        id: "pipeline.update_config",
+        log_params: &["id"],
+        summary: "Change a running pipeline's Skip, models, asking, phone notifications and event prompts; applies to steps and prompts not started yet, each change logged (params: id, config = JSON as in pipeline.start; config=@- reads stdin)",
+        requires_identity: true,
+        destructive: false,
+        handler: crate::pipeline_agent::pipeline_update_config,
+    },
+    Command {
         id: "feature_run.start",
         // Never the idea or the config: they are the user's business.
         log_params: &["name", "where"],
@@ -1291,7 +1419,7 @@ pub const COMMANDS: &[Command] = &[
 ];
 
 /// Reads a required string parameter, explaining the shape when it is absent.
-fn required_str(params: &serde_json::Value, key: &str) -> Result<String, AgentError> {
+pub(crate) fn required_str(params: &serde_json::Value, key: &str) -> Result<String, AgentError> {
     params
         .get(key)
         .and_then(|value| value.as_str())
@@ -1306,7 +1434,7 @@ fn required_str(params: &serde_json::Value, key: &str) -> Result<String, AgentEr
         })
 }
 
-fn optional_str(params: &serde_json::Value, key: &str) -> Option<String> {
+pub(crate) fn optional_str(params: &serde_json::Value, key: &str) -> Option<String> {
     params
         .get(key)
         .and_then(|value| value.as_str())

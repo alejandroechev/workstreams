@@ -185,7 +185,12 @@ describe("MemoryPairPilot", () => {
     expect(seen).toMatchObject([{ tileId: "s1", to: "pair" }, { tileId: "t1", to: "copilot" }, { tileId: "t1", to: "copilot", force: true }]);
     expect(seen[0]).not.toHaveProperty("force");
     await expect(port.cliCall("w2", "pair.switch", {})).rejects.toThrow(/No tile to switch/);
+    // ws.mode (ADR 064) names the main tile and the mode.
+    await port.cliCall("w1", "ws.mode", { tile: "s1", mode: "pipeline", force: true });
+    expect(seen[3]).toMatchObject({ tileId: "s1", mode: "pipeline", force: true });
+    await expect(port.cliCall("w1", "ws.mode", { mode: "pipeline" })).rejects.toThrow(/tile=/);
     off();
+    await expect(port.cliCall("w1", "ws.mode", { tile: "s1", mode: "pipeline" })).rejects.toThrow(/not open/);
 
     port.connect("t1", { onToolCall: async () => "ok", onEvent: () => {} });
     const { sessionId } = await port.send("t1", { mountId: "m", cwd: "/w", model: "m", prompt: taskPrompt("x"), sessionId: null });

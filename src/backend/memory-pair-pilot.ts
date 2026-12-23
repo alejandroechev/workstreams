@@ -407,6 +407,14 @@ export class MemoryPairPilot implements PairPilotPort {
 
   /** What `workstreams agent call pair.*` does against the native registry. */
   async cliCall(workstreamId: string, cmd: string, params: Record<string, unknown>): Promise<unknown> {
+    if (cmd === "ws.mode") {
+      // As pipeline_agent::ws_mode relays it: the named tile to the mode.
+      if (typeof params.tile !== "string") throw new Error("Pass tile= (the workstream's main tile).");
+      if (!this.switcher) throw new Error("The app is not open.");
+      const mode = params.mode as PairSwitchRequest["mode"];
+      const force = params.force === true || params.force === "true";
+      return this.switcher({ requestId: `cli-${++this.seq}`, tileId: params.tile, to: "pair", mode, ...(force ? { force } : {}) });
+    }
     if (cmd === "pair.switch") {
       // Simplified resolution: a named tile, or the workstream's Pair Pilot tile back to a session tile.
       const named = typeof params.tile === "string" ? params.tile : null;

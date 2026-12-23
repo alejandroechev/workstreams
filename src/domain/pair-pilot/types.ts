@@ -115,11 +115,13 @@ export interface PairCliRequest {
   params: Record<string, unknown>;
 }
 
-/** `pair.switch` (ADR 053): switch this tile to the other side. */
+/** `pair.switch` (ADR 053): switch this tile to the other side; `ws.mode` (ADR 064): to `mode`. */
 export interface PairSwitchRequest {
   requestId: string;
   tileId: string;
   to: "pair" | "copilot";
+  /** `ws.mode`: the mode to switch the workstream's main tile to (wins over `to`). */
+  mode?: "conversation" | "pairing" | "pipeline";
   /** Pair Pilot → session: stop a busy pairing instead of refusing. */
   force?: boolean;
 }
