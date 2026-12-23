@@ -66,6 +66,24 @@ fn schedules_under_five_minutes_are_refused_with_one_message() {
 }
 
 #[test]
+fn configuring_saves_the_settings_and_schedule_together_or_neither() {
+    let conn = db();
+    let saved = configure(&conn, "w1", &one_task(), Some(&every(30)), 0).unwrap();
+    assert_eq!(saved.frequency, Some(every(30)));
+    let mut other = one_task();
+    other
+        .inputs
+        .insert("prompt".into(), "Something else".into());
+    assert!(configure(&conn, "w1", &other, Some(&every(1)), 0).is_err());
+    let kept = pipelines::pipeline(&conn, "w1").unwrap().unwrap();
+    assert_eq!(kept.config.inputs["prompt"], "Summarise my PRs");
+    assert_eq!(kept.frequency, Some(every(30)));
+    let manual = configure(&conn, "w1", &other, None, 0).unwrap();
+    assert_eq!(manual.frequency, None);
+    assert_eq!(manual.config.inputs["prompt"], "Something else");
+}
+
+#[test]
 fn a_schedule_needs_a_pipeline_first() {
     let conn = db();
     assert!(set_schedule(&conn, "w1", Some(&every(10)), 0).is_err());

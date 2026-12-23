@@ -1571,8 +1571,7 @@ export class MemoryBackend implements Backend {
     pipelineFor: async (options) => pipelineStartConfig(options, await this.memoryPipelines.templates()),
     applyPipeline: async (wsId, config, options) => {
       const chosen = options.pipeline ?? { templateId: config.template.id };
-      await this.memoryPipelines.setSettings(wsId, config);
-      if (chosen.when === "schedule" && chosen.frequency) await this.memoryPipelines.setSchedule(wsId, chosen.frequency);
+      await this.memoryPipelines.configure(wsId, config, chosen.when === "schedule" && chosen.frequency ? chosen.frequency : null);
       if ((chosen.when ?? "now") === "now") await this.memoryPipelines.start(wsId, config, chosen.startAt ?? null);
     },
   });
@@ -1632,6 +1631,7 @@ export class MemoryBackend implements Backend {
     Object.assign(ws, updates, { updated_at: now() });
     if (updates.name) this.memoryTopics.renamed(ws, before);
     if (updates.status) this.memoryTopics.settle(ws.topic_id);
+    if (updates.status === "archived") await this.memoryPipelines.stopForWorkstream(id);
   }
 
   /**
@@ -1704,6 +1704,7 @@ export class MemoryBackend implements Backend {
   }
 
   async deleteWorkstream(id: string): Promise<void> {
+    await this.memoryPipelines.stopForWorkstream(id);
     const topicId = this.workstreams.get(id)?.topic_id;
     this.workstreams.delete(id);
     if (topicId) this.memoryTopics.settle(topicId);

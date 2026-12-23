@@ -63,11 +63,15 @@ in use, no feature runs, and a handful of loop runs.
   in place (`session-switch.ts::switchMode`, generalising ADR 053): refuse
   while the side being left is mid-turn, stop its process (close the
   terminal, release Pair Pilot), wait until no process holds the session, then
-  `pipelines::set_mode` records it. Leaving Pipeline stops nothing in the UI:
-  the backend **pauses** the run, refusing while a step is running. A run at
+  `pipelines::set_mode` records it. Pausing the run, switching the tile and
+  recording the mode are one transaction, and the stored session id survives
+  a config the UI built from an older copy of the tile. Leaving Pipeline stops
+  nothing in the UI: the backend **pauses** the run, refusing while a step is
+  running. A run at
   a gate pauses too, so approving it from another mode (or the phone) starts
   nothing until the workstream is back in Pipeline; switching back goes on at
-  the next step.
+  the next step. A run only starts, and a paused one only goes on, while its
+  workstream is in Pipeline mode and not archived.
 - **The agent is told** (C4). Pairing keeps ADR 053's note on the first
   message. Conversation starts the CLI with a one-line note (`-i`) saying it is
   back in the CLI. Entering Pipeline marks the tile (`switch_note`), and the
@@ -95,7 +99,8 @@ in use, no feature runs, and a handful of loop runs.
   the same JSON shape in `src/domain/pipeline-engine.ts` and
   `src-tauri/src/pipeline_engine.rs`. A run can **start at a later step**:
   earlier steps are skipped and the log names their files that already exist
-  in the session (C3).
+  in the session (C3). That choice belongs to a run that starts now: Run now
+  and scheduled runs always start at the first step.
 - **The runner** (`pipelines.rs`, on ADR 046's `periodic_runner`) runs one
   run per workstream, in its folder, as turns of its session. Before each
   spawn it checks no other live process holds the session; if one does, the
@@ -108,7 +113,10 @@ in use, no feature runs, and a handful of loop runs.
   the app was closed or asleep is not caught up; a due time while the
   workstream is in another mode, a run is going or the session is open
   elsewhere is recorded as skipped; three starts in a row that fail pause the
-  schedule with an Inbox item. Archiving a workstream pauses its schedule.
+  schedule with an Inbox item. Settings and schedule are saved together
+  (`pipeline_schedule::configure`), so no tick sees one without the other.
+  Archiving or deleting a workstream pauses its schedule and stops its
+  current run, killing a running step's process tree.
 - **The Feature template** keeps the feature-run stages (Grill, Spec ·
   Acceptance, Plan, Implement, Review, Validate), gates (Grill, Acceptance,
   Plan — off by default — and an always-on Before ship) and event prompts; a
@@ -130,8 +138,10 @@ in use, no feature runs, and a handful of loop runs.
   published workstream (additive at schema version 2). Each Pipeline
   workstream has one thread, `pipeline:<workstream id>`: a message answers the
   agent's question; "approve", "stop" and "run now" act on the run, and the
-  phone app offers them as one-tap buttons. The thread's link names the open
-  gate, so a reply sent before the run moved on is refused.
+  phone app offers them as one-tap buttons. The thread's link names the
+  current run and its open gate, and the reply carries the run it was meant
+  for: gate ids start again in every run, so a reply sent before the run moved
+  on, or before another run started, is refused. "stop" works mid-turn too.
 - The agent CLI has `pipeline.templates|start|list|get|run_now|schedule|
   approve|request_changes|answer|retry|resume|continue|stop|kill_step|
   update_config`, `ws.mode`, and `ws.branch_off work_mode= template= when=

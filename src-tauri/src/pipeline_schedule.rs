@@ -138,10 +138,14 @@ pub fn next_run_after(frequency: &Value, anchor: i64, now: i64) -> i64 {
         {
             continue;
         }
-        let Some(at) = day
-            .and_hms_opt(h, m, 0)
-            .and_then(|t| Local.from_local_datetime(&t).earliest())
-        else {
+        let Some(at) = day.and_hms_opt(h, m, 0).and_then(|t| {
+            // A time the clocks skip (spring forward) runs an hour later, as in TS.
+            Local.from_local_datetime(&t).earliest().or_else(|| {
+                Local
+                    .from_local_datetime(&(t + chrono::Duration::hours(1)))
+                    .earliest()
+            })
+        }) else {
             continue;
         };
         if at.timestamp_millis() > now {
@@ -217,6 +221,25 @@ pub fn set_schedule(
         params![workstream, frequency.map(Value::to_string), next, now],
     )
     .map_err(|e| e.to_string())?;
+    pipelines::pipeline(conn, workstream)?.ok_or_else(|| "The pipeline went away.".into())
+}
+
+/// Saves a pipeline's settings and its schedule (none: Run by hand) together,
+/// so the scheduler never sees the new settings on the old schedule.
+pub fn configure(
+    conn: &Connection,
+    workstream: &str,
+    config: &crate::pipeline_templates::Config,
+    frequency: Option<&Value>,
+    now: i64,
+) -> Result<pipelines::Pipeline, String> {
+    if let Some(f) = frequency {
+        validate_frequency(f)?;
+    }
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    pipelines::set_config(&tx, workstream, config)?;
+    set_schedule(&tx, workstream, frequency, now)?;
+    tx.commit().map_err(|e| e.to_string())?;
     pipelines::pipeline(conn, workstream)?.ok_or_else(|| "The pipeline went away.".into())
 }
 

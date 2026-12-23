@@ -58,6 +58,8 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  /** Bumped by every run event: log lines and todo changes don't move a run's updatedAt. */
+  const [progress, setProgress] = useState(0);
   /** The settings being edited: the current run's, else the next run's. */
   const [draft, setDraft] = useState<PipelineConfig | null>(null);
   /** The name being typed for "Save as template"; null when the field is closed. */
@@ -75,7 +77,10 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
     void load().catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)));
     let off: (() => void) | null = null;
     let gone = false;
-    void listen<{ id: string }>("pipeline-run", () => void load().catch(() => undefined)).then((u) => (gone ? u() : (off = u)));
+    void listen<{ id: string }>("pipeline-run", () => {
+      setProgress((n) => n + 1);
+      void load().catch(() => undefined);
+    }).then((u) => (gone ? u() : (off = u)));
     const unlistenState = listen("state-changed", () => void load().catch(() => undefined));
     return () => {
       gone = true;
@@ -100,7 +105,7 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
     return () => {
       live = false;
     };
-  }, [port, backend, viewing?.id, viewing?.updatedAt]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [port, backend, viewing?.id, viewing?.updatedAt, progress]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const choosing = settings === null || editing;
   useEffect(() => {

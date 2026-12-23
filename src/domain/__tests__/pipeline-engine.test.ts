@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   advance,
+  checkExecution,
+  eventStartText,
+  interrupt,
+  phoneWants,
+  resumeWithInstructions,
   answerQuestion,
   approveGate,
   beginStep,
@@ -26,7 +31,7 @@ const feature = (over: Partial<PipelineConfig> = {}) => ({ ...defaultConfig(buil
 const oneTask = () => defaultConfig(builtinTemplate("one-task")!, { prompt: "Summarise this week's PRs" });
 
 /** Drives a run: advances, starts the next turn and ends it with `answer`, until it stops at a gate or finishes. */
-function drive(config: PipelineConfig, state: EngineState, answers: (step: string) => StepOutcome = () => ({ status: "ok", answer: "Done." })) {
+function drive(config: PipelineConfig, state: EngineState, answers: (step: string, eventId?: string) => StepOutcome = () => ({ status: "ok", answer: "Done." })) {
   const effects: Effect[] = [];
   const turns: string[] = [];
   let current = state;
@@ -44,7 +49,7 @@ function drive(config: PipelineConfig, state: EngineState, answers: (step: strin
     const begun = beginStep(current, config);
     if (!begun) break;
     turns.push(begun.spawn.eventId ? `event:${begun.spawn.eventId}` : begun.spawn.step);
-    const done = completeStep(begun.state, config, answers(begun.spawn.step));
+    const done = completeStep(begun.state, config, answers(begun.spawn.step, begun.spawn.eventId ?? undefined));
     effects.push(...done.effects);
     current = done.state;
   }
@@ -212,5 +217,99 @@ describe("event prompts", () => {
       { id: "end", when: "run:finish" as const, text: "Wrap up" },
     ] };
     expect(drive(config, newEngine(config).state).turns).toEqual(["task", "event:notify", "event:chain", "event:end"]);
+  });
+});
+
+describe("edge cases (mirrored by pipeline_engine.rs)", () => {
+  const withEvent = (when: "after:task" | "run:finish") => ({ ...oneTask(), events: [{ id: "post", when, text: "Post it" }] });
+  const okUnlessEvent = (event: StepOutcome) => (_step: string, eventId?: string): StepOutcome => (eventId ? event : { status: "ok", answer: "Done." });
+
+  it("stops at a failure gate when an event prompt fails, asks while asking is off, or ends without an answer", () => {
+    for (const outcome of [
+      { status: "failed", error: "exit 1" },
+      { status: "ok", answer: "  " },
+    ] as StepOutcome[]) {
+      const config = withEvent("after:task");
+      const run = drive(config, newEngine(config).state, okUnlessEvent(outcome));
+      expect(run.state.gate?.kind).toBe("failure");
+      expect(run.state.gate?.text ?? "").toMatch(/Nothing chained to it runs/);
+    }
+    const quiet = { ...withEvent("after:task"), agentMayAsk: false };
+    const asked = drive(quiet, newEngine(quiet).state, okUnlessEvent({ status: "needs_input", answer: "?", question: "Which channel?" }));
+    expect(asked.state.gate?.kind).toBe("failure");
+  });
+
+  it("asks you an event prompt's question, and resumes it with your answer", () => {
+    const config = withEvent("after:task");
+    let once = true;
+    const run = drive(config, newEngine(config).state, (_s, eventId) =>
+      eventId && once ? ((once = false), { status: "needs_input", answer: "?", question: "Which channel?" }) : { status: "ok", answer: "Done." });
+    expect(run.state.gate).toMatchObject({ kind: "question", question: "Which channel?" });
+    const answered = answerQuestion(run.state, config, "#team", run.state.gate!.id);
+    const begun = beginStep(advance(answered.state, config).state, config)!;
+    expect(begun.spawn.eventId).toBe("post");
+    expect(begun.spawn.prompt).toContain("#team");
+  });
+
+  it("only logs a report prompt that fails or asks, while the gate that fired it keeps waiting", () => {
+    for (const outcome of [{ status: "failed", error: "exit 1" }, { status: "needs_input", answer: "?", question: "Where?" }] as StepOutcome[]) {
+      const config = { ...feature(), events: [{ id: "post", when: "run:wait" as const, text: "Tell the team" }] };
+      const run = drive(config, newEngine(config).state, okUnlessEvent(outcome));
+      expect(run.turns).toEqual(["grill", "event:post"]);
+      expect(run.state.gate?.kind).toBe("approve");
+      expect(run.effects).toContainEqual(expect.objectContaining({ kind: "log", entry: expect.objectContaining({ text: expect.stringContaining("Event prompt “post” failed") }) }));
+    }
+  });
+
+  it("goes on with a stated assumption when the agent asks while asking is off, and fails an empty answer", () => {
+    const config = { ...oneTask(), agentMayAsk: false };
+    const assumed = drive(config, newEngine(config).state, () => ({ status: "needs_input", answer: "I assumed main.", question: "Which branch?" }));
+    expect(assumed.state.status).toBe("done");
+    expect(assumed.effects).toContainEqual(expect.objectContaining({ kind: "log", entry: expect.objectContaining({ text: expect.stringContaining("asking is off") }) }));
+    const empty = drive(oneTask(), newEngine(oneTask()).state, () => ({ status: "ok", answer: "" }));
+    expect(empty.state.gate?.kind).toBe("failure");
+  });
+
+  it("stops at a failure gate when you end a step by hand, and retries it with your instructions", () => {
+    const config = oneTask();
+    const begun = beginStep(advance(newEngine(config).state, config).state, config)!;
+    expect(() => checkExecution(begun.state, begun.state.execution + 1)).toThrow();
+    const ended = completeStep(begun.state, config, { status: "killed", sessionStarted: true });
+    expect(ended.state.gate?.kind).toBe("failure");
+    expect(ended.state.sessionStarted).toBe(true);
+    expect(() => resumeWithInstructions(ended.state, config, " ", ended.state.gate!.id)).toThrow("Write the instructions.");
+    const resumed = resumeWithInstructions(ended.state, config, "Use the cache", ended.state.gate!.id);
+    expect(beginStep(advance(resumed.state, config).state, config)!.spawn.prompt).toContain("Use the cache");
+    const retried = retryStep(ended.state, config, ended.state.gate!.id);
+    expect(beginStep(advance(retried.state, config).state, config)!.spawn.step).toBe("task");
+  });
+
+  it("stops a run the app left mid-turn or between turns at a failure gate, and leaves a finished one", () => {
+    const config = oneTask();
+    const begun = beginStep(advance(newEngine(config).state, config).state, config)!;
+    expect(interrupt(begun.state, config).state.gate?.kind).toBe("failure");
+    const between = advance(newEngine(config).state, config).state;
+    expect(interrupt(between, config).state.gate?.text).toMatch(/Retry to go on/);
+    const done = drive(config, newEngine(config).state).state;
+    expect(interrupt(done, config).effects).toEqual([]);
+    expect(pause(done, config).effects).toEqual([]);
+    expect(resume(done, config).effects).toEqual([]);
+  });
+
+  it("refuses changes with nothing before the gate to redo, and a stop on a gate that closed", () => {
+    const config = feature();
+    const run = drive(config, newEngine(config).state);
+    expect(() => requestChanges(run.state, config, " ", run.state.gate!.id)).toThrow("Say what should change.");
+    expect(() => stopRun(run.state, config, "g99")).toThrow();
+    const skippedGrill = feature({ skip: { grill: true } });
+    const atGate = drive(skippedGrill, newEngine(skippedGrill).state).state;
+    expect(() => requestChanges(atGate, skippedGrill, "More", atGate.gate!.id)).toThrow(/nothing to change/);
+  });
+
+  it("names an event prompt's trigger, and sends the phone what its setting asks for", () => {
+    const config = withEvent("after:task");
+    expect(eventStartText(config, "post", "run:finish")).toContain("Post it");
+    expect(eventStartText(config, "gone", "run:finish")).toContain("“gone”");
+    expect([phoneWants("none", "finish"), phoneWants("finish", "gate"), phoneWants("finish", "failure"), phoneWants("all", "gate")]).toEqual([false, false, true, true]);
   });
 });

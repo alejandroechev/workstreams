@@ -197,7 +197,6 @@ pub fn pipeline_start(
             Ok(changed(&run, notices, "created"))
         }
         "manual" | "schedule" => {
-            pipelines::set_config(context.db, &workstream, &config).map_err(pipeline_error)?;
             let frequency = if when == "schedule" {
                 Some(frequency.ok_or_else(|| {
                     AgentError::new(
@@ -209,9 +208,10 @@ pub fn pipeline_start(
             } else {
                 None
             };
-            let saved = crate::pipeline_schedule::set_schedule(
+            let saved = crate::pipeline_schedule::configure(
                 context.db,
                 &workstream,
+                &config,
                 frequency.as_ref(),
                 now,
             )

@@ -76,7 +76,7 @@ export function PipelineSetupForm({ templates, value, onChange, startFrom = fals
           )}
         </label>
       ))}
-      {startFrom && template && template.steps.length > 1 && (
+      {startFrom && value.when === "now" && template && template.steps.length > 1 && (
         <div data-testid="pipeline-start-from" style={label}>
           Start from
           <ol style={{ margin: 0, paddingLeft: 18, display: "flex", flexDirection: "column", gap: 2 }}>
@@ -108,7 +108,7 @@ export function PipelineSetupForm({ templates, value, onChange, startFrom = fals
           {(Object.keys(WHEN_LABELS) as PipelineWhen[]).map((when) => (
             <label key={when} style={{ display: "inline-flex", gap: 4, alignItems: "center", cursor: "pointer" }}>
               <input type="radio" data-testid={`pipeline-when-${when}`} name="pipeline-when" checked={value.when === when}
-                onChange={() => onChange({ ...value, when })} />
+                onChange={() => onChange({ ...value, when, startAt: when === "now" ? value.startAt : null })} />
               {WHEN_LABELS[when]}
             </label>
           ))}

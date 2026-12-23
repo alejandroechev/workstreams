@@ -48,6 +48,7 @@ export function setupProblem(setup: PipelineSetup, entries: TemplateEntry[]): st
   const empty = template.inputs.find((i) => !(setup.inputs[i.id] ?? "").trim());
   if (empty) return `Fill in ${empty.label}.`;
   if (setup.startAt && !template.steps.some((s) => s.id === setup.startAt)) return `The template has no step “${setup.startAt}”.`;
+  if (setup.startAt && setup.when !== "now") return "Starting from a later step needs the run to start now.";
   return setup.when === "schedule" ? validateFrequency(setup.frequency) : null;
 }
 
@@ -59,18 +60,19 @@ export function configOf(setup: PipelineSetup, entries: TemplateEntry[]): Pipeli
 }
 
 export interface SetupPort {
-  setSettings(workstreamId: string, config: PipelineConfig): Promise<void>;
+  configure(workstreamId: string, config: PipelineConfig, frequency: ScheduleFrequency | null): Promise<unknown>;
   start(workstreamId: string, config: PipelineConfig, startAt?: string | null): Promise<PipelineRun>;
-  setSchedule(workstreamId: string, frequency: ScheduleFrequency | null): Promise<unknown>;
 }
 
-/** Stores the pipeline, then starts it now or schedules it; the run, if one started. */
+/**
+ * Stores the pipeline with its schedule (or none), then starts it now; the
+ * run, if one started. Starting from a later step (C3) belongs to a run
+ * that starts now: a manual or scheduled run always starts at the first step.
+ */
 export async function applySetup(port: SetupPort, workstreamId: string, setup: PipelineSetup, entries: TemplateEntry[]): Promise<PipelineRun | null> {
   const problem = setupProblem(setup, entries);
   if (problem) throw new Error(problem);
   const config = configOf(setup, entries);
-  await port.setSettings(workstreamId, config);
-  if (setup.when === "schedule") await port.setSchedule(workstreamId, setup.frequency);
-  else await port.setSchedule(workstreamId, null).catch(() => undefined);
+  await port.configure(workstreamId, config, setup.when === "schedule" ? setup.frequency : null);
   return setup.when === "now" ? port.start(workstreamId, config, setup.startAt) : null;
 }

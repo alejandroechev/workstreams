@@ -57,6 +57,9 @@ export class TauriPipelines implements PipelinesPort {
   killStep(id: string, execution: number): Promise<PipelineRun> {
     return invoke<PipelineRun>("pipeline_kill_step", { id, execution });
   }
+  configure(workstreamId: string, config: PipelineConfig, frequency: ScheduleFrequency | null): Promise<PipelineSettings> {
+    return invoke<PipelineSettings>("pipeline_configure", { workstreamId, config, frequency });
+  }
   setSchedule(workstreamId: string, frequency: ScheduleFrequency | null): Promise<PipelineSettings> {
     return invoke<PipelineSettings>("pipeline_set_schedule", { workstreamId, frequency });
   }
@@ -66,7 +69,7 @@ export class TauriPipelines implements PipelinesPort {
   runNow(workstreamId: string): Promise<PipelineRun> {
     return invoke<PipelineRun>("pipeline_run_now", { workstreamId });
   }
-  phoneReply(workstreamId: string, text: string, gateId: string | null): Promise<PipelineRun> {
-    return invoke<PipelineRun>("pipeline_phone_reply", { workstreamId, text, gateId });
+  phoneReply(workstreamId: string, text: string, gateId: string | null, runId?: string | null): Promise<PipelineRun> {
+    return invoke<PipelineRun>("pipeline_phone_reply", { workstreamId, text, gateId, runId: runId === undefined ? undefined : runId ?? "" });
   }
 }

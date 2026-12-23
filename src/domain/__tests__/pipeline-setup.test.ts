@@ -7,7 +7,7 @@ const entries: TemplateEntry[] = [
   { id: "broken", name: "broken", builtin: false, path: "x", template: null, errors: ["steps: required"] },
 ];
 
-const port = () => ({ setSettings: vi.fn(async () => {}), start: vi.fn(async () => ({ id: "r1" }) as never), setSchedule: vi.fn(async () => ({})) });
+const port = () => ({ configure: vi.fn(async () => ({})), start: vi.fn(async () => ({ id: "r1" }) as never) });
 
 describe("pipeline setup", () => {
   it("preselects One task, and carries a brief into the chosen template's main input", () => {
@@ -25,6 +25,8 @@ describe("pipeline setup", () => {
     expect(setupProblem({ ...defaultSetup({ prompt: "Go" }), startAt: "nope" }, entries)).toMatch(/nope/);
     expect(setupProblem({ ...defaultSetup({ prompt: "Go" }), when: "schedule", frequency: { kind: "interval", minutes: 1 } }, entries)).toMatch(/5 minutes/);
     expect(setupProblem(defaultSetup({ prompt: "Go" }), entries)).toBeNull();
+    // Starting at a later step is for a run that starts now; Run and schedules start at the first.
+    expect(setupProblem({ ...defaultSetup({ prompt: "Go" }), startAt: "task", when: "manual" }, entries)).toMatch(/start now/);
     expect(() => configOf({ ...defaultSetup(), templateId: "broken" }, entries)).toThrow();
   });
 
@@ -35,11 +37,11 @@ describe("pipeline setup", () => {
     const manual = port();
     expect(await applySetup(manual, "w", { ...defaultSetup({ prompt: "Go" }), when: "manual" }, entries)).toBeNull();
     expect(manual.start).not.toHaveBeenCalled();
-    expect(manual.setSettings).toHaveBeenCalled();
+    expect(manual.configure).toHaveBeenCalledWith("w", expect.objectContaining({ inputs: { prompt: "Go" } }), null);
     const scheduled = port();
     const frequency = { kind: "interval", minutes: 30 } as const;
     await applySetup(scheduled, "w", { ...defaultSetup({ prompt: "Go" }), when: "schedule", frequency }, entries);
-    expect(scheduled.setSchedule).toHaveBeenCalledWith("w", frequency);
+    expect(scheduled.configure).toHaveBeenCalledWith("w", expect.anything(), frequency);
     expect(scheduled.start).not.toHaveBeenCalled();
     await expect(applySetup(port(), "w", defaultSetup(), entries)).rejects.toThrow("Fill in Prompt.");
   });

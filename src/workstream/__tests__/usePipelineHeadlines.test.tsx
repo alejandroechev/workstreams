@@ -12,10 +12,13 @@ const run = (workstreamId: string, status: PipelineRun["status"], createdAt: num
     engine: { status, steps, queue: [], gate: null, running: null, sessionStarted: true, gateSeq: 0, execution: 0, activations: {}, activationSeq: 0 } }) as unknown as PipelineRun;
 
 describe("pipelineGates", () => {
-  it("gives each live run's open gate", () => {
+  it("gives each live run and its open gate", () => {
     const waiting = run("a", "waiting", 2);
     (waiting.engine as unknown as { gate: { id: string } }).gate = { id: "g4" };
-    expect([...pipelineGates([waiting, run("b", "running", 1), run("c", "done", 3)])]).toEqual([["a", "g4"], ["b", null]]);
+    expect([...pipelineGates([waiting, run("b", "running", 1), run("c", "done", 3)])]).toEqual([
+      ["a", { runId: "a-2", gateId: "g4" }],
+      ["b", { runId: "b-1", gateId: null }],
+    ]);
   });
 });
 
@@ -35,6 +38,6 @@ describe("pipelineHeadlines", () => {
     const port = { runs: vi.fn(async () => [run("a", "failed", 1)]) };
     const { result } = renderHook(() => usePipelineHeadlines(port));
     await waitFor(() => expect(result.current.headlines.get("a")).toBe("Failed"));
-    expect(result.current.gates.get("a")).toBeNull();
+    expect(result.current.gates.get("a")).toEqual({ runId: "a-1", gateId: null });
   });
 });

@@ -72,6 +72,29 @@ pub(crate) fn pipeline_set_settings(
     pipelines::set_config(&db, &workstream_id, &config)
 }
 
+/// Saves the settings and the schedule together (applying the setup form).
+#[tauri::command]
+pub(crate) fn pipeline_configure(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workstream_id: String,
+    config: Config,
+    frequency: Option<serde_json::Value>,
+) -> Result<Pipeline, String> {
+    let p = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        crate::pipeline_schedule::configure(
+            &db,
+            &workstream_id,
+            &config,
+            frequency.as_ref(),
+            pipelines::now_ms(),
+        )?
+    };
+    announce(&app, vec![Notice::Workstreams]);
+    Ok(p)
+}
+
 /// Which earlier steps' files already exist in the workstream's session (C3).
 #[tauri::command]
 pub(crate) fn pipeline_existing_files(
@@ -379,6 +402,7 @@ pub(crate) fn pipeline_phone_reply(
     workstream_id: String,
     text: String,
     gate_id: Option<String>,
+    run_id: Option<String>,
 ) -> Result<PipelineRun, String> {
     let mut notices = vec![];
     let run = {
@@ -389,6 +413,7 @@ pub(crate) fn pipeline_phone_reply(
             &workstream_id,
             &text,
             gate_id.as_deref(),
+            run_id.as_deref(),
             &mut notices,
         )?
     };

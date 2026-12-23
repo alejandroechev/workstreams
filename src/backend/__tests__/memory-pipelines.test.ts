@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MemoryBackend } from "../memory-backend";
-import { pipelineNote, SESSION_BUSY, GATE_REQUIRED } from "../memory-pipelines";
+import { pipelineNote, SESSION_BUSY, GATE_REQUIRED, STALE_RUN } from "../memory-pipelines";
 import { BUILTIN_TEMPLATES, defaultConfig, type PipelineConfig } from "../../domain/pipelines";
 import { STALE_GATE } from "../../domain/pipeline-engine";
 
@@ -231,6 +231,54 @@ describe("memory pipelines (mirror of pipelines.rs)", () => {
     const tile = (await backend.listTiles(ws.id))[0];
     await backend.updateTileConfig(tile.id, JSON.stringify({ pair: { sessionId: "11111111-1111-4111-8111-111111111111" } }));
     expect(p.sessionOf(ws.id, true)).toBe("11111111-1111-4111-8111-111111111111");
+  });
+});
+
+describe("memory pipelines: mode, archive and settings guards", () => {
+  it("runs and goes on only in Pipeline mode, and never for an archived workstream", async () => {
+    const { backend, ws, p } = await setup("conversation", "copilot_session");
+    await expect(p.start(ws.id, oneTask())).rejects.toThrow(/Conversation mode/);
+    (await backend.listWorkstreams()).find((w) => w.id === ws.id)!.mode = "pipeline";
+    p.setScript([{ step: "task", outcome: "hold" }]);
+    const run = await p.start(ws.id, oneTask());
+    await until(() => p.spawnLog(run.id).length, (n) => n === 1);
+    p.release(run.id);
+    await until(() => runOf(p, run.id), (r) => r.status === "done");
+    const second = await p.start(ws.id, oneTask("Again"));
+    await backend.updateWorkstream(ws.id, { status: "archived" });
+    expect((await runOf(p, second.id)).status).toBe("stopped");
+    await expect(p.start(ws.id, oneTask())).rejects.toThrow(/archived/);
+  });
+
+  it("refuses to go on with a paused run while the workstream is in another mode", async () => {
+    const { backend, ws, p } = await setup();
+    p.setScript([{ step: "task", outcome: "hold" }]);
+    const run = await p.start(ws.id, oneTask());
+    await until(() => p.spawnLog(run.id).length, (n) => n === 1);
+    p.release(run.id);
+    await p.pauseForSwitch(ws.id).catch(() => false);
+    (await backend.listWorkstreams()).find((w) => w.id === ws.id)!.mode = "conversation";
+    await expect(p.continueRun(run.id)).rejects.toThrow(/another mode/);
+  });
+
+  it("saves settings and schedule together, or neither", async () => {
+    const { ws, p } = await setup();
+    await p.configure(ws.id, oneTask(), { kind: "interval", minutes: 30 });
+    await expect(p.configure(ws.id, oneTask("Other"), { kind: "interval", minutes: 1 })).rejects.toThrow(/5 minutes/);
+    const kept = (await p.settings(ws.id))!;
+    expect(kept.config.inputs.prompt).toBe("Summarise the PRs");
+    expect(kept.frequency).toEqual({ kind: "interval", minutes: 30 });
+    expect((await p.configure(ws.id, oneTask("Other"), null)).frequency).toBeNull();
+  });
+
+  it("stops a run mid-turn from the phone, and refuses a reply meant for another run", async () => {
+    const { ws, p } = await setup();
+    p.setScript([{ step: "task", outcome: "hold" }]);
+    const run = await p.start(ws.id, oneTask());
+    await until(() => p.spawnLog(run.id).length, (n) => n === 1);
+    await expect(p.phoneReply(ws.id, "stop", null, "an-older-run")).rejects.toThrow(STALE_RUN);
+    await expect(p.phoneReply(ws.id, "approve", "g1", null)).rejects.toThrow(STALE_RUN);
+    expect((await p.phoneReply(ws.id, "Stop.", null, run.id)).status).toBe("stopped");
   });
 });
 

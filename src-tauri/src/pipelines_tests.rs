@@ -6,10 +6,10 @@ fn db() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     crate::db::init_db(&conn).unwrap();
     conn.execute_batch(
-        "INSERT INTO workstreams (id, name, directory, created_at, updated_at) VALUES ('w1', 'research', '/work', 'x', 'x');
+        "INSERT INTO workstreams (id, name, directory, mode, created_at, updated_at) VALUES ('w1', 'research', '/work', 'pipeline', 'x', 'x');
          INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at)
            VALUES ('t1', 'w1', 'pipeline', '{}', 'x', 'x');
-         INSERT INTO workstreams (id, name, directory, created_at, updated_at) VALUES ('w2', 'pairing', '/pair', 'x', 'x');
+         INSERT INTO workstreams (id, name, directory, mode, created_at, updated_at) VALUES ('w2', 'pairing', '/pair', 'pairing', 'x', 'x');
          INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at)
            VALUES ('t2', 'w2', 'pair_pilot', '{\"pair\":{\"sessionId\":\"11111111-1111-4111-8111-111111111111\"}}', 'x', 'x');",
     )
@@ -109,8 +109,12 @@ fn a_run_drives_the_workstreams_own_session_giving_it_one_when_it_has_none() {
         !run.engine.session_started,
         "a new session is created by the first turn"
     );
-    // A pairing workstream's session is Pair Pilot's.
-    let paired = start(
+    // A pairing workstream's session is Pair Pilot's, and it runs no pipeline until switched.
+    assert_eq!(
+        session_of(&conn, "w2").unwrap(),
+        "11111111-1111-4111-8111-111111111111"
+    );
+    let refused = start(
         &conn,
         &root,
         "w2",
@@ -118,9 +122,24 @@ fn a_run_drives_the_workstreams_own_session_giving_it_one_when_it_has_none() {
         None,
         "manual",
         &mut vec![],
+    );
+    assert!(refused.unwrap_err().contains("Pairing mode"));
+    conn.execute(
+        "UPDATE workstreams SET status = 'archived' WHERE id = 'w1'",
+        [],
     )
     .unwrap();
-    assert_eq!(paired.session_id, "11111111-1111-4111-8111-111111111111");
+    act(&conn, &run.id, Action::Stop, None, &mut vec![]).unwrap();
+    let archived = start(
+        &conn,
+        &root,
+        "w1",
+        one_task("Go"),
+        None,
+        "manual",
+        &mut vec![],
+    );
+    assert!(archived.unwrap_err().contains("archived"));
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -276,6 +295,156 @@ fn switching_away_pauses_the_run_and_switching_back_goes_on() {
     let resumed = continue_after_switch(&db.lock().unwrap(), "w1", &mut vec![]).unwrap();
     assert_eq!(resumed.as_deref(), Some(run.id.as_str()));
     assert!(runtime.next_turn(&run.id).is_some(), "the next step starts");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_refused_switch_changes_nothing_and_a_stale_config_keeps_the_session() {
+    let conn = db();
+    let root = temp_root();
+    let mut run = start(
+        &conn,
+        &root,
+        "w1",
+        one_task("A"),
+        None,
+        "manual",
+        &mut vec![],
+    )
+    .unwrap();
+    engine::advance(&mut run.engine, &run.config);
+    engine::begin_step(&mut run.engine, &run.config).unwrap();
+    save(&conn, &mut run).unwrap();
+    // Mid-step: refused, and neither the tile, the mode nor the run changed.
+    let error = set_mode(&conn, "w1", "t1", "conversation", "{}", &mut vec![]).unwrap_err();
+    assert_eq!(error, engine::BUSY);
+    assert_eq!(mode_of(&conn, "w1").unwrap(), "pipeline");
+    let tile_type: String = conn
+        .query_row("SELECT tile_type FROM tiles WHERE id = 't1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(tile_type, "pipeline");
+    assert!(!get(&conn, &run.id).unwrap().unwrap().engine.paused);
+    // Between steps, a config built from the tile as it was before the run
+    // gave it a session still names that session.
+    let mut run = get(&conn, &run.id).unwrap().unwrap();
+    engine::complete_step(
+        &mut run.engine,
+        &run.config,
+        Outcome::Ok {
+            answer: Some("Done.".into()),
+        },
+    );
+    save(&conn, &mut run).unwrap();
+    set_mode(
+        &conn,
+        "w1",
+        "t1",
+        "conversation",
+        "{\"cwd\":\"/work\"}",
+        &mut vec![],
+    )
+    .unwrap();
+    let config = tile_config(&conn, "t1");
+    assert_eq!(config["copilot_session_id"], run.session_id.as_str());
+    assert_eq!(config["cwd"], "/work");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn the_phone_stops_a_run_mid_turn_and_a_reply_for_another_run_is_refused() {
+    let conn = db();
+    let root = temp_root();
+    let mut run = start(
+        &conn,
+        &root,
+        "w1",
+        one_task("A"),
+        None,
+        "manual",
+        &mut vec![],
+    )
+    .unwrap();
+    engine::advance(&mut run.engine, &run.config);
+    engine::begin_step(&mut run.engine, &run.config).unwrap();
+    save(&conn, &mut run).unwrap();
+    let stale = phone_reply_to_workstream(
+        &conn,
+        &root,
+        "w1",
+        "stop",
+        None,
+        Some("an-older-run"),
+        &mut vec![],
+    );
+    assert_eq!(stale.unwrap_err(), STALE_RUN);
+    let none_seen = phone_reply_to_workstream(
+        &conn,
+        &root,
+        "w1",
+        "approve",
+        Some("g1"),
+        Some(""),
+        &mut vec![],
+    );
+    assert_eq!(none_seen.unwrap_err(), STALE_RUN);
+    let stopped = phone_reply_to_workstream(
+        &conn,
+        &root,
+        "w1",
+        "Stop.",
+        None,
+        Some(&run.id),
+        &mut vec![],
+    )
+    .unwrap();
+    assert_eq!(stopped.status, "stopped");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn archiving_or_deleting_stops_the_current_run() {
+    let conn = db();
+    let root = temp_root();
+    let run = start(
+        &conn,
+        &root,
+        "w1",
+        one_task("A"),
+        None,
+        "manual",
+        &mut vec![],
+    )
+    .unwrap();
+    stop_for_workstream(&conn, "w1").unwrap();
+    assert_eq!(get(&conn, &run.id).unwrap().unwrap().status, "stopped");
+    stop_for_workstream(&conn, "w1").unwrap();
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_paused_run_goes_on_only_in_pipeline_mode() {
+    let conn = db();
+    let root = temp_root();
+    let run = start(
+        &conn,
+        &root,
+        "w1",
+        one_task("A"),
+        None,
+        "manual",
+        &mut vec![],
+    )
+    .unwrap();
+    pause_for_switch(&conn, "w1", &mut vec![]).unwrap();
+    conn.execute(
+        "UPDATE workstreams SET mode = 'conversation' WHERE id = 'w1'",
+        [],
+    )
+    .unwrap();
+    let refused = act(&conn, &run.id, Action::Continue, None, &mut vec![]);
+    assert!(refused.unwrap_err().contains("another mode"));
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -675,24 +844,32 @@ fn a_phone_reply_in_the_workstream_thread_runs_now_or_acts_on_the_run() {
     let conn = db();
     let root = temp_root();
     assert!(
-        phone_reply_to_workstream(&conn, &root, "w1", "run now", None, &mut vec![])
+        phone_reply_to_workstream(&conn, &root, "w1", "run now", None, None, &mut vec![])
             .unwrap_err()
             .contains("no pipeline")
     );
     set_config(&conn, "w1", &one_task("Summarise")).unwrap();
-    assert!(
-        phone_reply_to_workstream(&conn, &root, "w1", "approve", Some("g1"), &mut vec![])
-            .unwrap_err()
-            .contains("run now")
-    );
-    let run = phone_reply_to_workstream(&conn, &root, "w1", "Run now.", None, &mut vec![]).unwrap();
+    assert!(phone_reply_to_workstream(
+        &conn,
+        &root,
+        "w1",
+        "approve",
+        Some("g1"),
+        None,
+        &mut vec![]
+    )
+    .unwrap_err()
+    .contains("run now"));
+    let run =
+        phone_reply_to_workstream(&conn, &root, "w1", "Run now.", None, None, &mut vec![]).unwrap();
     assert_eq!(run.trigger, "manual");
     assert!(
-        phone_reply_to_workstream(&conn, &root, "w1", "run now", None, &mut vec![])
+        phone_reply_to_workstream(&conn, &root, "w1", "run now", None, None, &mut vec![])
             .unwrap_err()
             .contains("already running")
     );
-    let stopped = phone_reply_to_workstream(&conn, &root, "w1", "stop", Some("g1"), &mut vec![]);
+    let stopped =
+        phone_reply_to_workstream(&conn, &root, "w1", "stop", Some("g1"), None, &mut vec![]);
     assert!(stopped.is_err(), "a stale gate is refused");
     assert_eq!(workstream_of_thread("pipeline:w1"), Some("w1"));
     assert_eq!(workstream_of_thread("tile-1"), None);

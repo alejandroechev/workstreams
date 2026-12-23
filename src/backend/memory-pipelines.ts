@@ -133,6 +133,9 @@ export function pipelineNote(config: PipelineConfig, step: string): string {
   return `[Workstreams: this workstream just switched to Pipeline mode. You are running unattended as step ${n} of ${ids.length} of the ${config.template.name} pipeline: ${stepLabel(config, step)}. The interactive CLI's and Pair Pilot's tools are not available here.]`;
 }
 
+/** As pipelines::STALE_RUN. */
+export const STALE_RUN = "That run has moved on since the phone saw it. Look at it again.";
+
 export class MemoryPipelines implements PipelinesPort {
   private runsById = new Map<string, PipelineRun>();
   private logs = new Map<string, PipelineRunLogEntry[]>();
@@ -307,6 +310,22 @@ export class MemoryPipelines implements PipelinesPort {
     return structuredClone(p);
   }
 
+  /** Settings and schedule together (`pipeline_schedule::configure`). */
+  async configure(workstreamId: string, config: PipelineConfig, frequency: ScheduleFrequency | null): Promise<PipelineSettings> {
+    if (frequency) {
+      const problem = validateFrequency(frequency);
+      if (problem) throw new Error(problem);
+    }
+    await this.setSettings(workstreamId, config);
+    return this.setSchedule(workstreamId, frequency);
+  }
+
+  /** Archived or deleted (`pipelines::stop_for_workstream`): its run stops. */
+  async stopForWorkstream(workstreamId: string): Promise<void> {
+    const run = this.current(workstreamId);
+    if (run) await this.stop(run.id);
+  }
+
   async pauseSchedule(workstreamId: string, paused: boolean): Promise<void> {
     const p = this.settingsByWs.get(workstreamId);
     if (!p) throw new Error("This workstream has no pipeline.");
@@ -386,6 +405,9 @@ export class MemoryPipelines implements PipelinesPort {
     const ws = this.host.workstream(workstreamId);
     if (!ws) throw new Error(`No workstream ${workstreamId}`);
     if (!ws.directory?.trim()) throw new Error("This workstream has no folder to work in.");
+    if (ws.status === "archived") throw new Error("This workstream is archived: restore it to run its pipeline.");
+    const mode = ws.mode ?? "conversation";
+    if (mode !== "pipeline") throw new Error(`This workstream is in ${MODE_LABELS[mode]} mode: switch it to Pipeline to run its pipeline.`);
     if (startAt && !input.template.steps.some((s) => s.id === startAt)) throw new Error(`The template has no step “${startAt}”.`);
     const config = structuredClone(input);
     const session = this.sessionOf(workstreamId, true)!;
@@ -398,8 +420,8 @@ export class MemoryPipelines implements PipelinesPort {
     };
     this.runsById.set(run.id, run);
     this.log(run.id, first, "config", `Started “${config.template.name}” in ${run.directory}${trigger === "schedule" ? " on its schedule" : ""}.`);
-    await this.applyEffects(run, started.effects);
     await this.setSettings(workstreamId, config);
+    await this.applyEffects(run, started.effects);
     this.announce(run.id);
     this.kick(run.id);
     return structuredClone(run);
@@ -445,7 +467,11 @@ export class MemoryPipelines implements PipelinesPort {
     });
   }
   continueRun(id: string) {
-    return this.act(id, (run) => this.take(run, resume(run.engine, run.config)));
+    const run = this.require(id);
+    if ((this.host.workstream(run.workstreamId)?.mode ?? "conversation") !== "pipeline") {
+      return Promise.reject(new Error("This workstream is in another mode: switch it to Pipeline and the run goes on."));
+    }
+    return this.act(id, (r) => this.take(r, resume(r.engine, r.config)));
   }
   updateConfig(id: string, next: PipelineConfig) {
     return this.act(id, (run) => {
@@ -469,12 +495,13 @@ export class MemoryPipelines implements PipelinesPort {
 
   async phoneReplyToRun(id: string, text: string, gateId?: string | null): Promise<PipelineRun> {
     const run = this.require(id);
-    if (!gateId) throw new Error("This reply doesn't say which gate it answers: reply to the run's latest message.");
     const word = text.trim().replace(/[.!]+$/, "").toLowerCase();
+    // Stop works mid-turn too; with a gate named, only while that gate is open.
     if (word === "stop") {
-      if (run.engine.gate?.id !== gateId) throw new Error(STALE_GATE);
+      if (gateId && run.engine.gate?.id !== gateId) throw new Error(STALE_GATE);
       return this.stop(id);
     }
+    if (!gateId) throw new Error("This reply doesn't say which gate it answers: reply to the run's latest message.");
     const kind = run.engine.gate?.kind;
     if (kind === "question") return this.answer(id, text.trim(), gateId);
     if (kind === "approve") {
@@ -485,9 +512,11 @@ export class MemoryPipelines implements PipelinesPort {
   }
 
   /** A reply in the workstream's phone thread (`phone_reply_to_workstream`). */
-  async phoneReply(workstreamId: string, text: string, gateId: string | null): Promise<PipelineRun> {
+  async phoneReply(workstreamId: string, text: string, gateId: string | null, runId?: string | null): Promise<PipelineRun> {
     const word = text.trim().replace(/[.!]+$/, "").toLowerCase();
     const run = this.current(workstreamId);
+    // The phone saw another run (or none): the reply was meant for something that is gone.
+    if (runId !== undefined && word !== "run now" && (run?.id ?? null) !== runId) throw new Error(STALE_RUN);
     if (run && word === "run now") throw new Error(`It is already running: ${runHeadline(run)}.`);
     if (run) return this.phoneReplyToRun(run.id, text, gateId);
     if (word !== "run now") throw new Error("No run is going: reply “run now” to start one.");

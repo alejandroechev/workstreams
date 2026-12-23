@@ -667,6 +667,17 @@ fn copilot_command(conn: &Connection, workstream: &str) -> Result<Option<String>
 
 /// The Copilot session the workstream's main tile holds, giving it one when
 /// it has none yet: every mode drives this session (A2).
+/// The session id a main tile's config names, whatever its type.
+fn session_in(config: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(config).ok()?;
+    value["copilot_session_id"]
+        .as_str()
+        .or_else(|| value["resume_by_id"].as_str())
+        .or_else(|| value["pair"]["sessionId"].as_str())
+        .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+        .map(str::to_string)
+}
+
 pub fn session_of(conn: &Connection, workstream: &str) -> Result<String, String> {
     let (tile, kind, config) = main_tile(conn, workstream)?
         .ok_or("This workstream has no Conversation, Pairing or Pipeline tile.")?;
@@ -745,15 +756,24 @@ pub fn start(
     if current(conn, workstream)?.is_some() {
         return Err("This workstream's pipeline is already running. Stop that run first.".into());
     }
-    let directory: Option<String> = conn
+    let (directory, mode, status): (Option<String>, String, String) = conn
         .query_row(
-            "SELECT directory FROM workstreams WHERE id = ?1",
+            "SELECT directory, mode, status FROM workstreams WHERE id = ?1",
             [workstream],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("No workstream {workstream}"))?;
+    if status == "archived" {
+        return Err("This workstream is archived: restore it to run its pipeline.".into());
+    }
+    if mode != "pipeline" {
+        return Err(format!(
+            "This workstream is in {} mode: switch it to Pipeline to run its pipeline.",
+            mode_label(&mode)
+        ));
+    }
     let directory = directory
         .filter(|d| !d.trim().is_empty())
         .ok_or("This workstream has no folder to work in.")?;
@@ -799,8 +819,8 @@ pub fn start(
     append_log(&tx, &run.id, &first, "config", &start_text, &[])?;
     store_effects(&tx, &run, &effects, notices, &mut vec![])?;
     save(&tx, &mut run)?;
+    set_config(&tx, workstream, &config)?;
     tx.commit().map_err(|e| e.to_string())?;
-    set_config(conn, workstream, &config)?;
     notices.push(Notice::Run(run.id.clone()));
     Ok(run)
 }
@@ -833,6 +853,11 @@ pub fn act(
     notices: &mut Vec<Notice>,
 ) -> Result<PipelineRun, String> {
     let mut run = require(conn, id)?;
+    if action == Action::Continue && mode_of(conn, &run.workstream_id)? != "pipeline" {
+        return Err(
+            "This workstream is in another mode: switch it to Pipeline and the run goes on.".into(),
+        );
+    }
     let expected = expected_gate.filter(|g| !g.is_empty());
     let gate_bound = !matches!(
         action,
@@ -990,19 +1015,21 @@ pub fn phone_reply(
     notices: &mut Vec<Notice>,
 ) -> Result<PipelineRun, String> {
     let run = require(conn, id)?;
-    let Some(gate) = gate.filter(|g| !g.is_empty()) else {
+    let gate = gate.filter(|g| !g.is_empty());
+    let word = text.trim().trim_end_matches(['.', '!']).to_lowercase();
+    // Stop works mid-turn too; with a gate named, only while that gate is open.
+    if word == "stop" {
+        if gate.is_some() && run.engine.gate.as_ref().map(|g| g.id.as_str()) != gate {
+            return Err(engine::STALE_GATE.into());
+        }
+        return act(conn, id, Action::Stop, None, notices);
+    }
+    let Some(gate) = gate else {
         return Err(
             "This reply doesn't say which gate it answers: reply to the run's latest message."
                 .into(),
         );
     };
-    let word = text.trim().trim_end_matches(['.', '!']).to_lowercase();
-    if word == "stop" {
-        if run.engine.gate.as_ref().map(|g| g.id.as_str()) != Some(gate) {
-            return Err(engine::STALE_GATE.into());
-        }
-        return act(conn, id, Action::Stop, None, notices);
-    }
     match run.engine.gate.as_ref().map(|g| g.kind.as_str()) {
         Some("question") => act(
             conn,
@@ -1017,19 +1044,31 @@ pub fn phone_reply(
     }
 }
 
+pub const STALE_RUN: &str = "That run has moved on since the phone saw it. Look at it again.";
+
 /// A reply in a Pipeline workstream's phone thread: "run now" starts its
 /// saved pipeline when none is going; otherwise it answers, approves or stops
-/// the current run (`phone_reply`). Returns the run it started or acted on.
+/// the current run (`phone_reply`). `expected_run`: the run the phone saw
+/// (`Some("")`: none was going); a reply meant for another run is refused,
+/// since gate ids start again in every run. Returns the run it started or acted on.
 pub fn phone_reply_to_workstream(
     conn: &Connection,
     session_root: &Path,
     workstream: &str,
     text: &str,
     gate: Option<&str>,
+    expected_run: Option<&str>,
     notices: &mut Vec<Notice>,
 ) -> Result<PipelineRun, String> {
     let word = text.trim().trim_end_matches(['.', '!']).to_lowercase();
-    match current(conn, workstream)? {
+    let now_current = current(conn, workstream)?;
+    if let Some(expected) = expected_run {
+        let seen = now_current.as_ref().map(|r| r.id.as_str()).unwrap_or("");
+        if word != "run now" && seen != expected {
+            return Err(STALE_RUN.into());
+        }
+    }
+    match now_current {
         Some(run) if word == "run now" => Err(format!(
             "It is already running: {}.",
             engine::headline(&run.status, &run.engine, &run.config)
@@ -1106,6 +1145,15 @@ pub fn pause_for_switch(
 ) -> Result<(), String> {
     if let Some(run) = current(conn, workstream)? {
         act(conn, &run.id, Action::Pause, None, notices)?;
+    }
+    Ok(())
+}
+
+/// Archived or deleted: its current run stops, and a running step's process
+/// tree is killed, so nothing goes on working for a workstream that is gone.
+pub fn stop_for_workstream(conn: &Connection, workstream: &str) -> Result<(), String> {
+    if let Some(run) = current(conn, workstream)? {
+        act(conn, &run.id, Action::Stop, None, &mut vec![])?;
     }
     Ok(())
 }
@@ -1190,33 +1238,61 @@ pub fn set_mode(
     if mode == "pipeline" {
         config["switch_note"] = serde_json::json!(true);
     }
-    let mut inner = vec![];
-    // Paused first (refused mid-turn), then switched; a failed switch undoes the pause.
-    let paused = from == "pipeline" && current(conn, workstream)?.is_some_and(|r| !r.engine.paused);
-    if paused {
-        pause_for_switch(conn, workstream, &mut inner)?;
-    }
-    let switched = (|| {
-        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        crate::db::switch_tile_type(
-            &tx,
-            tile,
-            tile_type,
-            &config.to_string(),
-            &chrono::Utc::now().to_rfc3339(),
-        )?;
-        tx.execute(
-            "UPDATE workstreams SET mode = ?2 WHERE id = ?1",
-            params![workstream, mode],
-        )
+    // The session is the thread's memory: a config built from a stale copy of
+    // the tile must not drop the id the runner gave it.
+    let stored: String = conn
+        .query_row("SELECT config_json FROM tiles WHERE id = ?1", [tile], |r| {
+            r.get(0)
+        })
         .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())
-    })();
-    if let Err(error) = switched {
-        if paused {
-            let _ = continue_after_switch(conn, workstream, &mut inner);
+    if let Some(session) = session_in(&stored).filter(|_| session_in(&config.to_string()).is_none())
+    {
+        if tile_type == "pair_pilot" {
+            if !config["pair"].is_object() {
+                config["pair"] = serde_json::json!({});
+            }
+            config["pair"]["sessionId"] = serde_json::json!(session);
+        } else {
+            config["copilot_session_id"] = serde_json::json!(session);
+            config["resume_by_id"] = serde_json::json!(session);
         }
-        return Err(error);
+    }
+    let mut inner = vec![];
+    let mut phone = vec![];
+    // Paused (refused mid-turn), switched and the mode recorded in one transaction.
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let mut paused = None;
+    if from == "pipeline" {
+        if let Some(mut run) = current(&tx, workstream)?.filter(|r| !r.engine.paused) {
+            let effects = engine::pause(&mut run.engine, &run.config)?;
+            store_effects(&tx, &run, &effects, &mut inner, &mut phone)?;
+            save(&tx, &mut run)?;
+            inner.push(Notice::Run(run.id.clone()));
+            paused = Some(run);
+        }
+    }
+    crate::db::switch_tile_type(
+        &tx,
+        tile,
+        tile_type,
+        &config.to_string(),
+        &chrono::Utc::now().to_rfc3339(),
+    )?;
+    tx.execute(
+        "UPDATE workstreams SET mode = ?2 WHERE id = ?1",
+        params![workstream, mode],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    if let Some(run) = &paused {
+        for text in phone {
+            if let Err(error) = post_phone(conn, run, &text) {
+                eprintln!(
+                    "[pipeline] couldn't post to the phone thread of {}: {error}",
+                    run.id
+                );
+            }
+        }
     }
     let kick = if mode == "pipeline" {
         continue_after_switch(conn, workstream, &mut inner)?

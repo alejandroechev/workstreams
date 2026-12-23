@@ -1,5 +1,6 @@
 import type { TileType } from "../domain/types";
 import { MemoryBackend } from "./memory-backend";
+import { modeOfTile } from "../domain/session-switch";
 
 export interface DemoMemorySeed {
   projects?: Array<{ name: string; directory: string; color?: string; git_remote?: string; copilot_command?: string }>;
@@ -71,6 +72,9 @@ export async function applyDemoSeed(
     await backend.updateLayout(workstream.id, {
       tile_order_json: JSON.stringify(tileIds),
     });
+    // As the native backfill: the workstream is in its main tile's mode.
+    const mode = (item.tiles ?? []).map((t) => modeOfTile(t.type)).find((m) => m !== null);
+    if (mode) await backend.updateWorkstream(workstream.id, { mode });
     if (item.loaded) {
       await backend.setWorkstreamLoaded(workstream.id, true);
     }

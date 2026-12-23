@@ -1347,6 +1347,10 @@ pub fn finish(db: &Connection, workstream_id: &str, kept: &Proposal) -> Result<(
         "ROLLBACK TO finish; RELEASE finish"
     })
     .map_err(err)?;
+    if saved.is_ok() {
+        // Outside the savepoint: stopping commits its own transaction.
+        crate::pipelines::stop_for_workstream(db, workstream_id)?;
+    }
     saved
 }
 

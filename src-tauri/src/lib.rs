@@ -1517,6 +1517,7 @@ fn update_workstream(
         // Archiving pauses its pipeline's schedule; unarchiving leaves it paused.
         if s == "archived" {
             pipeline_schedule::pause_workstream(&db, &id)?;
+            pipelines::stop_for_workstream(&db, &id)?;
         }
     }
     if let Some(d) = description {
@@ -1569,6 +1570,8 @@ fn delete_workstream(state: State<'_, AppState>, id: String) -> Result<(), Strin
         }
     }
 
+    // Its pipeline's step process is killed before its rows go.
+    pipelines::stop_for_workstream(&db, &id)?;
     db.execute("DELETE FROM workstreams WHERE id = ?1", [&id])
         .map_err(|e| format!("DB error: {e}"))?;
     Ok(())
@@ -7615,6 +7618,7 @@ pub fn run() {
             pipeline_commands::pipeline_kill_step,
             pipeline_commands::workstream_set_mode,
             pipeline_commands::pipeline_set_schedule,
+            pipeline_commands::pipeline_configure,
             pipeline_commands::pipeline_pause_schedule,
             pipeline_commands::pipeline_run_now,
             pipeline_commands::pipeline_phone_reply,

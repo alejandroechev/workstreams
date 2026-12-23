@@ -110,7 +110,9 @@ test("switching a mid-turn Pair Pilot to a session tile offers to stop it; the w
   await start(page, { tiles: [pairTile({ speed: 0 })] });
   const id = await tileId(page);
   const [ws] = (await backend(page, "listWorkstreams")) as Array<{ id: string }>;
-  await expect(page.getByTestId(`ws-pairing-${ws!.id}`)).toBeVisible();
+  // In Pairing mode the row's mode icon says so; the separate Pair Pilot badge is for other modes.
+  await expect(page.getByTestId(`ws-mode-${ws!.id}`)).toHaveAttribute("data-mode", "pairing");
+  await expect(page.getByTestId(`ws-pairing-${ws!.id}`)).toHaveCount(0);
   await expect(page.getByTestId("ws-indicator-pairing")).toHaveCount(0);
   await startPairing(page);
   // Waiting on its question, the turn is still open: the dot is green.
@@ -141,6 +143,7 @@ test("switching a mid-turn Pair Pilot to a session tile offers to stop it; the w
   const back = (await tileRow(page, id))!;
   expect(back.type).toBe("copilot_session");
   await expect.poll(async () => (await invokeLog(page)).some((c) => c.cmd === "spawn_copilot_session" && c.args.tileId === id)).toBe(true);
+  await expect(page.getByTestId(`ws-mode-${ws!.id}`)).toHaveAttribute("data-mode", "conversation");
   await expect(page.getByTestId(`ws-pairing-${ws!.id}`)).toHaveCount(0);
   await expect(page.getByTestId("ws-indicator-pairing")).toHaveCount(0);
 });

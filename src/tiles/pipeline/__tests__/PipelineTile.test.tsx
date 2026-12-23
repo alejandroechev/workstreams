@@ -22,6 +22,7 @@ async function setup() {
   const backend = new MemoryBackend();
   const ws = await backend.createWorkstream("digest", "/work");
   const tile = await backend.createTile(ws.id, "pipeline", "Pipeline", "{}");
+  await backend.updateWorkstream(ws.id, { mode: "pipeline" });
   const p = backend.pipelines();
   p.delayMs = 1;
   const view = render(
@@ -35,6 +36,18 @@ async function setup() {
 const feature = () => defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "feature")!, { idea: "Dark mode" });
 
 describe("PipelineTile (ADR 064)", () => {
+  it("reloads the run's messages on every run event, though the run itself didn't change", async () => {
+    const { p, ws } = await setup();
+    p.setScript([{ step: "task", outcome: "hold" }]);
+    await p.start(ws.id, defaultConfig(BUILTIN_TEMPLATES[0], { prompt: "Go" }));
+    await screen.findByTestId("pipeline-steps");
+    await waitFor(() => expect(p.spawnLog().length).toBe(1));
+    const reads = vi.spyOn(p, "run");
+    await waitFor(() => expect(reads).not.toHaveBeenCalled());
+    (window as unknown as { __WS_EMIT__: (e: string, p?: unknown) => void }).__WS_EMIT__("pipeline-run", { id: "x" });
+    await waitFor(() => expect(reads).toHaveBeenCalled());
+  });
+
   it("asks for a pipeline first: One task preselected with its prompt, then starts it now", async () => {
     const { p, ws } = await setup();
     await screen.findByText("Choose a pipeline");

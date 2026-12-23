@@ -823,7 +823,10 @@ export default function App() {
         if (tile) found = { wsId, tile };
       }
       if (!found) throw new SwitchRefused("NOT_LOADED", "That tile's workstream isn't open in the app. Open it, then switch.");
-      const { wsId, tile } = found;
+      const { wsId } = found;
+      // The stored config is the authority: a pipeline's runner may have given the tile its session since it loaded.
+      const stored = (await backend.listTiles(wsId).catch(() => [] as Tile[])).find((t) => t.id === tileId);
+      const tile = stored ? { ...found.tile, tile_type: stored.tile_type, config_json: stored.config_json } : found.tile;
       const workspace = workstreamsRef.current.find((w) => w.id === wsId)?.directory || defaultRootDir();
       const command = commandForWsId(wsId);
       const result = await switchMode(
@@ -2459,8 +2462,11 @@ export default function App() {
       // A reply in a Pipeline workstream's thread: Run now, or its run's gate (ADR 064).
       if (workstreamOfThread(target.tileId)) {
         return replyToPipeline({
-          reply: (ws, text, gate) => backend.pipelines().phoneReply(ws, text, gate),
-          currentGate: async (ws) => (await backend.pipelines().runs(ws)).find((r) => r.status !== "done" && r.status !== "stopped")?.engine.gate?.id ?? null,
+          reply: (ws, text, gate, runId) => backend.pipelines().phoneReply(ws, text, gate, runId),
+          position: async (ws) => {
+            const run = (await backend.pipelines().runs(ws)).find((r) => r.status !== "done" && r.status !== "stopped");
+            return run ? { runId: run.id, gateId: run.engine.gate?.id ?? null } : null;
+          },
         }, target, guard);
       }
       return resumePhoneSession(resumeDeps(), { ...target, guard, requestId, now: Date.now() });

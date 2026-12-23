@@ -688,9 +688,12 @@ export interface PipelinesPort {
   killStep(id: string, execution: number): Promise<PipelineRun>;
   /** Sets (or clears, with null) the schedule; at least every 5 minutes. */
   setSchedule(workstreamId: string, frequency: ScheduleFrequency | null): Promise<PipelineSettings>;
+  /** Settings and schedule (null: Run by hand) saved together, so no scheduled run sees one without the other. */
+  configure(workstreamId: string, config: PipelineConfig, frequency: ScheduleFrequency | null): Promise<PipelineSettings>;
   pauseSchedule(workstreamId: string, paused: boolean): Promise<void>;
   /** Starts the saved pipeline now. */
   runNow(workstreamId: string): Promise<PipelineRun>;
   /** A reply in the workstream's phone thread: "run now", or an answer / "approve" / "stop" for its run's gate. */
-  phoneReply(workstreamId: string, text: string, gateId: string | null): Promise<PipelineRun>;
+  /** `runId`: the run the phone saw (null: none was going); a reply meant for another run is refused. */
+  phoneReply(workstreamId: string, text: string, gateId: string | null, runId?: string | null): Promise<PipelineRun>;
 }

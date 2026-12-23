@@ -77,6 +77,18 @@ describe("applyDemoSeed", () => {
     ).rejects.toThrow("unknown demo project 'Missing'");
   });
 
+  it("puts each workstream in its main tile's mode", async () => {
+    const backend = new MemoryBackend();
+    await applyDemoSeed(backend, {
+      workstreams: [
+        { name: "Run", directory: "/demo/run", tiles: [{ type: "terminal", title: "Shell" }, { type: "pipeline", title: "Pipeline" }] },
+        { name: "Pair", directory: "/demo/pair", tiles: [{ type: "pair_pilot", title: "Pair" }] },
+      ],
+    });
+    const modes = Object.fromEntries((await backend.listWorkstreams()).map((w) => [w.name, w.mode]));
+    expect(modes).toMatchObject({ Run: "pipeline", Pair: "pairing" });
+  });
+
   it("supports minimal standalone seed entries and an empty seed", async () => {
     const backend = new MemoryBackend();
     await applyDemoSeed(backend, {});
