@@ -1,4 +1,6 @@
 // @test-skip: sidebar UI shell, behavior covered by backend tests
+import { MODE_ICONS } from "./mode-icons";
+import { MODE_LABELS } from "../domain/session-switch";
 import { STATUS_COLORS, type StatusLevel } from "../domain/sync-monitor";
 import { useState, useRef, useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
@@ -75,6 +77,8 @@ interface Props {
   pairingWsIds?: ReadonlySet<string>;
   /** Workstreams whose pairing is mid-turn (a green working dot). */
   pairRunningWsIds?: ReadonlySet<string>;
+  /** A Pipeline workstream's current run: its step, or "Waiting for you" (ADR 064). */
+  pipelineHeadlines?: ReadonlyMap<string, string>;
   /** Persisted loop state, surfaced even when the Loop Control tile is closed. */
   loopSummaries?: LoopSummary[];
   /** Optional: set of workstream ids that have been loaded into the app's
@@ -243,6 +247,7 @@ export default function WorkstreamSidebar({
   activeWsId,
   sessionInfoByWs,
   pairingWsIds,
+  pipelineHeadlines,
   pairRunningWsIds,
   loopSummaries = [],
   loadedWsIds,
@@ -507,7 +512,16 @@ export default function WorkstreamSidebar({
                     stopped={!!loadedWsIds && !loadedWsIds.has(ws.id)}
                     pairing={pairRunningWsIds?.has(ws.id) ?? false}
                   />
-                  {pairingWsIds?.has(ws.id) && (
+                  {(() => {
+                    const mode = ws.mode ?? "conversation";
+                    const Icon = MODE_ICONS[mode];
+                    return (
+                      <span data-testid={`ws-mode-${ws.id}`} data-mode={mode} role="img" aria-label={`${MODE_LABELS[mode]} mode`} title={`${MODE_LABELS[mode]} mode`} style={{ display: "flex", flexShrink: 0, color: "#7f849c" }}>
+                        <Icon style={{ width: 12, height: 12 }} />
+                      </span>
+                    );
+                  })()}
+                  {pairingWsIds?.has(ws.id) && ws.mode !== "pairing" && (
                     <span data-testid={`ws-pairing-${ws.id}`} title="Has a Pair Pilot session" style={{ display: "flex", flexShrink: 0 }}>
                       <UserGroupIcon style={{ width: 12, height: 12, color: "#a6e3a1" }} />
                     </span>
@@ -544,6 +558,15 @@ export default function WorkstreamSidebar({
                   ) : (
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {topic?.name ?? ws.name}
+                    </span>
+                  )}
+                  {pipelineHeadlines?.get(ws.id) && (
+                    <span
+                      data-testid={`ws-pipeline-${ws.id}`}
+                      title={`Pipeline: ${pipelineHeadlines.get(ws.id)}`}
+                      style={{ ...RUN_BADGE_STYLE, ...(pipelineHeadlines.get(ws.id) === "Waiting for you" ? RUN_BADGE_COLORS["needs you"] : pipelineHeadlines.get(ws.id) === "Failed" ? RUN_BADGE_COLORS.failed : RUN_BADGE_COLORS.running), maxWidth: 120, overflow: "hidden", textOverflow: "ellipsis" }}
+                    >
+                      {pipelineHeadlines.get(ws.id)}
                     </span>
                   )}
                   {featureRunBadges?.get(ws.id) && (

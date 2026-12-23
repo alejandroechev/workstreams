@@ -1,3 +1,4 @@
+import { usePipelineHeadlines } from "./workstream/usePipelineHeadlines";
 import { useState, useEffect, useCallback, useRef, useMemo, useLayoutEffect, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -1943,6 +1944,8 @@ export default function App() {
 
   const refreshAsks = agentAsks.refresh;
   const pipelineTemplates = useCallback(() => backend.pipelines().templates(), [backend]);
+  const pipelinePort = useMemo(() => backend.pipelines(), [backend]);
+  const pipelineHeadlineMap = usePipelineHeadlines(pipelinePort);
   const startFromDialog = useCallback(async (options: StartOptions) => {
     if (options.parentWorkstreamId && options.mode !== "fork") await topicsPort.askForBrief(options);
     else openStarted(await topicsPort.start(options), !options.parentWorkstreamId);
@@ -2926,6 +2929,7 @@ export default function App() {
         activeWsId={activeWsId}
         sessionInfoByWs={sessionInfoByWs}
         pairingWsIds={pairWorkstreams.pairing}
+        pipelineHeadlines={pipelineHeadlineMap}
         pairRunningWsIds={pairWorkstreams.running}
         loopSummaries={loopSummaries}
         loadedWsIds={loadedWsIds}

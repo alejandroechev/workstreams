@@ -114,3 +114,18 @@ describe("WorkstreamSidebar without a pairing shortcut (ADR 064)", () => {
     expect(getByTestId("new-workstream-button")).toBeTruthy();
   });
 });
+
+describe("WorkstreamSidebar modes (ADR 064, E1)", () => {
+  it("shows each row's mode, and a pipeline's step or that it waits for you", () => {
+    const { getByTestId, queryByTestId } = renderWith({
+      workstreams: [{ ...mk("a", "Alpha"), mode: "pipeline" }, { ...mk("b", "Beta"), mode: "pairing" }, mk("c", "Gamma")],
+      pipelineHeadlines: new Map([["a", "Waiting for you"]]),
+    });
+    expect(getByTestId("ws-mode-a").getAttribute("aria-label")).toBe("Pipeline mode");
+    expect(getByTestId("ws-mode-b").getAttribute("aria-label")).toBe("Pairing mode");
+    expect(getByTestId("ws-mode-c").getAttribute("aria-label")).toBe("Conversation mode");
+    expect(getByTestId("ws-pipeline-a").textContent).toBe("Waiting for you");
+    expect(queryByTestId("ws-pipeline-b")).toBeNull();
+    cleanup();
+  });
+});
