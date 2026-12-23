@@ -698,3 +698,45 @@ fn a_phone_reply_in_the_workstream_thread_runs_now_or_acts_on_the_run() {
     assert_eq!(workstream_of_thread("tile-1"), None);
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn the_old_run_tables_are_backed_up_then_dropped_once_with_their_tiles() {
+    let dir = temp_root();
+    let path = dir.join("ws.db");
+    let conn = Connection::open(&path).unwrap();
+    crate::db::init_db(&conn).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE loop_specs (id TEXT PRIMARY KEY);
+         INSERT INTO loop_specs VALUES ('spec-1');
+         CREATE TABLE feature_runs (id TEXT PRIMARY KEY);
+         INSERT INTO workstreams (id, name, directory, created_at, updated_at) VALUES ('w9', 'old', '/o', 'x', 'x');
+         INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at)
+           VALUES ('p1', 'w9', 'periodic_session', '{}', 'x', 'x'), ('l1', 'w9', 'loop_control', '{}', 'x', 'x'), ('c1', 'w9', 'copilot_session', '{}', 'x', 'x');",
+    )
+    .unwrap();
+    let backup = retire_old_runs(&conn).unwrap().expect("a backup");
+    assert!(backup.ends_with("ws.db.before-pipelines.bak"), "{backup}");
+    let kept = Connection::open(&backup).unwrap();
+    let spec: String = kept
+        .query_row("SELECT id FROM loop_specs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(spec, "spec-1", "the backup has the loop data");
+    let tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('loop_specs', 'feature_runs')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 0);
+    let tiles: Vec<String> = conn
+        .prepare("SELECT tile_type FROM tiles WHERE workstream_id = 'w9'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(tiles, ["copilot_session"]);
+    assert_eq!(retire_old_runs(&conn).unwrap(), None, "once");
+    std::fs::remove_dir_all(&dir).ok();
+}

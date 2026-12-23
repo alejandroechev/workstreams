@@ -1,5 +1,5 @@
 /**
- * Code Review, Code Walkthrough and Goal Loop are hidden by default (sunset
+ * Code Review and Code Walkthrough are hidden by default (sunset
  * flags, ADR 035): not offered in the add-tile menu, their shortcuts add
  * nothing, and a tile of theirs already saved in a layout shows why it is empty
  * instead of mounting. No flag override here: this is the shipped default.
@@ -29,7 +29,7 @@ test("the add-tile menu does not offer the hidden tiles", async ({ page }) => {
   await configure(page);
   await page.locator('[data-testid="add-tile-button"]').click();
   await expect(page.locator('[data-testid="add-tile-item-explorer"]')).toBeVisible();
-  for (const key of ["code-review", "walkthrough", "loop"]) {
+  for (const key of ["code-review", "walkthrough"]) {
     await expect(page.locator(`[data-testid="add-tile-item-${key}"]`)).toHaveCount(0);
   }
 });
@@ -39,7 +39,7 @@ test("their shortcuts add nothing", async ({ page }) => {
   await expect(page.locator('[data-testid="status-bar"]')).toBeVisible();
   const before = await page.locator("[data-tile-id]").count();
   await page.locator("body").click();
-  for (const key of ["a", "d", "l"]) await page.keyboard.press(`Alt+${key}`);
+  for (const key of ["a", "d"]) await page.keyboard.press(`Alt+${key}`);
   await page.waitForTimeout(500);
   expect(await page.locator("[data-tile-id]").count()).toBe(before);
   // Control: the same keyboard path still adds a visible tile type.
@@ -48,8 +48,8 @@ test("their shortcuts add nothing", async ({ page }) => {
 });
 
 test("a hidden tile already in a layout explains itself instead of mounting", async ({ page }) => {
-  await configure(page, [{ type: "loop_control", title: "Old loop" }, { type: "code_review", title: "Old review" }]);
+  await configure(page, [{ type: "debug_walkthrough", title: "Old walkthrough" }, { type: "code_review", title: "Old review" }]);
   await expect(page.getByText("Hidden because it is not in use.").first()).toBeVisible();
-  await expect(page.getByText("VITE_ENABLE_GOAL_LOOP=1")).toBeVisible();
+  await expect(page.getByText("VITE_ENABLE_WALKTHROUGH=1")).toBeVisible();
   await expect(page.getByText("VITE_ENABLE_CODE_REVIEW=1")).toBeVisible();
 });

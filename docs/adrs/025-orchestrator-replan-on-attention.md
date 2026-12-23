@@ -1,12 +1,15 @@
 ---
 id: "025"
-status: Accepted
+status: Superseded
+superseded_by: "064"
 date: 2026-09-02
 ---
 
 # ADR 025: Re-plan a stuck task before asking for a human
 
 ## Status
+
+**Superseded** by [ADR 064](064-modes-and-pipelines.md) (2026-12-24): goal loops were removed.
 
 Accepted (2026-09-02).
 

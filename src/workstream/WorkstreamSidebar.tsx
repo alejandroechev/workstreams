@@ -33,9 +33,7 @@ import {
   ChevronRightIcon,
   FolderIcon,
   ClipboardDocumentListIcon,
-  ArrowPathRoundedSquareIcon,
   ExclamationTriangleIcon,
-  HandRaisedIcon,
   MagnifyingGlassIcon,
   XMarkIcon,
   InboxIcon,
@@ -45,12 +43,10 @@ import {
   ArchiveBoxIcon,
   RocketLaunchIcon,
   CalendarDaysIcon,
-  ClockIcon,
 } from "@heroicons/react/20/solid";
 import { getAppSettings } from "../domain/app-settings";
 import { selectableRepositories } from "../domain/repository-visibility";
 import { WorkstreamActionMenu } from "./WorkstreamActionMenu";
-import type { LoopSummary } from "../domain/loop";
 
 const SYNC_TITLES: Record<StatusLevel, string> = {
   off: "Sync server: not configured (set it up in Settings → Companion)",
@@ -79,8 +75,6 @@ interface Props {
   pairRunningWsIds?: ReadonlySet<string>;
   /** A Pipeline workstream's current run: its step, or "Waiting for you" (ADR 064). */
   pipelineHeadlines?: ReadonlyMap<string, string>;
-  /** Persisted loop state, surfaced even when the Loop Control tile is closed. */
-  loopSummaries?: LoopSummary[];
   /** Optional: set of workstream ids that have been loaded into the app's
    * `wsStates` map (i.e. tiles + activity wired up). Workstreams not in this
    * set render a "stopped" indicator (gray hollow square). */
@@ -103,14 +97,6 @@ interface Props {
   onOpenPlanning?: () => void;
   /** Opens the Sync server panel (ADR 040). */
   onOpenSync?: () => void;
-  /** Opens the Schedules overview of periodic Copilot sessions (ADR 044). */
-  onOpenSchedules?: () => void;
-  /** Workstreams with at least one schedule: their rows show a clock. */
-  scheduledWorkstreamIds?: ReadonlySet<string>;
-  /** A feature run's state on the workstream it works in (ADR 049). */
-  featureRunBadges?: ReadonlyMap<string, string>;
-  /** A run's child workstream → the workstream it was started from: nested under it. */
-  childOf?: ReadonlyMap<string, string>;
   /** The sync server's monitored state, for the status dot. */
   syncLevel?: StatusLevel;
   /** A watched pipeline's last check failed. */
@@ -139,6 +125,8 @@ interface Props {
   onCreateProject: () => void;
   onImportProject: () => void;
   onCreateWorkstream: (projectId?: string) => void;
+  /** Opens the Start dialog (Conversation, Pairing or Pipeline) with no topic chosen. */
+  onStartWorkstream?: () => void;
   onArchiveWorkstream: (id: string) => void;
   /** Stop a loaded workstream's tiles/processes without archiving it. */
   onCloseWorkstream?: (id: string) => void;
@@ -249,7 +237,6 @@ export default function WorkstreamSidebar({
   pairingWsIds,
   pipelineHeadlines,
   pairRunningWsIds,
-  loopSummaries = [],
   loadedWsIds,
   searchFocusToken,
   onSelectWorkstream,
@@ -258,10 +245,6 @@ export default function WorkstreamSidebar({
   onOpenPipelines,
   onOpenPlanning,
   onOpenSync,
-  onOpenSchedules,
-  scheduledWorkstreamIds,
-  featureRunBadges,
-  childOf,
   syncLevel = "off",
   pipelinesError = false,
   inboxUnread = 0,
@@ -276,6 +259,7 @@ export default function WorkstreamSidebar({
   onCreateProject,
   onImportProject,
   onCreateWorkstream,
+  onStartWorkstream,
   onArchiveWorkstream,
   onCloseWorkstream,
   onRenameWorkstream,
@@ -419,53 +403,20 @@ export default function WorkstreamSidebar({
     (p) => !activeWorkstreams.some((ws) => ws.project_id === p.id),
   ).length;
   liveCountRef.current = activeWorkstreams.filter((ws) => loadedWsIds?.has(ws.id)).length;
-  const runningLoopStates = new Set([
-    "starting",
-    "resuming",
-    "orchestrating",
-    "working",
-    "verifying",
-    "evaluating",
-    "stopping",
-  ]);
-  const runningLoopCount = loopSummaries.filter((summary) =>
-    runningLoopStates.has(summary.runState ?? ""),
-  ).length;
-  const pendingApprovalCount = loopSummaries.filter(
-    (summary) => summary.runState === "awaiting_approval",
-  ).length;
-  const loopByWorkstream = new Map(
-    loopSummaries.map((summary) => [summary.workstreamId, summary]),
-  );
-
-  // A run's child workstream sits under the one it was started from (ADR 049).
-  const visibleIds = new Set(visibleWorkstreams.map((w) => w.id));
-  const childrenOf = new Map<string, Workstream[]>();
-  for (const ws of workstreams) {
-    const parent = childOf?.get(ws.id);
-    if (parent && byId.has(parent) && visibleIds.has(parent) && visibleIds.has(ws.id)) childrenOf.set(parent, [...(childrenOf.get(parent) ?? []), ws]);
-  }
-  const nestedIds = new Set([...childrenOf.values()].flat().map((w) => w.id));
-
   const archivedIn = new Map<string, number>();
   for (const ws of workstreams) if (isArchived(ws)) archivedIn.set(ws.topic_id, (archivedIn.get(ws.topic_id) ?? 0) + 1);
 
   /** `topic` when this row stands for its whole topic. */
-  const renderWorkstreamRow = (ws: Workstream, nested = false, topic?: Topic) => {
+  const renderWorkstreamRow = (ws: Workstream, topic?: Topic) => {
           const isActive = ws.id === activeWsId;
           const project = getProject(ws.project_id);
           const isBeingDragged = draggedWsId === ws.id;
-          const loop = loopByWorkstream.get(ws.id);
-          const loopRunning = runningLoopStates.has(loop?.runState ?? "");
-          const loopNeedsAttention = loop?.runState === "attention";
-          const loopNeedsApproval = loop?.runState === "awaiting_approval";
           const archived = isArchived(ws);
           return (
             <div
               key={ws.id}
               data-testid="workstream-item"
               data-workstream-id={ws.id}
-              data-parent-id={nested ? childOf?.get(ws.id) : undefined}
               data-active={isActive ? "true" : "false"}
               data-archived={archived ? "true" : "false"}
               draggable={renamingWsId !== ws.id}
@@ -486,7 +437,6 @@ export default function WorkstreamSidebar({
                 boxShadow: isActive ? "0 1px 0 rgba(137, 180, 250, 0.18) inset" : "none",
                 transition: "background 0.1s, border-color 0.1s",
                 position: "relative",
-                marginLeft: nested ? 14 : 0,
               }}
             >
               <div style={{
@@ -568,44 +518,6 @@ export default function WorkstreamSidebar({
                     >
                       {pipelineHeadlines.get(ws.id)}
                     </span>
-                  )}
-                  {featureRunBadges?.get(ws.id) && (
-                    <span
-                      data-testid={`ws-run-badge-${ws.id}`}
-                      data-badge={featureRunBadges.get(ws.id)}
-                      title="Feature run"
-                      style={{ ...RUN_BADGE_STYLE, ...RUN_BADGE_COLORS[featureRunBadges.get(ws.id)!] }}
-                    >
-                      {featureRunBadges.get(ws.id)}
-                    </span>
-                  )}
-                  {scheduledWorkstreamIds?.has(ws.id) && (
-                    <ClockIcon
-                      data-testid={`ws-schedules-${ws.id}`}
-                      aria-label="Has periodic sessions"
-                      style={{ width: 13, height: 13, color: "#89b4fa", flexShrink: 0 }}
-                    />
-                  )}
-                  {loopRunning && (
-                    <ArrowPathRoundedSquareIcon
-                      data-testid={`ws-loop-running-${ws.id}`}
-                      title={`Goal loop: ${loop?.runState}`}
-                      style={{ width: 13, height: 13, color: "#cba6f7", flexShrink: 0 }}
-                    />
-                  )}
-                  {loopNeedsAttention && (
-                    <ExclamationTriangleIcon
-                      data-testid={`ws-loop-attention-${ws.id}`}
-                      title="Goal loop needs attention"
-                      style={{ width: 13, height: 13, color: "#f9e2af", flexShrink: 0 }}
-                    />
-                  )}
-                  {loopNeedsApproval && (
-                    <HandRaisedIcon
-                      data-testid={`ws-loop-approval-${ws.id}`}
-                      title="Goal loop is awaiting human approval"
-                      style={{ width: 13, height: 13, color: "#cba6f7", flexShrink: 0 }}
-                    />
                   )}
                 </div>
                 {topic && tagLabels(topic)}
@@ -823,13 +735,7 @@ export default function WorkstreamSidebar({
 
   const renderTopic = (row: TopicRow) => {
     const { topic } = row;
-    const members = row.workstreams.filter((ws) => !nestedIds.has(ws.id));
-    // Its only workstream shows under the one it was started from.
-    if (members.length === 0 && row.workstreams.length > 0) return null;
-    const withChildren = (ws: Workstream, own?: Topic) => [
-      renderWorkstreamRow(ws, false, own),
-      ...(childrenOf.get(ws.id) ?? []).map((child) => renderWorkstreamRow(child, true)),
-    ];
+    const members = row.workstreams;
     const collapsed = collapsedSections[topic.id] === true;
     const target = dragOverTopicId === topic.id;
     const archivedCount = archivedIn.get(topic.id) ?? 0;
@@ -852,7 +758,7 @@ export default function WorkstreamSidebar({
         }}
         style={{ borderRadius: 4, background: target ? "#1e1e2e" : "transparent", outline: target ? "1px dashed #89b4fa" : "none", marginBottom: 2 }}
       >
-        {isSingle({ topic, workstreams: members }) ? withChildren(members[0], topic) : (
+        {isSingle({ topic, workstreams: members }) ? renderWorkstreamRow(members[0], topic) : (
           <>
             <div
               data-testid="topic-item"
@@ -887,7 +793,7 @@ export default function WorkstreamSidebar({
                 </button>
               )}
             </div>
-            {!collapsed && <div style={{ marginLeft: 12 }}>{members.map((ws) => withChildren(ws))}</div>}
+            {!collapsed && <div style={{ marginLeft: 12 }}>{members.map((ws) => renderWorkstreamRow(ws))}</div>}
           </>
         )}
       </div>
@@ -942,24 +848,6 @@ export default function WorkstreamSidebar({
             : <ChevronDownIcon style={{ width: 12, height: 12 }} />}
           Workstreams
         </button>
-        {runningLoopCount > 0 && (
-          <span
-            data-testid="running-loop-count"
-            title={`${runningLoopCount} goal ${runningLoopCount === 1 ? "loop" : "loops"} running`}
-            style={{ color: "#cba6f7", fontSize: 9, marginLeft: "auto", marginRight: 6 }}
-          >
-            {runningLoopCount} running
-          </span>
-        )}
-        {pendingApprovalCount > 0 && (
-          <span
-            data-testid="pending-loop-approval-count"
-            title={`${pendingApprovalCount} goal ${pendingApprovalCount === 1 ? "loop is" : "loops are"} awaiting approval`}
-            style={{ color: "#cba6f7", fontSize: 9, marginLeft: runningLoopCount > 0 ? 4 : "auto", marginRight: 6 }}
-          >
-            {pendingApprovalCount} {pendingApprovalCount === 1 ? "approval" : "approvals"}
-          </span>
-        )}
         <button
           data-testid="new-workstream-button"
           onClick={() => onCreateWorkstream()}
@@ -970,6 +858,17 @@ export default function WorkstreamSidebar({
         >
           <PlusIcon style={{ width: 16, height: 16 }} />
         </button>
+        {onStartWorkstream && (
+          <button
+            data-testid="start-workstream-button"
+            onClick={onStartWorkstream}
+            style={addButtonStyle}
+            title="Start a workstream: Conversation, Pairing or Pipeline"
+            aria-label="Start a workstream"
+          >
+            <RocketLaunchIcon style={{ width: 15, height: 15 }} />
+          </button>
+        )}
       </div>
 
       {startArea}
@@ -1195,19 +1094,6 @@ export default function WorkstreamSidebar({
             {(inboxError || inboxRepos?.some((repo) => repo.enabled && repo.error)) && (
               <ExclamationTriangleIcon aria-label="Inbox connection error" style={{ width: 14, height: 14, color: "#f9e2af" }} />
             )}
-          </button>
-        )}
-        {onOpenSchedules && (
-          <button
-            data-testid="schedules-button"
-            onClick={onOpenSchedules}
-            title="Periodic Copilot sessions: when each runs next and how it last went"
-            style={{ ...footerButtonStyle, color: "#6c7086" }}
-            onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.background = "#1e1e2e"; }}
-            onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}
-          >
-            <ClockIcon style={{ width: 14, height: 14 }} />
-            <span style={{ flex: 1, textAlign: "left" }}>Schedules</span>
           </button>
         )}
         {onOpenPlanning && (

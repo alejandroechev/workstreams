@@ -1,8 +1,7 @@
 /**
  * What each Copilot session tile's agent is doing, as the session poller last
  * reported it (`copilot-stats-<tile>`), readable app-wide, and a count of the
- * tile's process changes. The periodic schedule runner (ADR 044) skips a run
- * while the agent is mid-turn, and only interrupts a process it launched itself.
+ * tile's process changes.
  */
 import type { CopilotSessionStats } from "./types";
 

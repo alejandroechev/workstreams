@@ -161,15 +161,15 @@ pub fn post_from_app(
         .ok_or_else(|| "The message was not stored.".into())
 }
 
-/// Every message, newest first. A feature run's item (tile
-/// `feature-run:<id>`) opens while its workstream exists: the app resolves
-/// the run and opens or creates its Plan tile.
+/// Every message, newest first. A pipeline's item (its thread,
+/// `pipeline:<workstream id>`, when the workstream had no main tile) opens
+/// while its workstream exists.
 pub fn list(db: &Connection) -> Result<Vec<AgentMessage>, String> {
     let mut stmt = db
         .prepare(
             "SELECT m.id, m.workstream_id, COALESCE(w.name, m.workstream_name), m.tile_id, m.level,
             m.title, m.body, m.is_read, m.created_at,
-            (EXISTS(SELECT 1 FROM tiles t WHERE t.id = m.tile_id) OR m.tile_id LIKE 'feature-run:%')
+            (EXISTS(SELECT 1 FROM tiles t WHERE t.id = m.tile_id) OR m.tile_id LIKE 'pipeline:%')
               AND w.id IS NOT NULL
             FROM agent_messages m LEFT JOIN workstreams w ON w.id = m.workstream_id
             ORDER BY m.created_at DESC, m.rowid DESC",
@@ -346,19 +346,10 @@ mod tests {
     }
 
     #[test]
-    fn a_feature_run_item_opens_while_its_workstream_exists_even_with_no_tile() {
-        // f11 (round 2): a CLI-started run in place has no Plan tile yet; the
-        // app resolves the run and opens (or creates) one.
+    fn a_pipeline_item_opens_while_its_workstream_exists_even_with_no_tile() {
+        // A pipeline's notice names its thread when the workstream has no main tile.
         let db = db();
-        post_mandatory(
-            &db,
-            "w1",
-            "feature-run:r1",
-            "needs-you",
-            "Waiting",
-            "x\n\n(feature-run:r1)",
-        )
-        .unwrap();
+        post_mandatory(&db, "w1", "pipeline:w1", "needs-you", "Waiting", "x").unwrap();
         assert!(list(&db).unwrap()[0].available);
         db.execute_batch("DELETE FROM workstreams;").unwrap();
         assert!(!list(&db).unwrap()[0].available);

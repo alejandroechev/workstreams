@@ -25,6 +25,10 @@ describe("tile-creation menu keys", () => {
     }
   });
 
+  it("has no shortcut label for a menu entry without a binding", () => {
+    expect(shortcutForMenuKey("pair-pilot" as never)).toBeUndefined();
+  });
+
   it("matches the labels the Add tile menu used to hardcode", () => {
     expect(shortcutForMenuKey("session")).toBe(shortcutLabel("C"));
     expect(shortcutForMenuKey("terminal")).toBe(shortcutLabel("T"));
@@ -35,6 +39,5 @@ describe("tile-creation menu keys", () => {
     expect(shortcutForMenuKey("plan")).toBe(shortcutLabel("P"));
     expect(shortcutForMenuKey("code-review")).toBe(shortcutLabel("A"));
     expect(shortcutForMenuKey("walkthrough")).toBe(shortcutLabel("D"));
-    expect(shortcutForMenuKey("loop")).toBe(shortcutLabel("L"));
   });
 });

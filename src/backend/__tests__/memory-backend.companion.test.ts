@@ -65,6 +65,33 @@ describe("MemoryBackend phone sessions", () => {
     expect((await backend.sessionTurnState("s")).open).toBe(false);
   });
 
+  it("posts the app's own messages to a tile's phone thread, opening it once, reopening a revoked one", async () => {
+    const backend = new MemoryBackend();
+    const ws = await backend.createWorkstream("W", "/w");
+    const tile = await backend.createTile(ws.id, "pipeline", "Pipeline", "{}");
+    await backend.companionPostAppMessage(tile.id, ws.id, "prompt", "Check", 1);
+    await backend.companionPostAppMessage(tile.id, ws.id, "result", "All green", 2);
+    const [thread] = await backend.companionListSessions();
+    expect(thread).toMatchObject({ tileId: tile.id, prompt: "Pipeline" });
+    expect(thread.messages.map((m) => [m.kind, m.text])).toEqual([["prompt", "Check"], ["result", "All green"]]);
+    await expect(backend.companionPostAppMessage(tile.id, ws.id, "result", "  ", 3)).rejects.toThrow("empty");
+    await backend.companionRevokeSession(tile.id);
+    await backend.companionPostAppMessage(tile.id, ws.id, "result", "Fresh", 4);
+    expect((await backend.companionListSessions())[0].messages.map((m) => m.text)).toEqual(["Fresh"]);
+    for (let i = 0; i < 205; i++) await backend.companionPostAppMessage(tile.id, ws.id, "result", `m${i}`, 10 + i);
+    expect((await backend.companionListSessions())[0].messages).toHaveLength(200);
+  });
+
+  it("posts the app's Inbox entries past the agent cap, validated", async () => {
+    const backend = new MemoryBackend();
+    const ws = await backend.createWorkstream("W", "/w");
+    const tile = await backend.createTile(ws.id, "pipeline", "Pipeline", "{}");
+    for (let i = 0; i < 20; i++) backend.postAgentMessage(ws.id, tile.id, "info", `m${i}`);
+    await backend.postAppInboxMessage(ws.id, tile.id, "error", "Run failed", "why");
+    expect((await backend.getPrInbox()).agent_messages![0]).toMatchObject({ title: "Run failed", level: "error", workstream_name: "W" });
+    await expect(backend.postAppInboxMessage(ws.id, tile.id, "urgent", "x", "")).rejects.toThrow("info, done");
+  });
+
   it("refuses a terminal tile, as companion.send does", async () => {
     const backend = new MemoryBackend();
     const ws = await backend.createWorkstream("W", "/w");

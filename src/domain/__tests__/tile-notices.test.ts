@@ -25,6 +25,18 @@ describe("tile notices", () => {
     subscribeTileNotices("c", (t) => again.push(t))();
     expect(again).toEqual([]);
   });
+
+  it("keeps delivering to the other listeners when one unsubscribes", () => {
+    const first: string[] = [];
+    const second: string[] = [];
+    const offFirst = subscribeTileNotices("d", (t) => first.push(t));
+    const offSecond = subscribeTileNotices("d", (t) => second.push(t));
+    offFirst();
+    postTileNotice("d", "still here");
+    expect(first).toEqual([]);
+    expect(second).toEqual(["still here"]);
+    offSecond();
+  });
 });
 
 describe("terminalSafe", () => {
@@ -32,16 +44,5 @@ describe("terminalSafe", () => {
     expect(terminalSafe("a\u001b]52;c;eA==\u0007b")).toBe("a ]52;c;eA== b");
     expect(terminalSafe("x\u009d52;c;eA==\u009cy\u0085z\u007f")).toBe("x 52;c;eA== y z ");
     expect(terminalSafe("Use the Catppuccin palette — ñ ✓")).toBe("Use the Catppuccin palette — ñ ✓");
-  });
-});
-
-describe("a stored one-time notice (ADR 046: a schedule moved)", () => {
-  it("is read from the tile's config and the config comes back without it", async () => {
-    const { takePendingNotice } = await import("../tile-notices");
-    const taken = takePendingNotice(JSON.stringify({ cwd: "/c", pending_notice: "Moved" }));
-    expect(taken).toEqual({ text: "Moved", configJson: JSON.stringify({ cwd: "/c" }) });
-    expect(takePendingNotice(JSON.stringify({ cwd: "/c" }))).toBeNull();
-    expect(takePendingNotice("not json")).toBeNull();
-    expect(takePendingNotice(JSON.stringify({ pending_notice: 3 }))).toBeNull();
   });
 });

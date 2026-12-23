@@ -11,8 +11,8 @@
  * same as one waiting on infrastructure, and it must not ride the maintainer's
  * master toggle — that would leave it enabled on the very machine trying to
  * stop using it. Those carry `sunset: true` and read their own variable
- * (`VITE_ENABLE_TASKS`, `VITE_ENABLE_CODE_REVIEW`, `VITE_ENABLE_GOAL_LOOP`,
- * `VITE_ENABLE_WALKTHROUGH`), defaulting off everywhere.
+ * (`VITE_ENABLE_TASKS`, `VITE_ENABLE_CODE_REVIEW`, `VITE_ENABLE_WALKTHROUGH`),
+ * defaulting off everywhere.
  *
  * Adding a new flag: append to FeatureId + FEATURES below. Consumers
  * read with isFeatureEnabled(id) — never check the env var directly so
@@ -21,13 +21,12 @@
 
 import type { TileType } from "./types";
 
-export type FeatureId = "debug-walkthrough" | "tasks" | "code-review" | "goal-loop";
+export type FeatureId = "debug-walkthrough" | "tasks" | "code-review";
 
 export const FEATURE_IDS: readonly FeatureId[] = [
   "debug-walkthrough",
   "tasks",
   "code-review",
-  "goal-loop",
 ] as const;
 
 interface FeatureDescriptor {
@@ -49,7 +48,7 @@ interface FeatureDescriptor {
 }
 
 const FEATURES: Record<FeatureId, FeatureDescriptor> = {
-  // The three tiles below work; they are hidden because the owner does not
+  // The two tiles below work; they are hidden because the owner does not
   // use them. Hidden, not deleted: the code, its tests and any data stay.
   "debug-walkthrough": {
     id: "debug-walkthrough",
@@ -63,13 +62,6 @@ const FEATURES: Record<FeatureId, FeatureDescriptor> = {
     label: "Code Review",
     requires:
       "Hidden because it is not in use. Existing reviews and comments are still in the session databases. Set VITE_ENABLE_CODE_REVIEW=1 to bring it back.",
-    sunset: true,
-  },
-  "goal-loop": {
-    id: "goal-loop",
-    label: "Goal Loop",
-    requires:
-      "Hidden because it is not in use. Loop definitions and past runs are kept. Set VITE_ENABLE_GOAL_LOOP=1 to bring it back.",
     sunset: true,
   },
   // Unlike the one above, this one is not hidden because it needs something
@@ -97,7 +89,6 @@ const BUILD_TIME_ENABLED: boolean =
 const SUNSET_ENABLED: Partial<Record<FeatureId, boolean>> = {
   tasks: (import.meta.env?.VITE_ENABLE_TASKS ?? "0") === "1",
   "code-review": (import.meta.env?.VITE_ENABLE_CODE_REVIEW ?? "0") === "1",
-  "goal-loop": (import.meta.env?.VITE_ENABLE_GOAL_LOOP ?? "0") === "1",
   "debug-walkthrough": (import.meta.env?.VITE_ENABLE_WALKTHROUGH ?? "0") === "1",
 };
 
@@ -105,7 +96,6 @@ const SUNSET_ENABLED: Partial<Record<FeatureId, boolean>> = {
 const TILE_FEATURES: Partial<Record<TileType, FeatureId>> = {
   code_review: "code-review",
   debug_walkthrough: "debug-walkthrough",
-  loop_control: "goal-loop",
 };
 
 // Tests override via _setFeatureFlagOverrideForTests; nulls fall through.

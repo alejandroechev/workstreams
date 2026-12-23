@@ -121,6 +121,10 @@ describe("StartDialog modes (ADR 064)", () => {
     fireEvent.click(screen.getByTestId("start-work-mode-pipeline"));
     expect(await screen.findByTestId("pipeline-template")).toHaveValue("one-task");
     expect(screen.queryByTestId("pipeline-input-prompt")).toBeNull();
+    expect(screen.getByTestId("start-goal-label")).toHaveTextContent("Prompt");
+    type("pipeline-template", "feature");
+    expect(screen.getByTestId("start-goal-label")).toHaveTextContent("Idea");
+    type("pipeline-template", "one-task");
     type("start-goal", "Summarise my PRs");
     fireEvent.click(screen.getByTestId("pipeline-when-schedule"));
     type("schedule-frequency", "minutes");
@@ -133,5 +137,20 @@ describe("StartDialog modes (ADR 064)", () => {
       goal: "Summarise my PRs", workMode: "pipeline",
       pipeline: { templateId: "one-task", inputs: {}, startAt: null, when: "schedule", frequency: { kind: "interval", minutes: 30 } },
     })));
+  });
+});
+
+describe("StartDialog from the sidebar (ADR 064)", () => {
+  it("offers a topic of its own, as the one box does, and starts there", async () => {
+    const onStart = vi.fn(async (_o: StartOptions) => {});
+    render(
+      <StartDialog topicId="" topics={[topic("t1", "App")]} projects={[]} onCancel={vi.fn()} onStart={onStart}
+        preview={vi.fn(async () => ({ place: "folder" as const, projectId: null, topicId: null, leftBehind: 0 }))} />,
+    );
+    expect(screen.getByTestId("start-topic")).toHaveValue("");
+    expect(screen.getByRole("option", { name: "Its own topic" })).toBeInTheDocument();
+    type("start-goal", "Plan the trip");
+    await submit();
+    await waitFor(() => expect(onStart).toHaveBeenCalledWith({ goal: "Plan the trip" }));
   });
 });

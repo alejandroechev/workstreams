@@ -34,7 +34,6 @@ combos are typed with Option.
 | `Alt+P` | Add a plan tile to track the steps of the current piece of work | `addTile (plan)` |
 | `Alt+A` | Add a code review tile to inspect pending changes _(feature-flagged: `code-review`)_ | `addTile (code_review)` |
 | `Alt+D` | Add a debug walkthrough tile to step through a recorded trace _(feature-flagged: `debug-walkthrough`)_ | `addTile (debug_walkthrough)` |
-| `Alt+L` | Add a loop control tile to drive an automated agent loop _(feature-flagged: `goal-loop`)_ | `addTile (loop_control)` |
 | `Alt+G` | Add a Diagram tile to sketch boxes, arrows and software diagrams | `addTile (diagram)` |
 | `Alt+Q` | Close the focused tile | `closeTile` |
 | `Alt+F` | Expand the focused tile to fill the workspace, or restore it | `toggleFullscreen` |

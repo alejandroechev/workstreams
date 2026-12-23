@@ -1,6 +1,6 @@
 import { pipelineThreadTiles, replyToPipeline, workstreamOfThread } from "./companion/pipeline-reply";
 import { usePipelineHeadlines } from "./workstream/usePipelineHeadlines";
-import { useState, useEffect, useCallback, useRef, useMemo, useLayoutEffect, useSyncExternalStore } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   hydrateAppSettings,
@@ -85,24 +85,12 @@ import { AsksList, MoveDialog, OneBox, TagsDialog } from "./topics/SidebarExtras
 import { useWorkstreamActivity } from "./workstream/useWorkstreamActivity";
 import { forgetDraft, hasDraft, whileHoldingInput } from "./tiles/draft-input";
 import type { Project, Workstream, Tile, TileType, WorkstreamMode } from "./domain/types";
-import type { LoopSummary } from "./domain/loop";
 import { countUnreadInbox } from "./domain/pipeline-inbox";
-import { isCompanionEnabled, useCompanionService } from "./companion/useCompanionService";
+import { useCompanionService } from "./companion/useCompanionService";
 import { startPhoneSession } from "./companion/start-session";
 import { resumePhoneSession, type ResumeSessionDeps } from "./companion/resume-session";
-import { replyToPeriodicSession } from "./companion/periodic-reply";
-import { featureRunThreadTiles, replyToFeatureRun, runIdOfThread } from "./companion/feature-run-reply";
-import { sidebarRuns, type FeatureRun } from "./domain/feature-run-engine";
-import { featureRunInBody, onOpenWorkstream, requestFocusRun, runInboxTarget } from "./domain/open-workstream";
-import { useSchedules, type ScheduleDraft } from "./schedules/useSchedules";
-import { ScheduleEditor } from "./schedules/ScheduleEditor";
-import { SchedulesModal } from "./schedules/SchedulesModal";
-import { TileSchedulesContext, type TileSchedules } from "./schedules/context";
-import { isTileBusy, tileChangedRecently, tileGeneration } from "./domain/tile-activity";
-import type { PeriodicSchedule } from "./domain/periodic-schedules";
-import { promptFirstLine } from "./domain/periodic-schedules";
 import { stopSession } from "./companion/stop-session";
-import { postTileNotice, takePendingNotice } from "./domain/tile-notices";
+import { postTileNotice } from "./domain/tile-notices";
 import { relinkTile } from "./companion/relink";
 import { homeDir } from "@tauri-apps/api/path";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -125,7 +113,6 @@ export default function App() {
   const planning = usePlanning(backend, showPlanning);
   const [projects, setProjects] = useState<Project[]>([]);
   const [workstreams, setWorkstreams] = useState<Workstream[]>([]);
-  const [loopSummaries, setLoopSummaries] = useState<LoopSummary[]>([]);
   const [companionReady, setCompanionReady] = useState(false);
   // Bumped whenever phone sessions or their messages change (ADR 033).
   const [companionSessionsVersion, setCompanionSessionsVersion] = useState(0);
@@ -358,8 +345,6 @@ export default function App() {
   // Idempotently insert/replace a tile in its workstream's state, deduped by id.
   // Used by addTile and the tile-created event listener — single source of truth
   // so all entry points converge on the same state shape.
-  /** Bumped when an agent's schedule.* command added or removed a Periodic session tile. */
-  const [periodicTileSync, setPeriodicTileSync] = useState(0);
   const upsertTileLocally = useCallback((tile: Tile) => {
     setWsStates((prev) => {
       const wsId = tile.workstream_id;
@@ -493,26 +478,6 @@ export default function App() {
     ).__wsIntentionalRestartIds = intentionalRestartIds.current;
   }, []);
 
-  const refreshLoopSummaries = useCallback(() => {
-    if (typeof backend.listWorkstreamLoopSummaries !== "function") return;
-    void backend
-      .listWorkstreamLoopSummaries()
-      .then(setLoopSummaries)
-      .catch((error) => console.error("Failed to load loop summaries:", error));
-  }, [backend]);
-
-  useEffect(() => {
-    refreshLoopSummaries();
-    const interval = window.setInterval(refreshLoopSummaries, 2_000);
-    const onMemoryUpdate = () => refreshLoopSummaries();
-    window.addEventListener("memory-loop-updated", onMemoryUpdate);
-    const unlisten = listen("loop-updated", refreshLoopSummaries);
-    return () => {
-      window.clearInterval(interval);
-      window.removeEventListener("memory-loop-updated", onMemoryUpdate);
-      void unlisten.then((dispose) => dispose());
-    };
-  }, [refreshLoopSummaries]);
   /** What agents did to workstreams, for the effect below that can act on it. */
   const [agentChange, setAgentChange] = useState<{ action: "started" | "removed"; id: string } | null>(null);
   /**
@@ -535,12 +500,6 @@ export default function App() {
       // An agent's inbox.message: show it in the Inbox right away (ADR 041).
       if (entity === "agent_message") {
         refreshInboxRef.current();
-        return;
-      }
-      // An agent's schedule.create / schedule.delete adds or removes a Periodic session tile (ADR 046).
-      if (entity === "schedule") {
-        const action = (event.payload as { action?: string }).action;
-        if (action === "created" || action === "deleted") setPeriodicTileSync((n) => n + 1);
         return;
       }
       if (entity !== "workstream") return;
@@ -850,22 +809,6 @@ export default function App() {
   // stay mounted (just hidden via CSS) so xterm/PTY state stays coherent.
   const wsStatesRef = useRef(wsStates);
   useEffect(() => { wsStatesRef.current = wsStates; }, [wsStates]);
-  // A tile whose schedule moved to a Periodic session tile shows that once (ADR 046).
-  const shownNotices = useRef(new Set<string>());
-  useEffect(() => {
-    for (const state of wsStates.values()) {
-      for (const tile of state.tiles) {
-        if (shownNotices.current.has(tile.id)) continue;
-        const taken = takePendingNotice(tile.config_json);
-        if (!taken) continue;
-        shownNotices.current.add(tile.id);
-        postTileNotice(tile.id, taken.text);
-        void backend.updateTileConfig(tile.id, taken.configJson)
-          .then(() => upsertTileLocally({ ...tile, config_json: taken.configJson }))
-          .catch((error) => console.error("Failed to clear a shown notice:", error));
-      }
-    }
-  }, [wsStates, backend, upsertTileLocally]);
   /**
    * Switches a workstream's main tile to another mode, in place, handing its
    * one Copilot session over (ADR 053, ADR 064). Used by the mode control, the
@@ -963,17 +906,6 @@ export default function App() {
       }),
     [backend, switchTileSide, switchWorkstreamMode],
   );
-  // An agent added or removed a Periodic session tile: bring loaded workstreams in line with the store.
-  useEffect(() => {
-    if (periodicTileSync === 0) return;
-    for (const [wsId, state] of wsStatesRef.current) {
-      void backend.listTiles(wsId).then((stored) => {
-        const ids = new Set(stored.map((t) => t.id));
-        for (const tile of stored) if (tile.tile_type === "periodic_session" && !state.tiles.some((t) => t.id === tile.id)) upsertTileLocally(tile);
-        for (const tile of state.tiles) if (tile.tile_type === "periodic_session" && !ids.has(tile.id)) removeTileLocally(tile.id);
-      }).catch((error) => console.error("Failed to reload periodic tiles:", error));
-    }
-  }, [periodicTileSync, backend, upsertTileLocally, removeTileLocally]);
   const mountingRef = useRef(new Map<string, Promise<void>>());
 
   /**
@@ -1187,17 +1119,6 @@ export default function App() {
     },
     [activeWsId, workstreams, confirmDiscardDirtyFileBuffers, unarchiveAndOpen],
   );
-
-  // A tile asks to open a workstream (a feature run's child, ADR 049).
-  const selectWorkstreamRef = useRef(selectWorkstream);
-  useLayoutEffect(() => { selectWorkstreamRef.current = selectWorkstream; });
-  useEffect(() => onOpenWorkstream((id) => {
-    void backend.listWorkstreams().then((list) => {
-      workstreamsRef.current = list;
-      setWorkstreams(list);
-      selectWorkstreamRef.current(id);
-    }).catch(() => selectWorkstreamRef.current(id));
-  }), [backend]);
 
   // A worktree workstream created here opens once it's provisioned, like a
   // base-repo one does at once (ADR 011, amended).
@@ -2093,9 +2014,7 @@ export default function App() {
         plan: "Plan",
         code_review: "Code Review",
         debug_walkthrough: "Walkthrough",
-        loop_control: "Goal Loop",
         diagram: "Diagram",
-        periodic_session: "Periodic",
         pair_pilot: "Pair Pilot",
       };
       // Count by sub-shell (PowerShell vs WSL) so each gets its own
@@ -2384,30 +2303,13 @@ export default function App() {
   const runningPairTiles = useSyncExternalStore(pairRunning.subscribe, pairRunning.ids);
   const pairWorkstreams = useMemo(() => runningWorkstreams(companionSessionTiles, runningPairTiles), [companionSessionTiles, runningPairTiles]);
 
-  // ── Feature runs (ADR 049) ──────────────────────────────────────────
-  const [featureRuns, setFeatureRuns] = useState<FeatureRun[]>([]);
-  useEffect(() => {
-    let debounce: ReturnType<typeof setTimeout> | undefined;
-    const refresh = () => { void backend.listFeatureRuns().then(setFeatureRuns).catch(() => {}); };
-    refresh();
-    const unlisten = listen("feature-run", () => {
-      if (debounce) clearTimeout(debounce);
-      debounce = setTimeout(refresh, 100);
-    });
-    return () => {
-      if (debounce) clearTimeout(debounce);
-      void unlisten.then((dispose) => dispose());
-    };
-  }, [backend]);
-  const featureRunSidebar = useMemo(() => sidebarRuns(featureRuns), [featureRuns]);
-  /** What the phone may message: session tiles, and each live run's thread. */
+  /** What the phone may message: session tiles, and each Pipeline workstream's thread. */
   const companionPublishTiles = useMemo(() => {
     const tiles = new Map(companionSessionTiles);
-    for (const [ws, threads] of featureRunThreadTiles(featureRuns)) tiles.set(ws, [...(tiles.get(ws) ?? []), ...threads]);
     // Each Pipeline workstream's thread: Run now, and its run's gates (ADR 064).
     for (const [ws, threads] of pipelineThreadTiles(workstreams, pipelineState.gates)) tiles.set(ws, [...(tiles.get(ws) ?? []), ...threads]);
     return tiles as ReadonlyMap<string, Tile[]>;
-  }, [companionSessionTiles, featureRuns, workstreams, pipelineState.gates]);
+  }, [companionSessionTiles, workstreams, pipelineState.gates]);
 
   const createWorkstreamForCompanion = useCallback(
     async (name: string, directory: string): Promise<string> => {
@@ -2478,33 +2380,10 @@ export default function App() {
         if (wsId === activeWsId) applyPendingTileFocus(wsStatesRef.current);
         else selectWorkstream(wsId);
       };
-      const runId = featureRunInBody(message.body);
-      if (!runId) return open(message.workstream_id, message.tile_id);
-      // A run's item opens the run's own workstream at a Plan tile on the
-      // run, made when there is none (a run started from the CLI).
-      void runInboxTarget({
-        getRun: async (id) => (await backend.getFeatureRun(id)).run,
-        listTiles: (ws) => backend.listTiles(ws),
-        createPlanTile: async (ws) => {
-          const tile = await backend.createTile(ws, "plan", "Plan", "{}");
-          const layout = await backend.getLayout(ws).catch(() => null);
-          const order: string[] = JSON.parse(layout?.tile_order_json || "[]");
-          await backend.updateLayout(ws, { tile_order_json: JSON.stringify([...order, tile.id]) }).catch(() => {});
-          upsertTileLocally(tile);
-          return tile;
-        },
-      }, runId)
-        .then((target) => {
-          requestFocusRun(runId, target.tileId);
-          open(target.workstreamId, target.tileId);
-        })
-        .catch((error) => {
-          console.error("Couldn't open the run's Plan tile:", error);
-          open(message.workstream_id, message.tile_id);
-        });
+      open(message.workstream_id, message.tile_id);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [inbox, activeWsId, selectWorkstream, backend, upsertTileLocally],
+    [inbox, activeWsId, selectWorkstream],
   );
   useEffect(() => {
     if (pendingTileFocus.current?.wsId === activeWsId) applyPendingTileFocus(wsStates);
@@ -2537,7 +2416,7 @@ export default function App() {
    * Delivers a phone message to an existing session tile: stops it and
    * resumes the same Copilot session there with the message as its prompt.
    */
-  /** What resuming a session in its tile needs: phone messages and scheduled runs (ADR 044) share it. */
+  /** What resuming a session in its tile needs (phone messages, ADR 044). */
   const resumeDeps = useCallback(
     (): ResumeSessionDeps => ({
       backend,
@@ -2571,8 +2450,6 @@ export default function App() {
     }),
     [backend, mountWorkstream],
   );
-  /** A phone message to a Periodic session tile runs its next headless turn (ADR 046); set below. */
-  const periodicPhoneReply = useRef<((target: { workstreamId: string; tileId: string; linkRevision: string; prompt: string }, guard: () => void) => Promise<void> | null)>(() => null);
   const messageSessionForCompanion = useCallback(
     (
       target: { workstreamId: string; tileId: string; linkRevision: string; prompt: string; command: string },
@@ -2586,132 +2463,10 @@ export default function App() {
           currentGate: async (ws) => (await backend.pipelines().runs(ws)).find((r) => r.status !== "done" && r.status !== "stopped")?.engine.gate?.id ?? null,
         }, target, guard);
       }
-      // A reply to a feature run's notification answers or approves it (ADR 049).
-      if (runIdOfThread(target.tileId)) {
-        return replyToFeatureRun({
-          reply: (id, text, gate) => backend.featureRunPhoneReply(id, text, gate),
-          currentGate: async (id) => (await backend.getFeatureRun(id)).run.engine.gate?.id ?? null,
-        }, target, guard);
-      }
-      return periodicPhoneReply.current(target, guard) ?? resumePhoneSession(resumeDeps(), { ...target, guard, requestId, now: Date.now() });
+      return resumePhoneSession(resumeDeps(), { ...target, guard, requestId, now: Date.now() });
     },
     [resumeDeps, backend],
   );
-
-  // ── Periodic Copilot sessions (ADR 044) ────────────────────────────────
-  // Closing a tile deletes its schedule, archiving pauses them: re-read when either changes.
-  const scheduleRefreshKey = useMemo(() => ({ workstreams, wsStates }), [workstreams, wsStates]);
-  const schedules = useSchedules({
-    backend,
-    ready: companionReady,
-    refreshKey: scheduleRefreshKey,
-    workstreamName: (id) => workstreamsRef.current.find((w) => w.id === id)?.name,
-    isArchived: (id) => {
-      const status = workstreamsRef.current.find((w) => w.id === id)?.status;
-      return status === "archived" || status === "archiving";
-    },
-    command: (id) => commandForWsId(id),
-    cwd: (id) => workstreamsRef.current.find((w) => w.id === id)?.directory || defaultRootDir(),
-    companionOn: isCompanionEnabled,
-    onPhonePosted: () => setCompanionSessionsVersion((v) => v + 1),
-  });
-  const [showSchedules, setShowSchedules] = useState(false);
-  /** The schedule form: an existing schedule, or a new Periodic session tile. */
-  const [scheduleEditor, setScheduleEditor] = useState<
-    | { kind: "edit"; schedule: PeriodicSchedule }
-    | { kind: "new-tile"; workstreamId: string }
-    | null
-  >(null);
-  const schedulesByTile = useMemo(
-    () => new Map(schedules.schedules.map((s) => [s.tile_id, s])) as ReadonlyMap<string, PeriodicSchedule>,
-    [schedules.schedules],
-  );
-  const scheduledWorkstreamIds = useMemo(
-    () => new Set(schedules.schedules.map((s) => s.workstream_id)) as ReadonlySet<string>,
-    [schedules.schedules],
-  );
-  const schedulesRef = useRef(schedules);
-  useLayoutEffect(() => {
-    schedulesRef.current = schedules;
-    periodicPhoneReply.current = (target, guard) => {
-      const schedule = schedulesRef.current.schedules.find((s) => s.tile_id === target.tileId);
-      if (!schedule) return null;
-      return replyToPeriodicSession({
-        postApp: (tile, ws, kind, text, at) => backend.companionPostAppMessage(tile, ws, kind, text, at),
-        reply: (id, text) => schedulesRef.current.reply(id, text, "phone"),
-        onRecorded: () => setCompanionSessionsVersion((v) => v + 1),
-      }, schedule, target, guard, Date.now());
-    };
-  });
-  /**
-   * Open interactively (ADR 046, US-5): an ordinary Copilot tile in the same
-   * workstream resuming the periodic tile's session. While it is open the
-   * schedule is paused (`interactive_tile_id`); closing it lets it run again.
-   */
-  const openInteractively = async (schedule: PeriodicSchedule) => {
-    const sessionId = schedule.session_id;
-    if (!sessionId || !schedule.session_started) throw new Error("The session starts with the first run; run it once first.");
-    if (schedule.last_result === "running") throw new Error("A run is going; open it interactively once it ends.");
-    const wsId = schedule.workstream_id;
-    const ws = workstreamsRef.current.find((w) => w.id === wsId);
-    const cwd = ws?.directory || defaultRootDir();
-    const periodicTitle = wsStatesRef.current.get(wsId)?.tiles.find((t) => t.id === schedule.tile_id)?.title;
-    const name = `${periodicTitle || promptFirstLine(schedule.prompt) || "Periodic session"} (interactive)`;
-    const config = JSON.stringify({
-      session_name: name, copilot_session_id: sessionId, cwd, is_resumed: true, resume_by_id: sessionId,
-      created_at: new Date().toISOString(),
-    });
-    const tile = await backend.createTile(wsId, "copilot_session", name, config);
-    const order = wsStatesRef.current.get(wsId)?.tileOrder ?? [];
-    upsertTileLocally(tile);
-    await backend.updateLayout(wsId, { tile_order_json: JSON.stringify([...order.filter((id) => id !== tile.id), tile.id]) });
-    spawnedPtys.current.add(tile.id);
-    await backend.spawnCopilotSession(tile.id, cwd, sessionId, 30, 120, commandForWsId(wsId));
-    await schedules.refresh();
-  };
-  const openInteractivelyRef = useRef(openInteractively);
-  useLayoutEffect(() => { openInteractivelyRef.current = openInteractively; });
-  const tileSchedules = useMemo<TileSchedules>(
-    () => ({
-      byTile: schedulesByTile,
-      now: schedules.now,
-      openEditor: (tileId) => {
-        const existing = schedulesByTile.get(tileId);
-        if (existing) setScheduleEditor({ kind: "edit", schedule: existing });
-      },
-      runNow: (id) => schedulesRef.current.runNow(id),
-      reply: (id, text) => schedulesRef.current.reply(id, text),
-      openInteractively: (schedule) => openInteractivelyRef.current(schedule),
-      listRuns: (tileId) => backend.listPeriodicRuns(tileId),
-    }),
-    [schedulesByTile, schedules.now, backend],
-  );
-  const saveSchedule = async (draft: ScheduleDraft) => {
-    const target = scheduleEditor;
-    if (!target) return;
-    if (target.kind === "edit") await schedules.edit(target.schedule.id, draft);
-    else {
-      // A Periodic session tile: no terminal, nothing started; its session id
-      // is assigned now and the first run creates the session (ADR 046).
-      const tile = await addTile("periodic_session", undefined, { title: promptFirstLine(draft.prompt).slice(0, 60) || "Periodic session" });
-      if (!tile) throw new Error("Select a workstream to add the tile to.");
-      try {
-        await schedules.create(tile.id, target.workstreamId, draft, crypto.randomUUID());
-      } catch (error) {
-        await backend.deleteTile(tile.id).catch(() => {});
-        removeTileLocally(tile.id);
-        throw error;
-      }
-    }
-    setScheduleEditor(null);
-  };
-  const scheduleTileTitle = (tileId: string) => {
-    for (const tiles of companionSessionTiles.values()) {
-      const tile = tiles.find((t) => t.id === tileId);
-      if (tile) return tile.title ?? undefined;
-    }
-    return undefined;
-  };
 
   useCompanionService({
     ready: companionReady,
@@ -2852,7 +2607,6 @@ export default function App() {
   const focusedTile = orderedTiles[focusedIndex];
 
   return (
-    <TileSchedulesContext.Provider value={tileSchedules}>
     <div
       style={{
         display: "flex",
@@ -2877,38 +2631,6 @@ export default function App() {
           onOpenAgentMessage={openAgentMessage}
           onClose={() => setShowInbox(false)} />
       )}
-      {showSchedules && (
-        <SchedulesModal
-          schedules={schedules.schedules}
-          now={schedules.now}
-          workstreamName={(id) => workstreams.find((w) => w.id === id)?.name ?? "Workstream"}
-          tileTitle={scheduleTileTitle}
-          runNow={schedules.runNow}
-          pause={schedules.pause}
-          resume={schedules.resume}
-          remove={async (id) => {
-            // Deleting a schedule removes its Periodic session tile too (ADR 046).
-            const tileId = schedules.schedules.find((s) => s.id === id)?.tile_id;
-            await schedules.remove(id);
-            if (tileId) removeTileLocally(tileId);
-          }}
-          edit={(schedule) => setScheduleEditor({ kind: "edit", schedule })}
-          onClose={() => setShowSchedules(false)}
-        />
-      )}
-      {scheduleEditor && (
-        <ScheduleEditor
-          title={scheduleEditor.kind === "new-tile" ? "Periodic session" : "Edit schedule"}
-          initial={scheduleEditor.kind === "edit" ? {
-            prompt: scheduleEditor.schedule.prompt,
-            frequency: scheduleEditor.schedule.frequency,
-            notifyInbox: scheduleEditor.schedule.notify_inbox,
-            notifyPhone: scheduleEditor.schedule.notify_phone,
-          } : undefined}
-          onSave={saveSchedule}
-          onCancel={() => setScheduleEditor(null)}
-        />
-      )}
       {showPlanning && <PlanningView planning={planning} onClose={() => setShowPlanning(false)} />}
       {showSync && <SyncPanel monitor={syncMonitor} onClose={() => setShowSync(false)} />}
       {showPipelines && (
@@ -2931,10 +2653,6 @@ export default function App() {
         inboxMuted={!!inbox.snapshot.mute?.muted}
         onOpenPipelines={() => setShowPipelines(true)}
         onOpenPlanning={() => setShowPlanning(true)}
-        onOpenSchedules={() => { setShowSchedules(true); void schedules.refresh().catch(() => {}); }}
-        scheduledWorkstreamIds={scheduledWorkstreamIds}
-        featureRunBadges={featureRunSidebar.badges}
-        childOf={featureRunSidebar.childOf}
         onOpenSync={() => setShowSync(true)}
         syncLevel={statusLevel(!!syncMonitor.state?.configured, syncMonitor.state?.problems ?? [])}
         pipelinesError={(inbox.snapshot.pipelines ?? []).some((pipeline) => !!pipeline.error)}
@@ -2948,7 +2666,6 @@ export default function App() {
         pairingWsIds={pairWorkstreams.pairing}
         pipelineHeadlines={pipelineHeadlineMap}
         pairRunningWsIds={pairWorkstreams.running}
-        loopSummaries={loopSummaries}
         loadedWsIds={loadedWsIds}
         searchFocusToken={searchFocusToken}
         onSelectWorkstream={openWorkstream}
@@ -2992,6 +2709,7 @@ export default function App() {
         workstreamsWithTasks={workstreamsWithTasks}
         onCreateProject={() => setShowRepoCreate(true)}
         onImportProject={() => setShowProjectCreate(true)}
+        onStartWorkstream={() => setStartDialog({ topicId: "" })}
         onCreateWorkstream={(projectId) =>
           setShowWsCreate({ show: true, projectId })
         }
@@ -3248,7 +2966,6 @@ export default function App() {
             workstreams.find((w) => w.id === activeWsId)?.name || ""
           }
           onAddSession={() => setShowSessionPicker(true)}
-          onAddPeriodicSession={() => { if (activeWsId) setScheduleEditor({ kind: "new-tile", workstreamId: activeWsId }); }}
           onAddTerminal={() => addTile("terminal")}
           onAddWslTerminal={() => addTile("terminal", { shell: "wsl" })}
           onAddExplorer={() => addTile("file_explorer")}
@@ -3257,7 +2974,6 @@ export default function App() {
           onAddPlan={() => addTile("plan")}
           onAddCodeReview={() => addTile("code_review")}
           onAddWalkthrough={() => addTile("debug_walkthrough")}
-          onAddLoop={() => addTile("loop_control")}
           onAddDiagram={() => addTile("diagram")}
           onAddPairPilot={() => addTile("pair_pilot")}
           onOpenSettings={() => setShowSettings(true)}
@@ -3562,6 +3278,5 @@ export default function App() {
         />
       )}
     </div>
-    </TileSchedulesContext.Provider>
   );
 }

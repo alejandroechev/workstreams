@@ -30,38 +30,43 @@ describe("TauriBackend", () => {
     expect(invoke).toHaveBeenNthCalledWith(5, "reset_pr_inbox_mutes");
   });
 
-  it("maps the feature run commands (ADR 049)", async () => {
-    invoke.mockResolvedValue({ id: "r1" });
-    const config = { idea: "x" } as never;
-    await backend.startFeatureRun("w1", "t1", config);
-    await backend.listFeatureRuns("w1");
-    await backend.getFeatureRun("r1");
-    await backend.featureRunApprove("r1", "g1");
-    await backend.featureRunRequestChanges("r1", "more", "g1");
-    await backend.featureRunAnswer("r1", "yes", "g1");
-    await backend.featureRunStop("r1");
-    await backend.featureRunRetryStage("r1", "g1");
-    await backend.featureRunResume("r1", "go", "g1");
-    await backend.featureRunUpdateConfig("r1", config);
-    await backend.featureRunKillStage("r1", 3);
-    await backend.featureRunPhoneReply("r1", "approve", "g2");
-    await backend.featureRunWorkspace("w1");
+  it("maps git_todo_commits", async () => {
+    invoke.mockResolvedValue([]);
     await backend.gitTodoCommits("/r", "abc..HEAD", ["t1"]);
+    expect(invoke.mock.calls).toEqual([["git_todo_commits", { directory: "/r", range: "abc..HEAD", ids: ["t1"] }]]);
+  });
+
+  it("forwards optional arguments when given and null defaults when omitted", async () => {
+    invoke.mockResolvedValue([]);
+    await backend.planningSetDraft([], []);
+    await backend.updateProject("p1", { color: "#fff" });
+    await backend.gitDiffFilesWithStatus("/r", "custom_branch", "main");
+    invoke.mockResolvedValueOnce(["a", "b"]);
+    await backend.gitDiffFileSides("/r", "f.ts", "custom_branch", "main");
+    await backend.companionRevokeSession("t");
+    await backend.relinkTileSession("t", "{}");
+    await backend.indexCodeTrace("/trace.json", "w1");
+    await backend.listRustTests("/m");
+    await backend.exportDevlogDay("/d", "2026-12-23", "x", { commit: false, push: true });
+    await backend.updateTask("k1", { title: "T", flags: ["priority"], links: ["https://x"], notes: "n" });
+    await backend.createTask("New", { workstreamId: "w1" });
+    await backend.setSessionAcceptanceStatus("s1", "t1", "pass", "looks fine");
+    invoke.mockResolvedValueOnce({ workstream: { id: "w1" }, affected_tile_ids: ["t"] });
+    await backend.changeWorkstreamWorktree("w1", "create_new", { directory: "/d", branchName: "b", folderName: "f", pullBaseFirst: true });
     expect(invoke.mock.calls).toEqual([
-      ["feature_run_start", { originWorkstreamId: "w1", planTileId: "t1", config }],
-      ["feature_run_list", { originWorkstreamId: "w1" }],
-      ["feature_run_get", { id: "r1" }],
-      ["feature_run_approve", { id: "r1", gateId: "g1" }],
-      ["feature_run_request_changes", { id: "r1", text: "more", gateId: "g1" }],
-      ["feature_run_answer", { id: "r1", text: "yes", gateId: "g1" }],
-      ["feature_run_stop", { id: "r1" }],
-      ["feature_run_retry_stage", { id: "r1", gateId: "g1" }],
-      ["feature_run_resume", { id: "r1", text: "go", gateId: "g1" }],
-      ["feature_run_update_config", { id: "r1", config }],
-      ["feature_run_kill_stage", { id: "r1", execution: 3 }],
-      ["feature_run_phone_reply", { id: "r1", text: "approve", gateId: "g2" }],
-      ["feature_run_workspace", { workstreamId: "w1" }],
-      ["git_todo_commits", { directory: "/r", range: "abc..HEAD", ids: ["t1"] }],
+      ["planning_set_draft", { draft: [], base: [] }],
+      ["update_project", { id: "p1", color: "#fff" }],
+      ["git_diff_files_with_status", { directory: "/r", mode: "custom_branch", baseRef: "main" }],
+      ["git_diff_file_sides", { directory: "/r", filePath: "f.ts", mode: "custom_branch", baseRef: "main" }],
+      ["companion_revoke_session", { tileId: "t", requestId: null }],
+      ["relink_tile_session", { tileId: "t", configJson: "{}", title: null }],
+      ["index_code_trace", { tracePath: "/trace.json", workstreamId: "w1" }],
+      ["list_rust_tests", expect.objectContaining({ manifestDir: "/m", package: null, filter: null })],
+      ["export_devlog_day", expect.objectContaining({ directory: "/d", date: "2026-12-23", content: "x", commit: false, push: true })],
+      ["update_task", { id: "k1", title: "T", flags: ["priority"], links: ["https://x"], notes: "n" }],
+      ["create_task", expect.objectContaining({ title: "New", workstreamId: "w1" })],
+      ["set_session_acceptance_status", { sessionId: "s1", testId: "t1", status: "pass", notes: "looks fine" }],
+      ["change_workstream_worktree", { wsId: "w1", mode: "create_new", directory: "/d", branchName: "b", folderName: "f", pullBaseFirst: true }],
     ]);
   });
 
@@ -83,210 +88,20 @@ describe("TauriBackend", () => {
     expect(tileGeneration("gen-tile")).toBe(start + 2);
   });
 
-  it("maps periodic schedule commands (ADR 044)", async () => {
+  it("maps the tile session and app message commands", async () => {
     invoke.mockResolvedValue([]);
-    const frequency = { kind: "daily", time: "09:00" } as const;
-    await backend.listSchedules();
-    await backend.createSchedule({ tileId: "t", workstreamId: "w", prompt: "P", frequency, notifyInbox: true, notifyPhone: false, nextRunAt: 5, createdAt: 1 });
-    await backend.updateSchedule("s", { paused: true });
-    await backend.updateSchedule("s", { paused: true }, 3);
-    await backend.deleteSchedule("s");
-    await backend.postAppInboxMessage("w", "t", "error", "Paused", "why");
     await backend.companionRevokeSession("t", "r1");
     await backend.sessionTurnState("sid");
     await backend.sessionHandoffState("sid");
     await backend.switchTileType("t", "pair_pilot", "{}");
     await backend.relinkTileSession("t", "{}", "New");
-    await backend.updateSchedule("s", { paused: true }, undefined, { title: "T", body: "B" });
     expect(invoke.mock.calls).toEqual([
-      ["schedule_list"],
-      ["schedule_create", { tileId: "t", workstreamId: "w", prompt: "P", frequency, notifyInbox: true, notifyPhone: false, nextRunAt: 5, createdAt: 1 }],
-      ["schedule_update", { id: "s", patch: { paused: true }, expectedRevision: null, alert: null }],
-      ["schedule_update", { id: "s", patch: { paused: true }, expectedRevision: 3, alert: null }],
-      ["schedule_delete", { id: "s" }],
-      ["inbox_post_app_message", { workstreamId: "w", tileId: "t", level: "error", title: "Paused", body: "why" }],
       ["companion_revoke_session", { tileId: "t", requestId: "r1" }],
       ["session_turn_state", { sessionId: "sid" }],
       ["session_handoff_state", { sessionId: "sid" }],
       ["switch_tile_type", { tileId: "t", tileType: "pair_pilot", configJson: "{}" }],
       ["relink_tile_session", { tileId: "t", configJson: "{}", title: "New" }],
-      ["schedule_update", { id: "s", patch: { paused: true }, expectedRevision: null, alert: { title: "T", body: "B" } }],
     ]);
-  });
-
-  it("maps loop setup and lifecycle commands", async () => {
-    invoke
-      .mockResolvedValueOnce({
-        id: "spec-1",
-        workstream_id: "ws-1",
-        orchestrator_prompt: "discover",
-        worker_prompt: "work",
-        evaluator_prompt: "judge",
-        orchestrator_model: null,
-        worker_model: null,
-        evaluator_model: null,
-        human_approval_prompt: null,
-        verifier_program: null,
-        verifier_args: [],
-        verifier_cwd: null,
-        verifier_timeout_seconds: null,
-        run_timeout_seconds: 60,
-        max_task_iterations: 2,
-        enabled: false,
-        created_at: "created",
-        updated_at: "updated",
-      })
-      .mockResolvedValueOnce(undefined)
-      .mockResolvedValueOnce({
-        id: "run-1",
-        loop_spec_id: "spec-1",
-        state: "starting",
-        current_task_id: null,
-        control_requested: "none",
-        error: null,
-        started_at: "started",
-        finished_at: null,
-        deadline_at: "deadline",
-      })
-      .mockResolvedValueOnce(undefined);
-
-    const spec = await backend.saveWorkstreamLoop("ws-1", {
-      orchestrator: { prompt: "discover", model: "" },
-      worker: { prompt: "work", model: "" },
-      evaluator: { prompt: "judge", model: "" },
-      runTimeoutMs: 60_000,
-      maxTaskIterations: 2,
-    });
-
-    await backend.setWorkstreamLoopEnabled(spec.id, true);
-    const run = await backend.runWorkstreamLoopNow("ws-1");
-    await backend.controlWorkstreamLoop(run.id, "pause");
-
-    expect(invoke).toHaveBeenNthCalledWith(1, "save_workstream_loop", {
-      workstreamId: "ws-1",
-      input: {
-        orchestrator_prompt: "discover",
-        worker_prompt: "work",
-        evaluator_prompt: "judge",
-        orchestrator_model: null,
-        worker_model: null,
-        evaluator_model: null,
-        human_approval_prompt: null,
-        verifier_program: null,
-        verifier_args: [],
-        verifier_cwd: null,
-        verifier_timeout_seconds: null,
-        run_timeout_seconds: 60,
-        max_task_iterations: 2,
-        max_tasks_per_cycle: 1,
-        max_replans_per_run: 1,
-      },
-    });
-    expect(invoke).toHaveBeenNthCalledWith(
-      2,
-      "set_workstream_loop_enabled",
-      { loopSpecId: "spec-1", enabled: true },
-    );
-    expect(invoke).toHaveBeenNthCalledWith(
-      3,
-      "run_workstream_loop_now",
-      { workstreamId: "ws-1" },
-    );
-    expect(invoke).toHaveBeenNthCalledWith(
-      4,
-      "control_workstream_loop",
-      { runId: "run-1", action: "pause" },
-    );
-  });
-
-  it("loads the lightweight loop progress version", async () => {
-    invoke.mockResolvedValueOnce("run-1:working:task-1");
-
-    await expect(
-      backend.getWorkstreamLoopProgressVersion("ws-1"),
-    ).resolves.toBe("run-1:working:task-1");
-    expect(invoke).toHaveBeenCalledWith(
-      "get_workstream_loop_progress_version",
-      { workstreamId: "ws-1" },
-    );
-  });
-
-  it("lists and runs YAML loop definitions", async () => {
-    invoke
-      .mockResolvedValueOnce({
-        definitions: [{
-          id: "simple-loop",
-          name: "Simple loop",
-          description: null,
-          tags: ["demo"],
-          path: "/sessions/session-1/files/loops/simple.loop.yaml",
-          hash: "abc",
-          portable: true,
-          objective: "Create a file",
-          hasVerification: true,
-          hasEvaluator: false,
-          hasHumanApproval: false,
-        }],
-        invalid: [],
-      })
-      .mockResolvedValueOnce({
-        id: "run-1",
-        loop_spec_id: "spec-1",
-        state: "starting",
-        current_task_id: null,
-        control_requested: "none",
-        error: null,
-        started_at: "started",
-        finished_at: null,
-        deadline_at: "deadline",
-      });
-
-    await expect(backend.listLoopDefinitions("ws-1")).resolves.toMatchObject({
-      definitions: [{
-        id: "simple-loop",
-        hasVerification: true,
-        hasEvaluator: false,
-        hasHumanApproval: false,
-      }],
-    });
-    await backend.runLoopDefinitionNow(
-      "ws-1",
-      "/sessions/session-1/files/loops/simple.loop.yaml",
-    );
-
-    expect(invoke).toHaveBeenNthCalledWith(1, "list_loop_definitions", {
-      workstreamId: "ws-1",
-    });
-    expect(invoke).toHaveBeenNthCalledWith(2, "run_loop_definition_now", {
-      workstreamId: "ws-1",
-      definitionPath: "/sessions/session-1/files/loops/simple.loop.yaml",
-    });
-  });
-
-  it("forwards human approval decisions", async () => {
-    invoke.mockResolvedValueOnce({
-      id: "run-1",
-      loop_spec_id: "spec-1",
-      state: "resuming",
-      current_task_id: "task-1",
-      control_requested: "none",
-      error: null,
-      started_at: "started",
-      finished_at: null,
-      deadline_at: "deadline",
-    });
-
-    await backend.decideLoopHumanApproval(
-      "run-1",
-      "revise",
-      "Add the missing test",
-    );
-
-    expect(invoke).toHaveBeenCalledWith("decide_loop_human_approval", {
-      runId: "run-1",
-      decision: "revise",
-      feedback: "Add the missing test",
-    });
   });
 
   it("listProjects calls list_projects", async () => {
@@ -673,8 +488,6 @@ describe("TauriBackend", () => {
     expect(invoke).toHaveBeenCalledWith("query_session_todo_deps", { sessionId: "s1" });
     await backend.listSessionTodos("s1");
     expect(invoke).toHaveBeenCalledWith("query_session_todos", { sessionId: "s1" });
-    await backend.listSessionReviewFindings("s1");
-    expect(invoke).toHaveBeenCalledWith("query_session_review_findings", { sessionId: "s1" });
   });
 
   it("session file comment commands map to snake_case Tauri commands", async () => {

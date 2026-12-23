@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import type { TemplateEntry } from "../domain/pipelines";
+import { mainInput, type TemplateEntry } from "../domain/pipelines";
 import { defaultSetup, setupProblem, withMainInput, type PipelineSetup } from "../domain/pipeline-setup";
 import { MODE_LABELS } from "../domain/session-switch";
 import type { WorkstreamMode } from "../domain/types";
@@ -12,7 +12,7 @@ import type { Project } from "../domain/types";
 import { Button, colors, Dialog, errorText, fieldStyle, labelStyle } from "./ui";
 
 interface Props {
-  /** The workstream it starts from; without one it is a new workstream in `topicId`. */
+  /** The workstream it starts from; without one it is a new workstream in `topicId` ("" for one of its own). */
   parent?: { workstreamId: string; tileId: string; name: string };
   topicId: string;
   topics: Topic[];
@@ -59,7 +59,9 @@ export function StartDialog({ parent, topicId, topics, projects, preview, onStar
     templates().then((list) => live && setEntries(list)).catch(() => live && setEntries([]));
     return () => { live = false; };
   }, [workMode, templates]);
-  // The goal is the pipeline's main input (B2); a brief joins it when it arrives.
+  // The goal is the pipeline's main input (B2), named as the template names it; a brief joins it when it arrives.
+  const chosenTemplate = entries.find((e) => e.id === setup.templateId)?.template;
+  const goalLabel = workMode === "pipeline" && chosenTemplate ? (mainInput(chosenTemplate)?.label ?? "Goal") : "Goal";
   const pipelineProblem = workMode === "pipeline" ? setupProblem(withMainInput(setup, entries, goal.trim() || "goal"), entries) : null;
 
   const options = useMemo<StartOptions>(() => ({
@@ -67,7 +69,8 @@ export function StartDialog({ parent, topicId, topics, projects, preview, onStar
     ...(workMode !== "conversation" ? { workMode } : {}),
     ...(workMode === "pipeline" ? { pipeline: { templateId: setup.templateId, inputs: setup.inputs, startAt: setup.startAt, when: setup.when, frequency: setup.when === "schedule" ? setup.frequency : null } } : {}),
     ...(parent ? { mode, parentWorkstreamId: parent.workstreamId, parentTileId: parent.tileId } : {}),
-    ...(topic === NEW ? { newTopic: newTopic.trim() } : { topicId: topic }),
+    // No topic chosen (a start from the sidebar): it gets one of its own, as from the one box.
+    ...(topic === NEW ? { newTopic: newTopic.trim() } : topic ? { topicId: topic } : {}),
     ...(projectId && place !== "folder" ? { projectId } : {}),
     ...(place ? { place } : {}),
   }), [goal, mode, parent, topic, newTopic, projectId, place, workMode, setup]);
@@ -119,7 +122,7 @@ export function StartDialog({ parent, topicId, topics, projects, preview, onStar
             );
           })}
         </div>
-        <label style={labelStyle} htmlFor="start-goal">{workMode === "pipeline" ? "Goal (its template's main input)" : "Goal"}</label>
+        <label style={labelStyle} htmlFor="start-goal" data-testid="start-goal-label">{goalLabel}</label>
         <textarea
           id="start-goal" data-testid="start-goal" autoFocus rows={3} value={goal} placeholder="What is it for?" style={{ ...fieldStyle, resize: "vertical" }}
           onChange={(e) => setGoal(e.target.value)}
@@ -145,6 +148,7 @@ export function StartDialog({ parent, topicId, topics, projects, preview, onStar
         )}
         <label style={labelStyle} htmlFor="start-topic">Topic</label>
         <select id="start-topic" data-testid="start-topic" value={topic} onChange={(e) => { setTopic(e.target.value); }} style={fieldStyle}>
+          {!parent && <option value="">Its own topic</option>}
           {topics.filter((t) => t.status === "active" || t.id === topicId).sort((a, b) => compareNames(a.name, b.name)).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
           <option value={NEW}>New topic…</option>
         </select>

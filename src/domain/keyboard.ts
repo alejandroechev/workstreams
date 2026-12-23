@@ -18,7 +18,6 @@ export type StatusBarMenuKey =
   | "plan"
   | "code-review"
   | "walkthrough"
-  | "loop"
   | "diagram";
 
 export type KeyAction =
@@ -250,16 +249,6 @@ export const APP_KEY_BINDINGS: readonly KeyBinding[] = [
     featureFlag: "debug-walkthrough",
   },
   {
-    key: "l",
-    altKey: true,
-    combo: "Alt+L",
-    description: "Add a loop control tile to drive an automated agent loop",
-    action: { type: "addTile", tileType: "loop_control" },
-    tileCreation: true,
-    menuKey: "loop",
-    featureFlag: "goal-loop",
-  },
-  {
     key: "g",
     altKey: true,
     combo: "Alt+G",
@@ -306,7 +295,6 @@ export const STATUS_BAR_MENU_KEYS: readonly StatusBarMenuKey[] = [
   "plan",
   "code-review",
   "walkthrough",
-  "loop",
 ];
 
 const bindingsByMenuKey = new Map<StatusBarMenuKey, KeyBinding>(

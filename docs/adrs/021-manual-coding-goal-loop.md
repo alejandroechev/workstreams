@@ -1,12 +1,15 @@
 ---
 id: "021"
-status: Accepted
+status: Superseded
+superseded_by: "064"
 date: 2026-08-28
 ---
 
 # ADR 021: Manual coding goal loop
 
 ## Status
+
+**Superseded** by [ADR 064](064-modes-and-pipelines.md) (2026-12-24): goal loops were removed.
 
 Accepted (2026-08-28).
 

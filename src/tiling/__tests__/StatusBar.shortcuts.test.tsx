@@ -25,7 +25,6 @@ function commonProps() {
     onAddPlan: vi.fn(),
     onAddCodeReview: vi.fn(),
     onAddWalkthrough: vi.fn(),
-    onAddLoop: vi.fn(),
     onToggleFullscreen: vi.fn(),
     onToggleSideBySide: vi.fn(),
     onOpenSettings: vi.fn(),
@@ -51,7 +50,6 @@ describe("StatusBar add-tile shortcut labels", () => {
       ["plan", "P"],
       ["code-review", "A"],
       ["walkthrough", "D"],
-      ["loop", "L"],
     ];
     if (supportsWsl()) expected.splice(2, 0, ["wsl", "W"]);
 
@@ -67,7 +65,7 @@ describe("StatusBar add-tile shortcut labels", () => {
     render(<StatusBar {...commonProps()} />);
     openAddTileMenu();
 
-    const order = ["session", "terminal", "wsl", "explorer", "meta", "workbench", "plan", "code-review", "walkthrough", "loop"]
+    const order = ["session", "terminal", "wsl", "explorer", "meta", "workbench", "plan", "code-review", "walkthrough"]
       .filter((key) => key !== "wsl" || supportsWsl());
     const rendered = order.map((key) => screen.getByTestId(`add-tile-item-${key}`));
     const sorted = [...rendered].sort((a, b) =>
@@ -78,9 +76,9 @@ describe("StatusBar add-tile shortcut labels", () => {
 
   it("drops entries with no onSelect handler", () => {
     _setFeatureFlagOverrideForTests(true);
-    render(<StatusBar {...commonProps()} onAddLoop={undefined} />);
+    render(<StatusBar {...commonProps()} onAddWalkthrough={undefined} />);
     openAddTileMenu();
-    expect(screen.queryByTestId("add-tile-item-loop")).toBeNull();
+    expect(screen.queryByTestId("add-tile-item-walkthrough")).toBeNull();
   });
 
   it("hides WSL when the platform does not support it", () => {

@@ -1,12 +1,15 @@
 ---
 id: "023"
-status: Accepted
+status: Superseded
+superseded_by: "064"
 date: 2026-08-31
 ---
 
 # ADR 023: Human approval as a loop sensor
 
 ## Status
+
+**Superseded** by [ADR 064](064-modes-and-pipelines.md) (2026-12-24): goal loops were removed.
 
 Accepted (2026-08-31).
 

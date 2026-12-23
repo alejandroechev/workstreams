@@ -74,10 +74,6 @@ test("AT-9: Mute all drops every source, keeps the old entries, and nothing repl
   const ci = (await call<{ id: string }>(page, "addPipelineWatch", "https://dev.azure.com/skype/SCC/_build?definitionId=1", "failures")).id;
   const daily = (await call<{ id: string }>(page, "addPipelineWatch", "https://dev.azure.com/skype/SCC/_build?definitionId=2", "failure_report")).id;
   await call(page, "setPipelineTriage", daily, "on");
-  const periodicTile = await call<{ id: string }>(page, "createTile", ws.id, "periodic_session", "Check", "{}");
-  const schedule = await call<{ id: string; revision: number }>(page, "createSchedule", {
-    tileId: periodicTile.id, workstreamId: ws.id, prompt: "Check", frequency: { kind: "interval", minutes: 30 }, notifyInbox: true, notifyPhone: false, nextRunAt: null, createdAt: 1,
-  });
 
   // Mute all from the Inbox header.
   await page.getByTestId("pr-inbox-button").click();
@@ -94,9 +90,8 @@ test("AT-9: Mute all drops every source, keeps the old entries, and nothing repl
   await setNow(page, 2, 9, 0);
   expect(await call<string[]>(page, "runDigestPass")).toEqual([]);
   expect(await call(page, "postAgentMessage", ws.id, tile.id, "done", "ws-message while muted", "")).toBeNull();
-  await call(page, "updateSchedule", schedule.id, { paused: true }, schedule.revision, { title: "Schedule paused: Check", body: "3 failures" });
-  // A periodic run's own Inbox post (ADR 046) goes through the same gate.
-  await call(page, "postAppInboxMessage", ws.id, periodicTile.id, "done", "Check", "All green");
+  // The app's own Inbox post (a pipeline's, ADR 064) goes through the same gate.
+  await call(page, "postAppInboxMessage", ws.id, tile.id, "done", "Check", "All green");
   await call(page, "syncMonitorApply", [], [{ id: "cpu-1", kind: "cpu", event: "started", at: 1, message: "CPU high", hint: "h", is_read: false }], []);
   await call(page, "companionSendForTests", tile.id, "result", "Done, sent to the phone");
 

@@ -22,8 +22,6 @@ interface Props {
   disabled?: boolean;
   workstreamName?: string;
   onAddSession?: () => void;
-  /** A Copilot session tile on a schedule (ADR 044): opens its prompt and frequency form. */
-  onAddPeriodicSession?: () => void;
   onAddTerminal?: () => void;
   onAddWslTerminal?: () => void;
   onAddExplorer?: () => void;
@@ -32,7 +30,6 @@ interface Props {
   onAddPlan?: () => void;
   onAddCodeReview?: () => void;
   onAddWalkthrough?: () => void;
-  onAddLoop?: () => void;
   onAddDiagram?: () => void;
   /** A Pair Pilot tile (ADR 051). */
   onAddPairPilot?: () => void;
@@ -77,7 +74,6 @@ export default function StatusBar({
   disabled = false,
   workstreamName,
   onAddSession,
-  onAddPeriodicSession,
   onAddTerminal,
   onAddWslTerminal,
   onAddExplorer,
@@ -86,7 +82,6 @@ export default function StatusBar({
   onAddPlan,
   onAddCodeReview,
   onAddWalkthrough,
-  onAddLoop,
   onAddDiagram,
   onAddPairPilot,
   onToggleFullscreen,
@@ -137,7 +132,6 @@ export default function StatusBar({
   };
   const rawItems: Array<{ key: string; label: string; icon: TileIconKey; shortcut?: string; onSelect?: () => void; gated?: boolean }> = [
     { key: "session", label: "Copilot Session", icon: "session", shortcut: shortcutForMenuKey("session"), onSelect: onAddSession },
-    { key: "periodic-session", label: "Periodic session", icon: "clock", onSelect: onAddPeriodicSession },
     { key: "terminal", label: terminalTileLabel(), icon: "terminal", shortcut: shortcutForMenuKey("terminal"), onSelect: onAddTerminal },
     // WSL is Windows-only — hide the entry entirely on macOS/Linux.
     { key: "wsl", label: "WSL Terminal", icon: "terminal", shortcut: shortcutForMenuKey("wsl"), onSelect: onAddWslTerminal, gated: !supportsWsl() },
@@ -147,7 +141,6 @@ export default function StatusBar({
     { key: "plan", label: "Plan", icon: "plan", shortcut: shortcutForMenuKey("plan"), onSelect: onAddPlan },
     { key: "code-review", label: "Code Review", icon: "code", shortcut: shortcutForMenuKey("code-review"), onSelect: onAddCodeReview, gated: !isTileTypeEnabled("code_review") },
     { key: "walkthrough", label: "Code Walkthrough", icon: "code", shortcut: shortcutForMenuKey("walkthrough"), onSelect: onAddWalkthrough, gated: !isTileTypeEnabled("debug_walkthrough") },
-    { key: "loop", label: "Goal Loop", icon: "loop", shortcut: shortcutForMenuKey("loop"), onSelect: onAddLoop, gated: !isTileTypeEnabled("loop_control") },
     { key: "diagram", label: "Diagram", icon: "diagram", shortcut: shortcutForMenuKey("diagram"), onSelect: onAddDiagram },
     { key: "pair-pilot", label: "Pair Pilot", icon: "pair", onSelect: onAddPairPilot },
   ];

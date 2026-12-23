@@ -60,6 +60,8 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
   const [now, setNow] = useState(() => Date.now());
   /** The settings being edited: the current run's, else the next run's. */
   const [draft, setDraft] = useState<PipelineConfig | null>(null);
+  /** The name being typed for "Save as template"; null when the field is closed. */
+  const [templateName, setTemplateName] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     const [list, s, r] = await Promise.all([port.templates(), port.settings(workstreamId), port.runs(workstreamId)]);
@@ -201,17 +203,32 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
         </button>
         {run && (
           <button type="button" data-testid="pipeline-save-template" title="Save these steps as a reusable template" style={toolbarButton}
-            onClick={() => {
-              const name = window.prompt("Template name", `${run.config.template.name} (copy)`);
-              if (!name?.trim()) return;
-              const id = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-              void act(async () => setNotice(`Saved ${await port.saveTemplate(templateFromRun(run.config, id, name.trim()))}`));
-            }}>
+            onClick={() => setTemplateName(`${run.config.template.name} (copy)`)}>
             <BookmarkSquareIcon style={icon} /> Save as template
           </button>
         )}
       </div>
       {error && <div role="alert" style={{ color: "#f38ba8", fontSize: 12, padding: "6px 10px" }}>{error}</div>}
+      {run && templateName !== null && (
+        <form data-testid="pipeline-template-name-form" style={{ display: "flex", gap: 8, alignItems: "center", padding: "6px 10px", borderBottom: "1px solid #313244", fontSize: 12 }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            const name = templateName.trim();
+            if (!name) return;
+            const id = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+            void act(async () => {
+              setNotice(`Saved ${await port.saveTemplate(templateFromRun(run.config, id, name))}`);
+              setTemplateName(null);
+            });
+          }}>
+          <label htmlFor={`pipeline-template-name-${tileId}`}>Template name</label>
+          <input id={`pipeline-template-name-${tileId}`} data-testid="pipeline-template-name-input" autoFocus value={templateName}
+            onChange={(e) => setTemplateName(e.target.value)}
+            style={{ flex: 1, background: "#181825", color: "#cdd6f4", border: "1px solid #45475a", borderRadius: 4, padding: "3px 6px" }} />
+          <button type="button" onClick={() => setTemplateName(null)} style={buttonStyle}>Cancel</button>
+          <button type="submit" data-testid="pipeline-template-name-save" disabled={!templateName.trim()} style={{ ...buttonStyle, background: "#89b4fa", color: "#11111b" }}>Save</button>
+        </form>
+      )}
       {draft && (
         <div data-testid="pipeline-settings-panel" style={{ padding: "4px 12px 10px", borderBottom: "1px solid #313244", maxHeight: "55%", overflow: "auto" }}>
           <PipelineConfigForm config={draft} onChange={setDraft} stepStates={current?.engine.steps} />

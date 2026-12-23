@@ -137,6 +137,14 @@ describe("memory pipelines (mirror of pipelines.rs)", () => {
     await expect(backend.setWorkstreamMode(ws.id, "nope", "conversation", "{}")).rejects.toThrow(/isn't in this workstream/);
   });
 
+  it("refuses a mode switch for an unknown workstream or mode, or a tile that isn't a main tile", async () => {
+    const { backend, ws, tile } = await setup();
+    const terminal = await backend.createTile(ws.id, "terminal", "Shell", "{}");
+    await expect(backend.setWorkstreamMode("nope", tile.id, "conversation", "{}")).rejects.toThrow(/No workstream/);
+    await expect(backend.setWorkstreamMode(ws.id, tile.id, "bogus" as never, "{}")).rejects.toThrow(/Unknown mode/);
+    await expect(backend.setWorkstreamMode(ws.id, terminal.id, "conversation", "{}")).rejects.toThrow(/can't switch/);
+  });
+
   it("pauses instead of spawning while the session is open in another tile", async () => {
     const { ws, p } = await setup();
     const session = p.sessionOf(ws.id, true)!;

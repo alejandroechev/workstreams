@@ -94,7 +94,6 @@ describe("tile sunset flags", () => {
   const tiles = [
     ["code_review", "code-review"],
     ["debug_walkthrough", "debug-walkthrough"],
-    ["loop_control", "goal-loop"],
   ] as const;
 
   it.each(tiles)("%s is behind the %s sunset flag, off by default", (tileType, flag) => {
@@ -116,12 +115,11 @@ describe("tile sunset flags", () => {
   it("follows the test override, so suites can still exercise the tiles", () => {
     _setFeatureFlagOverrideForTests(true);
     expect(isTileTypeEnabled("code_review")).toBe(true);
-    expect(isTileTypeEnabled("loop_control")).toBe(true);
+    expect(isTileTypeEnabled("debug_walkthrough")).toBe(true);
   });
 
   it("says how to bring each one back", () => {
     expect(featureDescriptor("code-review").requires).toContain("VITE_ENABLE_CODE_REVIEW=1");
-    expect(featureDescriptor("goal-loop").requires).toContain("VITE_ENABLE_GOAL_LOOP=1");
     expect(featureDescriptor("debug-walkthrough").requires).toContain("VITE_ENABLE_WALKTHROUGH=1");
   });
 });

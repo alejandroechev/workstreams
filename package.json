@@ -42,7 +42,6 @@
     "hooks:install": "node scripts/install-hooks.mjs",
     "postinstall": "node scripts/install-hooks.mjs",
     "tasks:smoke": "npx vite-node scripts/tasks-smoke.mjs",
-    "loop:cli": "cargo run --quiet --manifest-path src-tauri/Cargo.toml --bin workstreams -- loop",
     "install-skills": "node scripts/install-skills.mjs"
   },
   "dependencies": {

@@ -433,7 +433,7 @@ describe("Repo Explorer diff editing", () => {
     expect(screen.getByTestId("diff-current-file").textContent).toBe("new.ts");
   });
 
-  it("opens an exact base-commit diff (a feature run's Changes) and keeps it as the view state", async () => {
+  it("opens an exact base-commit diff and keeps it as the view state", async () => {
     const backend = new MemoryBackend();
     backend.gitListBranches = vi.fn(async () => ["main"]);
     backend.gitCurrentBranch = vi.fn(async () => "main");

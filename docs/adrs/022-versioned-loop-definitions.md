@@ -1,12 +1,15 @@
 ---
 id: "022"
-status: Accepted
+status: Superseded
+superseded_by: "064"
 date: 2026-08-28
 ---
 
 # ADR 022: Session-stored YAML loop definitions
 
 ## Status
+
+**Superseded** by [ADR 064](064-modes-and-pipelines.md) (2026-12-24): goal loops were removed; pipelines run multi-step agent work. Loop YAML files are left on disk; their tables were dropped after a backup.
 
 Accepted (2026-08-28).
 

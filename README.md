@@ -1,8 +1,8 @@
 # Workstreams
 
 > A desktop workspace for parallel Copilot CLI agents — tiling, persistent
-> sessions, pair programming with an agent that drives, and scheduled
-> sessions.
+> sessions, and three ways to work on each thread: conversation, pair
+> programming with an agent that drives, and pipelines that run on their own.
 
 [![CI](https://github.com/alejandroechev/workstreams/actions/workflows/ci.yml/badge.svg)](https://github.com/alejandroechev/workstreams/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/alejandroechev/workstreams?display_name=tag)](https://github.com/alejandroechev/workstreams/releases)
@@ -31,11 +31,46 @@ instead of buried behind tabs.
 
 ## Features
 
-### New: Pair Pilot and scheduled sessions
+### New: modes — Conversation, Pairing and Pipeline
+
+- **One workstream, one session, three modes** — a workstream works in
+  **Conversation** (the Copilot CLI), **Pairing** (Pair Pilot) or **Pipeline**
+  (a template's steps run on their own), all on the same Copilot session
+  ([ADR 064](docs/adrs/064-modes-and-pipelines.md)).
+  - **Choose when you start:** the Start dialog's mode switch, Conversation
+    first. Branching off ("New workstream from here") offers the same modes,
+    with a brief or the full conversation.
+  - **Switch any time** with the mode control on the main tile: the session
+    and its history stay, the agent is told, and a switch waits while the
+    agent is mid-turn. Leaving a pipeline pauses it; coming back goes on at
+    its next step.
+  - **The sidebar and the phone** show each workstream's mode, and a
+    pipeline's step or **Waiting for you**.
+- **Pipelines** — runs of a template's steps as turns of the workstream's
+  session, stopping at the gates where you decide.
+  - **One task** hands a prompt to the agent in the background; its result
+    lands in the Inbox and on your phone. **Feature** runs Grill, Spec ·
+    Acceptance, Plan, Implement, Review (cross-model), Validate and Before
+    ship in the workstream's own worktree, with event prompts ("after
+    Implement, post a summary").
+  - **Your own templates** are YAML files in `~/.workstreams/pipelines/`: ask
+    an agent (the `create-pipeline` skill), write one, or **Save as template**
+    from a run. `workstreams pipeline validate <file>` checks one.
+  - **Run now or on a schedule** (hourly, every N hours or minutes, daily or
+    weekly; never more often than every 5 minutes, missed times not caught
+    up), always in the same workstream and session.
+  - **The Pipeline view:** steps and their state, approve / answer / request
+    changes / retry at a gate, the run's log, past runs, settings and the plan
+    graph. Start from a later step when the grill or spec already exist.
+  - **From your phone:** approve, answer, stop or Run now in the pipeline's
+    thread. Agents drive pipelines with `pipeline.*` and switch modes with
+    `ws.mode`.
+
+### Pair Pilot
 
 - **Pair Pilot sessions** *(macOS)* — pair with a Copilot agent that
-  **drives** while you **navigate**. Add tile → **Pair Pilot**, or **New
-  pairing workstream** in the sidebar for a workstream that starts with one
+  **drives** while you **navigate**. Choose **Pairing** in the Start dialog,
+  switch a workstream to it, or Add tile → **Pair Pilot**
   ([ADR 051](docs/adrs/051-pair-pilot.md),
   [ADR 052](docs/adrs/052-pair-pilot-v2.md),
   [ADR 054](docs/adrs/054-pair-pilot-feedback-round-1.md)).
@@ -81,9 +116,10 @@ instead of buried behind tabs.
   - **Keyboard-only.** Every action has a shortcut; the **Shortcuts** pane
     (Option+/) lists and rebinds them
     ([ADR 058](docs/adrs/058-pair-pilot-keyboard-shortcuts.md)).
-  - **Switch** a Copilot session tile into Pair Pilot and back on the
-    **same** Copilot session: plan in the CLI, implement in Pair Pilot
-    ([ADR 053](docs/adrs/053-pair-pilot-session-switch.md)).
+  - **Switch** a workstream into Pairing and back on the **same** Copilot
+    session: plan in the CLI, implement in Pair Pilot
+    ([ADR 053](docs/adrs/053-pair-pilot-session-switch.md),
+    [ADR 064](docs/adrs/064-modes-and-pipelines.md)).
   - **Settings** — voice and a voice lab, rate, mute, pause between edits,
     narrate first, typing speed, model — are global and shared live by every
     Pair Pilot tile ([ADR 056](docs/adrs/056-pair-pilot-global-settings.md)).
@@ -94,30 +130,6 @@ instead of buried behind tabs.
   ![A Pair Pilot tile: the shared editor with a chapter card, the agent's spoken explanation, the player timeline and the Changes pane.](docs/assets/feature-pair-pilot.png)
 
   ![A Pair Pilot Sketch design board: an Excalidraw canvas the agent draws on, beside the Boards pane.](docs/assets/feature-pair-pilot-board.png)
-
-- **Scheduled sessions (Periodic session tiles)** — schedule recurring
-  Copilot work: Add tile → **Periodic session**, or ask an agent
-  (`schedule.create`)
-  ([ADR 044](docs/adrs/044-periodic-sessions.md),
-  [ADR 046](docs/adrs/046-headless-periodic-sessions.md)).
-  - **Schedules:** hourly, every N hours, or daily or weekly at a time (never
-    more often than every 5 minutes), while the app is open. Missed runs are
-    not caught up.
-  - **Headless, with memory.** Each run is a non-interactive `copilot -p` on
-    the tile's own session, so the agent remembers earlier runs and a run can
-    never wait for input.
-  - **Clear outcomes:** **ok**, **failed**, **timed out** (after an hour) or
-    **needs input** — the agent's question, in amber, which you answer from
-    the tile's reply box or your phone. Three failures in a row pause the
-    schedule.
-  - **Run log** (every agent message, appended live), **Run now**, **Edit
-    schedule**, and **Open interactively**, which resumes the session in an
-    ordinary tile and pauses the schedule while it is open.
-  - **Results** go to the Inbox and the phone when you turn those on, and
-    always to the Inbox when a run fails or needs input. The sidebar's
-    **Schedules** lists every schedule.
-
-  ![Two Periodic session tiles: their schedules, run logs with ok and needs-input runs, and each selected run's messages.](docs/assets/feature-periodic-session.png)
 
 ### The workspace
 
@@ -182,15 +194,6 @@ instead of buried behind tabs.
   screen, a storyboard of mockups per UI test, Looks right / Needs change
   marks, and the real screenshots beside the mockups once validation has run
   ([ADR 037](docs/adrs/037-acceptance-review-mode.md)).
-- **Feature runs** — **New feature run** in the Plan tile hands an idea to a
-  headless Copilot session that runs Grill, Spec · Acceptance · Plan,
-  Implement, Review (cross-model, at most 3 rounds), Validate and Ship as turns
-  of one session. It stops only at the gates you choose, when the agent asks,
-  or at a failure; answer or approve in the Plan tile, the Inbox or from your
-  phone. Your own event prompts ("after the plan, create a draft PR") run at
-  the moments you name. A run can get its own worktree, branch and nested
-  workstream. Agents drive runs with `feature_run.*`
-  ([ADR 049](docs/adrs/049-feature-runs.md)).
 - **Live plan graph** — the Plan tile's Graph tab draws a plan's todos as an
   interactive graph (pan, zoom, fit) that updates as the agent works through
   them. Click a todo for its description, dependencies, status history, what
@@ -209,7 +212,7 @@ instead of buried behind tabs.
   assigned to you, PRs you opened, or both, with comment, vote, build-gate and
   closure events. Paste a link to any ADO pipeline to be told when its runs
   fail or succeed. Agents `/ws-message` you into **Agent messages**, and
-  scheduled sessions and feature runs post there too
+  pipelines post there too
   ([ADR 030](docs/adrs/030-ado-pr-inbox.md),
   [ADR 038](docs/adrs/038-pipeline-notifications.md),
   [ADR 041](docs/adrs/041-agent-messages-and-inbox-retention.md)).
@@ -255,7 +258,7 @@ instead of buried behind tabs.
 - **Agents that can drive the app** — every session Workstreams spawns gets
   the `workstreams agent` CLI over a local socket: it can create and update
   its own workstreams, link PRs, post to the Inbox or the phone, create
-  schedules, start feature runs, draw on boards and drive Pair Pilot. It acts
+  run and schedule pipelines, switch modes, draw on boards and drive Pair Pilot. It acts
   only on what it owns, and asks before destroying anything. No MCP, no
   network ([ADR 026](docs/adrs/026-agent-driven-workstreams.md)).
 - **Rust Pocket learning service** *(opt-in)* — pair the Rust Pocket phone
@@ -310,7 +313,7 @@ startup. See [macOS environment](docs/features-detailed.md#macos-environment).
 2. The workstream opens with an empty canvas. Add tiles from the `+ Add tile`
    menu or with a shortcut — `Alt+C` Copilot session, `Alt+R` Repo Explorer,
    `Alt+T` Terminal, `Alt+P` Plan, `Alt+B` Workbench, `Alt+G` Diagram. **Pair
-   Pilot** and **Periodic session** tiles are in the same menu.
+   Pilot** is in the same menu.
 3. Move between tiles with `Alt+Arrows`, and fullscreen the focused one with
    `Alt+F`.
 4. Open settings (gear icon) to tune font sizes, terminal scroll speed, the
@@ -352,7 +355,7 @@ never drift from the app. Mouse gestures and present mode are covered in the
 | Doc viewer | react-markdown + remark-gfm + Mermaid (vendored) |
 | Plan graph | React Flow (`@xyflow/react`) + dagre, loaded lazily |
 | Persistence | SQLite (rusqlite) with WAL |
-| Agent runtime | GitHub Copilot SDK for Rust (Pair Pilot), headless `copilot -p` (scheduled sessions, feature runs) |
+| Agent runtime | GitHub Copilot SDK for Rust (Pair Pilot), headless `copilot -p` (pipeline steps) |
 | Whiteboards | Excalidraw (Diagram tile, Pair Pilot Sketch boards) |
 | Theme | Catppuccin Mocha |
 

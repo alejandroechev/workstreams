@@ -27,13 +27,9 @@ type Finish = { kind: "idle" } | { kind: "confirm"; defaulted: string[] } | { ki
  * into the file as you go. Only the round being answered can be changed;
  * nothing is sent to the session — you type `review` there when done.
  */
-export function GrillAnswerView({ path, io = tauriGrillIo, onFinished, finishHint }: {
+export function GrillAnswerView({ path, io = tauriGrillIo }: {
   path: string;
   io?: GrillIo;
-  /** A feature run waiting at its grill gate (ADR 049): finishing the round continues it. */
-  onFinished?: () => void | Promise<unknown>;
-  /** What happens after Finish, shown in the confirmation. */
-  finishHint?: string;
 }) {
   const [text, setText] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -241,8 +237,7 @@ export function GrillAnswerView({ path, io = tauriGrillIo, onFinished, finishHin
       const finished = finishRound(t, { round: shownRound ?? undefined });
       return finished.ok ? { ok: true, text: finished.text } : { ok: false, error: finished.error };
     });
-    if (!result.ok) { setFinish({ kind: "refused", message: result.error }); return; }
-    await onFinished?.();
+    if (!result.ok) setFinish({ kind: "refused", message: result.error });
   };
 
   const toggleAlwaysShow = (on: boolean) => {
@@ -315,7 +310,7 @@ export function GrillAnswerView({ path, io = tauriGrillIo, onFinished, finishHin
           {finish.defaulted.length === 0
             ? "Every question is answered. Finishing changes nothing in the file."
             : `${finish.defaulted.length} unanswered question${finish.defaulted.length === 1 ? "" : "s"} (${finish.defaulted.join(", ")}) will take the recommendation, recorded as not reviewed.`}
-          {" "}{finishHint ?? "Then type review in the session."}
+          {" "}Then type review in the session.
           <button type="button" data-testid="grill-finish-ok" onClick={() => void confirmFinish()} style={buttonStyle}>Finish</button>
           <button type="button" onClick={() => setFinish({ kind: "idle" })} style={linkStyle}>Cancel</button>
         </div>

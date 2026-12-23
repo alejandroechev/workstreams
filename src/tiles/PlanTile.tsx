@@ -9,29 +9,18 @@ import { MarkdownModeSelector } from "../ui/components/MarkdownModeSelector";
 import { GrillAnswerView } from "./grill/GrillAnswerView";
 import { AcceptanceReviewView } from "./acceptance/AcceptanceReviewView";
 import RepoExplorerTile from "./RepoExplorerTile";
-import { NewFeatureRunDialog } from "./feature-run/NewFeatureRunDialog";
-import { RunBanner } from "./feature-run/RunBanner";
-import { RunConfigTab } from "./feature-run/RunConfigTab";
-import { RunLog } from "./feature-run/RunLog";
-import { RunOverview } from "./feature-run/RunOverview";
-import { RunsBar } from "./feature-run/RunsBar";
 import { StageStrip } from "./feature-run/StageStrip";
-import { onFocusRun, requestOpenWorkstream, takeFocusRun } from "../domain/open-workstream";
 import {
-  STAGES,
   STAGE_TAB,
   acceptanceApproval,
-  gateMarks,
   grillStatus,
   inferStages,
   planReviewStatus,
   type StageKey,
-  type StripStage,
-} from "../domain/feature-runs";
-import type { FeatureRun, FeatureRunDetail } from "../domain/feature-run-engine";
+} from "../domain/feature-files";
 import { useBackend } from "../backend/context";
 import { parseViewState } from "../domain/tile-view-state";
-import { activityFor, commitsForTodo, findingsForTodo, graphPollMs, mentionsTodo, type GitCommit } from "../domain/todo-history";
+import { commitsForTodo, graphPollMs, type GitCommit } from "../domain/todo-history";
 import { todoLinks } from "../domain/plan-graph";
 import { TodoDrawer } from "./feature-run/TodoDrawer";
 import { useTileViewStatePersist } from "../domain/useTileViewStatePersist";
@@ -46,7 +35,6 @@ import type {
   SessionFeaturesPayload,
   AcceptanceStatus,
   AcceptanceTest,
-  SessionReviewFinding,
   SessionTodo,
   SessionTodoDep,
 } from "../backend/types";
@@ -57,9 +45,6 @@ import {
   ChartBarSquareIcon,
   ChatBubbleLeftRightIcon,
   ArrowPathIcon,
-  QueueListIcon,
-  CodeBracketSquareIcon,
-  AdjustmentsHorizontalIcon,
 } from "@heroicons/react/24/outline";
 
 /** React Flow and dagre load only when the Graph tab is shown (ADR 050). */
@@ -72,26 +57,17 @@ interface Props {
   configJson?: string;
   onConfigChange?: (configJson: string) => void;
   workstreamVisible?: boolean;
-  /** The workstream the tile is in: runs start from it (ADR 049). */
+  /** The workstream the tile is in: its folder holds the commits naming the plan's todos. */
   workstreamId?: string;
-  workstreamName?: string;
 }
 
-type TabId = "overview" | "grill" | "acceptance" | "graph" | "log" | "changes" | "config";
+type TabId = "overview" | "grill" | "acceptance" | "graph";
 
 const TABS: { id: TabId; label: string; icon: React.ComponentType<React.SVGProps<SVGSVGElement>> }[] = [
   { id: "overview", label: "Overview", icon: ChartBarSquareIcon },
   { id: "grill", label: "Grill", icon: ChatBubbleLeftRightIcon },
   { id: "acceptance", label: "Acceptance", icon: ClipboardDocumentListIcon },
   { id: "graph", label: "Graph", icon: ShareIcon },
-];
-
-/** A feature run's tabs: the feature's, then its Log, Changes and Config (ADR 049). */
-const ALL_TABS: typeof TABS = [
-  ...TABS,
-  { id: "log", label: "Log", icon: QueueListIcon },
-  { id: "changes", label: "Changes", icon: CodeBracketSquareIcon },
-  { id: "config", label: "Config", icon: AdjustmentsHorizontalIcon },
 ];
 
 const STATUS_COLORS: Record<string, { bg: string; fg: string; label: string }> = {
@@ -369,36 +345,9 @@ function TodoList({ todos }: { todos: SessionTodo[] }) {
   );
 }
 
-export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfigChange, workstreamVisible = true, workstreamId, workstreamName }: Props) {
+export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfigChange, workstreamVisible = true, workstreamId }: Props) {
   const backend = useBackend();
-  /** A child workstream's Plan tile shows one run for life (ADR 049). */
-  const runTileId = useMemo(() => {
-    try {
-      const parsed = JSON.parse(configJson || "{}") as { featureRunId?: unknown };
-      return typeof parsed.featureRunId === "string" ? parsed.featureRunId : null;
-    } catch {
-      return null;
-    }
-  }, [configJson]);
-  const [runs, setRuns] = useState<FeatureRun[]>([]);
-  const [shownRunId, setShownRunId] = useState<string | null>(null);
-  const [runDetail, setRunDetail] = useState<FeatureRunDetail | null>(null);
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const [runError, setRunError] = useState<string | null>(null);
-  // The workstream's name for the dialog, read when the host doesn't pass it.
-  const [resolvedWorkstreamName, setResolvedWorkstreamName] = useState<string | null>(null);
-  useEffect(() => {
-    if (workstreamName || !workstreamId) return;
-    let cancelled = false;
-    backend.listWorkstreams()
-      .then((all) => { if (!cancelled) setResolvedWorkstreamName(all.find((w) => w.id === workstreamId)?.name ?? null); })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [backend, workstreamId, workstreamName]);
-  const viewRunId = runTileId ?? shownRunId;
-  const viewedRun = viewRunId && runDetail?.run.id === viewRunId ? runDetail.run : null;
-  const runMode = viewRunId !== null;
-  const sessionId = runMode ? viewedRun?.sessionId : linkedSessionIds?.[0];
+  const sessionId = linkedSessionIds?.[0];
 
   const [payload, setPayload] = useState<SessionFeaturesPayload>({ features: [], currentPlanId: null });
   const [selectedName, setSelectedName] = useState<string | null>(null);
@@ -420,58 +369,13 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
   const [workspaceDir, setWorkspaceDir] = useState<string | null>(null);
   /** The graph's selected todo, for the feature it was selected in. */
   const [selectedTodo, setSelectedTodo] = useState<{ feature: string | null; id: string } | null>(null);
-  const [findings, setFindings] = useState<SessionReviewFinding[]>([]);
-  /** A commit's diff: in the Changes tab for a run, over the graph otherwise. */
-  const [changesCommit, setChangesCommit] = useState<string | null>(null);
+  /** A commit's diff, shown over the graph. */
   const [graphCommit, setGraphCommit] = useState<string | null>(null);
   /** The plan whose tests are loaded, so a refresh does not need `selected`,
    *  which is derived further down the render. */
   const loadedPlanRef = useRef<string | null>(null);
   const [deps, setDeps] = useState<SessionTodoDep[]>([]);
-  const effectiveName = runMode ? viewedRun?.name ?? null : selectedName;
-
-  const loadRuns = useCallback(async () => {
-    if (runTileId || !workstreamId) return;
-    try {
-      setRuns(await backend.listFeatureRuns(workstreamId));
-    } catch (err) {
-      console.error("PlanTile listFeatureRuns failed", err);
-    }
-  }, [backend, runTileId, workstreamId]);
-
-  /** The run shown now: a read for another (a stale event) is dropped. */
-  const viewRunRef = useRef(viewRunId);
-  viewRunRef.current = viewRunId;
-  const loadRun = useCallback(async () => {
-    if (!viewRunId) {
-      if (viewRunRef.current === null) setRunDetail(null);
-      return;
-    }
-    try {
-      const detail = await backend.getFeatureRun(viewRunId);
-      if (viewRunRef.current === viewRunId) setRunDetail(detail);
-    } catch (err) {
-      console.error("PlanTile getFeatureRun failed", err);
-    }
-  }, [backend, viewRunId]);
-
-  // Runs move on their own: follow the `feature-run` events.
-  useEffect(() => {
-    void loadRuns();
-    void loadRun();
-    let unlisten: UnlistenFn | undefined;
-    let disposed = false;
-    let debounce: ReturnType<typeof setTimeout> | undefined;
-    listen<{ id: string }>("feature-run", () => {
-      if (debounce) clearTimeout(debounce);
-      debounce = setTimeout(() => { void loadRuns(); void loadRun(); }, 50);
-    }).then((fn) => { if (disposed) fn(); else unlisten = fn; }).catch(() => {});
-    return () => {
-      disposed = true;
-      if (debounce) clearTimeout(debounce);
-      if (unlisten) unlisten();
-    };
-  }, [loadRuns, loadRun]);
+  const effectiveName = selectedName;
 
   /** Re-reads just the tests, so setting a status does not reload the feature. */
   const loadAcceptance = useCallback(async () => {
@@ -507,12 +411,10 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
     }
   }, [backend, sessionId]);
 
-  // Initial load + subscribe to backend events. A run's own events also
-  // re-read its session's features (its files appear as stages finish).
+  // Initial load + subscribe to backend events.
   useEffect(() => {
     if (!sessionId) return;
     let unlisten: UnlistenFn | undefined;
-    let unlistenRun: UnlistenFn | undefined;
     let disposed = false;
     let debounce: ReturnType<typeof setTimeout> | undefined;
     const later = () => {
@@ -525,35 +427,21 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
       if (event.payload?.sessionId !== sessionId) return;
       later();
     }).then((fn) => { if (disposed) fn(); else unlisten = fn; }).catch(() => {});
-    if (runMode) {
-      // A run's events (a tool call that changed a todo, a stage change)
-      // refresh the graph straight away.
-      listen<{ id: string }>("feature-run", (event) => {
-        if (event.payload?.id !== viewRunId) return;
-        void loadTodos();
-        later();
-      }).then((fn) => { if (disposed) fn(); else unlistenRun = fn; }).catch(() => {});
-    }
     return () => {
       disposed = true;
       if (debounce) clearTimeout(debounce);
       if (unlisten) unlisten();
-      if (unlistenRun) unlistenRun();
       backend.unwatchSessionFeatures(sessionId).catch(() => {});
     };
-  }, [backend, sessionId, load, loadTodos, runMode, viewRunId]);
+  }, [backend, sessionId, load]);
 
-  // The graph's fallback poll, which also serves interactive sessions: their
-  // todos change in a session.db no run reports on.
+  // The graph's poll: the session's todos change in a session.db that sends no events.
   const graphShown = activeTab === "graph";
   useEffect(() => {
     if (!graphShown || !sessionId || !workstreamVisible) return;
-    const timer = setInterval(() => {
-      void loadTodos();
-      if (viewRunId) void loadRun();
-    }, graphPollMs());
+    const timer = setInterval(() => void loadTodos(), graphPollMs());
     return () => clearInterval(timer);
-  }, [graphShown, sessionId, workstreamVisible, loadTodos, loadRun, viewRunId]);
+  }, [graphShown, sessionId, workstreamVisible, loadTodos]);
 
   // Per-feature heavier loads when the selection changes.
   useEffect(() => {
@@ -602,7 +490,7 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
     if (!workstreamVisible || hydratedRef.current) return;
     hydratedRef.current = true;
     const vs = parseViewState(configJson, "plan");
-    if (vs.activeTab && ALL_TABS.some((t) => t.id === vs.activeTab)) {
+    if (vs.activeTab && TABS.some((t) => t.id === vs.activeTab)) {
       setActiveTab(vs.activeTab as TabId);
     }
   }, [workstreamVisible, configJson]);
@@ -631,149 +519,62 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
     setSelectedName(sortedFiltered[0].name);
   }, [sortedFiltered, selectedName]);
 
-  const selected = runMode
-    ? payload.features.find((f) => f.name === viewedRun?.name) ?? null
-    : sortedFiltered.find((f) => f.name === selectedName) ?? null;
+  const selected = sortedFiltered.find((f) => f.name === selectedName) ?? null;
   const planTodos = selected ? todosForPlan(todos, selected.planId) : [];
   const todoKey = planTodos.map((t) => t.id).join(",");
 
   useEffect(() => {
-    if (runMode || !workstreamId) return;
+    if (!workstreamId) return;
     let cancelled = false;
-    backend.featureRunWorkspace(workstreamId)
-      .then((w) => { if (!cancelled) setWorkspaceDir(w.directory); })
+    backend.listWorkstreams()
+      .then((all) => { if (!cancelled) setWorkspaceDir(all.find((w) => w.id === workstreamId)?.directory ?? null); })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [backend, runMode, workstreamId]);
+  }, [backend, workstreamId]);
 
-  // The commits naming one of the plan's todos (whole messages): a run's are
-  // those since the commit it started from; an interactive feature's are
-  // found by id over the whole history. Re-read as the run moves.
-  const commitDir = runMode ? viewedRun?.directory ?? null : workspaceDir;
-  const commitRange = runMode && viewedRun?.baseCommit ? `${viewedRun.baseCommit}..HEAD` : null;
-  const runUpdatedAt = viewedRun?.updatedAt;
+  // The commits naming one of the plan's todos (whole messages), found by id
+  // over the workstream folder's whole history.
+  const commitDir = workspaceDir;
   useEffect(() => {
     if (!commitDir || !todoKey) { setGitCommits([]); return; }
     let cancelled = false;
-    backend.gitTodoCommits(commitDir, commitRange, todoKey.split(","))
+    backend.gitTodoCommits(commitDir, null, todoKey.split(","))
       .then((log) => { if (!cancelled) setGitCommits(log); })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [backend, commitDir, commitRange, todoKey, runUpdatedAt]);
-  const commits = gitCommits.filter((c) => planTodos.some((t) => mentionsTodo(c.body ?? c.message, t.id))).length;
+  }, [backend, commitDir, todoKey]);
 
   const selectedTodoId = selectedTodo && selectedTodo.feature === effectiveName ? selectedTodo.id : null;
   const drawerTodo = selectedTodoId ? planTodos.find((t) => t.id === selectedTodoId) ?? null : null;
   const selectTodo = useCallback((id: string | null) => {
     setSelectedTodo(id ? { feature: effectiveName, id } : null);
   }, [effectiveName]);
-  // A run's review findings, for the todo open in the drawer.
-  useEffect(() => {
-    if (!runMode || !sessionId || !selectedTodoId) return;
-    let cancelled = false;
-    backend.listSessionReviewFindings(sessionId)
-      .then((rows) => { if (!cancelled) setFindings(rows); })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [backend, runMode, sessionId, selectedTodoId, runUpdatedAt]);
-
-  /** `report` off: the caller shows the error itself (the banner does). */
-  const act = useCallback(async (action: () => Promise<unknown>, report = true) => {
-    setRunError(null);
-    try {
-      await action();
-      await loadRun();
-      await loadRuns();
-    } catch (err) {
-      if (report) setRunError(err instanceof Error ? err.message : String(err));
-      throw err;
-    }
-  }, [loadRun, loadRuns]);
-
-  // An Inbox item about a run focuses it (ADR 049): now, or once its runs load.
-  useEffect(() => {
-    const owns = (id: string) => id === runTileId || runs.some((run) => run.id === id);
-    const focus = () => {
-      const id = takeFocusRun(tileId, owns);
-      if (id && id !== runTileId) { setShownRunId(id); setChangesCommit(null); setActiveTab("overview"); }
-    };
-    focus();
-    return onFocusRun(focus);
-  }, [runs, runTileId, tileId]);
-
-  const runsBar = !runTileId && workstreamId ? (
-    <RunsBar
-      runs={runs}
-      shown={shownRunId}
-      onShow={(id) => { setShownRunId(id); setChangesCommit(null); setActiveTab("overview"); }}
-      onOpenWorkstream={requestOpenWorkstream}
-      onNewRun={() => setDialogOpen(true)}
-    />
-  ) : null;
-  // One stable place for the dialog: the first child of the tile's root in
-  // both layouts, keyed, so a session that loads while it is open doesn't
-  // remount it and wipe what was typed.
-  const dialog = dialogOpen && workstreamId ? (
-    <NewFeatureRunDialog
-      key="new-feature-run-dialog"
-      backend={backend}
-      workstreamId={workstreamId}
-      workstreamName={workstreamName ?? resolvedWorkstreamName ?? undefined}
-      planTileId={tileId}
-      lastConfig={runs[0]?.config ?? null}
-      onClose={() => setDialogOpen(false)}
-      onStarted={(run) => {
-        setDialogOpen(false);
-        void loadRuns();
-        if (run.childWorkstreamId) requestOpenWorkstream(run.childWorkstreamId);
-        else { setShownRunId(run.id); setActiveTab("overview"); }
-      }}
-    />
-  ) : null;
-
   if (!sessionId) {
     return (
       <div data-testid="plan-tile" style={{ display: "flex", flexDirection: "column", height: "100%", color: "#aaa" }}>
-        {dialog}
-        {runsBar}
         <div style={{ padding: 16 }}>
-          {runMode
-            ? "Loading the run…"
-            : "No Copilot session linked to this workstream. Link a session to see its plans."}
+          No Copilot session linked to this workstream. Link a session to see its plans.
         </div>
       </div>
     );
   }
 
   // A feature planned before acceptance tests existed has none, and an empty
-  // tab is a worse answer than no tab. A run always has its stages' tabs.
-  const visibleTabs = runMode
-    ? ALL_TABS
-    : TABS.filter((tab) => tab.id !== "acceptance" || acceptanceTests.length > 0);
+  // tab is a worse answer than no tab.
+  const visibleTabs = TABS.filter((tab) => tab.id !== "acceptance" || acceptanceTests.length > 0);
   // Switching to a feature without tests while Acceptance is open would
   // otherwise leave every tab unselected and the pane blank.
   const shownTab: TabId = visibleTabs.some((tab) => tab.id === activeTab)
     ? activeTab
     : "overview";
-  const gate = viewedRun?.engine.gate ?? null;
   const openStage = (stage: StageKey) => {
-    const tab = STAGE_TAB[stage] as TabId;
+    const tab: TabId = STAGE_TAB[stage];
     setActiveTab(visibleTabs.some((t) => t.id === tab) ? tab : "overview");
     if (tab === "acceptance") setAcceptanceMode("review");
     if (tab === "grill") setGrillAnswering(true);
   };
-  const strip = viewedRun ? (
+  const strip = selected ? (
     <StageStrip
-      stages={Object.fromEntries(STAGES.map((s) => [s.key, { state: viewedRun.engine.stages[s.key] }])) as Record<StageKey, StripStage>}
-      marks={gateMarks(viewedRun.config.gates, viewedRun.engine.stages)}
-      onKill={viewedRun.engine.running
-        ? () => { const execution = viewedRun.engine.execution ?? 0; void act(() => backend.featureRunKillStage(viewedRun.id, execution)).catch(() => {}); }
-        : undefined}
-      onSelect={openStage}
-    />
-  ) : selected && !runMode ? (
-    <StageStrip
-      interactive
       stages={inferStages({
         grillStatus: grillMd === null ? null : grillStatus(grillMd),
         acceptance: acceptanceApproval(acceptanceMd),
@@ -791,27 +592,10 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
   ) : null;
 
   return (
-    <div data-testid="plan-tile" data-run-id={viewedRun?.id} style={{ display: "flex", flexDirection: "column", height: "100%", color: "#eee" }}>
-      {dialog}
-      {runsBar}
+    <div data-testid="plan-tile" style={{ display: "flex", flexDirection: "column", height: "100%", color: "#eee" }}>
       {strip}
-      {viewedRun && gate && (
-        <RunBanner
-          key={`${gate.kind}-${gate.stage}-${gate.title}`}
-          gate={gate}
-          onOpenTab={(tab) => openStage(tab === "grill" ? "grill" : "plan")}
-          onApprove={() => act(() => backend.featureRunApprove(viewedRun.id, gate.id), false)}
-          onRequestChanges={(text) => act(() => backend.featureRunRequestChanges(viewedRun.id, text, gate.id), false)}
-          onAnswer={(text) => act(() => backend.featureRunAnswer(viewedRun.id, text, gate.id), false)}
-          onRetry={() => act(() => backend.featureRunRetryStage(viewedRun.id, gate.id), false)}
-          onResume={(text) => act(() => backend.featureRunResume(viewedRun.id, text, gate.id), false)}
-          onStop={() => act(() => backend.featureRunStop(viewedRun.id), false)}
-        />
-      )}
-      {runError && <div data-testid="feature-run-error" role="alert" style={{ color: "#f38ba8", fontSize: 12, padding: "4px 10px" }}>{runError}</div>}
       <div style={{ flex: 1, display: "flex", minHeight: 0 }}>
         {/* Sidebar */}
-        {!runMode && (
         <div
           data-testid="plan-sidebar"
           style={{
@@ -918,13 +702,12 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
             })}
           </div>
         </div>
-        )}
 
         {/* Detail pane */}
         <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
-          {selected === null && !viewedRun ? (
+          {selected === null ? (
             <div style={{ padding: 16, color: "#888", fontSize: 12 }}>
-              {runMode ? "Loading the run…" : "Select a feature on the left."}
+              Select a feature on the left.
             </div>
           ) : (
             <>
@@ -957,25 +740,11 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
                   >
                     <Icon style={{ width: 14, height: 14 }} />
                     {label}
-                    {id === "log" && runDetail && <span style={{ color: "#6c7086", fontSize: 10 }}>{runDetail.log.length}</span>}
                   </button>
                 ))}
               </div>
               <div style={{ flex: 1, overflow: "auto", minHeight: 0 }}>
-                {shownTab === "overview" && viewedRun && (
-                  <RunOverview
-                    run={viewedRun}
-                    progress={{
-                      todosDone: planTodos.filter((t) => t.status === "done").length,
-                      todosTotal: planTodos.length,
-                      acceptancePass: acceptanceTests.filter((t) => t.status === "pass" || t.status === "pass_unverified").length,
-                      acceptanceFail: acceptanceTests.filter((t) => t.status === "fail").length,
-                      acceptanceTotal: acceptanceTests.length,
-                      commits,
-                    }}
-                  />
-                )}
-                {shownTab === "overview" && !viewedRun && selected && (
+                {shownTab === "overview" && (
                   <OverviewTab
                     feature={selected}
                     todos={planTodos}
@@ -990,51 +759,11 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
                     }
                   />
                 )}
-                {shownTab === "log" && viewedRun && runDetail && (
-                  <RunLog entries={runDetail.log} working={!!viewedRun.engine.running} />
-                )}
-                {shownTab === "config" && viewedRun && (
-                  <RunConfigTab run={viewedRun} onSave={(config) => act(() => backend.featureRunUpdateConfig(viewedRun.id, config))} />
-                )}
-                {shownTab === "changes" && viewedRun && (
-                  <div data-testid="run-changes" style={{ height: "100%", display: "flex", flexDirection: "column", minHeight: 0 }}>
-                    <div style={{ padding: "6px 12px", fontSize: 11, color: "#6c7086", borderBottom: "1px solid #2a2a2a", display: "flex", gap: 8 }}>
-                      {changesCommit ? (
-                        <>
-                          <span data-testid="run-changes-commit">Commit {changesCommit.slice(0, 7)} — the Repo Explorer commit view</span>
-                          <button type="button" data-testid="run-changes-all" onClick={() => setChangesCommit(null)}
-                            style={{ marginLeft: "auto", background: "transparent", border: "none", color: "#89b4fa", cursor: "pointer", fontSize: 11 }}>
-                            All changes
-                          </button>
-                        </>
-                      ) : (
-                        <span>Changes{viewedRun.branch ? ` on ${viewedRun.branch}` : ""} since the run started{viewedRun.baseCommit ? ` (${viewedRun.baseCommit.slice(0, 7)})` : ""} — the Repo Explorer diff view</span>
-                      )}
-                    </div>
-                    <div style={{ flex: 1, minHeight: 0 }}>
-                      <RepoExplorerTile
-                        key={changesCommit ?? "branch"}
-                        tileId={`feature-run-changes-${viewedRun.id}`}
-                        isFocused={false}
-                        rootDir={viewedRun.directory}
-                        workstreamVisible={workstreamVisible}
-                        configJson={JSON.stringify({ viewState: changesCommit
-                          ? { activeTab: "log", commitHash: changesCommit }
-                          // Exactly the commit the run started from vs HEAD (no merge base:
-                          // a reset or rebase can't hide it); older runs without one, their branch.
-                          : viewedRun.baseCommit
-                            ? { activeTab: "diff", diffMode: "exact_base", customDiffBranch: viewedRun.baseCommit }
-                            : { activeTab: "diff", diffMode: "custom_branch", customDiffBranch: viewedRun.baseBranch ?? "main" } })}
-                      />
-                    </div>
-                  </div>
-                )}
                 {shownTab === "acceptance" && (() => {
-                  const folder = selected ? (selected.grillMePath ?? selected.planPath)?.split("/").slice(0, -1).join("/") : null;
-                  // Discovered on its own: a run that skips the grill has no grill-me.md to derive it from.
-                  const acceptancePath = selected?.acceptancePath ?? (folder ? `${folder}/acceptance.md` : null);
+                  const folder = (selected.grillMePath ?? selected.planPath)?.split("/").slice(0, -1).join("/");
+                  // Discovered on its own: a feature without a grill has no grill-me.md to derive it from.
+                  const acceptancePath = selected.acceptancePath ?? (folder ? `${folder}/acceptance.md` : null);
                   const reviewing = acceptancePath !== null && acceptanceMode === "review";
-                  const atGate = viewedRun && gate?.kind === "acceptance";
                   return (
                     <div style={{ height: "100%", display: "flex", flexDirection: "column", minHeight: 0 }}>
                       {acceptancePath && (
@@ -1056,7 +785,6 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
                           <AcceptanceReviewView
                             key={acceptancePath}
                             path={acceptancePath}
-                            onApprove={atGate ? () => act(() => backend.featureRunApprove(viewedRun.id, gate.id)) : undefined}
                           />
                         ) : (
                           <AcceptanceTab
@@ -1106,31 +834,20 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
                             deps={deps}
                             selected={selectedTodoId}
                             onSelect={selectTodo}
-                            hint={viewedRun
-                              ? "Live from the run's session — refreshed on the run's events and every minute"
-                              : "From this session's todos — refreshed every minute"}
+                            hint="From this session's todos — refreshed every minute"
                           />
                         </Suspense>
-                        {drawerTodo && (() => {
-                          const history = runDetail && viewedRun ? runDetail.todoHistory.filter((h) => h.todoId === drawerTodo.id) : null;
-                          return (
-                            <TodoDrawer
-                              todo={drawerTodo}
-                              links={todoLinks(drawerTodo.id, planTodos, deps)}
-                              statusOf={(id) => planTodos.find((t) => t.id === id)?.status}
-                              history={history}
-                              activity={runDetail && history ? activityFor(runDetail.log, runDetail.todoHistory, drawerTodo.id, Infinity) : null}
-                              commits={commitsForTodo(gitCommits, drawerTodo.id)}
-                              findings={viewedRun ? findingsForTodo(findings, drawerTodo.id) : null}
-                              onSelect={selectTodo}
-                              onClose={() => selectTodo(null)}
-                              onOpenDiff={(hash) => {
-                                if (viewedRun) { setChangesCommit(hash); setActiveTab("changes"); }
-                                else setGraphCommit(hash);
-                              }}
-                            />
-                          );
-                        })()}
+                        {drawerTodo && (
+                          <TodoDrawer
+                            todo={drawerTodo}
+                            links={todoLinks(drawerTodo.id, planTodos, deps)}
+                            statusOf={(id) => planTodos.find((t) => t.id === id)?.status}
+                            commits={commitsForTodo(gitCommits, drawerTodo.id)}
+                            onSelect={selectTodo}
+                            onClose={() => selectTodo(null)}
+                            onOpenDiff={setGraphCommit}
+                          />
+                        )}
                       </>
                     )}
                   </div>
@@ -1159,8 +876,6 @@ export default function PlanTile({ tileId, linkedSessionIds, configJson, onConfi
                             <GrillAnswerView
                               key={selected.grillMePath}
                               path={selected.grillMePath}
-                              onFinished={viewedRun && gate?.kind === "grill" ? () => act(() => backend.featureRunApprove(viewedRun.id, gate.id)) : undefined}
-                              finishHint={viewedRun && gate?.kind === "grill" ? "The run continues." : undefined}
                             />
                           </div>
                         )}

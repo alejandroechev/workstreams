@@ -4,12 +4,6 @@
 fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
-        Some("loop") => {
-            if let Err(error) = workstreams_lib::run_loop_cli(args.collect()) {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        }
         Some("pipeline") => match workstreams_lib::run_pipeline_cli(&args.collect::<Vec<_>>()) {
             Ok(out) => println!("{out}"),
             Err(error) => {

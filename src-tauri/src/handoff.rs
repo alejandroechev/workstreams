@@ -1333,7 +1333,7 @@ pub fn finish(db: &Connection, workstream_id: &str, kept: &Proposal) -> Result<(
             params![workstream_id, outcome, crate::now()],
         )
         .map_err(err)?;
-        crate::periodic_schedules::pause_workstream(db, workstream_id)?;
+        crate::pipeline_schedule::pause_workstream(db, workstream_id)?;
         db.execute(
             "DELETE FROM agent_asks WHERE workstream_id = ?1 AND kind = 'finish'",
             [workstream_id],

@@ -3,15 +3,12 @@ import { TauriNativeSpeech, isMacPlatform } from "./tauri-native-speech";
 import type { NativeSpeechPort } from "../domain/pair-pilot/native-speech";
 import type { DiffOrderView } from "../domain/diff-reading-order";
 import { bumpTileGeneration } from "../domain/tile-activity";
-import type { PeriodicRun, PeriodicRunKind, PeriodicSchedule } from "../domain/periodic-schedules";
 import type { DiagramAddition, DiagramBoard, PromptImageQuality, PromptImageShape } from "../diagram/types";
 import { invoke } from "@tauri-apps/api/core";
 import { TauriPairPilot } from "./tauri-pair-pilot";
 import { TauriPairBoards } from "./tauri-pair-boards";
 import type { PairBoardsPort, PairPilotPort } from "../domain/pair-pilot/types";
 import { tauriTopics, type TopicsPort } from "./topics-port";
-import type { FeatureRun, FeatureRunDetail, FeatureRunWorkspace } from "../domain/feature-run-engine";
-import type { FeatureRunConfig } from "../domain/feature-runs";
 import type { PrInboxSnapshot, PrWatchMode, PrInboxMute } from "../domain/pr-inbox";
 import type { BranchScope, PipelineMode, PipelineStatus } from "../domain/pipeline-inbox";
 import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem, SyncThresholds } from "../domain/sync-monitor";
@@ -29,9 +26,6 @@ import type {
   TraceStaleness,
   TaskUpdate,
   DevlogExportResult,
-  NewPeriodicSchedule,
-  PeriodicSchedulePatch,
-  StartPeriodicRun,
   TodoCommit,
   PipelinesPort,
 } from "./types";
@@ -44,28 +38,6 @@ import type {
   TaskEventSource,
 } from "../domain/tasks";
 import type { TaskStatus } from "../domain/task-status";
-import type {
-  LoopRun,
-  LoopRunSummary,
-  LoopDefinitionCatalog,
-  LoopSpec,
-  LoopSpecDraft,
-  LoopSummary,
-  PersistedLoopSnapshot,
-} from "../domain/loop";
-import {
-  decodeLoopRun,
-  decodeLoopRunSummaries,
-  decodeLoopSnapshot,
-  decodeLoopSpec,
-  decodeLoopSummaries,
-  encodeLoopSpecDraft,
-  type LoopRunSummaryWire,
-  type LoopRunWire,
-  type LoopSnapshotWire,
-  type LoopSpecWire,
-  type LoopSummaryWire,
-} from "./loop-wire";
 
 export class TauriBackend implements Backend {
   async getPrInbox(): Promise<PrInboxSnapshot> {
@@ -374,142 +346,6 @@ export class TauriBackend implements Backend {
     await invoke("close_terminal", { tileId });
   }
 
-  async getWorkstreamLoopSnapshot(
-    workstreamId: string,
-  ): Promise<PersistedLoopSnapshot> {
-    const snapshot = await invoke<LoopSnapshotWire>(
-      "get_workstream_loop_snapshot",
-      { workstreamId },
-    );
-    return decodeLoopSnapshot(snapshot);
-  }
-
-  async getWorkstreamLoopProgressVersion(workstreamId: string): Promise<string> {
-    return invoke<string>("get_workstream_loop_progress_version", {
-      workstreamId,
-    });
-  }
-
-  async listWorkstreamLoopRuns(
-    workstreamId: string,
-  ): Promise<LoopRunSummary[]> {
-    const runs = await invoke<LoopRunSummaryWire[]>(
-      "list_workstream_loop_runs",
-      { workstreamId },
-    );
-    return decodeLoopRunSummaries(runs);
-  }
-
-  async getLoopRunSnapshot(runId: string): Promise<PersistedLoopSnapshot> {
-    const snapshot = await invoke<LoopSnapshotWire>("get_loop_run_snapshot", {
-      runId,
-    });
-    return decodeLoopSnapshot(snapshot);
-  }
-
-  async listLoopDefinitions(workstreamId: string): Promise<LoopDefinitionCatalog> {
-    const catalog = await invoke<{
-      definitions: Array<{
-        id: string;
-        name: string;
-        description: string | null;
-        tags: string[];
-        path: string;
-        hash: string;
-        portable: boolean;
-        objective: string;
-        hasVerification: boolean;
-        hasEvaluator: boolean;
-        hasHumanApproval: boolean;
-      }>;
-      invalid: Array<{ path: string; error: string }>;
-    }>("list_loop_definitions", { workstreamId });
-    return {
-      definitions: catalog.definitions.map((definition) => ({
-        id: definition.id,
-        name: definition.name,
-        description: definition.description ?? undefined,
-        tags: definition.tags,
-        path: definition.path,
-        hash: definition.hash,
-        portable: definition.portable,
-        objective: definition.objective,
-        hasVerification: definition.hasVerification,
-        hasEvaluator: definition.hasEvaluator,
-        hasHumanApproval: definition.hasHumanApproval,
-      })),
-      invalid: catalog.invalid,
-    };
-  }
-
-  async saveWorkstreamLoop(
-    workstreamId: string,
-    input: LoopSpecDraft,
-  ): Promise<LoopSpec> {
-    const spec = await invoke<LoopSpecWire>("save_workstream_loop", {
-      workstreamId,
-      input: encodeLoopSpecDraft(input),
-    });
-    return decodeLoopSpec(spec);
-  }
-
-  async setWorkstreamLoopEnabled(
-    loopSpecId: string,
-    enabled: boolean,
-  ): Promise<void> {
-    await invoke("set_workstream_loop_enabled", { loopSpecId, enabled });
-  }
-
-  async listWorkstreamLoopSummaries(): Promise<LoopSummary[]> {
-    const summaries = await invoke<LoopSummaryWire[]>(
-      "list_workstream_loop_summaries",
-    );
-    return decodeLoopSummaries(summaries);
-  }
-
-  async runWorkstreamLoopNow(workstreamId: string): Promise<LoopRun> {
-    const run = await invoke<LoopRunWire>("run_workstream_loop_now", {
-      workstreamId,
-    });
-    return decodeLoopRun(run);
-  }
-
-  async runLoopDefinitionNow(
-    workstreamId: string,
-    definitionPath: string,
-  ): Promise<LoopRun> {
-    const run = await invoke<LoopRunWire>("run_loop_definition_now", {
-      workstreamId,
-      definitionPath,
-    });
-    return decodeLoopRun(run);
-  }
-
-  async decideLoopHumanApproval(
-    runId: string,
-    decision: "approve" | "revise" | "reject",
-    feedback?: string,
-  ): Promise<LoopRun> {
-    const run = await invoke<LoopRunWire>("decide_loop_human_approval", {
-      runId,
-      decision,
-      feedback: feedback?.trim() || null,
-    });
-    return decodeLoopRun(run);
-  }
-
-  async resumeWorkstreamLoop(runId: string): Promise<LoopRun> {
-    const run = await invoke<LoopRunWire>("resume_workstream_loop", { runId });
-    return decodeLoopRun(run);
-  }
-
-  async controlWorkstreamLoop(
-    runId: string,
-    action: "pause" | "stop" | "kill",
-  ): Promise<void> {
-    await invoke("control_workstream_loop", { runId, action });
-  }
-
   async saveScrollback(tileId: string, scrollback: string): Promise<void> {
     await invoke("save_scrollback", { tileId, scrollback });
   }
@@ -607,46 +443,6 @@ export class TauriBackend implements Backend {
     await invoke("relink_tile_session", { tileId, configJson, title: title ?? null });
   }
 
-  async listSchedules(): Promise<PeriodicSchedule[]> {
-    return invoke<PeriodicSchedule[]>("schedule_list");
-  }
-
-  async createSchedule(input: NewPeriodicSchedule): Promise<PeriodicSchedule> {
-    return invoke<PeriodicSchedule>("schedule_create", { ...input });
-  }
-
-  async updateSchedule(id: string, patch: PeriodicSchedulePatch, expectedRevision?: number, alert?: { title: string; body: string }): Promise<PeriodicSchedule> {
-    return invoke<PeriodicSchedule>("schedule_update", { id, patch, expectedRevision: expectedRevision ?? null, alert: alert ?? null });
-  }
-
-  async deleteSchedule(id: string): Promise<void> {
-    await invoke("schedule_delete", { id });
-  }
-
-  async startPeriodicRun(input: StartPeriodicRun): Promise<PeriodicRun> {
-    return invoke<PeriodicRun>("periodic_run_start", { ...input });
-  }
-
-  async listPeriodicRuns(tileId: string): Promise<PeriodicRun[]> {
-    return invoke<PeriodicRun[]>("periodic_run_list", { tileId });
-  }
-
-  async getPeriodicRun(id: string): Promise<PeriodicRun | null> {
-    return invoke<PeriodicRun | null>("periodic_run_get", { id });
-  }
-
-  async recordPeriodicSkip(tileId: string, kind: PeriodicRunKind, prompt: string, at: number): Promise<PeriodicRun> {
-    return invoke<PeriodicRun>("periodic_run_skip", { tileId, kind, prompt, at });
-  }
-
-  async companionPostAppMessage(tileId: string, workstreamId: string, kind: "prompt" | "result", text: string, at: number): Promise<void> {
-    await invoke("companion_post_app_message", { tileId, workstreamId, kind, text, at });
-  }
-
-  async postAppInboxMessage(workstreamId: string, tileId: string, level: string, title: string, body: string): Promise<void> {
-    await invoke("inbox_post_app_message", { workstreamId, tileId, level, title, body });
-  }
-
   private pair: TauriPairPilot | null = null;
 
   pairPilot(): PairPilotPort {
@@ -715,47 +511,6 @@ export class TauriBackend implements Backend {
     await invoke("diagram_image_cancel", { id });
   }
 
-  // Feature runs (ADR 049)
-  startFeatureRun(originWorkstreamId: string, planTileId: string | null, config: FeatureRunConfig): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_start", { originWorkstreamId, planTileId, config });
-  }
-  listFeatureRuns(originWorkstreamId?: string | null): Promise<FeatureRun[]> {
-    return invoke<FeatureRun[]>("feature_run_list", { originWorkstreamId: originWorkstreamId ?? null });
-  }
-  getFeatureRun(id: string): Promise<FeatureRunDetail> {
-    return invoke<FeatureRunDetail>("feature_run_get", { id });
-  }
-  featureRunApprove(id: string, gateId: string): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_approve", { id, gateId });
-  }
-  featureRunRequestChanges(id: string, text: string, gateId: string): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_request_changes", { id, text, gateId });
-  }
-  featureRunAnswer(id: string, text: string, gateId: string): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_answer", { id, text, gateId });
-  }
-  featureRunStop(id: string): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_stop", { id });
-  }
-  featureRunRetryStage(id: string, gateId: string): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_retry_stage", { id, gateId });
-  }
-  featureRunResume(id: string, text: string, gateId: string): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_resume", { id, text, gateId });
-  }
-  featureRunUpdateConfig(id: string, config: FeatureRunConfig): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_update_config", { id, config });
-  }
-  featureRunKillStage(id: string, execution: number): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_kill_stage", { id, execution });
-  }
-  featureRunPhoneReply(id: string, text: string, gateId: string | null): Promise<FeatureRun> {
-    return invoke<FeatureRun>("feature_run_phone_reply", { id, text, gateId });
-  }
-  featureRunWorkspace(workstreamId: string): Promise<FeatureRunWorkspace> {
-    return invoke<FeatureRunWorkspace>("feature_run_workspace", { workstreamId });
-  }
-
   async getDiffOrder(workstreamId: string, directory: string, mode: string, baseRef?: string | null): Promise<DiffOrderView | null> {
     return invoke<DiffOrderView | null>("get_diff_order", { workstreamId, directory, mode, baseRef: baseRef ?? null });
   }
@@ -799,10 +554,6 @@ export class TauriBackend implements Backend {
 
   async listSessionTodoDeps(sessionId: string): Promise<import("./types").SessionTodoDep[]> {
     return invoke<import("./types").SessionTodoDep[]>("query_session_todo_deps", { sessionId });
-  }
-
-  async listSessionReviewFindings(sessionId: string): Promise<import("./types").SessionReviewFinding[]> {
-    return invoke<import("./types").SessionReviewFinding[]>("query_session_review_findings", { sessionId });
   }
 
   async listSessionTodos(sessionId: string): Promise<import("./types").SessionTodo[]> {

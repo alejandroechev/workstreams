@@ -404,50 +404,6 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY (tile_id, process_key)
         );
 
-        -- Periodic Copilot sessions (ADR 044): one schedule per session tile,
-        -- gone with its tile. Times are ms epoch; next_run_at NULL means the
-        -- app plans the next run. failures counts consecutive failed runs.
-        CREATE TABLE IF NOT EXISTS periodic_schedules (
-            id TEXT PRIMARY KEY,
-            tile_id TEXT NOT NULL UNIQUE REFERENCES tiles(id) ON DELETE CASCADE,
-            workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
-            prompt TEXT NOT NULL,
-            frequency TEXT NOT NULL,
-            notify_inbox INTEGER NOT NULL DEFAULT 0,
-            notify_phone INTEGER NOT NULL DEFAULT 0,
-            paused INTEGER NOT NULL DEFAULT 0,
-            next_run_at INTEGER,
-            last_run_at INTEGER,
-            last_result TEXT,
-            last_error TEXT,
-            failures INTEGER NOT NULL DEFAULT 0,
-            run_requested INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL,
-            run_requested_at INTEGER,
-            revision INTEGER NOT NULL DEFAULT 0
-        );
-
-        -- Headless periodic runs (ADR 046): a periodic session tile's run log,
-        -- newest 50 per tile, gone with the tile. status: running, ok, failed,
-        -- timed_out, needs_input, skipped or interrupted. Times are ms epoch.
-        CREATE TABLE IF NOT EXISTS periodic_runs (
-            id TEXT PRIMARY KEY,
-            schedule_id TEXT NOT NULL,
-            tile_id TEXT NOT NULL REFERENCES tiles(id) ON DELETE CASCADE,
-            kind TEXT NOT NULL,
-            status TEXT NOT NULL,
-            started_at INTEGER NOT NULL,
-            ended_at INTEGER,
-            exit_code INTEGER,
-            prompt TEXT NOT NULL,
-            answer TEXT,
-            question TEXT,
-            error TEXT,
-            tools_json TEXT NOT NULL DEFAULT '[]',
-            events_path TEXT
-        );
-        CREATE INDEX IF NOT EXISTS periodic_runs_tile_idx ON periodic_runs (tile_id, started_at);
-
         CREATE TABLE IF NOT EXISTS pr_inbox_config (
             project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
             enabled INTEGER NOT NULL DEFAULT 0,
@@ -954,17 +910,6 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         // When a digest asked to start its investigation by itself: the rolling
         // 24-hour cap of auto-started investigations counts these.
         "ALTER TABLE pipeline_digests ADD COLUMN auto_requested_at TEXT",
-        // Periodic schedules (ADR 044): when Run now was asked, and a revision
-        // the runner claims runs against.
-        "ALTER TABLE periodic_schedules ADD COLUMN run_requested_at INTEGER",
-        "ALTER TABLE periodic_schedules ADD COLUMN revision INTEGER NOT NULL DEFAULT 0",
-        // Headless periodic sessions (ADR 046): the tile's Copilot session,
-        // assigned when the schedule is made, and whether a run created it yet
-        // (the first run passes --session-id, later ones --resume).
-        "ALTER TABLE periodic_schedules ADD COLUMN session_id TEXT",
-        "ALTER TABLE periodic_schedules ADD COLUMN session_started INTEGER NOT NULL DEFAULT 0",
-        // Every agent message of a periodic run, saved while it goes.
-        "ALTER TABLE periodic_runs ADD COLUMN messages_json TEXT NOT NULL DEFAULT '[]'",
     ];
     for sql in &migrations {
         // SQLite errors if column already exists — ignore that error
@@ -980,21 +925,17 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         }
         Err(error) => eprintln!("[pipeline-digest] couldn't migrate Daily failures: {error}"),
     }
-    // Schedules on ordinary Copilot tiles move to Periodic session tiles (ADR 046).
-    match crate::periodic_schedules::migrate_to_periodic_tiles(conn) {
-        Ok(0) => {}
-        Ok(n) => eprintln!("[periodic] moved {n} schedule(s) to Periodic session tiles"),
-        Err(error) => {
-            eprintln!("[periodic] couldn't move schedules to Periodic session tiles: {error}")
-        }
-    }
     crate::learning_jobs::init_schema(conn)?;
     crate::pr_inbox::backfill_mute_keys(conn)?;
 
-    crate::loops::init_loop_schema(conn)?;
     crate::topics::migrate(conn)?;
-    crate::feature_runs::init_schema(conn)?;
     crate::pipelines::init_schema(conn)?;
+    // Feature runs, Periodic sessions and goal loops became pipelines (ADR 064).
+    match crate::pipelines::retire_old_runs(conn) {
+        Ok(Some(backup)) => eprintln!("[pipeline] retired the old run tables; backup at {backup}"),
+        Ok(None) => {}
+        Err(error) => eprintln!("[pipeline] kept the old run tables: {error}"),
+    }
 
     Ok(())
 }
@@ -1199,12 +1140,6 @@ mod tests {
             "subtasks",
             "task_labels",
             "task_events",
-            "loop_specs",
-            "loop_runs",
-            "loop_tasks",
-            "loop_verifications",
-            "loop_evaluations",
-            "loop_events",
             "workstream_pull_requests",
             "work_lanes",
             "topics",
@@ -1221,11 +1156,13 @@ mod tests {
             "pair_boards",
             "companion_sessions",
             "companion_messages",
-            "periodic_schedules",
-            "periodic_runs",
             "sync_checks",
             "sync_problems",
             "sync_events",
+            "pipelines",
+            "pipeline_runs",
+            "pipeline_run_log",
+            "pipeline_run_todo_history",
         ];
         for table in &expected {
             let count: i64 = conn

@@ -483,11 +483,6 @@ fn open_failure(
 ) {
     let id = next_gate_id(state);
     let failed_step = step.map(|s| s.with_attempt(Some(0)).stripped());
-    let failed_step = match failed_step {
-        Some(s @ (Step::Turn { .. } | Step::Event { .. })) => Some(s),
-        Some(other) => Some(other),
-        None => None,
-    };
     let previous = state.gate.take().map(Box::new);
     let continuation = std::mem::take(&mut state.queue);
     state.gate = Some(Gate {

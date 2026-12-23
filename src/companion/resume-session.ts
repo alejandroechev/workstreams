@@ -63,8 +63,7 @@ interface ResumeTileRequest {
 /**
  * Stops a tile's process and resumes the same Copilot session in the same
  * tile with `prompt` as its new interactive prompt. Used by phone messages
- * (ADR 044). Periodic sessions run headless
- * instead (ADR 046).
+ * (ADR 044).
  *
  * Nothing is touched until the tile is known to still run the session it was
  * read with, and that is checked again after every wait: the user may re-link

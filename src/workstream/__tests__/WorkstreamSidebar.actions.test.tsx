@@ -42,6 +42,18 @@ function renderWith(handlers: Partial<React.ComponentProps<typeof WorkstreamSide
   );
 }
 
+describe("WorkstreamSidebar Start button", () => {
+  it("opens the Start dialog, and is hidden when there is nothing to open", () => {
+    const onStartWorkstream = vi.fn();
+    const { getByTestId } = renderWith({ onStartWorkstream });
+    fireEvent.click(getByTestId("start-workstream-button"));
+    expect(onStartWorkstream).toHaveBeenCalledTimes(1);
+    cleanup();
+    expect(renderWith().queryByTestId("start-workstream-button")).toBeNull();
+    cleanup();
+  });
+});
+
 describe("WorkstreamSidebar actions menu (non-active workstreams)", () => {
   it("renders the actions button for every workstream, not just the active one", () => {
     const { getByTestId } = renderWith();

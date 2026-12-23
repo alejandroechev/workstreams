@@ -1,12 +1,15 @@
 ---
 id: "049"
-status: Accepted
+status: Superseded
+superseded_by: "064"
 date: 2026-12-04
 ---
 
 # ADR 049: Feature runs
 
 ## Status
+
+**Superseded** by [ADR 064](064-modes-and-pipelines.md) (2026-12-24): feature runs became the built-in Feature pipeline template, run in the workstream itself (no child workstream). The live plan graph of ADR 050 stays.
 
 Accepted (2026-12-04). Builds on the headless runner of
 [ADR 046](046-headless-periodic-sessions.md), the grill Answer mode of

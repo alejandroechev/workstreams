@@ -5,7 +5,7 @@
  * argv and wrapped prompt for the in-memory backend's spawn log, and hold the
  * rules the tile shares (shapes, limits, messages).
  */
-import { headlessArgv } from "../domain/periodic-schedules";
+import { headlessArgv } from "../domain/headless-turn";
 import { liveElements, sceneBounds, type DiagramScene, type SceneElement } from "./scene";
 import type { DiagramAddition, PromptImagePayload, PromptImageQuality, PromptImageShape, StoredImageData } from "./types";
 

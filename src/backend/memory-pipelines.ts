@@ -152,6 +152,8 @@ export class MemoryPipelines implements PipelinesPort {
   private nextPid = 50_000;
   private lastTick: number | null = null;
   delayMs = 20;
+  /** A pause after each step before the next one begins, so tests can act between steps. */
+  gapMs = 0;
 
   constructor(private host: PipelineHost) {}
 
@@ -669,6 +671,7 @@ export class MemoryPipelines implements PipelinesPort {
       this.observeTodos(id);
       await this.applyEffects(current, done.effects);
       this.announce(id);
+      if (this.gapMs > 0) await new Promise((r) => setTimeout(r, this.gapMs));
     }
     this.driving.delete(id);
   }

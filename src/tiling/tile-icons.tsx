@@ -113,12 +113,8 @@ export function defaultIconForType(tileType: TileType): TileIconKey {
       return "plan";
     case "code_review":
       return "code";
-    case "loop_control":
-      return "loop";
     case "diagram":
       return "diagram";
-    case "periodic_session":
-      return "clock";
     case "pair_pilot":
       return "pair";
     case "pipeline":

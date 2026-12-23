@@ -1,13 +1,11 @@
 // @test-skip: Type-only interface; behaviour covered by MemoryBackend + TauriBackend tests.
 import type { NativeSpeechPort } from "../domain/pair-pilot/native-speech";
 import type { DiffOrderView } from "../domain/diff-reading-order";
-import type { PeriodicRun, PeriodicRunKind, PeriodicSchedule, ScheduleFrequency } from "../domain/periodic-schedules";
+import type { ScheduleFrequency } from "../domain/schedules";
 import type { DiagramAddition, DiagramBoard, PromptImageQuality, PromptImageShape } from "../diagram/types";
 import type { TopicsPort } from "./topics-port";
 import type { PipelineRun, PipelineRunDetail } from "../domain/pipeline-engine";
 import type { PipelineConfig, PipelineSettings, PipelineTemplate, TemplateEntry } from "../domain/pipelines";
-import type { FeatureRun, FeatureRunDetail, FeatureRunWorkspace } from "../domain/feature-run-engine";
-import type { FeatureRunConfig } from "../domain/feature-runs";
 import type { PairBoardsPort, PairPilotPort } from "../domain/pair-pilot/types";
 import type { PrInboxMute, PrInboxSnapshot, PrWatchMode } from "../domain/pr-inbox";
 import type { BranchScope, PipelineMode, PipelineStatus } from "../domain/pipeline-inbox";
@@ -28,15 +26,6 @@ import type {
   TaskEventSource,
 } from "../domain/tasks";
 import type { TaskStatus, TaskFlag } from "../domain/task-status";
-import type {
-  LoopRun,
-  LoopRunSummary,
-  LoopDefinitionCatalog,
-  LoopSpec,
-  LoopSpecDraft,
-  LoopSummary,
-  PersistedLoopSnapshot,
-} from "../domain/loop";
 
 /** Writable fields on a task. Labels go through `setTaskLabels`. */
 export interface TaskUpdate {
@@ -73,36 +62,6 @@ export interface CompanionStoredSession {
   canSend: boolean;
   messages: Array<{ id: string; kind: "progress" | "result" | "prompt"; text: string; at: number }>;
 }
-
-/** What creating a periodic schedule takes (ADR 044); the run state starts empty. */
-export interface NewPeriodicSchedule {
-  tileId: string;
-  workstreamId: string;
-  prompt: string;
-  frequency: ScheduleFrequency;
-  notifyInbox: boolean;
-  notifyPhone: boolean;
-  /** Null: planned by the runner at its first scheduled time. */
-  nextRunAt: number | null;
-  createdAt: number;
-  /** The tile's Copilot session; omitted: a fresh one. */
-  sessionId?: string | null;
-}
-
-/** What starting a headless periodic run takes (ADR 046). */
-export interface StartPeriodicRun {
-  tileId: string;
-  kind: PeriodicRunKind;
-  /** What was asked; the needs-input instruction is appended natively. */
-  prompt: string;
-  /** The workspace's configured Copilot command, used as it is. */
-  command: string | null;
-  cwd: string;
-  startedAt: number;
-}
-
-/** Fields of a schedule that can change after it is created. */
-export type PeriodicSchedulePatch = Partial<Omit<PeriodicSchedule, "id" | "tile_id" | "workstream_id" | "created_at" | "revision">>;
 
 export interface TodoCommit { hash: string; short_hash: string; message: string; author: string; date: string; body: string }
 
@@ -233,29 +192,6 @@ export interface Backend {
   writeToTerminal(tileId: string, data: string): Promise<void>;
   resizeTerminal(tileId: string, rows: number, cols: number): Promise<void>;
   closeTerminal(tileId: string): Promise<void>;
-  // Manual coding goal loop
-  getWorkstreamLoopSnapshot(workstreamId: string): Promise<PersistedLoopSnapshot>;
-  /** Every run for the workstream, newest first, for the Loops list. */
-  listWorkstreamLoopRuns(workstreamId: string): Promise<LoopRunSummary[]>;
-  /** Evidence for one run, so history stays readable after it finishes. */
-  getLoopRunSnapshot(runId: string): Promise<PersistedLoopSnapshot>;
-  getWorkstreamLoopProgressVersion(workstreamId: string): Promise<string>;
-  listLoopDefinitions(workstreamId: string): Promise<LoopDefinitionCatalog>;
-  saveWorkstreamLoop(workstreamId: string, input: LoopSpecDraft): Promise<LoopSpec>;
-  setWorkstreamLoopEnabled(loopSpecId: string, enabled: boolean): Promise<void>;
-  listWorkstreamLoopSummaries(): Promise<LoopSummary[]>;
-  runWorkstreamLoopNow(workstreamId: string): Promise<LoopRun>;
-  runLoopDefinitionNow(workstreamId: string, definitionPath: string): Promise<LoopRun>;
-  decideLoopHumanApproval(
-    runId: string,
-    decision: "approve" | "revise" | "reject",
-    feedback?: string,
-  ): Promise<LoopRun>;
-  resumeWorkstreamLoop(runId: string): Promise<LoopRun>;
-  controlWorkstreamLoop(
-    runId: string,
-    action: "pause" | "stop" | "kill",
-  ): Promise<void>;
   // Scrollback
   saveScrollback(tileId: string, data: string): Promise<void>;
   loadScrollback(tileId: string): Promise<string | null>;
@@ -299,7 +235,6 @@ export interface Backend {
   companionListSessions(): Promise<CompanionStoredSession[]>;
   /** Drops sessions with no activity for `retentionMs`; returns how many. */
   companionPruneSessions(now: number, retentionMs: number): Promise<number>;
-  // Periodic Copilot sessions (ADR 044)
   /** How many turns the session's events file has started and ended, and whether the latest is open. */
   sessionTurnState(sessionId: string): Promise<{ starts: number; ends: number; open: boolean }>;
   /**
@@ -312,66 +247,6 @@ export interface Backend {
   switchTileType(tileId: string, tileType: "pair_pilot" | "copilot_session", configJson: string): Promise<void>;
   /** Links a tile to another session: config, thread revocation and barring the old processes, atomically. */
   relinkTileSession(tileId: string, configJson: string, title?: string): Promise<void>;
-  listSchedules(): Promise<PeriodicSchedule[]>;
-  /** Refuses a second schedule on a tile, a tile that isn't a Periodic session, and runs under 5 minutes apart. */
-  createSchedule(input: NewPeriodicSchedule): Promise<PeriodicSchedule>;
-  /**
-   * With `expectedRevision`, refuses ("changed") unless the stored row is still that revision.
-   * With `alert`, stores it as the schedule tile's Inbox entry in the same transaction (an auto-pause).
-   */
-  updateSchedule(id: string, patch: PeriodicSchedulePatch, expectedRevision?: number, alert?: { title: string; body: string }): Promise<PeriodicSchedule>;
-  /** Removes the schedule and its Periodic session tile. */
-  deleteSchedule(id: string): Promise<void>;
-  // Headless periodic runs (ADR 046)
-  /**
-   * Starts one non-interactive Copilot call on the tile's session. Refused
-   * while a run is going in the tile, or a tile is open interactively on the
-   * session. Resolves to the run, `running`; `periodic-run` events follow it.
-   */
-  startPeriodicRun(input: StartPeriodicRun): Promise<PeriodicRun>;
-  /** A tile's runs, newest first (the newest 50). */
-  listPeriodicRuns(tileId: string): Promise<PeriodicRun[]>;
-  getPeriodicRun(id: string): Promise<PeriodicRun | null>;
-  /** Records a slot, Run now or reply skipped because a run was going. */
-  recordPeriodicSkip(tileId: string, kind: PeriodicRunKind, prompt: string, at: number): Promise<PeriodicRun>;
-  /**
-   * Posts to a tile's phone thread as the app (a periodic run's prompt or
-   * answer), opening the thread, named after the tile, if it has none.
-   */
-  companionPostAppMessage(tileId: string, workstreamId: string, kind: "prompt" | "result", text: string, at: number): Promise<void>;
-  /** An Inbox entry the app raises itself about a tile (not rate limited). */
-  postAppInboxMessage(workstreamId: string, tileId: string, level: string, title: string, body: string): Promise<void>;
-  // Feature runs (ADR 049)
-  /** Starts a run; a new-worktree run gets its branch, worktree and child workstream first. */
-  startFeatureRun(originWorkstreamId: string, planTileId: string | null, config: FeatureRunConfig): Promise<FeatureRun>;
-  /** Runs started from a workstream (every run without one), newest first. */
-  listFeatureRuns(originWorkstreamId?: string | null): Promise<FeatureRun[]>;
-  getFeatureRun(id: string): Promise<FeatureRunDetail>;
-  /**
-   * Gate actions name the gate they were made for (`engine.gate.id`): refused
-   * without one, or when another gate is open now (a stale screen or a
-   * delayed reply). Approves the gate the run waits at (grill, acceptance,
-   * plan, before ship).
-   */
-  featureRunApprove(id: string, gateId: string): Promise<FeatureRun>;
-  /** Re-runs the gated stage with the text, then returns to the gate. */
-  featureRunRequestChanges(id: string, text: string, gateId: string): Promise<FeatureRun>;
-  /** Answers a NEEDS INPUT question; the session resumes with it. */
-  featureRunAnswer(id: string, text: string, gateId: string): Promise<FeatureRun>;
-  /** Stops the run, whatever it is doing (run-level); its worktree and branch are kept. */
-  featureRunStop(id: string): Promise<FeatureRun>;
-  featureRunRetryStage(id: string, gateId: string): Promise<FeatureRun>;
-  featureRunResume(id: string, text: string, gateId: string): Promise<FeatureRun>;
-  /** Changes what hasn't started yet; each change is logged. */
-  featureRunUpdateConfig(id: string, config: FeatureRunConfig): Promise<FeatureRun>;
-  /**
-   * Kills the running stage's process group; the run stops at a failure gate.
-   * Names the turn (`engine.execution`): refused once that turn ended.
-   */
-  featureRunKillStage(id: string, execution: number): Promise<FeatureRun>;
-  /** A phone reply to a run's notification: an answer, "approve" or "stop"; refused without the gate it answers. */
-  featureRunPhoneReply(id: string, text: string, gateId: string | null): Promise<FeatureRun>;
-  featureRunWorkspace(workstreamId: string): Promise<FeatureRunWorkspace>;
   /** Pipelines and their templates (ADR 064). */
   pipelines(): PipelinesPort;
   /**
@@ -427,8 +302,6 @@ export interface Backend {
   getCurrentSessionPlan(sessionId: string): Promise<string | null>;
   listSessionTodoDeps(sessionId: string): Promise<SessionTodoDep[]>;
   listSessionTodos(sessionId: string): Promise<SessionTodo[]>;
-  /** The session's adversarial-review findings (`plan_review_findings`); empty without the table. */
-  listSessionReviewFindings(sessionId: string): Promise<SessionReviewFinding[]>;
   /**
    * A plan's acceptance tests, as `after-grill` records them.
    *
@@ -703,18 +576,6 @@ export interface AcceptanceTest {
   last_run_at: string | null;
   evidence: string | null;
   notes: string | null;
-}
-
-/** A row of a session's `plan_review_findings` (adversarial-review skill). */
-export interface SessionReviewFinding {
-  id: string;
-  plan_id: string;
-  severity: string | null;
-  file: string | null;
-  line: number | null;
-  body: string;
-  status: string;
-  todo_id: string | null;
 }
 
 export interface SessionTodo {

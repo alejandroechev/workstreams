@@ -8,6 +8,8 @@ date: 2026-12-13
 
 ## Status
 
+**Generalised** by [ADR 064](064-modes-and-pipelines.md) (2026-12-24): one mode control switches between Conversation, Pairing and Pipeline on the same session.
+
 Accepted (2026-12-13). It builds on ADR 051/052 (Pair Pilot) and on the
 Copilot session tile (ADR 044's turn cursor, the session poller's lock files).
 The spike it rests on is `~/Code/tools/spikes/pair-switch/SPIKE.md`.

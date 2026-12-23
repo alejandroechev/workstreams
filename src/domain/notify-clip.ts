@@ -1,7 +1,6 @@
 /**
- * Bounds a feature run's notification text (ADR 049): the Inbox and the phone
- * refuse more than 20 000 characters, so a run never gets close (`clip` in
- * feature_runs.rs).
+ * Bounds a pipeline run's notification text (ADR 064): the Inbox and the phone
+ * refuse more than 20 000 characters, so a run never gets close.
  */
 export const NOTIFY_MAX = 4000;
 

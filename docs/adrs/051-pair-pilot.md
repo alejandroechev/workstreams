@@ -8,6 +8,8 @@ date: 2026-12-10
 
 ## Status
 
+**Amended** by [ADR 064](064-modes-and-pipelines.md) (2026-12-24): Pairing is a mode chosen in the Start dialog; the "New pairing workstream" button is gone.
+
 Accepted (2026-12-10). Implements `files/features/pair-pilot-in-workstreams/`
 (spec US-1…US-10, acceptance AT-1…AT-16, grill decisions A1–E3, R2-A1…A7),
 after two spikes: the Rust Copilot SDK (`spikes/pairpilot-rust-sdk`) and

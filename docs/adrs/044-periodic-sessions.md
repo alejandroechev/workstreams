@@ -8,6 +8,8 @@ date: 2026-11-23
 
 ## Status
 
+**Superseded in part** by [ADR 064](064-modes-and-pipelines.md) (2026-12-24): schedules now belong to a workstream's pipeline (the same presets and rules); phone messages from any session stay.
+
 Accepted (2026-11-23). Amends [ADR 033](033-phone-companion.md): any Copilot
 session may now message the phone.
 

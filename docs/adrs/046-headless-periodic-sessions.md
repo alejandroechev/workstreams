@@ -8,6 +8,8 @@ date: 2026-11-26
 
 ## Status
 
+**Superseded in part** by [ADR 064](064-modes-and-pipelines.md) (2026-12-24): the Periodic session tile and its schedules went; the headless runner (`periodic_runner.rs`) runs pipeline steps.
+
 Accepted (2026-11-26). Supersedes the runner and tile parts of
 [ADR 044](044-periodic-sessions.md): how a scheduled run starts, ends and is
 judged, and where a schedule lives. ADR 044's scheduling rules (presets, the

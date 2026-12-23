@@ -18,8 +18,6 @@ mod devlog;
 pub mod diagram_image;
 pub mod diagrams;
 pub mod diff_order;
-pub mod feature_run_engine;
-pub mod feature_runs;
 mod file_io;
 mod fs_watcher;
 pub mod handoff;
@@ -30,18 +28,11 @@ pub mod learning_ai;
 pub mod learning_jobs;
 pub mod learning_packs;
 pub mod learning_runner;
-mod loop_agent;
-mod loop_cli;
-mod loop_definition;
-mod loop_verifier;
-mod loops;
 pub mod native_speech;
 mod orphan_prs;
 pub mod pair_boards;
 pub mod pair_pilot;
 pub mod periodic_runner;
-pub mod periodic_runs;
-pub mod periodic_schedules;
 pub mod pipeline_agent;
 mod pipeline_commands;
 pub mod pipeline_digest;
@@ -77,11 +68,6 @@ use tauri::{AppHandle, Emitter, Manager, State};
 pub fn run_pipeline_cli(args: &[String]) -> Result<String, String> {
     pipeline_templates::run_cli(args)
 }
-
-pub fn run_loop_cli(args: Vec<String>) -> Result<(), String> {
-    loop_cli::run(args)
-}
-
 #[cfg(unix)]
 pub fn run_agent_cli(args: Vec<String>) -> Result<(), String> {
     agent_cli::run(args)
@@ -172,7 +158,6 @@ struct AppState {
     _inbox_retention: inbox_retention::RetentionWorker,
     _learning_worker: learning_jobs::LearningWorker,
     pty: PtyManager,
-    loop_manager: Arc<loops::LoopManager>,
     session_poller: Arc<SessionPoller>,
     fs_watcher: Arc<FsWatcher>,
     /// Monotonic counter shared by every search; bumping this cancels in-flight searches.
@@ -188,8 +173,6 @@ struct AppState {
     /// Tokens this instance has issued to sessions it spawned. A request proves
     /// who it is by presenting one; it can never simply name an identity.
     agent_identities: Arc<agent_registry::IdentityRegistry>,
-    /// Headless periodic runs going now, one per tile (ADR 046).
-    periodic_runs: Arc<periodic_runner::RunManager>,
 }
 
 struct FeaturesWatcherHandle {
@@ -459,56 +442,7 @@ fn companion_prune_sessions(
     companion_messages::prune(&db, now, retention_ms)
 }
 
-// ── Periodic Copilot sessions (ADR 044) ─────────────────────────────
-
-#[tauri::command]
-fn schedule_list(state: State<'_, AppState>) -> Result<Vec<periodic_schedules::Schedule>, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    periodic_schedules::list(&db)
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-fn schedule_create(
-    state: State<'_, AppState>,
-    tile_id: String,
-    workstream_id: String,
-    prompt: String,
-    frequency: serde_json::Value,
-    notify_inbox: bool,
-    notify_phone: bool,
-    next_run_at: Option<i64>,
-    created_at: i64,
-    session_id: Option<String>,
-) -> Result<periodic_schedules::Schedule, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    periodic_schedules::create(
-        &db,
-        &periodic_schedules::NewSchedule {
-            tile_id: &tile_id,
-            workstream_id: &workstream_id,
-            prompt: &prompt,
-            frequency: &frequency,
-            notify_inbox,
-            notify_phone,
-            next_run_at,
-            created_at,
-            session_id: session_id.as_deref(),
-        },
-    )
-}
-
-#[tauri::command]
-fn schedule_update(
-    state: State<'_, AppState>,
-    id: String,
-    patch: serde_json::Value,
-    expected_revision: Option<i64>,
-    alert: Option<periodic_schedules::Alert>,
-) -> Result<periodic_schedules::Schedule, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    periodic_schedules::update_with_alert(&db, &id, &patch, expected_revision, alert.as_ref())
-}
+// ── Session links and app-raised messages (ADR 044) ──────────────────
 
 /// Links a tile to another Copilot session (ADR 044): config, thread
 /// revocation and barring the old session's processes in one transaction.
@@ -522,211 +456,6 @@ fn relink_tile_session(
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let running = state.agent_identities.process_keys(&tile_id);
     companion_messages::relink_tile(&db, &tile_id, &config_json, title.as_deref(), &running)
-}
-
-/// Deletes a schedule and its Periodic session tile, stopping a run going there.
-#[tauri::command]
-fn schedule_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    if let Some(schedule) = periodic_schedules::get(&db, &id)? {
-        state.periodic_runs.kill_tile(&schedule.tile_id);
-        state.agent_identities.forget_tile(&schedule.tile_id);
-    }
-    periodic_schedules::delete(&db, &id).map(|_| ())
-}
-
-/// Where a periodic run's JSONL events are kept, next to the database.
-fn periodic_events_path(run_id: &str) -> std::path::PathBuf {
-    db::resolve_db_path()
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("periodic-runs")
-        .join(format!("{run_id}.jsonl"))
-}
-
-/// The `periodic-run` event: a run's state as it changes, and once it ended.
-#[derive(Clone, Serialize)]
-struct PeriodicRunEvent {
-    run: periodic_runs::Run,
-    finished: bool,
-}
-
-/// Starts one headless run of a Periodic session tile (ADR 046): the
-/// configured Copilot command with `-p`, on the tile's session, as a plain
-/// child process in `cwd`. Refused while a run is going in the tile or a tile
-/// is open interactively on the session. Returns at once; the run streams as
-/// `periodic-run` events and stores its end itself.
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-fn periodic_run_start(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    tile_id: String,
-    kind: String,
-    prompt: String,
-    command: Option<String>,
-    cwd: String,
-    started_at: i64,
-) -> Result<periodic_runs::Run, String> {
-    let run_id = uuid::Uuid::new_v4().to_string();
-    let events = periodic_events_path(&run_id);
-    let (schedule, run, env) = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        let schedule = periodic_schedules::for_tile(&db, &tile_id)?
-            .ok_or_else(|| format!("No schedule for tile {tile_id}"))?;
-        if schedule.interactive_tile_id.is_some() {
-            return Err("Paused while open interactively.".into());
-        }
-        state.periodic_runs.reserve(&tile_id, &run_id)?;
-        let run = periodic_runs::insert_running(
-            &db,
-            &periodic_runs::NewRun {
-                id: &run_id,
-                schedule_id: &schedule.id,
-                tile_id: &tile_id,
-                kind: &kind,
-                prompt: &prompt,
-                started_at,
-                events_path: events.to_str(),
-            },
-        );
-        let run = match run {
-            Ok(run) => run,
-            Err(error) => {
-                state.periodic_runs.release(&tile_id, &run_id);
-                return Err(error);
-            }
-        };
-        let env = workstream_env_from_db(&db, &tile_id, &state.agent_identities);
-        (schedule, run, env)
-    };
-    let session_id = schedule
-        .session_id
-        .clone()
-        .ok_or("This schedule has no Copilot session.")?;
-    let (program, args) = periodic_runner::headless_argv(
-        command.as_deref(),
-        &periodic_runner::compose_prompt(&prompt),
-        &session_id,
-        !schedule.session_started,
-    )?;
-    let spec = periodic_runner::LaunchSpec {
-        program,
-        args,
-        cwd,
-        env: env.unwrap_or_default().into_iter().collect(),
-    };
-    let db = Arc::clone(&state.db);
-    let manager = Arc::clone(&state.periodic_runs);
-    let started = run.clone();
-    std::thread::spawn(move || {
-        let mut live = started.clone();
-        let outcome = periodic_runner::execute(
-            &periodic_runner::SystemLauncher,
-            &periodic_runner::SystemClock,
-            &spec,
-            periodic_runner::RUN_TIMEOUT_MS,
-            Some(&events),
-            &mut |progress| match progress {
-                periodic_runner::Progress::Spawned(pid) => manager.set_pid(&live.tile_id, pid),
-                periodic_runner::Progress::SessionStarted => {}
-                periodic_runner::Progress::Changed {
-                    tools,
-                    messages,
-                    answer,
-                } => {
-                    // Saved first, so a run log read mid-run (a remounted
-                    // tile, a re-read on a schedule change) shows it too.
-                    if let Ok(db) = db.lock() {
-                        let _ = periodic_runs::save_progress(
-                            &db,
-                            &live.id,
-                            &tools,
-                            &messages,
-                            answer.as_deref(),
-                        );
-                    }
-                    live.tools = tools;
-                    live.messages = messages;
-                    live.answer = answer;
-                    let _ = app.emit(
-                        "periodic-run",
-                        PeriodicRunEvent {
-                            run: live.clone(),
-                            finished: false,
-                        },
-                    );
-                }
-            },
-        );
-        let finished = {
-            let db = db.lock().unwrap();
-            if outcome.session_started {
-                let _ = periodic_schedules::mark_session_started(&db, &schedule.id);
-            }
-            periodic_runs::finish(&db, &started.id, &outcome, now_ms())
-        };
-        manager.release(&started.tile_id, &started.id);
-        match finished {
-            Ok(run) => {
-                let _ = app.emit(
-                    "periodic-run",
-                    PeriodicRunEvent {
-                        run,
-                        finished: true,
-                    },
-                );
-            }
-            Err(error) => eprintln!("[periodic] couldn't store run {}: {error}", started.id),
-        }
-    });
-    Ok(run)
-}
-
-#[tauri::command]
-fn periodic_run_list(
-    state: State<'_, AppState>,
-    tile_id: String,
-) -> Result<Vec<periodic_runs::Run>, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    periodic_runs::list_for_tile(&db, &tile_id)
-}
-
-#[tauri::command]
-fn periodic_run_get(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<Option<periodic_runs::Run>, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    periodic_runs::get(&db, &id)
-}
-
-/// Records a slot, Run now or reply skipped because a run was going.
-#[tauri::command]
-fn periodic_run_skip(
-    state: State<'_, AppState>,
-    tile_id: String,
-    kind: String,
-    prompt: String,
-    at: i64,
-) -> Result<periodic_runs::Run, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    let schedule = periodic_schedules::for_tile(&db, &tile_id)?
-        .ok_or_else(|| format!("No schedule for tile {tile_id}"))?;
-    let id = uuid::Uuid::new_v4().to_string();
-    periodic_runs::insert_skipped(
-        &db,
-        &periodic_runs::NewRun {
-            id: &id,
-            schedule_id: &schedule.id,
-            tile_id: &tile_id,
-            kind: &kind,
-            prompt: &prompt,
-            started_at: at,
-            events_path: None,
-        },
-    )
 }
 
 /// The app posts a periodic run's prompt or answer to the tile's phone thread.
@@ -755,254 +484,6 @@ fn inbox_post_app_message(
 ) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     inbox_messages::post_from_app(&db, &workstream_id, &tile_id, &level, &title, &body).map(|_| ())
-}
-
-// ── Feature runs (ADR 049) ──────────────────────────────────────────
-
-/// Turns what a feature run changed into the events the UI listens for.
-fn emit_feature_notice(app: &AppHandle, notice: feature_runs::Notice) {
-    use feature_runs::Notice;
-    let _ = match notice {
-        Notice::Run(id) => app.emit("feature-run", serde_json::json!({ "id": id })),
-        Notice::Inbox => app.emit(
-            "state-changed",
-            serde_json::json!({"entity": "agent_message", "id": "", "action": "added"}),
-        ),
-        Notice::Phone => app.emit(
-            "state-changed",
-            serde_json::json!({"entity": "companion_message", "id": "", "action": "added"}),
-        ),
-        Notice::Workstreams => app.emit(
-            "state-changed",
-            serde_json::json!({"entity": "workstream", "id": "", "action": "created"}),
-        ),
-    };
-}
-
-fn announce_feature(app: &AppHandle, notices: Vec<feature_runs::Notice>) {
-    let mut seen = vec![];
-    for notice in notices {
-        if !seen.contains(&notice) {
-            emit_feature_notice(app, notice.clone());
-            seen.push(notice);
-        }
-    }
-}
-
-/// Starts a feature run. A new worktree is made without the database lock
-/// (ADR 011); the run then goes on its own thread.
-#[tauri::command]
-fn feature_run_start(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    origin_workstream_id: String,
-    plan_tile_id: Option<String>,
-    config: feature_run_engine::Config,
-) -> Result<feature_runs::FeatureRun, String> {
-    let mut plan = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        feature_runs::plan_start(&db, &origin_workstream_id, plan_tile_id.as_deref(), config)?
-    };
-    feature_runs::provision(&mut plan, &AppProvisioner { app: app.clone() })?;
-    let mut notices = vec![];
-    let run = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        feature_runs::record_start(&db, plan, &mut notices)?
-    };
-    announce_feature(&app, notices);
-    feature_runs::kick(&run.id);
-    Ok(run)
-}
-
-#[tauri::command]
-fn feature_run_list(
-    state: State<'_, AppState>,
-    origin_workstream_id: Option<String>,
-) -> Result<Vec<feature_runs::FeatureRun>, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    feature_runs::list(&db, origin_workstream_id.as_deref())
-}
-
-#[tauri::command]
-fn feature_run_get(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<feature_runs::RunDetail, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    feature_runs::detail(&db, &id)
-}
-
-fn feature_run_action(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
-    id: &str,
-    action: feature_runs::Action,
-    gate_id: Option<String>,
-) -> Result<feature_runs::FeatureRun, String> {
-    let mut notices = vec![];
-    let run = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        feature_runs::act(&db, id, action, gate_id.as_deref(), &mut notices)?
-    };
-    announce_feature(app, notices);
-    feature_runs::kick(id);
-    Ok(run)
-}
-
-#[tauri::command]
-fn feature_run_approve(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: String,
-    gate_id: Option<String>,
-) -> Result<feature_runs::FeatureRun, String> {
-    feature_run_action(&app, &state, &id, feature_runs::Action::Approve, gate_id)
-}
-
-#[tauri::command]
-fn feature_run_request_changes(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: String,
-    text: String,
-    gate_id: Option<String>,
-) -> Result<feature_runs::FeatureRun, String> {
-    feature_run_action(
-        &app,
-        &state,
-        &id,
-        feature_runs::Action::RequestChanges(text),
-        gate_id,
-    )
-}
-
-#[tauri::command]
-fn feature_run_answer(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: String,
-    text: String,
-    gate_id: Option<String>,
-) -> Result<feature_runs::FeatureRun, String> {
-    feature_run_action(
-        &app,
-        &state,
-        &id,
-        feature_runs::Action::Answer(text),
-        gate_id,
-    )
-}
-
-#[tauri::command]
-fn feature_run_stop(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<feature_runs::FeatureRun, String> {
-    // Run-level: stops whatever the run is doing, at any gate or none.
-    feature_run_action(&app, &state, &id, feature_runs::Action::Stop, None)
-}
-
-#[tauri::command]
-fn feature_run_retry_stage(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: String,
-    gate_id: Option<String>,
-) -> Result<feature_runs::FeatureRun, String> {
-    feature_run_action(&app, &state, &id, feature_runs::Action::Retry, gate_id)
-}
-
-#[tauri::command]
-fn feature_run_resume(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: String,
-    text: String,
-    gate_id: Option<String>,
-) -> Result<feature_runs::FeatureRun, String> {
-    feature_run_action(
-        &app,
-        &state,
-        &id,
-        feature_runs::Action::Resume(text),
-        gate_id,
-    )
-}
-
-#[tauri::command]
-fn feature_run_update_config(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: String,
-    config: feature_run_engine::Config,
-) -> Result<feature_runs::FeatureRun, String> {
-    feature_run_action(
-        &app,
-        &state,
-        &id,
-        feature_runs::Action::UpdateConfig(Box::new(config)),
-        None,
-    )
-}
-
-#[tauri::command]
-fn feature_run_kill_stage(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: String,
-    execution: u64,
-) -> Result<feature_runs::FeatureRun, String> {
-    let mut notices = vec![];
-    let run = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        feature_runs::kill_stage(&db, &id, execution, &mut notices)?
-    };
-    announce_feature(&app, notices);
-    Ok(run)
-}
-
-/// A phone reply to a run's notification (ADR 049, US-8).
-#[tauri::command]
-fn feature_run_phone_reply(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: String,
-    text: String,
-    gate_id: Option<String>,
-) -> Result<feature_runs::FeatureRun, String> {
-    let mut notices = vec![];
-    let run = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        feature_runs::phone_reply(&db, &id, &text, gate_id.as_deref(), &mut notices)?
-    };
-    announce_feature(&app, notices);
-    feature_runs::kick(&id);
-    Ok(run)
-}
-
-/// Where a run could change code, for the start dialog, with whether the
-/// workstream's folder has uncommitted changes.
-#[tauri::command]
-fn feature_run_workspace(
-    state: State<'_, AppState>,
-    workstream_id: String,
-) -> Result<serde_json::Value, String> {
-    let info = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        feature_runs::workspace_info(&db, &workstream_id)?
-    };
-    let dirty = info.directory.as_deref().is_some_and(|dir| {
-        git_cmd()
-            .args(["status", "--porcelain"])
-            .current_dir(dir)
-            .output()
-            .map(|out| out.status.success() && !out.stdout.is_empty())
-            .unwrap_or(false)
-    });
-    let mut value = serde_json::to_value(info).map_err(|e| e.to_string())?;
-    value["dirty"] = serde_json::json!(dirty);
-    Ok(value)
 }
 
 /// Pair Pilot design boards (ADR 062): the folder's boards, by name.
@@ -2033,9 +1514,9 @@ fn update_workstream(
             (&s, &ts, &id),
         )
         .map_err(|e| format!("DB error: {e}"))?;
-        // Archiving pauses its schedules (ADR 044); unarchiving leaves them paused.
+        // Archiving pauses its pipeline's schedule; unarchiving leaves it paused.
         if s == "archived" {
-            periodic_schedules::pause_workstream(&db, &id)?;
+            pipeline_schedule::pause_workstream(&db, &id)?;
         }
     }
     if let Some(d) = description {
@@ -2336,7 +1817,6 @@ fn list_tiles(state: State<'_, AppState>, workstream_id: String) -> Result<Vec<T
 #[tauri::command]
 fn delete_tile(state: State<'_, AppState>, tile_id: String) -> Result<(), String> {
     state.pty.close(&tile_id)?;
-    state.periodic_runs.kill_tile(&tile_id);
     // Revoke the tile's identity as it goes. A token copied out of the
     // environment would otherwise keep working until the app exits, letting a
     // leftover process act as a tile that no longer exists.
@@ -7798,7 +7278,6 @@ pub fn run() {
         _learning_worker: learning_jobs::LearningWorker::start(Arc::clone(&db)),
         db,
         pty: PtyManager::new(),
-        loop_manager: Arc::new(loops::LoopManager::new()),
         session_poller: poller.clone(),
         fs_watcher,
         search_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -7806,7 +7285,6 @@ pub fn run() {
         #[cfg(unix)]
         agent_socket: Mutex::new(None),
         agent_identities: Arc::new(agent_registry::IdentityRegistry::new()),
-        periodic_runs: Arc::new(periodic_runner::RunManager::new()),
     };
 
     tauri::Builder::default()
@@ -7820,17 +7298,6 @@ pub fn run() {
             {
                 let state = app.state::<AppState>();
                 let conn = state.db.lock().unwrap();
-                if let Err(error) = loops::reconcile_interrupted_runs(&conn) {
-                    eprintln!("[loop] Startup reconciliation failed: {error}");
-                }
-                // Headless periodic runs die with the app (ADR 046).
-                if let Err(error) = periodic_runs::interrupt_stale(&conn, now_ms()) {
-                    eprintln!("[periodic] Startup reconciliation failed: {error}");
-                }
-                // A feature run left mid-turn stops at a failure gate (ADR 049).
-                if let Err(error) = feature_runs::interrupt_stale(&conn) {
-                    eprintln!("[feature-run] Startup reconciliation failed: {error}");
-                }
                 // A pipeline run left mid-step stops at a failure gate (ADR 064).
                 if let Err(error) = pipelines::interrupt_stale(&conn) {
                     eprintln!("[pipeline] Startup reconciliation failed: {error}");
@@ -7844,49 +7311,6 @@ pub fn run() {
                 if let Err(error) = diagram_image::claim_app_runs_root() {
                     eprintln!("[diagram] Run folder claim failed: {error}");
                 }
-            }
-            // The feature-run stage runner (ADR 049).
-            {
-                let state = app.state::<AppState>();
-                let handle = app.handle().clone();
-                let identities = Arc::clone(&state.agent_identities);
-                let events_root = db::resolve_db_path()
-                    .parent()
-                    .map(std::path::Path::to_path_buf)
-                    .unwrap_or_else(|| std::path::PathBuf::from("."))
-                    .join("feature-runs");
-                let release_ids = Arc::clone(&identities);
-                feature_runs::install(feature_runs::Runtime::new(
-                    Arc::clone(&state.db),
-                    Arc::new(periodic_runner::SystemLauncher),
-                    Arc::new(periodic_runner::SystemClock),
-                    feature_runs::RuntimeHooks {
-                        events_root,
-                        session_root: diagram_image::default_state_root()
-                            .unwrap_or_else(|| std::path::PathBuf::from(".copilot-state")),
-                        notify: Arc::new(move |notice| emit_feature_notice(&handle, notice)),
-                        // A fresh identity per turn, for the run itself (f13).
-                        env: Arc::new(move |_db, run| {
-                            #[cfg(unix)]
-                            let socket = Some(
-                                agent_socket::resolve_socket_path()
-                                    .to_string_lossy()
-                                    .into_owned(),
-                            );
-                            #[cfg(not(unix))]
-                            let socket = None;
-                            feature_runs::run_env(run, &identities, socket)
-                        }),
-                        release: Arc::new(move |run_id| {
-                            release_ids.forget_tile(&feature_runs::phone_thread(run_id))
-                        }),
-                        todos: Arc::new(|session_id| {
-                            open_session_db_ro(session_id)
-                                .map(|conn| session_todo_statuses(&conn))
-                                .unwrap_or_default()
-                        }),
-                    },
-                ));
             }
             // The pipeline step runner (ADR 064).
             {
@@ -8105,19 +7529,6 @@ pub fn run() {
             resize_pty,
             close_terminal,
             // Manual coding goal loops
-            loops::get_workstream_loop_snapshot,
-            loops::list_workstream_loop_runs,
-            loops::get_loop_run_snapshot,
-            loops::list_loop_definitions,
-            loops::get_workstream_loop_progress_version,
-            loops::save_workstream_loop,
-            loops::set_workstream_loop_enabled,
-            loops::list_workstream_loop_summaries,
-            loops::run_workstream_loop_now,
-            loops::run_loop_definition_now,
-            loops::decide_loop_human_approval,
-            loops::resume_workstream_loop,
-            loops::control_workstream_loop,
             // Scrollback
             save_scrollback,
             load_scrollback,
@@ -8181,28 +7592,10 @@ pub fn run() {
             companion_add_prompt,
             companion_delete_session,
             companion_prune_sessions,
-            schedule_list,
             session_turn_state,
             session_handoff_state,
             switch_tile_type,
             relink_tile_session,
-            schedule_create,
-            schedule_update,
-            schedule_delete,
-            periodic_run_start,
-            feature_run_start,
-            feature_run_list,
-            feature_run_get,
-            feature_run_approve,
-            feature_run_request_changes,
-            feature_run_answer,
-            feature_run_stop,
-            feature_run_retry_stage,
-            feature_run_resume,
-            feature_run_update_config,
-            feature_run_kill_stage,
-            feature_run_phone_reply,
-            feature_run_workspace,
             pipeline_commands::pipeline_templates,
             pipeline_commands::pipeline_template_save,
             pipeline_commands::pipeline_settings,
@@ -8225,9 +7618,6 @@ pub fn run() {
             pipeline_commands::pipeline_pause_schedule,
             pipeline_commands::pipeline_run_now,
             pipeline_commands::pipeline_phone_reply,
-            periodic_run_list,
-            periodic_run_get,
-            periodic_run_skip,
             companion_post_app_message,
             inbox_post_app_message,
             // Copilot config
@@ -8319,17 +7709,10 @@ pub fn run() {
         .run(|app_handle, event| {
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 let state = app_handle.state::<AppState>();
-                if let Err(error) = tauri::async_runtime::block_on(state.loop_manager.abort_all()) {
-                    eprintln!("[loop] Failed to stop every active loop: {error}");
-                }
                 state.pty.close_all();
-                state.periodic_runs.kill_all();
                 // Pair Pilot's run_command process groups (ADR 051).
                 if let Some(pair) = app_handle.try_state::<pair_pilot::PairPilotState>() {
                     pair.commands.kill_all();
-                }
-                if let Some(runtime) = feature_runs::runtime() {
-                    runtime.kill_all(std::time::Duration::from_secs(2));
                 }
                 if let Some(runtime) = pipelines::runtime() {
                     runtime.kill_all(std::time::Duration::from_secs(2));

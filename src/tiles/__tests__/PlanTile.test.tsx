@@ -444,8 +444,6 @@ describe("PlanTile graph", () => {
     const drawer = await screen.findByTestId("todo-drawer");
     expect(drawer.getAttribute("data-todo-id")).toBe("b");
     expect(screen.getByTestId("drawer-description").textContent).toBe("Second");
-    expect(screen.getByTestId("drawer-activity-note")).toBeTruthy();
-    expect(screen.queryByTestId("drawer-history")).toBeNull();
     fireEvent.click(screen.getByTestId("drawer-link-a"));
     await waitFor(() => expect(screen.getByTestId("todo-drawer").getAttribute("data-todo-id")).toBe("a"));
     expect(screen.getByTestId("graph-node-a").getAttribute("data-selected")).toBe("true");
@@ -455,90 +453,19 @@ describe("PlanTile graph", () => {
   });
 });
 
-describe("PlanTile feature runs (review round 1)", () => {
-  it("an Inbox focus shows the run; gate actions name their gate; commits are read over the run's range", async () => {
-    const { defaultConfig } = await import("../../domain/feature-runs");
-    const { requestFocusRun } = await import("../../domain/open-workstream");
+describe("PlanTile commits", () => {
+  it("reads the commits naming the plan's todos over the workstream folder's history", async () => {
     const backend = new MemoryBackend();
-    backend.featureRunFakeDelayForTests(0);
     const project = await backend.createProject("repo", "/repo", "#fff");
     const ws = await backend.createWorkstream("ws", "/repo", { projectId: project.id, workstreamType: "base_repo" });
-    const run = await backend.startFeatureRun(ws.id, "t1", {
-      ...defaultConfig(), idea: "x", name: "focus-me", where: "folder",
-      gates: { grill: false, acceptance: false, plan: true, ship: false },
-    });
-    await waitFor(async () => expect((await backend.getFeatureRun(run.id)).run.engine.gate?.kind).toBe("plan"));
-    const gateId = (await backend.getFeatureRun(run.id)).run.engine.gate!.id;
-    backend.seedSessionTodos(run.sessionId, [{ id: "a", title: "A", description: null, status: "pending", plan_id: "focus-me-plan" }]);
-    const approve = vi.spyOn(backend, "featureRunApprove").mockRejectedValueOnce(new Error("That gate was already handled"));
+    backend.seedSessionFeatures("sess-1", { features: [feat("alpha")], currentPlanId: null });
+    backend.seedSessionTodos("sess-1", [{ id: "a", title: "A", description: null, status: "pending", plan_id: "alpha-plan" }]);
     const commits = vi.spyOn(backend, "gitTodoCommits");
-    requestFocusRun(run.id);
     render(
       <BackendProvider backend={backend}>
-        <PlanTile tileId="t1" isFocused linkedSessionIds={[]} workstreamId={ws.id} workstreamName="ws" />
+        <PlanTile tileId="t1" isFocused linkedSessionIds={["sess-1"]} workstreamId={ws.id} />
       </BackendProvider>,
     );
-    await waitFor(() => expect(screen.getByTestId("plan-tile").getAttribute("data-run-id")).toBe(run.id));
-    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
-    await waitFor(() => expect(approve).toHaveBeenCalledWith(run.id, gateId));
-    expect(await screen.findByText(/already handled/)).toBeTruthy();
-    await waitFor(() => expect(commits).toHaveBeenCalledWith(run.directory, `${run.baseCommit}..HEAD`, expect.any(Array)));
-  });
-});
-
-describe("PlanTile feature runs (review round 2)", () => {
-  it("Changes diffs against the commit the run started from, and Kill names the running turn", async () => {
-    const { defaultConfig } = await import("../../domain/feature-runs");
-    const backend = new MemoryBackend();
-    backend.featureRunFakeDelayForTests(0);
-    backend.featureRunFakeScriptForTests([{ stage: "implement", outcome: "hang" }]);
-    const project = await backend.createProject("repo", "/repo", "#fff");
-    const ws = await backend.createWorkstream("ws", "/repo", { projectId: project.id, workstreamType: "base_repo" });
-    const run = await backend.startFeatureRun(ws.id, "t1", {
-      ...defaultConfig(), idea: "x", name: "in-place", where: "folder",
-      gates: { grill: false, acceptance: false, plan: false, ship: false },
-    });
-    await waitFor(async () => expect((await backend.getFeatureRun(run.id)).run.engine.running?.stage).toBe("implement"));
-    const execution = (await backend.getFeatureRun(run.id)).run.engine.execution;
-    const kill = vi.spyOn(backend, "featureRunKillStage");
-    const { requestFocusRun } = await import("../../domain/open-workstream");
-    requestFocusRun(run.id);
-    render(
-      <BackendProvider backend={backend}>
-        <PlanTile tileId="t1" isFocused linkedSessionIds={[]} workstreamId={ws.id} workstreamName="ws" />
-      </BackendProvider>,
-    );
-    await waitFor(() => expect(screen.getByTestId("plan-tile").getAttribute("data-run-id")).toBe(run.id));
-    fireEvent.click(await screen.findByTestId("plan-tab-changes"));
-    await waitFor(() => expect(repoExplorerProps).toHaveBeenCalled());
-    const viewState = JSON.parse(repoExplorerProps.mock.calls[repoExplorerProps.mock.calls.length - 1][0].configJson).viewState;
-    // Exactly the starting commit vs HEAD, no merge base (round 3, f7).
-    expect(viewState).toMatchObject({ diffMode: "exact_base", customDiffBranch: run.baseCommit });
-    fireEvent.click(await screen.findByRole("button", { name: /Kill stage/ }));
-    await waitFor(() => expect(kill).toHaveBeenCalledWith(run.id, execution));
-  });
-});
-
-describe("PlanTile new feature run dialog (AT-4 fix)", () => {
-  it("keeps what I typed when the linked session loads after the dialog opened, and names the workstream", async () => {
-    const backend = new MemoryBackend();
-    const project = await backend.createProject("repo", "/repo", "#fff");
-    const ws = await backend.createWorkstream("workstreams", "/repo", { projectId: project.id, workstreamType: "base_repo" });
-    backend.seedSessionFeatures("sess-1", { features: [], currentPlanId: null });
-    const view = (linked: string[]) => (
-      <BackendProvider backend={backend}>
-        <PlanTile tileId="t1" isFocused linkedSessionIds={linked} workstreamId={ws.id} />
-      </BackendProvider>
-    );
-    const { rerender } = render(view([]));
-    fireEvent.click(await screen.findByTestId("new-feature-run"));
-    const dialog = await screen.findByRole("dialog", { name: "New feature run" });
-    expect(dialog.textContent).toContain("“workstreams”");
-    fireEvent.change(screen.getByLabelText("What do you want built?"), { target: { value: "Add a CONTRIBUTING.md" } });
-    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "contributing" } });
-    rerender(view(["sess-1"]));
-    await waitFor(() => expect(screen.getByTestId("plan-tile").textContent).not.toContain("No Copilot session linked"));
-    expect((screen.getByLabelText("What do you want built?") as HTMLTextAreaElement).value).toBe("Add a CONTRIBUTING.md");
-    expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("contributing");
+    await waitFor(() => expect(commits).toHaveBeenCalledWith(ws.directory, null, ["a"]));
   });
 });

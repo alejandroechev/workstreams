@@ -14,7 +14,7 @@ graph TB
             RepoExplorer["RepoExplorerTile<br/>Files / Diff / Log / Hooks / Search"]
             SessionMeta["SessionMetaTile<br/>Session + file detail"]
             Workbench["WorkbenchTile<br/>Workbench file detail"]
-            PlanTile["PlanTile (ADR 034, 049, 050)<br/>session features: overview / acceptance / graph<br/>Graph: lazy React Flow + dagre, live, todo drawer<br/>Grill tab: Answer mode (default) + Edit/Preview/Slides<br/>feature runs: New feature run dialog, stage strip, banners,<br/>Log / Changes / Config; src/domain/feature-run-engine (pure)"]
+            PlanTile["PlanTile (ADR 034, 050)<br/>session features: overview / acceptance / graph<br/>Graph: lazy React Flow + dagre, live, todo drawer<br/>Grill tab: Answer mode (default) + Edit/Preview/Slides<br/>reads a session's grill, spec, acceptance tests and plan"]
             AcceptanceReview["AcceptanceReviewView (ADR 037)<br/>domain/acceptance: parse + one-line mark writers<br/>storyboards from acceptance-assets/ (sandboxed)<br/>validation screenshots read-only; no writes once approved"]
             GrillAnswer["GrillAnswerView (ADR 034)<br/>domain/grill: parse + one-slot writers<br/>CAS write + 2s poll; sandboxed srcdoc prototypes<br/>assets only from grill-assets/"]
             DiagramTile["DiagramTile (ADR 043)<br/>Excalidraw boards, lazy-loaded<br/>Mermaid import + software palette<br/>Save to file / export / copy<br/>draws queued agent additions<br/>Prompt image: dialog, placeholders, swap-in (ADR 048)"]
@@ -22,7 +22,7 @@ graph TB
             InlineComments["Inline File Comments (ADR 009)<br/>view zones in FileEditorView + comments-toggle<br/>reviewer↔agent via session.db, no MCP<br/>requires a linked session"]
             QuickNote["WorkstreamQuickNote<br/>status-bar note for this workstream<br/>seeds the future per-workstream log"]
             StatusBar["StatusBar<br/>Shortcuts + metadata"]
-            Schedules["Periodic sessions (ADR 044/046)<br/>src/domain/periodic-schedules: presets, nextRunAfter (DST-safe), due rules<br/>schedule-runner: 15s tick, skip while a run goes, no catch-up<br/>auto-pause after 3 failed/timed-out runs; paused while open interactively<br/>PeriodicSessionTile (run log, reply box), Schedules modal, sidebar clock<br/>notify.ts: Inbox + phone thread posts"]
+            ModesUI["Modes + Pipeline view (ADR 064)<br/>session-switch.switchMode: one mode control, hand-over as ADR 053<br/>Start dialog mode switch + PipelineSetupForm<br/>PipelineTile: steps, gate banner, log, runs, schedule, Settings, plan graph<br/>sidebar mode icon + step / Waiting for you<br/>domain: pipeline-engine (= Rust), pipelines, schedules"]
             Companion["Phone companion (ADR 033)<br/>src/companion: publisher + executor + runtime<br/>HMAC-checked requests, run at most once<br/>publishes phone sessions + their messages<br/>publishes session tiles; message = stop + --resume -i<br/>off by default; never in dev builds"]
             subgraph Files["Files"]
                 FileBuffers["FileBufferRegistry<br/>Editable file buffers + dirty state"]
@@ -39,12 +39,12 @@ graph TB
             AgentRegistryRS["agent_registry.rs<br/>named commands + app-issued tokens<br/>scope via created_by_session<br/>command_log (actor = what app can prove)"]
             LearningRS["learning_jobs.rs + learning_runner.rs (ADR 042)<br/>Rust Pocket job ledger, one lock-free worker<br/>fixed rustc / cargo test --offline per job dir<br/>harness + content version travel with each request<br/>learning_ai.rs: tutor via tool-less copilot -p"]
             CompanionMsgRS["companion_messages.rs (ADR 033, 044)<br/>phone sessions + prompts + agent messages<br/>any session opens a thread on first send, 20/hour per tile<br/>200 per session, pruned after 3 days"]
-            SchedulesRS["periodic_schedules.rs (ADR 044/046)<br/>periodic_schedules: one per Periodic session tile + its session id<br/>validates presets (at least 5 min); archive pauses; one-time migration"]
+            PipelinesRS["pipelines.rs + pipeline_engine.rs + pipeline_templates.rs (ADR 064)<br/>workstreams.mode; set_mode pauses / continues a run<br/>one run per workstream on its own session; busy session → pause<br/>templates: built-ins JSON + ~/.workstreams/pipelines/*.yaml<br/>gates, NEEDS INPUT, retries, event prompts, start at a step<br/>Inbox + phone thread pipeline:&lt;ws&gt;; retires old run tables after a backup"]
             ImageRS["diagram_image.rs (ADR 048)<br/>Prompt image: headless copilot -p via periodic_runner<br/>temp folder, 3-min timeout, ≤3 per tile, cancel by PID<br/>ok / not_available / blocked / timed_out / error<br/>PNG ≤ 1024 (image crate)"]
-            FeatureRunsRS["feature_runs.rs + feature_run_engine.rs (ADR 049)<br/>one headless session per run, a turn per stage (no time limit)<br/>gates, NEEDS INPUT, retry once → failure gate, Kill stage by PID<br/>event prompts + chains; worktree + child workstream<br/>Inbox needs-you always, phone per run; restart → failure gate<br/>todo status history: session todos re-read per tool call (ADR 050)"]
+            ScheduleRS["pipeline_schedule.rs (ADR 064)<br/>20 s tick: presets ≥ 5 min, local time<br/>missed → planned afresh, busy → skipped<br/>3 failed starts → pause + Inbox"]
             PairPilotRS["pair_pilot.rs (ADR 051)<br/>copilot-sdk 2.0.11, installed Copilot CLI over stdio<br/>one session per tile, each with its own CLI client; explicit model, resume by id<br/>view/glob/grep + 15 custom tools relayed to the tile (incl. delete_file ADR 059, show_file ADR 060, board tools ADR 062;<br/>read_board's PNG as a binary tool result); web, MCP, sub-agents,<br/>bash and built-in edits (ADR 057) behind the tile's gate (writes typed by the tile),<br/>serialized per tile (FIFO); run_command by process group + PID kill<br/>pair.* CLI relay to the tile after the DB lock<br/>release (ADR 053): returns once the session's CLI has stopped"]
             NativeSpeechRS["native_speech.rs (ADR 054, macOS)<br/>AVSpeechSynthesizer via objc2-avf-audio, on the main thread<br/>voices (Premium / Enhanced / default), speak / stop / pause / resume<br/>delegate → pair-speech events (start / finish / cancel)"]
-            RunnerRS["periodic_runner.rs + periodic_runs.rs (ADR 046)<br/>headless copilot -p child process, JSONL parser<br/>ok / failed / timed_out (60 min, kill process group) / needs_input<br/>run log: newest 50 per tile + events files"]
+            RunnerRS["periodic_runner.rs (ADR 046)<br/>headless copilot -p child process, JSONL parser<br/>ok / failed / needs_input; kill process group<br/>runs pipeline steps, triage and prompt images"]
             DiffOrderRS["diff_order.rs (ADR 032)<br/>exact-file-set check<br/>file-set + content fingerprints<br/>freshness: current / content / files"]
             TopicsRS["topics.rs (ADR 063)<br/>topics, tags, repos, links, append-only topic_log<br/>triggers: every workstream has one topic<br/>one-time migration from lanes, after a backup"]
             HandoffRS["handoff.rs + session_fork.rs (ADR 063)<br/>plan (locked) → make (unlocked) → record (locked)<br/>start_prompts: first messages, handed over once<br/>agent_asks: briefs, full forks, Finish<br/>full fork: copies ~/.copilot/session-state/&lt;id&gt;, then checks it opens"]
@@ -57,7 +57,7 @@ graph TB
     end
 
     subgraph Storage["Persistence"]
-        AppDB["workstreams.db<br/>(SQLite — workstreams, tiles, layouts, scrollback<br/>+ command_log audit/telemetry<br/>+ workstream_pull_requests N:M links<br/>+ topics / tags / topic_log (ADR 063)<br/>+ start_prompts / agent_asks<br/>+ diff_orders<br/>+ diagram_boards / diagram_additions<br/>+ pair_boards (ADR 062)<br/>+ periodic_schedules (ADR 044) / periodic_runs (ADR 046)<br/>+ feature_runs / feature_run_log (ADR 049)<br/>+ feature_run_todo_history (ADR 050))"]
+        AppDB["workstreams.db<br/>(SQLite — workstreams, tiles, layouts, scrollback<br/>+ command_log audit/telemetry<br/>+ workstream_pull_requests N:M links<br/>+ topics / tags / topic_log (ADR 063)<br/>+ start_prompts / agent_asks<br/>+ diff_orders<br/>+ diagram_boards / diagram_additions<br/>+ pair_boards (ADR 062)<br/>+ pipelines / pipeline_runs / pipeline_run_log<br/>+ pipeline_run_todo_history (ADR 064, 050))"]
         PrInboxDB["workstreams.db inbox state<br/>pr_inbox_config / baselines / seen / events<br/>pipeline_watches / pipeline_events<br/>pipeline_digests / pipeline_digest_runs (ADR 045)<br/>pipeline_triages / pipeline_triage_starts (ADR 047)<br/>agent_messages / inbox_tombstones (ADR 041)<br/>read entries expire after 5 days, startup + hourly<br/>role-scoped baselines + per-PR sub-state<br/>account-scoped dedup + durable read state"]
         CopilotDB["~/.copilot/session-store.db<br/>(read-only enrichment)"]
         CopilotSessionDB["~/.copilot/session-state/&lt;id&gt;/session.db<br/>(bound session — file_comments, RW)"]
@@ -121,18 +121,16 @@ graph TB
     SyncMonRS -- "/health + /health/vitals (MONITOR_KEY)" --> SyncCloud
     AgentRegistryRS -- "diff.order.set / get" --> DiffOrderRS
     AgentRegistryRS -- "companion.send (any session, 20/hour)" --> CompanionMsgRS
-    App --> Schedules
-    Schedules -- "Tauri: periodic_run_start / list / get / skip<br/>events: periodic-run" --> RunnerRS
+    App --> ModesUI
+    ModesUI -- "Tauri: workstream_set_mode, pipeline_* (start, approve, answer, run_now, schedule, …)<br/>events: pipeline-run" --> PipelinesRS
     RunnerRS -- "copilot -p ... --session-id|--resume<br/>--no-ask-user --output-format json" --> CopilotCLI["Copilot CLI (non-interactive)"]
-    RunnerRS -- "periodic_runs" --> AppDB
-    PlanTile -- "Tauri: feature_run_* (start, approve, answer, kill_stage, …)<br/>events: feature-run" --> FeatureRunsRS
     PlanTile -- "Tauri: query_session_todos / todo_deps / review_findings, git_log<br/>(graph poll 1 min + drill-down)" --> CopilotSessionDB
-    FeatureRunsRS -- "re-read todos after each tool call (ADR 050)" --> CopilotSessionDB
-    FeatureRunsRS -- "execute + kill_tree" --> RunnerRS
-    FeatureRunsRS -- "feature_runs / feature_run_log, agent_messages, companion threads" --> AppDB
-    Schedules -- "Tauri: schedule_list / create / update / delete<br/>inbox_post_app_message on auto-pause" --> SchedulesRS
-    AgentRegistryRS -- "schedule.create / list / run / pause / resume / delete<br/>state-changed: schedule" --> SchedulesRS
-    SchedulesRS -- "periodic_schedules" --> AppDB
+    PipelinesRS -- "re-read todos after each tool call (ADR 050)" --> CopilotSessionDB
+    PipelinesRS -- "execute + kill_tree" --> RunnerRS
+    PipelinesRS -- "pipelines / pipeline_runs / pipeline_run_log, agent_messages, companion threads" --> AppDB
+    ScheduleRS -- "pipeline_schedule::tick → pipelines::start" --> PipelinesRS
+    AgentRegistryRS -- "pipeline.* / ws.mode (relayed to the UI)<br/>ws.branch_off work_mode=" --> PipelinesRS
+    HandoffRS -- "record: main tile of the chosen mode + pipeline settings" --> PipelinesRS
     CompanionMsgRS -- "companion_sessions / companion_messages" --> AppDB
     RepoExplorer -- "get_diff_order (sort + drift markers)" --> DiffOrderRS
     DiffOrderRS -- "diff_orders table" --> AppDB

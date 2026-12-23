@@ -2,7 +2,6 @@ import { describe, it, expect, vi } from "vitest";
 import { act, render, cleanup } from "@testing-library/react";
 import WorkstreamSidebar from "../WorkstreamSidebar";
 import type { Workstream } from "../../domain/types";
-import type { LoopSummary } from "../../domain/loop";
 
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn().mockResolvedValue(() => {}),
@@ -27,7 +26,6 @@ const mk = (id: string, name: string): Workstream => ({
 function renderWith(
   loadedWsIds?: Set<string>,
   activeWsId: string | null = "a",
-  loopSummaries: LoopSummary[] = [],
   pair: { pairingWsIds?: ReadonlySet<string>; pairRunningWsIds?: ReadonlySet<string> } = {},
 ) {
   return render(
@@ -36,7 +34,6 @@ function renderWith(
       workstreams={[mk("a", "Alpha"), mk("b", "Beta")]}
       activeWsId={activeWsId}
       loadedWsIds={loadedWsIds}
-      loopSummaries={loopSummaries}
       {...pair}
       onSelectWorkstream={vi.fn()}
       onCreateProject={vi.fn()}
@@ -87,7 +84,7 @@ describe("WorkstreamSidebar activity indicator", () => {
   });
 
   it("marks a workstream that has a Pair Pilot session, and shows a green working dot while it pairs", () => {
-    const { getByTestId, queryByTestId, getAllByTestId } = renderWith(new Set(["a", "b"]), "a", [], {
+    const { getByTestId, queryByTestId, getAllByTestId } = renderWith(new Set(["a", "b"]), "a", {
       pairingWsIds: new Set(["a", "b"]),
       pairRunningWsIds: new Set(["b"]),
     });
@@ -106,56 +103,6 @@ describe("WorkstreamSidebar activity indicator", () => {
     const { queryByTestId } = renderWith(new Set(["a", "b"]));
     expect(queryByTestId("ws-pairing-a")).toBeNull();
     expect(queryByTestId("ws-indicator-pairing")).toBeNull();
-    cleanup();
-  });
-
-  it("surfaces per-workstream loop state and the running total", () => {
-    const { getByTestId, queryByTestId } = renderWith(
-      new Set(["a", "b"]),
-      "a",
-      [
-        {
-          workstreamId: "a",
-          loopSpecId: "spec-a",
-          enabled: true,
-          runId: "run-a",
-          runState: "working",
-        },
-        {
-          workstreamId: "b",
-          loopSpecId: "spec-b",
-          enabled: true,
-          runId: "run-b",
-          runState: "attention",
-        },
-      ],
-    );
-
-    expect(getByTestId("running-loop-count").textContent).toContain("1 running");
-    expect(getByTestId("ws-loop-running-a")).toBeTruthy();
-    expect(getByTestId("ws-loop-attention-b")).toBeTruthy();
-    expect(queryByTestId("ws-loop-running-b")).toBeNull();
-    cleanup();
-  });
-
-  it("surfaces a pending human approval without counting it as running", () => {
-    const { getByTestId, queryByTestId } = renderWith(
-      new Set(["a", "b"]),
-      "a",
-      [{
-        workstreamId: "b",
-        loopSpecId: "spec-b",
-        enabled: true,
-        runId: "run-b",
-        runState: "awaiting_approval",
-      }],
-    );
-
-    expect(getByTestId("ws-loop-approval-b")).toBeTruthy();
-    expect(getByTestId("pending-loop-approval-count").textContent).toContain(
-      "1 approval",
-    );
-    expect(queryByTestId("running-loop-count")).toBeNull();
     cleanup();
   });
 });

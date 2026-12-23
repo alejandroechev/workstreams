@@ -24,7 +24,6 @@ function commonProps() {
     onAddPlan: vi.fn(),
     onAddCodeReview: vi.fn(),
     onAddWalkthrough: vi.fn(),
-    onAddLoop: vi.fn(),
     onToggleFullscreen: vi.fn(),
     onToggleSideBySide: vi.fn(),
     onOpenSettings: vi.fn(),
@@ -48,26 +47,14 @@ describe("StatusBar feature-flag gating", () => {
     // Hidden tiles: not in use, so not offered.
     expect(screen.queryByTestId("add-tile-item-code-review")).toBeNull();
     expect(screen.queryByTestId("add-tile-item-walkthrough")).toBeNull();
-    expect(screen.queryByTestId("add-tile-item-loop")).toBeNull();
   });
 
-  it("offers a Periodic session (ADR 046), no flag needed", () => {
-    _setFeatureFlagOverrideForTests(false);
-    const onAddPeriodicSession = vi.fn();
-    render(<StatusBar {...commonProps()} onAddPeriodicSession={onAddPeriodicSession} />);
-    openAddTileMenu();
-    expect(screen.getByTestId("add-tile-item-periodic-session").textContent).toContain("Periodic session");
-    fireEvent.click(screen.getByTestId("add-tile-item-periodic-session"));
-    expect(onAddPeriodicSession).toHaveBeenCalledTimes(1);
-  });
-
-  it("offers Code Review, Code Walkthrough and Goal Loop when their flags are on", () => {
+  it("offers Code Review and Code Walkthrough when their flags are on", () => {
     _setFeatureFlagOverrideForTests(true);
     render(<StatusBar {...commonProps()} />);
     openAddTileMenu();
     expect(screen.getByTestId("add-tile-item-code-review")).toBeTruthy();
     expect(screen.getByTestId("add-tile-item-walkthrough")).toBeTruthy();
-    expect(screen.getByTestId("add-tile-item-loop")).toBeTruthy();
   });
 
   it("shows the Plan menu entry with every flag on too", () => {
@@ -77,13 +64,6 @@ describe("StatusBar feature-flag gating", () => {
     expect(screen.getByTestId("add-tile-item-plan")).toBeTruthy();
   });
 
-  it("shows the platform shortcut for the Goal Loop entry", () => {
-    _setFeatureFlagOverrideForTests(true);
-    render(<StatusBar {...commonProps()} />);
-    openAddTileMenu();
-
-    expect(screen.getByTestId("add-tile-item-loop").textContent).toContain("L");
-  });
 });
 
 describe("quick note slot", () => {

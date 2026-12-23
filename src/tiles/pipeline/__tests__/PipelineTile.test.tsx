@@ -89,8 +89,9 @@ describe("PipelineTile (ADR 064)", () => {
     fireEvent.click(screen.getByTestId("pipeline-approve"));
     await waitFor(() => expect(screen.getByTestId("pipeline-step-spec").getAttribute("data-state")).not.toBe("not_started"));
     expect(screen.getAllByTestId("pipeline-log-entry").length).toBeGreaterThan(0);
-    vi.spyOn(window, "prompt").mockReturnValue("My feature");
     fireEvent.click(screen.getByTestId("pipeline-save-template"));
+    fireEvent.change(screen.getByTestId("pipeline-template-name-input"), { target: { value: "My feature" } });
+    fireEvent.click(screen.getByTestId("pipeline-template-name-save"));
     await screen.findByTestId("pipeline-notice");
     expect((await p.templates()).some((t) => t.id === "my-feature")).toBe(true);
     fireEvent.click(screen.getByTestId("pipeline-stop"));

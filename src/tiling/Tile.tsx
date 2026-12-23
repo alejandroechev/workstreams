@@ -13,9 +13,7 @@ import WorkbenchTile from "../tiles/WorkbenchTile";
 import PlanTile from "../tiles/PlanTile";
 import CodeReviewTile from "../tiles/CodeReviewTile";
 import DebugWalkthroughTile from "../tiles/DebugWalkthroughTile";
-import LoopControlTile from "../tiles/LoopControlTile";
 import DiagramTile from "../tiles/DiagramTile";
-import PeriodicSessionTile from "../tiles/PeriodicSessionTile";
 import PairPilotTile from "../tiles/PairPilotTile";
 import { featureDescriptor, isTileTypeEnabled, tileTypeFeature } from "../domain/feature-flags";
 import { shortcutLabel, defaultRootDir } from "../domain/platform";
@@ -350,25 +348,6 @@ function TileWrapperImpl({
       }
       break;
     }
-    case "loop_control": {
-      if (!workstreamId) {
-        content = (
-          <div style={{ padding: 16, color: "#f38ba8" }}>
-            Goal Loop tile requires a workstream.
-          </div>
-        );
-      } else {
-        content = (
-          <LoopControlTile
-            tileId={tile.id}
-            workstreamId={workstreamId}
-            workstreamDir={workstreamDir ?? ""}
-            isFocused={isFocused}
-          />
-        );
-      }
-      break;
-    }
     case "diagram":
       content = (
         <DiagramTile
@@ -378,11 +357,6 @@ function TileWrapperImpl({
           onConfigChange={(c) => onUpdateTileConfig?.(tile.id, c)}
         />
       );
-      break;
-    case "periodic_session":
-      content = workstreamId
-        ? <PeriodicSessionTile tileId={tile.id} workstreamId={workstreamId} />
-        : <div style={{ padding: 16, color: "#f38ba8" }}>Periodic session tile requires a workstream.</div>;
       break;
     case "pair_pilot":
       content = (

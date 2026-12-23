@@ -35,6 +35,74 @@ pub fn migrate_mode(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(true)
 }
 
+/// The tables of feature runs (ADR 049), Periodic sessions (ADR 044/046) and
+/// goal loops (ADR 022), children first.
+pub const RETIRED_TABLES: [&str; 13] = [
+    "feature_run_log",
+    "feature_run_todo_history",
+    "feature_runs",
+    "periodic_runs",
+    "periodic_schedules",
+    "loop_verifications",
+    "loop_evaluations",
+    "loop_approvals",
+    "loop_events",
+    "loop_tasks",
+    "loop_stages",
+    "loop_runs",
+    "loop_specs",
+];
+
+/// Retires what pipelines replaced (ADR 064, D9/D10): once, when any of the
+/// old tables is still there. A file database is copied next to itself first
+/// (`<db>.before-pipelines.bak`) and nothing is dropped if that fails. Their
+/// tiles (Periodic session, Goal Loop) go too; loop YAML files are left alone.
+/// Returns the backup's path, when one was made.
+pub fn retire_old_runs(conn: &Connection) -> Result<Option<String>, String> {
+    let present: Vec<&str> = RETIRED_TABLES
+        .iter()
+        .copied()
+        .filter(|t| {
+            conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")
+                .and_then(|mut s| s.exists([t]))
+                .unwrap_or(false)
+        })
+        .collect();
+    if present.is_empty() {
+        return Ok(None);
+    }
+    let file: String = conn
+        .query_row(
+            "SELECT file FROM pragma_database_list WHERE name = 'main'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let backup = if file.is_empty() {
+        None
+    } else {
+        let mut path = format!("{file}.before-pipelines.bak");
+        if Path::new(&path).exists() {
+            path = format!("{file}.before-pipelines-{}.bak", now_ms());
+        }
+        conn.execute("VACUUM INTO ?1", [&path])
+            .map_err(|e| format!("couldn't back up the database to {path}: {e}"))?;
+        Some(path)
+    };
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM tiles WHERE tile_type IN ('periodic_session', 'loop_control')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    for table in present {
+        tx.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(backup)
+}
+
 pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     migrate_mode(conn)?;
     conn.execute_batch(

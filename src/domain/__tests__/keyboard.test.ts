@@ -6,6 +6,7 @@ import {
   parseKeyAction,
   isPlainEnterCommit,
   APP_KEY_BINDINGS,
+  shortcutKey,
 } from "../keyboard";
 
 vi.mock("../../files/loadMonaco", () => ({
@@ -87,7 +88,7 @@ describe("parseKeyAction", () => {
     expect(parseKeyAction({ key: "r", ...alt })).toEqual({ type: "addTile", tileType: "file_explorer" });
     expect(parseKeyAction({ key: "p", ...alt })).toEqual({ type: "addTile", tileType: "plan" });
     expect(parseKeyAction({ key: "a", ...alt })).toEqual({ type: "addTile", tileType: "code_review" });
-    expect(parseKeyAction({ key: "l", ...alt })).toEqual({ type: "addTile", tileType: "loop_control" });
+    expect(parseKeyAction({ key: "l", ...alt })).toBeNull();
   });
 
   it("returns addTile for Alt+M (session_meta) and Alt+B (workbench)", () => {
@@ -245,10 +246,6 @@ describe("parseKeyAction", () => {
         type: "addTile",
         tileType: "code_review",
       });
-      expect(parseKeyAction({ key: "¬", code: "KeyL", ...alt })).toEqual({
-        type: "addTile",
-        tileType: "loop_control",
-      });
     });
 
     it("maps tile-management shortcuts via code", () => {
@@ -318,7 +315,6 @@ describe("APP_KEY_BINDINGS registry", () => {
         "Alt+P",
         "Alt+A",
         "Alt+D",
-        "Alt+L",
         "Alt+G",
         "Alt+Q",
         "Alt+F",
@@ -376,7 +372,7 @@ describe("APP_KEY_BINDINGS registry", () => {
   });
 
   it("records the feature flag gating each hidden tile's shortcut, and none for the rest", () => {
-    const gated: Record<string, string> = { "Alt+A": "code-review", "Alt+D": "debug-walkthrough", "Alt+L": "goal-loop" };
+    const gated: Record<string, string> = { "Alt+A": "code-review", "Alt+D": "debug-walkthrough" };
     for (const binding of APP_KEY_BINDINGS) {
       expect(binding.featureFlag).toBe(gated[binding.combo]);
     }
@@ -411,5 +407,13 @@ describe("isPlainEnterCommit", () => {
 
   it("ignores Enter that is closing an IME composition", () => {
     expect(isPlainEnterCommit({ key: "Enter", isComposing: true })).toBe(false);
+  });
+});
+
+describe("shortcutKey", () => {
+  it("reads the physical letter under Alt, and the key otherwise", () => {
+    expect(shortcutKey({ altKey: true, key: "¬", code: "KeyL" })).toBe("l");
+    expect(shortcutKey({ altKey: true, key: "1", code: "Digit1" })).toBe("1");
+    expect(shortcutKey({ altKey: false, key: "x", code: "KeyX" })).toBe("x");
   });
 });

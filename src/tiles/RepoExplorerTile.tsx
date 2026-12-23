@@ -101,8 +101,7 @@ interface DirEntry {
 
 type Mode = "browse" | "view" | "audio" | "image" | "pdf" | "log" | "hooks" | "sqlite" | "search" | "comments" | "diagram";
 /**
- * `exact_base`: a feature run's Changes (ADR 049), its base commit vs HEAD
- * exactly, with no merge base; set from a view state, not picked in the toolbar.
+ * `exact_base`: a base commit vs HEAD exactly, with no merge base; set from a view state, not picked in the toolbar.
  */
 type DiffMode = "unstaged" | "last_commit" | "branch_vs_master" | "custom_branch" | "exact_base";
 

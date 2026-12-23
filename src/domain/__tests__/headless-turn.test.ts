@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { headlessArgv, needsInputQuestion } from "../headless-turn";
+import { NEEDS_INPUT_INSTRUCTION, composeRunPrompt, headlessArgv, needsInputQuestion } from "../headless-turn";
 
 describe("a headless turn (mirror of periodic_runner.rs)", () => {
   it("creates the session on the first run and resumes it after", () => {
@@ -16,5 +16,10 @@ describe("a headless turn (mirror of periodic_runner.rs)", () => {
     expect(needsInputQuestion("**NEEDS INPUT:** Which?")).toBe("Which?");
     expect(needsInputQuestion("All green. NEEDS INPUT: no")).toBeNull();
     expect(needsInputQuestion("needs input: x")).toBeNull();
+  });
+
+  it("appends the needs-input instruction to an unattended prompt", () => {
+    expect(composeRunPrompt("Check CI")).toBe(`Check CI\n\n${NEEDS_INPUT_INSTRUCTION}`);
+    expect(NEEDS_INPUT_INSTRUCTION).toContain("NEEDS INPUT:");
   });
 });

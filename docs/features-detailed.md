@@ -570,8 +570,8 @@ only when the tab opens):
 - **Nodes** show id, title and status: pending, in progress (pulsing), done or
   blocked. An edge turns green once its dependency is done.
 - **Pan** by dragging, **zoom** by scrolling or with − / +, and **Fit** to view.
-- **Live:** for a feature run, the graph follows the run — the runner re-reads
-  the session's todos after each tool call and at each stage — and every
+- **Live:** for a pipeline run, the graph follows the run — the runner re-reads
+  the session's todos after each tool call and at each step — and every
   minute it re-reads them anyway, which is how an interactive session's
   changes show up.
 - **Click a todo** for a drawer beside the graph: the description, *Depends
@@ -632,79 +632,44 @@ The Acceptance tab opens in **Review** mode, for approving the feature's
 
 CLI parity: `node scripts/acceptance-cli.mjs parse|mark|missing|request <acceptance.md>`.
 
-### Feature runs
+### Modes and pipelines
 
-**New feature run** in the Plan tile hands an idea to the flow above, run by a
-headless Copilot session ([ADR 049](adrs/049-feature-runs.md)):
+A workstream works in one of three **modes**, all on its one Copilot session
+([ADR 064](adrs/064-modes-and-pipelines.md)): **Conversation** (the Copilot
+CLI tile), **Pairing** (the Pair Pilot tile) and **Pipeline** (the Pipeline
+tile, which runs a template's steps as headless turns of that session).
 
-- **Stages**, in order, each a turn of one session (`--session-id` first,
-  `--resume` after): Idea, Grill (`grill-me`), Spec · Acceptance · Plan
-  (`after-grill`), Implement (todo id in each commit message), Review
-  (`adversarial-review`, at most 3 rounds, reviewer from the other model
-  family), Validate (`validate-acceptance`) and Ship (your event prompts). Any
-  stage but Idea and Ship can be skipped (Ship's prompts only run past the
-  before-ship gate). No time limits; any number of runs at once.
-- **The dialog** (no presets; it starts from your last run in this workstream,
-  idea and name empty): the idea, a name (derived from the idea, editable), the
-  model (the project default) with per-stage overrides, where the code changes
-  (this workstream's folder — with a warning first when it has uncommitted
-  changes —, this workstream's worktree when it is one, or a new worktree and
-  branch `feature/<name>`, the default), the gates (Grill on, Acceptance on,
-  Plan off, Before ship on), *Let the agent stop and ask me* (on), phone
-  notifications (none / only when it finishes or fails / every gate, question,
-  failure and finish), Skip per stage, and event prompts.
-- **Event prompts** have an id, a When (after Spec · Acceptance · Plan,
-  Implement, Review or Validate; when waiting for me; when the run fails; when
-  it finishes; after event prompt `<id>`) and a prompt, and run as extra turns
-  in the run's session. Cycles, empty and duplicate ids are refused (the
-  message names the cycle); renaming an id updates the prompts chained to it.
-  Quick add: draft-pr, push, ready, deploy, phone-summary.
-- **Gates** wait with a yellow stage, a *Waiting for you* banner, a *needs you*
-  badge, an Inbox item and (per the setting) a phone message. Finish the round
-  in Answer mode, or press *Approve — the run continues* in Acceptance Review;
-  the plan and before-ship gates have *Approve*. *Request changes* re-runs the
-  stage with your text; *Stop run* keeps the worktree and branch. With the
-  grill gate off, the agent answers with every recommendation, recorded as
-  `reco (auto)`.
-- **Questions and failures:** a `NEEDS INPUT:` answer waits with a reply box
-  (or, with asking off, is logged as an assumption). A crash is retried once;
-  then a failure banner offers Retry stage, Resume with instructions and Stop
-  run, and the "when the run fails" prompts run. **Kill stage** stops the
-  running stage's process group without those prompts. Prompts fired when
-  waiting or when the run fails only report their own failure (logged, no
-  gate); a failing finish prompt stops at a failure gate. An event prompt's child runs only after it
-  succeeds; its `NEEDS INPUT:` waits for your reply. A plan turn that wrote no
-  `acceptance.md` stops at a failure gate instead of the acceptance gate.
-- **Stale actions are refused:** every gate has an id, and every gate action
-  (a click, a CLI call with `gate=<id>`, a phone reply) names the gate it was
-  made for; one without it, or for a gate the run has already left, says so
-  instead of acting on the next one. *Stop run* works at any time. *Kill
-  stage* names the turn it means, so a late click can't kill the next one.
-- **Where to watch:** a new-worktree run gets a "feature: <name>" workstream
-  nested under the starting one (Plan tile on the run, Repo Explorer on the
-  worktree), listed with its badge in the starting Plan tile. Its branch is
-  always new: a `feature/<name>` that already exists is refused. A run in
-  place shows behind a *This session's features* / *Run: <name>* switcher.
-  Inbox items about a run go to its own workstream even while the Inbox is
-  muted, and opening one focuses the run in a Plan tile (one is added when
-  the workstream has none). *Changes* shows the diff since the commit the run
-  started from.
-- **The stage strip** tops the Plan tile for every feature: not started,
-  running, waiting for you, done, failed, skipped; click a stage to open its
-  tab. For a run, gated stages show *● you* and Kill stage shows while one
-  runs; for an interactive feature the strip is inferred from the grill's
-  Status, acceptance approval, the todos, plan.md's `review_status` and the
-  validation results. A run also has **Log** (by stage; tool calls folded;
-  gate actions, event prompts, errors, config changes and assumptions marked),
-  **Changes** (the Repo Explorer diff against the base branch) and **Config**
-  (edits apply to what hasn't started, each logged). The **Graph** is live
-  during a run and records each todo's status history (see Plan tile above).
-- **Phone:** each live run's thread ("Feature run: <name>") can be replied to:
-  an answer resumes a question, `approve` or `stop` acts on a gate.
+| Where | What it does |
+| --- | --- |
+| Start dialog → mode switch | Conversation (always preselected), Pairing or Pipeline. A pipeline asks for a template, its inputs (the goal fills the main one; a brief joins it when branching off) and when it runs: **Now**, **When I press Run** or **On a schedule**. |
+| Main tile header → mode control | Switches in place: the session and its history stay. Refused while the agent or a pipeline step is mid-turn. Leaving a pipeline pauses it — also at a gate, so approving it meanwhile starts nothing — and coming back goes on at the next step. The agent's next turn opens with a note naming the mode. |
+| Pipeline view | The template's steps and their state, the gate banner (Approve, Request changes, Send answer, Retry step, Resume with instructions, Stop run), the run's log by step, past runs, the schedule (Pause / Resume), **Run now**, **Go on** after a pause because the session was open elsewhere, **Settings** (steps and gates on or off, models, asking, phone, event prompts), **Change** (template, inputs, start step, when) and **Save as template**. The plan graph appears when the session has todos. |
+| Choosing a start step | Earlier steps are skipped, and the files they produce that the session already has (grill-me.md, spec.md, …) are named — a conversation that grilled a feature can go straight to the plan. |
+| Sidebar / phone | Each row's mode icon, and a pipeline's step or **Waiting for you**. On the phone, the pipeline's thread answers the agent's question and has **Approve**, **Run now** and **Stop** buttons. |
 
-CLI parity: `workstreams agent call feature_run.start idea=@- [name=…] [where=…]
-[config=<json>]`, then `feature_run.list|get|approve|request_changes|answer|stop|
-kill_stage|retry_stage|resume|update_config` (see the `feature-run` skill).
+**Templates.** One task (a prompt in the background; its last answer goes to
+the Inbox and the phone) and Feature (Grill, Spec · Acceptance, Plan,
+Implement, Review, Validate, then Before ship, with the Grill and Acceptance
+gates on and the Plan gate off) are built in. Your own are YAML files in
+`~/.workstreams/pipelines/<id>.yaml`; the template list shows invalid ones
+with their errors and an **Edit** link. `workstreams pipeline validate <file>`
+checks a file, and the `create-pipeline` skill writes one from a description.
+
+**Schedules** use the presets of the old Periodic sessions: hourly, every N
+hours or minutes (at least 5), daily or weekly at a local time. Runs happen
+while the app is open, in the same workstream and session; a missed time is
+not caught up, a due time while the workstream is in another mode or busy is
+recorded as skipped, and three failed starts in a row pause the schedule with
+an Inbox item. Archiving a workstream pauses it.
+
+**Agents** use `pipeline.templates|start|list|get|run_now|schedule|approve|
+request_changes|answer|retry|resume|continue|stop|kill_step|update_config`,
+`ws.mode`, and `ws.branch_off … work_mode=pipeline template=…` (the `pipeline`
+skill).
+
+Feature runs, Periodic session tiles and goal loops were replaced by
+pipelines: on first start the app backs up the database to
+`<db>.before-pipelines.bak` and drops their tables.
 
 ## Pair Pilot tile
 
@@ -1195,61 +1160,6 @@ browser; Messages stays open in the companion.
   requests.
 - The window keeps running while minimised (`backgroundThrottling` is
   disabled), so requests are answered with the window in the background.
-
-## Scheduled sessions (Periodic session tiles)
-
-Scheduled Copilot work runs headless in a **Periodic session** tile while
-Workstreams is open ([ADR 046](adrs/046-headless-periodic-sessions.md), building
-on [ADR 044](adrs/044-periodic-sessions.md)). Each tile has its own Copilot
-session; each run is the workspace's configured Copilot command, unchanged, plus
-`-p <prompt> --session-id=<S>` (first run) or `--resume=<S>` (later runs)
-`--no-ask-user --output-format json`, as a plain process in the workstream's
-folder. The agent remembers earlier runs, and no run can wait for input.
-
-![Two Periodic session tiles: their schedules, run logs with ok and needs-input runs, and each selected run's messages.](assets/feature-periodic-session.png)
-
-| Do | What happens |
-|---|---|
-| Add tile → **Periodic session** | The form: the prompt, a frequency, and **Notify in Inbox** / **Notify my phone** (both off). Saving adds a terminal-less tile; its first run is at the first scheduled time; nothing starts now. |
-| **Run now** (tile header) | Runs the prompt at once (skipped, and recorded, while a run is going). |
-| **Edit schedule** (tile header) | Edits the prompt, frequency and toggles; the next run is re-planned. |
-| Reply box (tile footer) | Runs your text as the session's next turn now, like a run. |
-| **Open interactively** (tile header) | Opens an ordinary Copilot tile in the same workstream resuming the session. While any open Copilot tile is on that session the schedule shows **Paused while open interactively**: due runs pass, Run now and replies start nothing. Close it to resume (no catch-up). Offered after the first run. |
-| Sidebar → **Schedules** | Every schedule: workstream, tile, the prompt's first line, frequency, next run, last result; **Run now**, **Pause/Resume**, **Edit**, **Delete** (which removes the tile). |
-| `workstreams agent call schedule.create prompt=@- frequency=daily:09:00` | An agent makes a new Periodic session tile on a fresh session in its workstream (also `schedule.list/run/pause/resume/delete`). |
-
-- **Results:** every run ends with one result: **ok** (exit 0), **failed**
-  (non-zero exit or the command couldn't start), **timed out** (still going
-  after 60 minutes; its process is killed), or **needs input** (the agent began
-  its final reply with `NEEDS INPUT:`, which every run prompt asks it to do
-  when it needs a decision; shown in amber with the question).
-- **Run log:** newest first, each run's result, start time and duration;
-  selecting one shows its prompt, then every agent message in order (tool
-  calls are not shown) and any question. A running run appends messages live,
-  and keeps them when the log is re-read mid-run. The last 50 runs per
-  tile are kept across restarts, each with its JSONL events file.
-- **Notifications (by Workstreams, not the agent):** **Notify in Inbox** posts
-  each ok run's answer to the Inbox; failed, timed-out and needs-input runs
-  always do. **Notify my phone** (with the companion on) posts each run's
-  prompt and answer to the tile's phone thread; a reply from the phone runs
-  the next turn and its answer comes back there. Mute all silences the Inbox
-  posts as it does every other source.
-- **Frequencies:** hourly, every N hours, every N minutes, daily at HH:MM,
-  weekly on a day at HH:MM, in the laptop's local time (DST-correct). Anything
-  more often than every 5 minutes is refused.
-- **Busy and missed runs:** one run per tile; a run due while another is going
-  is skipped and listed as *skipped*. Runs missed while the app was closed or
-  the laptop slept are never caught up.
-- **Failures:** three failed or timed-out runs in a row pause the schedule
-  with one Inbox entry; an ok or needs-input run resets the count. Resume
-  clears it.
-- **Lifecycle:** closing the tile deletes its schedule; deleting the schedule
-  removes the tile; archiving the workstream pauses its schedules (unarchiving
-  leaves them paused). Workstreams with schedules show a clock in the sidebar.
-- **Upgrading:** a schedule made on an ordinary Copilot tile before this moves,
-  once, to a new Periodic session tile on the same session, with its prompt,
-  frequency, toggles and pause; the old tile shows a one-time notice and,
-  while it stays open on that session, keeps the new tile paused.
 
 ## Session persistence
 

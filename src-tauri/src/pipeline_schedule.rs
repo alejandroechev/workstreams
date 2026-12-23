@@ -241,6 +241,7 @@ pub fn set_paused(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record(
     conn: &Connection,
     workstream: &str,
@@ -256,6 +257,16 @@ fn record(
            failures = ?5, paused = ?6, last_run_at = COALESCE(?7, last_run_at), revision = revision + 1
          WHERE workstream_id = ?1",
         params![workstream, next, result, error, failures, paused, ran_at],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Archiving a workstream pauses its schedule; unarchiving leaves it paused.
+pub fn pause_workstream(conn: &Connection, workstream: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE pipelines SET paused = 1, revision = revision + 1 WHERE workstream_id = ?1 AND frequency_json IS NOT NULL",
+        [workstream],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
