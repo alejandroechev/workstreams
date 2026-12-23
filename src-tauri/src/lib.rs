@@ -47,6 +47,7 @@ pub mod pipeline_digest;
 pub mod pipeline_engine;
 mod pipeline_inbox;
 mod pipeline_investigate;
+pub mod pipeline_schedule;
 pub mod pipeline_templates;
 mod pipeline_triage;
 pub mod pipelines;
@@ -7930,6 +7931,10 @@ pub fn run() {
                     },
                 ));
             }
+            pipeline_commands::spawn_scheduler(
+                app.handle().clone(),
+                Arc::clone(&app.state::<AppState>().db),
+            );
             // Open the agent channel. A failure here must not stop the app:
             // everything else still works, the agent surface is simply absent,
             // and the reason is on stderr rather than in a crash.
@@ -8211,6 +8216,9 @@ pub fn run() {
             pipeline_commands::pipeline_update_config,
             pipeline_commands::pipeline_kill_step,
             pipeline_commands::workstream_set_mode,
+            pipeline_commands::pipeline_set_schedule,
+            pipeline_commands::pipeline_pause_schedule,
+            pipeline_commands::pipeline_run_now,
             periodic_run_list,
             periodic_run_get,
             periodic_run_skip,

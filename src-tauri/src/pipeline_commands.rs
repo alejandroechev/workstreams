@@ -270,3 +270,94 @@ pub(crate) fn workstream_set_mode(
     }
     Ok(())
 }
+
+#[tauri::command]
+pub(crate) fn pipeline_set_schedule(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workstream_id: String,
+    frequency: Option<serde_json::Value>,
+) -> Result<Pipeline, String> {
+    let p = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        crate::pipeline_schedule::set_schedule(
+            &db,
+            &workstream_id,
+            frequency.as_ref(),
+            pipelines::now_ms(),
+        )?
+    };
+    announce(&app, vec![Notice::Workstreams]);
+    Ok(p)
+}
+
+#[tauri::command]
+pub(crate) fn pipeline_pause_schedule(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workstream_id: String,
+    paused: bool,
+) -> Result<(), String> {
+    {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        crate::pipeline_schedule::set_paused(&db, &workstream_id, paused, pipelines::now_ms())?;
+    }
+    announce(&app, vec![Notice::Workstreams]);
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn pipeline_run_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workstream_id: String,
+) -> Result<PipelineRun, String> {
+    let mut notices = vec![];
+    let run = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        crate::pipeline_schedule::run_now(&db, &session_root(), &workstream_id, &mut notices)?
+    };
+    announce(&app, notices);
+    pipelines::kick(&run.id);
+    Ok(run)
+}
+
+/// The scheduler: one pass every 20 s, on its own thread.
+pub fn spawn_scheduler(app: AppHandle, db: std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>) {
+    std::thread::spawn(move || {
+        let mut last: Option<i64> = None;
+        loop {
+            let now = pipelines::now_ms();
+            let active_since =
+                last.filter(|l| now - l <= crate::pipeline_schedule::MAX_TICK_GAP_MS);
+            let mut notices = vec![];
+            let started = match db.lock() {
+                Ok(conn) => crate::pipeline_schedule::tick(
+                    &conn,
+                    &session_root(),
+                    now,
+                    active_since,
+                    &|session| {
+                        crate::session_poller::session_state_dir(session)
+                            .map(|dir| crate::session_poller::check_process_alive(&dir))
+                            .unwrap_or(false)
+                    },
+                    &mut notices,
+                )
+                .unwrap_or_else(|error| {
+                    eprintln!("[pipeline] scheduler pass failed: {error}");
+                    vec![]
+                }),
+                Err(_) => vec![],
+            };
+            announce(&app, notices);
+            for run in started {
+                pipelines::kick(&run);
+            }
+            last = Some(now);
+            std::thread::sleep(std::time::Duration::from_millis(
+                crate::pipeline_schedule::TICK_MS,
+            ));
+        }
+    });
+}
