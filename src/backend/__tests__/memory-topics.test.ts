@@ -1,7 +1,8 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryBackend } from "../memory-backend";
 import { autoName } from "../memory-topics";
 import type { TopicsPort } from "../topics-port";
+import { BUILTIN_TEMPLATES, defaultConfig } from "../../domain/pipelines";
 
 let backend: MemoryBackend;
 let topics: TopicsPort;
@@ -153,6 +154,23 @@ it("finishes with what was kept", async () => {
   expect(await topics.listLog(ws.topic_id)).toMatchObject([{ text: "By January", author_name: "Flights" }]);
   expect(await topics.listAsks()).toEqual([]);
   expect((await backend.listWorkstreams())[0].outcome).toBe("Booked");
+});
+
+it("finishing a Pipeline workstream pauses its schedule and stops its run", async () => {
+  const ws = await backend.createWorkstream("Digest", "/w");
+  await backend.createTile(ws.id, "pipeline", "Pipeline", "{}");
+  await backend.updateWorkstream(ws.id, { mode: "pipeline" });
+  const p = backend.pipelines();
+  const config = defaultConfig(BUILTIN_TEMPLATES[0], { prompt: "Summarise" });
+  await p.configure(ws.id, config, { kind: "interval", minutes: 30 });
+  p.setScript([{ step: "task", outcome: "hold" }]);
+  const run = await p.start(ws.id, config);
+  const ask = await topics.askToFinish(ws.id, "t");
+  const proposal = { outcome: "Done", entries: [], links: [] };
+  backend.memoryTopics.propose(ask.id, proposal);
+  await topics.finish(ws.id, proposal);
+  await vi.waitFor(async () => expect((await p.run(run.id)).run.status).toBe("stopped"));
+  expect((await p.settings(ws.id))!.paused).toBe(true);
 });
 
 it("names from the first words", () => {

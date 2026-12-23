@@ -337,7 +337,7 @@ fn a_refused_switch_changes_nothing_and_a_stale_config_keeps_the_session() {
         },
     );
     save(&conn, &mut run).unwrap();
-    set_mode(
+    let switched = set_mode(
         &conn,
         "w1",
         "t1",
@@ -346,6 +346,9 @@ fn a_refused_switch_changes_nothing_and_a_stale_config_keeps_the_session() {
         &mut vec![],
     )
     .unwrap();
+    // The UI launches from what was committed, so it gets the kept session too.
+    let returned: serde_json::Value = serde_json::from_str(&switched.config_json).unwrap();
+    assert_eq!(returned["copilot_session_id"], run.session_id.as_str());
     let config = tile_config(&conn, "t1");
     assert_eq!(config["copilot_session_id"], run.session_id.as_str());
     assert_eq!(config["cwd"], "/work");
@@ -725,8 +728,8 @@ fn a_switch_changes_the_main_tile_and_the_mode_and_keeps_the_session() {
     )
     .unwrap();
     let config = tile_config(&conn, "t1").to_string();
-    let kick = set_mode(&conn, "w1", "t1", "conversation", &config, &mut vec![]).unwrap();
-    assert_eq!(kick, None);
+    let away = set_mode(&conn, "w1", "t1", "conversation", &config, &mut vec![]).unwrap();
+    assert_eq!(away.kick, None);
     assert_eq!(mode_of(&conn, "w1").unwrap(), "conversation");
     assert!(
         get(&conn, &run.id).unwrap().unwrap().engine.paused,
@@ -749,10 +752,11 @@ fn a_switch_changes_the_main_tile_and_the_mode_and_keeps_the_session() {
     )
     .unwrap();
     assert_eq!(
-        back.as_deref(),
+        back.kick.as_deref(),
         Some(run.id.as_str()),
         "entering Pipeline lets the run go on"
     );
+    assert_eq!(back.config_json, tile_config(&conn, "t1").to_string());
     assert!(!get(&conn, &run.id).unwrap().unwrap().engine.paused);
     assert_eq!(tile_config(&conn, "t1")["switch_note"], true);
     assert!(set_mode(&conn, "w1", "t1", "pipeline", "{}", &mut vec![])

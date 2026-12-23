@@ -110,6 +110,19 @@ fn start_runs_now_waits_for_run_now_or_schedules() {
         fast.message,
         "A schedule can't run more often than every 5 minutes."
     );
+    // A later start step is for a run that starts now; nothing is saved otherwise.
+    let later = call(
+        &db,
+        "pipeline.start",
+        json!({ "workstream": "w2", "template": "feature", "input": "Other", "when": "manual", "start_at": "plan" }),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (later.code.as_str(), later.message.as_str()),
+        ("BAD_PARAM", crate::pipelines::START_AT_NEEDS_NOW)
+    );
+    let kept = call(&db, "pipeline.get", json!({ "workstream": "w2" })).unwrap();
+    assert_eq!(kept.data["pipeline"]["config"]["inputs"]["prompt"], "x");
     assert_eq!(
         call(
             &db,

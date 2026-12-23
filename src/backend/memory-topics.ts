@@ -22,6 +22,8 @@ export interface TopicsHost {
   pipelineFor?(options: StartOptions): Promise<PipelineConfig | null>;
   /** Stores a new workstream's pipeline, then starts or schedules it. */
   applyPipeline?(workstreamId: string, config: PipelineConfig, options: StartOptions): Promise<void>;
+  /** Archived by Finish: its schedule pauses and its run stops (`pipelines::stop_for_workstream`). */
+  archived?(workstreamId: string): void;
 }
 
 export class MemoryTopics {
@@ -418,6 +420,7 @@ export class MemoryTopics {
     ws.status = "archived";
     this.settle(ws.topic_id);
     for (const ask of [...this.asks.values()]) if (ask.kind === "finish" && ask.workstreamId === workstreamId) this.asks.delete(ask.id);
+    this.host.archived?.(workstreamId);
   }
 }
 

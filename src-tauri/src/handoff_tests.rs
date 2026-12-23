@@ -895,6 +895,19 @@ fn a_bad_mode_template_step_or_schedule_is_refused_before_anything_is_made() {
         ))
         .unwrap_err()
         .contains("nope"));
+    assert_eq!(
+        w.start(&with(
+            "pipeline",
+            PipelineStart {
+                template_id: "feature".into(),
+                start_at: Some("plan".into()),
+                when: "manual".into(),
+                ..Default::default()
+            }
+        ))
+        .unwrap_err(),
+        crate::pipelines::START_AT_NEEDS_NOW
+    );
     let fast = PipelineStart {
         when: "schedule".into(),
         frequency: Some(json!({ "kind": "interval", "minutes": 1 })),

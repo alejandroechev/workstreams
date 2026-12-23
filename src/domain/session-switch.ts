@@ -69,7 +69,8 @@ export interface SwitchDeps {
   /** Ends a Pair Pilot tile's engine session, resolving once its CLI process stopped. */
   releasePair(tileId: string): Promise<string | null>;
   /** Records the switch: the backend pauses a pipeline run (refused mid-step), changes the tile and the mode. */
-  setMode(tileId: string, mode: WorkstreamMode, configJson: string): Promise<void>;
+  /** Records the switch; returns the config as committed (the backend keeps the stored session). */
+  setMode(tileId: string, mode: WorkstreamMode, configJson: string): Promise<string | void>;
   sleep(ms: number): Promise<void>;
   /** The Copilot command a new session tile config records. */
   commandTemplate: string;
@@ -249,8 +250,8 @@ export async function switchMode(
     await deps.releasePair(tile.id);
     if (sessionId) model = (await waitFree(deps, sessionId)).model;
   }
-  const config_json = build(model);
-  await deps.setMode(tile.id, to, config_json);
+  const committed = await deps.setMode(tile.id, to, build(model));
+  const config_json = typeof committed === "string" ? committed : build(model);
   sessionId = sessionOfConfig(config_json);
   return { tile_id: tile.id, tile_type: MODE_TILE[to], mode: to, config_json, session_id: sessionId };
 }

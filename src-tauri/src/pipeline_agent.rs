@@ -178,7 +178,14 @@ pub fn pipeline_start(
             "now".into()
         }
     });
-    let start_at = optional_str(params, "start_at");
+    let start_at = optional_str(params, "start_at").filter(|s| !s.is_empty());
+    if start_at.is_some() && when != "now" {
+        return Err(AgentError::new(
+            "BAD_PARAM",
+            pipelines::START_AT_NEEDS_NOW,
+            "Drop start_at=, or pass when=now.",
+        ));
+    }
     let now = pipelines::now_ms();
     let mut notices = vec![];
     match when.as_str() {

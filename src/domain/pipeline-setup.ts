@@ -7,6 +7,9 @@ import type { PipelineRun } from "./pipeline-engine";
 import { defaultConfig, DEFAULT_TEMPLATE_ID, mainInput, type PipelineConfig, type TemplateEntry } from "./pipelines";
 import { validateFrequency, type ScheduleFrequency } from "./schedules";
 
+/** A later start step belongs to a run that starts now (C3); Run now and schedules start at the first. */
+export const START_AT_NEEDS_NOW = "Starting from a later step needs the run to start now.";
+
 /** Now; when I press Run; on a schedule. */
 export type PipelineWhen = "now" | "manual" | "schedule";
 
@@ -48,7 +51,7 @@ export function setupProblem(setup: PipelineSetup, entries: TemplateEntry[]): st
   const empty = template.inputs.find((i) => !(setup.inputs[i.id] ?? "").trim());
   if (empty) return `Fill in ${empty.label}.`;
   if (setup.startAt && !template.steps.some((s) => s.id === setup.startAt)) return `The template has no step “${setup.startAt}”.`;
-  if (setup.startAt && setup.when !== "now") return "Starting from a later step needs the run to start now.";
+  if (setup.startAt && setup.when !== "now") return START_AT_NEEDS_NOW;
   return setup.when === "schedule" ? validateFrequency(setup.frequency) : null;
 }
 

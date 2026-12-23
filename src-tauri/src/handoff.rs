@@ -116,6 +116,9 @@ pub fn pipeline_config(
         if config.step(step).is_none() {
             return Err(format!("The template has no step “{step}”."));
         }
+        if !matches!(chosen.when.as_str(), "" | "now") {
+            return Err(crate::pipelines::START_AT_NEEDS_NOW.into());
+        }
     }
     match chosen.when.as_str() {
         "" | "now" | "manual" => {}

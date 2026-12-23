@@ -1044,6 +1044,10 @@ pub fn phone_reply(
     }
 }
 
+/// A later start step belongs to a run that starts now (C3): Run now and
+/// scheduled runs always start at the first step.
+pub const START_AT_NEEDS_NOW: &str = "Starting from a later step needs the run to start now.";
+
 pub const STALE_RUN: &str = "That run has moved on since the phone saw it. Look at it again.";
 
 /// A reply in a Pipeline workstream's phone thread: "run now" starts its
@@ -1204,7 +1208,7 @@ pub fn set_mode(
     mode: &str,
     config_json: &str,
     notices: &mut Vec<Notice>,
-) -> Result<Option<String>, String> {
+) -> Result<ModeSwitch, String> {
     let tile_type = tile_type_of(mode)
         .ok_or_else(|| format!("Unknown mode “{mode}”: conversation, pairing or pipeline."))?;
     mode_of(conn, workstream)?;
@@ -1261,14 +1265,24 @@ pub fn set_mode(
     let mut phone = vec![];
     // Paused (refused mid-turn), switched and the mode recorded in one transaction.
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    let mut paused = None;
-    if from == "pipeline" {
-        if let Some(mut run) = current(&tx, workstream)?.filter(|r| !r.engine.paused) {
-            let effects = engine::pause(&mut run.engine, &run.config)?;
+    // Leaving Pipeline pauses the run (refused mid-turn); entering it lets a
+    // paused run go on. Either way in the same transaction as the switch.
+    let mut changed = None;
+    let mut kick = None;
+    if let Some(mut run) = current(&tx, workstream)? {
+        let effects = if from == "pipeline" && !run.engine.paused {
+            Some(engine::pause(&mut run.engine, &run.config)?)
+        } else if mode == "pipeline" && run.engine.paused {
+            kick = Some(run.id.clone());
+            Some(engine::resume(&mut run.engine, &run.config))
+        } else {
+            None
+        };
+        if let Some(effects) = effects {
             store_effects(&tx, &run, &effects, &mut inner, &mut phone)?;
             save(&tx, &mut run)?;
             inner.push(Notice::Run(run.id.clone()));
-            paused = Some(run);
+            changed = Some(run);
         }
     }
     crate::db::switch_tile_type(
@@ -1284,7 +1298,7 @@ pub fn set_mode(
     )
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
-    if let Some(run) = &paused {
+    if let Some(run) = &changed {
         for text in phone {
             if let Err(error) = post_phone(conn, run, &text) {
                 eprintln!(
@@ -1294,14 +1308,20 @@ pub fn set_mode(
             }
         }
     }
-    let kick = if mode == "pipeline" {
-        continue_after_switch(conn, workstream, &mut inner)?
-    } else {
-        None
-    };
     notices.extend(inner);
     notices.push(Notice::Workstreams);
-    Ok(kick)
+    Ok(ModeSwitch {
+        config_json: config.to_string(),
+        kick,
+    })
+}
+
+/// What a mode switch committed: the main tile's config (the UI launches its
+/// session from this, not from the config it sent), and the run to drive on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModeSwitch {
+    pub config_json: String,
+    pub kick: Option<String>,
 }
 
 pub fn mode_label(mode: &str) -> &'static str {

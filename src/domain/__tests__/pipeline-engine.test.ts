@@ -273,7 +273,7 @@ describe("edge cases (mirrored by pipeline_engine.rs)", () => {
   it("stops at a failure gate when you end a step by hand, and retries it with your instructions", () => {
     const config = oneTask();
     const begun = beginStep(advance(newEngine(config).state, config).state, config)!;
-    expect(() => checkExecution(begun.state, begun.state.execution + 1)).toThrow();
+    expect(() => checkExecution(begun.state, (begun.state.execution ?? 0) + 1)).toThrow();
     const ended = completeStep(begun.state, config, { status: "killed", sessionStarted: true });
     expect(ended.state.gate?.kind).toBe("failure");
     expect(ended.state.sessionStarted).toBe(true);
@@ -310,6 +310,6 @@ describe("edge cases (mirrored by pipeline_engine.rs)", () => {
     const config = withEvent("after:task");
     expect(eventStartText(config, "post", "run:finish")).toContain("Post it");
     expect(eventStartText(config, "gone", "run:finish")).toContain("“gone”");
-    expect([phoneWants("none", "finish"), phoneWants("finish", "gate"), phoneWants("finish", "failure"), phoneWants("all", "gate")]).toEqual([false, false, true, true]);
+    expect([phoneWants("none", "finish"), phoneWants("finish", "gate"), phoneWants("finish", "failure"), phoneWants("every", "gate")]).toEqual([false, false, true, true]);
   });
 });

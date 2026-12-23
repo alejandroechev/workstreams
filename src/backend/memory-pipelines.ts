@@ -320,8 +320,16 @@ export class MemoryPipelines implements PipelinesPort {
     return this.setSchedule(workstreamId, frequency);
   }
 
-  /** Archived or deleted (`pipelines::stop_for_workstream`): its run stops. */
+  /**
+   * Archived or deleted: its schedule pauses (`pipeline_schedule::pause_workstream`;
+   * restoring leaves it paused) and its run stops (`pipelines::stop_for_workstream`).
+   */
   async stopForWorkstream(workstreamId: string): Promise<void> {
+    const p = this.settingsByWs.get(workstreamId);
+    if (p?.frequency) {
+      p.paused = true;
+      p.revision += 1;
+    }
     const run = this.current(workstreamId);
     if (run) await this.stop(run.id);
   }

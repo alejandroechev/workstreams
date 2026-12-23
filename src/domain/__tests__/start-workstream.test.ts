@@ -51,6 +51,7 @@ describe("pipelineStartConfig (mirror of handoff::pipeline_config)", () => {
     expect(start({ templateId: "nope" })).toThrow(/nope/);
     expect(start({ templateId: "broken" })).toThrow(/can't be used/);
     expect(start({ startAt: "nope" })).toThrow(/nope/);
+    expect(start({ startAt: "task", when: "manual" })).toThrow("Starting from a later step needs the run to start now.");
     expect(start({ when: "schedule" })).toThrow("Choose how often it runs.");
     expect(start({ when: "schedule", frequency: { kind: "interval", minutes: 1 } })).toThrow(/5 minutes/);
   });

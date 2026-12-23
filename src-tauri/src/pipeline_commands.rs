@@ -283,9 +283,9 @@ pub(crate) fn workstream_set_mode(
     tile_id: String,
     mode: String,
     config_json: String,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let mut notices = vec![];
-    let kick = {
+    let switched = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         pipelines::set_mode(
             &db,
@@ -297,10 +297,10 @@ pub(crate) fn workstream_set_mode(
         )?
     };
     announce(&app, notices);
-    if let Some(run) = kick {
-        pipelines::kick(&run);
+    if let Some(run) = &switched.kick {
+        pipelines::kick(run);
     }
-    Ok(())
+    Ok(switched.config_json)
 }
 
 #[tauri::command]

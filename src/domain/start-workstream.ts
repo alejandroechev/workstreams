@@ -1,6 +1,6 @@
 /** Starting a workstream from a goal, a brief or a whole conversation (ADR 063). */
 import { defaultConfig, mainInput, validateConfig, type PipelineConfig, type TemplateEntry } from "./pipelines";
-import type { PipelineWhen } from "./pipeline-setup";
+import { START_AT_NEEDS_NOW, type PipelineWhen } from "./pipeline-setup";
 import { validateFrequency, type ScheduleFrequency } from "./schedules";
 import type { WorkstreamMode } from "./types";
 
@@ -54,6 +54,7 @@ export function pipelineStartConfig(options: StartOptions, entries: TemplateEntr
   if (problems.length > 0) throw new Error(problems.join(" "));
   if (chosen.startAt && !entry.template.steps.some((s) => s.id === chosen.startAt)) throw new Error(`The template has no step “${chosen.startAt}”.`);
   const when = chosen.when ?? "now";
+  if (chosen.startAt && when !== "now") throw new Error(START_AT_NEEDS_NOW);
   if (when === "schedule") {
     const problem = chosen.frequency ? validateFrequency(chosen.frequency) : "Choose how often it runs.";
     if (problem) throw new Error(problem);

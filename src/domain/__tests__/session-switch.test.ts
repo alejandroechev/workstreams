@@ -194,6 +194,13 @@ describe("switchTile", () => {
 });
 
 describe("switchMode (ADR 064)", () => {
+  it("launches from the config the backend committed, which keeps the session it stored", async () => {
+    const d = deps({ setMode: vi.fn(async () => JSON.stringify({ copilot_session_id: "S-stored", resume_by_id: "S-stored", cwd: "/ws" })) });
+    const out = await switchMode(d, { id: "t1", tile_type: "pipeline", config_json: "{}" }, "conversation", { workspace: "/ws" });
+    expect(out.session_id).toBe("S-stored");
+    expect(JSON.parse(out.config_json).copilot_session_id).toBe("S-stored");
+  });
+
   it("turns a conversation into a pipeline on the same session, after its terminal stopped", async () => {
     const d = deps();
     const out = await switchMode(d, { id: "t1", tile_type: "copilot_session", config_json: copilotCfg }, "pipeline", { workspace: "/ws" });

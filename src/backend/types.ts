@@ -254,7 +254,8 @@ export interface Backend {
    * a pipeline run (refused mid-step), changes the main tile in place, and
    * lets a paused run go on when entering Pipeline.
    */
-  setWorkstreamMode(workstreamId: string, tileId: string, mode: WorkstreamMode, configJson: string): Promise<void>;
+  /** Returns the main tile's config as committed (with the session the backend kept). */
+  setWorkstreamMode(workstreamId: string, tileId: string, mode: WorkstreamMode, configJson: string): Promise<string>;
   /** The saved reading order for a diff and its freshness, or null (ADR 032). */
   getDiffOrder(workstreamId: string, directory: string, mode: string, baseRef?: string | null): Promise<DiffOrderView | null>;
   /** Pair Pilot's engine, files and commands (ADR 051): native, or the fake pair agent in memory. */

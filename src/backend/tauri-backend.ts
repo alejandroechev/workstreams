@@ -455,8 +455,8 @@ export class TauriBackend implements Backend {
     return (this.pipelinePort ??= new TauriPipelines());
   }
 
-  setWorkstreamMode(workstreamId: string, tileId: string, mode: WorkstreamMode, configJson: string): Promise<void> {
-    return invoke("workstream_set_mode", { workstreamId, tileId, mode, configJson });
+  setWorkstreamMode(workstreamId: string, tileId: string, mode: WorkstreamMode, configJson: string): Promise<string> {
+    return invoke<string>("workstream_set_mode", { workstreamId, tileId, mode, configJson });
   }
 
   private speech: TauriNativeSpeech | null = null;

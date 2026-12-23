@@ -128,6 +128,7 @@ import { isGeneratedByUs } from "../domain/devlog-render";
 import { parseTraceFile, type TraceFile } from "../domain/trace-format";
 import { rewriteTileCwd } from "../domain/worktree-change";
 import { MemoryPipelines, MODE_LABELS } from "./memory-pipelines";
+import { sessionOfConfig } from "../domain/session-switch";
 import { pipelineStartConfig } from "../domain/start-workstream";
 import { MemoryPairPilot } from "./memory-pair-pilot";
 import { MemoryPairBoards } from "./memory-pair-boards";
@@ -204,7 +205,7 @@ export class MemoryBackend implements Backend {
   }
 
   /** As pipelines::set_mode: pause (refused mid-step), switch the tile, record the mode, go on in Pipeline. */
-  async setWorkstreamMode(workstreamId: string, tileId: string, mode: WorkstreamMode, configJson: string): Promise<void> {
+  async setWorkstreamMode(workstreamId: string, tileId: string, mode: WorkstreamMode, configJson: string): Promise<string> {
     const ws = this.workstreams.get(workstreamId);
     if (!ws) throw new Error(`No workstream ${workstreamId}`);
     if (!(mode in MODE_LABELS)) throw new Error(`Unknown mode “${mode}”: conversation, pairing or pipeline.`);
@@ -216,6 +217,12 @@ export class MemoryBackend implements Backend {
     if (from === mode) throw new Error(`This workstream is already in ${MODE_LABELS[mode]} mode.`);
     const config = JSON.parse(configJson) as Record<string, unknown>;
     if (mode === "pipeline") config.switch_note = true;
+    // The stored session wins over a config built from an older copy of the tile.
+    const stored = sessionOfConfig(tile.config_json);
+    if (stored && !sessionOfConfig(JSON.stringify(config))) {
+      if (mode === "pairing") config.pair = { ...((config.pair as object | undefined) ?? {}), sessionId: stored };
+      else Object.assign(config, { copilot_session_id: stored, resume_by_id: stored });
+    }
     const paused = from === "pipeline" ? await this.memoryPipelines.pauseForSwitch(workstreamId) : false;
     try {
       tile.tile_type = ({ conversation: "copilot_session", pairing: "pair_pilot", pipeline: "pipeline" } as const)[mode];
@@ -228,6 +235,7 @@ export class MemoryBackend implements Backend {
     }
     if (mode === "pipeline") await this.memoryPipelines.continueAfterSwitch(workstreamId);
     this.memoryPipelines.kickCurrent(workstreamId);
+    return tile.config_json;
   }
 
   seedPrInboxItems(items: PrInboxItem[]): void {
@@ -1569,6 +1577,7 @@ export class MemoryBackend implements Backend {
       (window as unknown as { __WS_EMIT__?: (e: string, p?: unknown) => void }).__WS_EMIT__?.(event, payload);
     },
     pipelineFor: async (options) => pipelineStartConfig(options, await this.memoryPipelines.templates()),
+    archived: (wsId) => void this.memoryPipelines.stopForWorkstream(wsId),
     applyPipeline: async (wsId, config, options) => {
       const chosen = options.pipeline ?? { templateId: config.template.id };
       await this.memoryPipelines.configure(wsId, config, chosen.when === "schedule" && chosen.frequency ? chosen.frequency : null);
