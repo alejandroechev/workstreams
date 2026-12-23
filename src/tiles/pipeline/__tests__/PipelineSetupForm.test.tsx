@@ -34,3 +34,15 @@ describe("PipelineSetupForm", () => {
     expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ inputs: { idea: "x" } }));
   });
 });
+
+describe("PipelineSetupForm template files", () => {
+  it("opens a template file, and a broken one, in the editor", () => {
+    const onOpenFile = vi.fn();
+    const mine: TemplateEntry = { id: "digest", name: "Digest", builtin: false, path: "/h/.workstreams/pipelines/digest.yaml", template: { ...BUILTIN_TEMPLATES[0], id: "digest", name: "Digest" }, errors: [] };
+    const broken: TemplateEntry = { id: "bad", name: "bad", builtin: false, path: "/h/.workstreams/pipelines/bad.yaml", template: null, errors: ["steps: required"] };
+    render(<PipelineSetupForm templates={[...templates, mine, broken]} value={{ ...defaultSetup(), templateId: "digest" }} onChange={vi.fn()} onOpenFile={onOpenFile} />);
+    fireEvent.click(screen.getByTestId("pipeline-template-open"));
+    fireEvent.click(screen.getByTestId("pipeline-template-fix-bad"));
+    expect(onOpenFile.mock.calls).toEqual([[mine.path], [broken.path]]);
+  });
+});

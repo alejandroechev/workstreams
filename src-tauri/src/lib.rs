@@ -72,6 +72,11 @@ use session_poller::SessionPoller;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+/// `workstreams pipeline validate <file> | list` (ADR 064).
+pub fn run_pipeline_cli(args: &[String]) -> Result<String, String> {
+    pipeline_templates::run_cli(args)
+}
+
 pub fn run_loop_cli(args: Vec<String>) -> Result<(), String> {
     loop_cli::run(args)
 }

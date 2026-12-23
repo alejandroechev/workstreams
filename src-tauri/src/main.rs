@@ -10,6 +10,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("pipeline") => match workstreams_lib::run_pipeline_cli(&args.collect::<Vec<_>>()) {
+            Ok(out) => println!("{out}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        },
         // Always dispatched; the library reports the unsupported platform so a
         // Windows user gets an explanation instead of "unknown command".
         Some("agent") => {

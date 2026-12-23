@@ -27,6 +27,8 @@ interface Props {
   workstreamId: string;
   /** Opens the Plan tile on what a gate reviews. */
   onOpenReview?: (review: string, sessionId: string) => void;
+  /** Opens a template file in the app's file editor. */
+  onOpenFile?: (path: string) => void;
 }
 
 const STATE_COLORS: Record<string, string> = {
@@ -41,7 +43,7 @@ const STATE_COLORS: Record<string, string> = {
 const toolbarButton = { ...buttonStyle, padding: "3px 7px" };
 const icon = { width: 13, height: 13 };
 
-export function PipelineTile({ tileId, workstreamId, onOpenReview }: Props) {
+export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }: Props) {
   const backend = useBackend();
   const port = backend.pipelines();
   const [templates, setTemplates] = useState<TemplateEntry[]>([]);
@@ -141,7 +143,7 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview }: Props) {
     return (
       <div data-testid={`pipeline-tile-${tileId}`} style={{ height: "100%", overflow: "auto", padding: 14, color: "#cdd6f4", boxSizing: "border-box" }}>
         <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 10 }}>{settings ? "Change the pipeline" : "Choose a pipeline"}</div>
-        <PipelineSetupForm templates={templates} value={setup} onChange={setSetup} startFrom existing={existing} />
+        <PipelineSetupForm templates={templates} value={setup} onChange={setSetup} startFrom existing={existing} onOpenFile={onOpenFile} />
         {error && <div role="alert" style={{ color: "#f38ba8", fontSize: 12, marginTop: 8 }}>{error}</div>}
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
           {settings && <button type="button" onClick={() => setEditing(false)} style={buttonStyle}>Cancel</button>}

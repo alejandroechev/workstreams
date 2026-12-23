@@ -14,16 +14,19 @@ interface Props {
   existing?: Record<string, string[]>;
   /** Hide the main input: it is the Start dialog's goal box. */
   mainFromGoal?: boolean;
+  /** Opens a template file in the app's file editor (D3). */
+  onOpenFile?: (path: string) => void;
 }
 
 const label = { display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "#a6adc8" } as const;
+const linkStyle = { background: "none", border: "none", padding: 0, color: "#89b4fa", cursor: "pointer", fontSize: 11, textAlign: "left", fontFamily: "inherit" } as const;
 
 /**
  * Choosing a pipeline (ADR 064): a template, the inputs it declares, the step
  * to start from, and when it runs. Invalid template files are listed with
  * their errors and can't be chosen.
  */
-export function PipelineSetupForm({ templates, value, onChange, startFrom = false, existing = {}, mainFromGoal = false }: Props) {
+export function PipelineSetupForm({ templates, value, onChange, startFrom = false, existing = {}, mainFromGoal = false, onOpenFile }: Props) {
   const entry = templates.find((t) => t.id === value.templateId);
   const template = entry?.template ?? null;
   const broken = templates.filter((t) => !t.template || t.errors.length > 0);
@@ -45,12 +48,16 @@ export function PipelineSetupForm({ templates, value, onChange, startFrom = fals
         </select>
       </label>
       {template?.description && <div style={{ fontSize: 11, color: "#7f849c" }}>{template.description}</div>}
+      {entry?.path && !entry.builtin && onOpenFile && (
+        <button type="button" data-testid="pipeline-template-open" onClick={() => onOpenFile(entry.path!)} style={linkStyle}>Edit {entry.path}</button>
+      )}
       {broken.length > 0 && (
         <div data-testid="pipeline-template-errors" style={{ fontSize: 11, color: "#f9e2af" }}>
           {broken.map((t) => (
             <div key={t.id} data-testid={`pipeline-template-error-${t.id}`} style={{ display: "flex", gap: 4 }}>
               <ExclamationTriangleIcon style={{ width: 13, height: 13, flexShrink: 0 }} />
               <span>{t.path ?? t.id}: {t.errors.join(" ")}</span>
+              {t.path && onOpenFile && <button type="button" data-testid={`pipeline-template-fix-${t.id}`} onClick={() => onOpenFile(t.path!)} style={linkStyle}>Edit</button>}
             </div>
           ))}
         </div>

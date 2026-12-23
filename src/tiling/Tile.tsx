@@ -398,7 +398,7 @@ function TileWrapperImpl({
       break;
     case "pipeline":
       content = workstreamId
-        ? <PipelineTile tileId={tile.id} workstreamId={workstreamId} />
+        ? <PipelineTile tileId={tile.id} workstreamId={workstreamId} onOpenFile={onOpenFile} />
         : <div style={{ padding: 16, color: "#f38ba8" }}>A Pipeline tile requires a workstream.</div>;
       break;
     default:

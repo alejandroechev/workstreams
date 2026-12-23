@@ -655,9 +655,79 @@ pub fn save(dir: &Path, template: &PipelineTemplate) -> Result<PathBuf, String> 
     Ok(path)
 }
 
+const CLI_USAGE: &str =
+    "Usage: workstreams pipeline validate <file.yaml> | workstreams pipeline list";
+
+/// `workstreams pipeline …` (ADR 064): checks a template file, or lists the
+/// templates, without the app. Ok is what to print; Err fails the command.
+pub fn run_cli(args: &[String]) -> Result<String, String> {
+    match args.first().map(String::as_str) {
+        Some("validate") => {
+            let path = args.get(1).ok_or(CLI_USAGE)?;
+            let mut entry = read_file(Path::new(path));
+            if builtins().iter().any(|b| b.id == entry.id) {
+                entry
+                    .errors
+                    .push(format!("id: {} is a built-in template's id.", entry.id));
+            }
+            let out = serde_json::json!({ "ok": entry.errors.is_empty(), "id": entry.id, "errors": entry.errors });
+            if entry.errors.is_empty() {
+                Ok(out.to_string())
+            } else {
+                Err(out.to_string())
+            }
+        }
+        Some("list") => {
+            let entries: Vec<serde_json::Value> = list(templates_dir().as_deref())
+                .into_iter()
+                .map(|e| serde_json::json!({ "id": e.id, "name": e.name, "builtin": e.builtin, "path": e.path, "errors": e.errors }))
+                .collect();
+            Ok(serde_json::Value::from(entries).to_string())
+        }
+        _ => Err(CLI_USAGE.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cli_validates_a_file_and_lists_the_templates() {
+        let dir = std::env::temp_dir().join(format!("ws-tpl-cli-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("digest.yaml");
+        std::fs::write(&good, "id: digest\nname: Digest\ninputs:\n  - id: prompt\n    label: Prompt\nsteps:\n  - id: task\n    type: prompt\n    label: Summarise\n    prompt: \"{{inputs.prompt}}\"\n").unwrap();
+        let out: serde_json::Value = serde_json::from_str(
+            &run_cli(&["validate".into(), good.to_string_lossy().into()]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out["ok"], true);
+        let bad = dir.join("bad.yaml");
+        std::fs::write(
+            &bad,
+            "id: bad\nname: Bad\nsteps:\n  - id: x\n    type: shell\n    label: X\n",
+        )
+        .unwrap();
+        let err: serde_json::Value = serde_json::from_str(
+            &run_cli(&["validate".into(), bad.to_string_lossy().into()]).unwrap_err(),
+        )
+        .unwrap();
+        assert_eq!(err["ok"], false);
+        assert!(err["errors"][0].as_str().unwrap().contains("type"), "{err}");
+        let builtin = dir.join("feature.yaml");
+        std::fs::write(&builtin, "id: feature\nname: F\nsteps:\n  - id: t\n    type: prompt\n    label: T\n    prompt: x\n").unwrap();
+        assert!(
+            run_cli(&["validate".into(), builtin.to_string_lossy().into()])
+                .unwrap_err()
+                .contains("built-in")
+        );
+        let listed: serde_json::Value =
+            serde_json::from_str(&run_cli(&["list".into()]).unwrap()).unwrap();
+        assert_eq!(listed[0]["id"], "one-task");
+        assert!(run_cli(&[]).unwrap_err().starts_with("Usage"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     fn temp() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ws-pipelines-{}", uuid::Uuid::new_v4()));

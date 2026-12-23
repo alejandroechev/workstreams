@@ -47,7 +47,7 @@ describe("PipelineConfigForm", () => {
     fireEvent.click(screen.getByTestId("pipeline-config-quick-push"));
     expect(last().events.map((e) => e.id)).toContain("push");
     fireEvent.click(screen.getByTestId("pipeline-config-add-event"));
-    expect(last().events.at(-1)!.id).toBe("prompt-2");
+    expect(last().events[last().events.length - 1].id).toBe("prompt-2");
     fireEvent.click(screen.getByLabelText("Remove notify"));
     expect(last().events).toHaveLength(0);
   });
