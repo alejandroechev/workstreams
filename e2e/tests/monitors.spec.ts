@@ -27,6 +27,8 @@ const runs = (page: Page, wsId: string) => pipes<Array<{ id: string; status: str
 const spawnLog = (page: Page, runId?: string) => pipes<Array<{ runId: string; prompt: string }>>(page, "spawnLog", runId);
 const inbox = async (page: Page, wsId: string) =>
   (await backend<{ agent_messages: Array<{ workstream_id: string; level: string; body: string }> }>(page, "getPrInbox")).agent_messages.filter((m) => m.workstream_id === wsId);
+const triages = async (page: Page, wsId: string) =>
+  (await backend<{ pipeline_triages: Array<{ thread_id: string | null; status: string; summary: string | null }> }>(page, "getPrInbox")).pipeline_triages.filter((t) => t.thread_id === wsId);
 const phone = (page: Page, wsId: string) =>
   page.evaluate((id) => {
     const b = (window as unknown as { __WS_BACKEND__: { companionSessions: Map<string, { messages: Array<{ text: string }> }> } }).__WS_BACKEND__;
@@ -155,19 +157,21 @@ test("AT-2: a burst during a run is one batch; events in another mode wait and r
   expect((await runs(page, x.id))[0].config.batch?.map((e) => e.title)).toEqual(["Run 5 failed on main", "Run 6 failed on main"]);
 });
 
-test("AT-3: NO_ISSUE ends quietly; ISSUE posts one Inbox item and one phone message", async ({ page }) => {
+test("AT-3: NO_ISSUE ends quietly; ISSUE posts one Inbox triage entry and one phone message", async ({ page }) => {
   await start(page);
   const x = await watch(page, "Watch X", LINK_X);
   await pipes(page, "setScript", [{ outcome: "ok", times: 1, text: "NO_ISSUE: flaky network" }, { outcome: "ok", text: "ISSUE: the build script broke" }]);
   await pipes(page, "deliverEvent", failed(LINK_X, 1));
   await expect.poll(async () => (await runs(page, x.id)).map((r) => r.status)).toEqual(["done"]);
-  expect(await inbox(page, x.id)).toEqual([]);
+  expect(await triages(page, x.id)).toEqual([]);
   expect(await phone(page, x.id)).toEqual([]);
   await pipes(page, "deliverEvent", failed(LINK_X, 2));
   await expect.poll(async () => (await runs(page, x.id)).map((r) => r.status)).toEqual(["done", "done"]);
-  const items = await inbox(page, x.id);
+  // ADO triage answers land as the Inbox's triage entries (Phase 4), not as agent messages.
+  expect(await inbox(page, x.id)).toEqual([]);
+  const items = await triages(page, x.id);
   expect(items).toHaveLength(1);
-  expect(items[0].body).toContain("ISSUE: the build script broke");
+  expect(items[0]).toMatchObject({ status: "issue", summary: "the build script broke" });
   const texts = await phone(page, x.id);
   expect(texts).toHaveLength(1);
   expect(texts[0]).toContain("ISSUE: the build script broke");

@@ -63,7 +63,8 @@ pub struct TemplateInput {
     pub options: Option<Vec<InputOption>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
-    /// text or project (one of the app's repositories, by id).
+    /// text, project (one of the app's repositories, by id) or schedule (a
+    /// failure report's: `4h`, `2d@09:00`, `weekly:mon,thu@09:00`, ADR 047).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,6 +124,11 @@ pub struct TemplateStep {
     /// source keeps their Inbox entries itself (the PR inbox's Pull requests).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbox: Option<bool>,
+    /// `triage`: a prompt step's notice is the Inbox's triage entry (Issue
+    /// found or Triage inconclusive, with Fix in a new workstream and Open
+    /// thread) instead of a message (ADO pipeline watch threads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
 }
 
 impl TemplateStep {
@@ -194,11 +200,14 @@ pub struct Limits {
     pub keep_runs: i64,
 }
 
-/// Today's triage limits (pipeline_triage::DEFAULT_CAP, periodic_runner::RUN_TIMEOUT_MS).
+/// The automatic triages ADR 047 allowed in any rolling 24 hours.
+pub const DEFAULT_CAP: i64 = 10;
+
+/// Today's triage limits (ADR 047's cap, periodic_runner::RUN_TIMEOUT_MS).
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            cap_24h: crate::pipeline_triage::DEFAULT_CAP,
+            cap_24h: DEFAULT_CAP,
             timeout_minutes: (crate::periodic_runner::RUN_TIMEOUT_MS / 60_000) as i64,
             keep_runs: 10,
         }
@@ -644,20 +653,14 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// An ADO pipeline link as `org/project/definitionId` (lowercase); anything
-/// else as it is, trimmed (`normalizeSubject` in TS).
-pub fn normalize_subject(source: &str, raw: &str) -> String {
+/// An ADO pipeline link's organization, project and definition id, as the
+/// link writes them; None for anything else.
+pub fn ado_link_parts(raw: &str) -> Option<(String, String, String)> {
     let text = raw.trim();
-    if source != "ado_run_failed" {
-        return text.to_string();
-    }
     let lower = text.to_ascii_lowercase();
-    let Some(rest) = lower
+    let rest = lower
         .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
-    else {
-        return text.to_string();
-    };
+        .or_else(|| lower.strip_prefix("http://"))?;
     let offset = text.len() - rest.len();
     let rest = &text[offset..];
     let rest = rest.split('#').next().unwrap_or_default();
@@ -684,9 +687,22 @@ pub fn normalize_subject(source: &str, raw: &str) -> String {
         (Some(org), Some(project), Some(id))
             if !org.is_empty() && !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) =>
         {
-            format!("{org}/{project}/{id}").to_lowercase()
+            Some((org, project, id.to_string()))
         }
-        _ => text.to_string(),
+        _ => None,
+    }
+}
+
+/// An ADO pipeline link as `org/project/definitionId` (lowercase); anything
+/// else as it is, trimmed (`normalizeSubject` in TS).
+pub fn normalize_subject(source: &str, raw: &str) -> String {
+    let text = raw.trim();
+    if source != "ado_run_failed" {
+        return text.to_string();
+    }
+    match ado_link_parts(text) {
+        Some((org, project, id)) => format!("{org}/{project}/{id}").to_lowercase(),
+        None => text.to_string(),
     }
 }
 
@@ -790,10 +806,10 @@ pub fn validate_template(template: &PipelineTemplate) -> Vec<String> {
         if input
             .kind
             .as_deref()
-            .is_some_and(|k| k != "text" && k != "project")
+            .is_some_and(|k| !["text", "project", "schedule"].contains(&k))
         {
             problems.push(format!(
-                "inputs.{}: kind must be text or project.",
+                "inputs.{}: kind must be text, project or schedule.",
                 input.id
             ));
         }
@@ -910,6 +926,14 @@ pub fn validate_template(template: &PipelineTemplate) -> Vec<String> {
                 "{at}: only a Notify step can stay out of the Inbox (inbox)."
             ));
         }
+        match step.entry.as_deref() {
+            None => {}
+            Some("triage") if step.is_prompt() => {}
+            Some("triage") => problems.push(format!(
+                "{at}: only a prompt step's notice can be a triage entry (entry)."
+            )),
+            Some(other) => problems.push(format!("{at}: entry must be triage; got “{other}”.")),
+        }
         if !step.is_prompt()
             && (step.notify.is_some()
                 || step.notify_marker.is_some()
@@ -977,6 +1001,17 @@ pub fn validate_config(config: &Config) -> Vec<String> {
         }
     }
     for input in &config.template.inputs {
+        if input.kind.as_deref() == Some("schedule") {
+            if let Some(value) = config
+                .inputs
+                .get(&input.id)
+                .filter(|v| !v.trim().is_empty())
+            {
+                if let Err(problem) = crate::pipeline_digest::Schedule::parse(value) {
+                    problems.push(format!("{}: {problem}.", input.label));
+                }
+            }
+        }
         if let (Some(options), Some(value)) = (&input.options, config.inputs.get(&input.id)) {
             if !value.trim().is_empty() && !options.iter().any(|o| o.value == *value) {
                 let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
@@ -1595,7 +1630,7 @@ mod tests {
             [
                 "topic: give the topic a name, or leave it out.",
                 "phone: none, finish or every.",
-                "inputs.x: kind must be text or project.",
+                "inputs.x: kind must be text, project or schedule.",
                 "inputs.x: the default isn't one of its options.",
                 "trigger: unknown event source “mail”: sync_problem, pr_event, ado_run_failed.",
                 "trigger: unknown placeholder {{inputs.y}}.",

@@ -326,29 +326,9 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             UNIQUE(project_id, source, identity, pr_id, kind, dedupe_key)
         );
         CREATE INDEX IF NOT EXISTS pr_inbox_events_unread_idx ON pr_inbox_events (is_read);
-        -- Pipelines watched for notifications (ADR 038). Not tied to a repo:
-        -- identified by organization, ADO project id and definition id.
-        -- `notify_after` moves to the current time on add and on every mode change, so
-        -- neither ever replays runs that finished before it.
-        CREATE TABLE IF NOT EXISTS pipeline_watches (
-            id TEXT PRIMARY KEY,
-            organization TEXT NOT NULL,
-            project_id TEXT NOT NULL,
-            project_name TEXT NOT NULL,
-            definition_id INTEGER NOT NULL,
-            name TEXT NOT NULL,
-            mode TEXT NOT NULL DEFAULT 'failures',
-            revision INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            notify_after TEXT NOT NULL,
-            last_run_id INTEGER,
-            last_run_number TEXT,
-            last_result TEXT,
-            last_finished_at TEXT,
-            last_checked TEXT,
-            error TEXT,
-            UNIQUE(organization COLLATE NOCASE, project_id COLLATE NOCASE, definition_id)
-        );
+        -- (The ADO poller's state per pipeline, ado_pipelines, is made below:
+        -- on a database from before monitor threads it is pipeline_watches
+        -- until monitor_migration renames it.)
         -- One row per notification: a run reaching a result the mode watches.
         -- Unique on (pipeline, run, result), so a retried run that changes
         -- result notifies once more and never twice.
@@ -383,7 +363,7 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
 
         CREATE TABLE IF NOT EXISTS pipeline_events (
             id TEXT PRIMARY KEY,
-            watch_id TEXT NOT NULL REFERENCES pipeline_watches(id) ON DELETE CASCADE,
+            watch_id TEXT NOT NULL REFERENCES ado_pipelines(id) ON DELETE CASCADE,
             run_id INTEGER NOT NULL,
             run_number TEXT NOT NULL,
             result TEXT NOT NULL,
@@ -436,14 +416,6 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS inbox_mute_intervals (
             start TEXT NOT NULL,
             end TEXT NOT NULL
-        );
-        -- Auto-investigations the app claimed to start (ADR 045): the rolling
-        -- 24-hour cap counts these, whatever happened to their watch or digest.
-        CREATE TABLE IF NOT EXISTS pipeline_auto_starts (
-            id TEXT PRIMARY KEY,
-            watch_id TEXT NOT NULL,
-            digest_id TEXT NOT NULL,
-            at TEXT NOT NULL
         );
         -- Runs whose failing step was asked of ADO, per pipeline per local day
         -- (ADR 045): at most 20 distinct runs a day, retries included.
@@ -500,12 +472,6 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             ended_at TEXT
         );
         CREATE INDEX IF NOT EXISTS pipeline_triages_watch_idx ON pipeline_triages (watch_id, started_at);
-        -- Automatic triage starts, for the rolling 24-hour cap (ADR 047);
-        -- apart from pipeline_triages, whose history is trimmed.
-        CREATE TABLE IF NOT EXISTS pipeline_triage_starts (
-            id TEXT PRIMARY KEY,
-            at TEXT NOT NULL
-        );
 
         -- Sync server monitoring (ADR 040): 24 hours of checks, the open
         -- problems, and a week of alert events for the Inbox.
@@ -741,13 +707,13 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         // The session a follow-up is for: sent only if the tile still runs it.
         "ALTER TABLE pipeline_investigations ADD COLUMN expected_session TEXT",
         "ALTER TABLE pipeline_investigations ADD COLUMN expected_tile TEXT",
-        // An auto-start's reservation through git and its first spawn:
-        // claimed, recorded, spawned, or cancelled (by a mute).
-        "ALTER TABLE pipeline_auto_starts ADD COLUMN state TEXT NOT NULL DEFAULT 'claimed'",
         "ALTER TABLE pipeline_investigations ADD COLUMN reservation TEXT",
         // When a digest asked to start its investigation by itself: the rolling
         // 24-hour cap of auto-started investigations counts these.
         "ALTER TABLE pipeline_digests ADD COLUMN auto_requested_at TEXT",
+        // The ADO pipeline watch thread a triage entry came from (monitors as
+        // pipelines): its Fix in a new workstream and Open thread.
+        "ALTER TABLE pipeline_triages ADD COLUMN thread_id TEXT",
     ];
     for sql in &migrations {
         // SQLite errors if column already exists — ignore that error
@@ -755,14 +721,68 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     }
 
     migrate_pr_inbox_events(conn)?;
-    // Daily failures becomes Failure report, once (ADR 047).
-    match crate::pipeline_digest::migrate_daily_failures(conn) {
-        Ok(0) => {}
-        Ok(n) => {
-            eprintln!("[pipeline-digest] moved {n} Daily-failures pipeline(s) to Failure report")
+    // Daily failures becomes Failure report, once (ADR 047); only a database
+    // from before monitor threads still has pipeline watches to move.
+    if table_exists(conn, "pipeline_watches") {
+        match crate::pipeline_digest::migrate_daily_failures(conn) {
+            Ok(0) => {}
+            Ok(n) => {
+                eprintln!(
+                    "[pipeline-digest] moved {n} Daily-failures pipeline(s) to Failure report"
+                )
+            }
+            Err(error) => eprintln!("[pipeline-digest] couldn't migrate Daily failures: {error}"),
         }
-        Err(error) => eprintln!("[pipeline-digest] couldn't migrate Daily failures: {error}"),
+    } else {
+        // The ADO poller's state per watched pipeline (monitors as pipelines):
+        // which ADO pipeline (`subject`, as its threads name it), the last run
+        // seen, the quiet period (`notify_after`: runs that finished before it
+        // never notify), the open failure-report window (`digest_since`, while a
+        // thread reports on it) and how far back its runs are known. Which
+        // pipelines are watched, and how, is the ADO pipeline watch threads'
+        // business.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ado_pipelines (
+                id TEXT PRIMARY KEY,
+                organization TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                project_name TEXT NOT NULL,
+                definition_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                notify_after TEXT NOT NULL,
+                last_run_id INTEGER,
+                last_run_number TEXT,
+                last_result TEXT,
+                last_finished_at TEXT,
+                last_checked TEXT,
+                error TEXT,
+                ado_repo TEXT,
+                repo_backfilled INTEGER NOT NULL DEFAULT 0,
+                default_branch TEXT,
+                default_branch_checked INTEGER NOT NULL DEFAULT 0,
+                default_branch_version INTEGER NOT NULL DEFAULT 0,
+                digest_since TEXT,
+                covered_back_to TEXT,
+                covered_at TEXT,
+                subject TEXT,
+                UNIQUE(organization COLLATE NOCASE, project_id COLLATE NOCASE, definition_id)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS ado_pipelines_subject_idx ON ado_pipelines (subject);",
+        )?;
     }
+    // Each ADO pipeline watch thread as the poller last saw it: its mode and
+    // branches (`config_key`), and since when it takes runs (`since`, reset when
+    // they change), so a new or changed thread never replays older runs.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ado_watchers (
+            workstream_id TEXT PRIMARY KEY,
+            subject TEXT NOT NULL,
+            config_key TEXT NOT NULL,
+            since TEXT NOT NULL
+        );",
+    )?;
     crate::pr_inbox::backfill_mute_keys(conn)?;
 
     crate::topics::migrate(conn)?;

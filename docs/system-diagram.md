@@ -6,7 +6,7 @@ graph TB
         subgraph Frontend["React Frontend (WebView2)"]
             App["App.tsx<br/>Root shell"]
             Sidebar["WorkstreamSidebar<br/>List/create/switch<br/>loaded set restored at startup (ADR 029)<br/>tiles mount lazily on first visit"]
-            PrInboxUI["Inbox (ADR 030, 031, 038)<br/>one unread badge; repos watched by PR reviews threads (Open thread)<br/>PR events grouped per PR<br/>pipeline runs grouped per pipeline + Pipelines manager<br/>read/unread + open ADO<br/>Stop tracking → a mute in the repo's thread (ADR 036)<br/>agent messages grouped per workstream (ADR 041)<br/>failure reports on per-pipeline schedules + triage entries,<br/>Triage now / Open in new workstream (ADR 047), Mute all (ADR 045)<br/>local snapshot refresh every 5s"]
+            PrInboxUI["Inbox (ADR 030, 031, 038)<br/>one unread badge; repos watched by PR reviews threads (Open thread)<br/>PR events grouped per PR<br/>pipeline runs grouped per pipeline (ADO pipeline watch threads)<br/>read/unread + open ADO<br/>Stop tracking → a mute in the repo's thread (ADR 036)<br/>agent messages grouped per workstream (ADR 041)<br/>failure reports + triage entries,<br/>Fix in a new workstream / Open thread (ADR 047, 064), Mute all (ADR 045)<br/>local snapshot refresh every 5s"]
             TileGrid["TileGrid<br/>Adaptive tiling layout"]
             Terminal["TerminalTile<br/>xterm.js + FitAddon + SerializeAddon"]
             RepoExplorer["RepoExplorerTile<br/>Files / Diff / Log / Hooks / Search<br/>opens files other tiles ask for (explorer-nav, ADR 066)"]
@@ -39,11 +39,11 @@ graph TB
             EventsRS["pipeline_events.rs (monitors, Phase 1)<br/>deliver_event: route by (source, subject) to subscribed threads<br/>monitor_events queue, dedup per thread<br/>batch into one run ({{events}}); 24 h cap → skipped with reason<br/>keepRuns trim; drained when a run ends or the thread is back in Pipeline"]
             PairPilotRS["pair_pilot.rs (ADR 051)<br/>copilot-sdk 2.0.11, installed Copilot CLI over stdio<br/>one session per tile, each with its own CLI client; explicit model, resume by id<br/>view/glob/grep + 15 custom tools relayed to the tile (incl. delete_file ADR 059, show_file ADR 060, board tools ADR 062;<br/>read_board's PNG as a binary tool result); web, MCP, sub-agents,<br/>bash and built-in edits (ADR 057) behind the tile's gate (writes typed by the tile),<br/>serialized per tile (FIFO); run_command by process group + PID kill<br/>pair.* CLI relay to the tile after the DB lock<br/>release (ADR 053): returns once the session's CLI has stopped"]
             NativeSpeechRS["native_speech.rs (ADR 054, macOS)<br/>AVSpeechSynthesizer via objc2-avf-audio, on the main thread<br/>voices (Premium / Enhanced / default), speak / stop / pause / resume<br/>delegate → pair-speech events (start / finish / cancel)"]
-            RunnerRS["periodic_runner.rs (ADR 046)<br/>headless copilot -p child process, JSONL parser<br/>ok / failed / needs_input; kill process group<br/>runs pipeline steps, triage and prompt images"]
+            RunnerRS["periodic_runner.rs (ADR 046)<br/>headless copilot -p child process, JSONL parser<br/>ok / failed / needs_input; kill process group<br/>runs pipeline steps and prompt images"]
             DiffOrderRS["diff_order.rs (ADR 032)<br/>exact-file-set check<br/>file-set + content fingerprints<br/>freshness: current / content / files"]
             TopicsRS["topics.rs (ADR 063)<br/>topics, tags, repos, links, append-only topic_log<br/>triggers: every workstream has one topic<br/>one-time migration from lanes, after a backup"]
             HandoffRS["handoff.rs + session_fork.rs (ADR 063)<br/>plan (locked) → make (unlocked) → record (locked)<br/>start_prompts: first messages, handed over once<br/>agent_asks: briefs, full forks, Finish<br/>full fork: copies ~/.copilot/session-state/&lt;id&gt;, then checks it opens"]
-            PrInboxRS["pr_inbox.rs + pipeline_inbox.rs<br/>one app-lifetime polling worker, 120s<br/>repos = those PR reviews threads watch; each event → pr_event,<br/>recorded only when a thread took it (thread mutes)<br/>pipelines added by link, checked after PRs (ADR 038)<br/>pipeline_digest.rs: scheduled failure reports + step fetch (ADR 045, 047)<br/>pipeline_triage.rs: headless triage via periodic_runner,<br/>hidden worktrees, verdict, cap, cleanup (ADR 047)<br/>inbox_mute.rs: one gate for every Inbox writer<br/>az token + strict ADO HTTP targets<br/>reviewer/author search + deep poll (cap 25)<br/>diff engine: comments, votes, gates, closure"]
+            PrInboxRS["pr_inbox.rs + pipeline_inbox.rs<br/>one app-lifetime polling worker, 120s<br/>repos = those PR reviews threads watch; each event → pr_event,<br/>recorded only when a thread took it (thread mutes)<br/>ado_monitor.rs: pipelines = those ADO pipeline watch threads watch,<br/>failed runs → ado_run_failed batches, triage entries,<br/>each thread's own worktree kept at the tip (prepare hook)<br/>pipeline_digest.rs: failure reports on the thread's schedule + step fetch (ADR 045, 047)<br/>pipeline_triage.rs: triage entries + cleanup of old triage worktrees<br/>inbox_mute.rs: one gate for every Inbox writer<br/>az token + strict ADO HTTP targets<br/>reviewer/author search + deep poll (cap 25)<br/>diff engine: comments, votes, gates, closure"]
             AgentCliRS["agent_cli.rs<br/>workstreams agent ...<br/>JSON stdout / human stderr / exit codes"]
             DbRS["db.rs<br/>SQLite schema + WAL<br/>retires the ADR 066 tables once, after a backup"]
             FileSystemProvider["FileSystemProvider trait<br/>OS / InMemory impls"]
@@ -52,7 +52,7 @@ graph TB
 
     subgraph Storage["Persistence"]
         AppDB["workstreams.db<br/>(SQLite — workstreams, tiles, layouts, scrollback<br/>+ command_log audit/telemetry<br/>+ topics / tags / topic_log (ADR 063)<br/>+ start_prompts / agent_asks<br/>+ diff_orders<br/>+ diagram_boards / diagram_additions<br/>+ pair_boards (ADR 062)<br/>+ pipelines / pipeline_runs / pipeline_run_log<br/>+ pipeline_run_todo_history (ADR 064, 050))"]
-        PrInboxDB["workstreams.db inbox state<br/>pr_inbox_state / baselines / seen / events<br/>pipeline_watches / pipeline_events<br/>pipeline_digests / pipeline_digest_runs (ADR 045)<br/>pipeline_triages / pipeline_triage_starts (ADR 047)<br/>agent_messages / inbox_tombstones (ADR 041)<br/>read entries expire after 5 days, startup + hourly<br/>role-scoped baselines + per-PR sub-state<br/>account-scoped dedup + durable read state"]
+        PrInboxDB["workstreams.db inbox state<br/>pr_inbox_state / baselines / seen / events<br/>ado_pipelines / ado_watchers / pipeline_events<br/>pipeline_digests / pipeline_digest_runs (ADR 045)<br/>pipeline_triages (ADR 047)<br/>agent_messages / inbox_tombstones (ADR 041)<br/>read entries expire after 5 days, startup + hourly<br/>role-scoped baselines + per-PR sub-state<br/>account-scoped dedup + durable read state"]
         CopilotDB["~/.copilot/session-store.db<br/>(read-only enrichment)"]
         CopilotSessionDB["~/.copilot/session-state/&lt;id&gt;/session.db<br/>(bound session — file_comments, RW)"]
     end
@@ -93,7 +93,7 @@ graph TB
     App --> PrInboxUI
     Sidebar --> PrInboxUI
     PrInboxUI -- "Tauri: snapshot / read state / Stop tracking" --> PrInboxRS
-    AgentRegistryRS -- "inbox.list / read / mute / message / pipeline_* / triage / triage_cap / mute_all_*" --> PrInboxRS
+    AgentRegistryRS -- "inbox.list / read / mute / message / mute_all_*" --> PrInboxRS
     PrInboxRS -- "deliver_event (pr_event, repo) · mutes into the repo's thread" --> PipelinesRS
     App --> PlanningUI["Planning view (ADR 039)<br/>Sprint · Features · Plan sprint · Plan feature<br/>draft → Publish to ADO"]
     PlanningUI -- "Tauri: planning_*" --> PlanningRS["ado_planning.rs<br/>team link, WIQL + batch reads<br/>draft in settings; publish with test /rev"]

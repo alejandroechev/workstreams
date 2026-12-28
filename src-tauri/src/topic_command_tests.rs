@@ -68,7 +68,6 @@ fn ask(db: &Mutex<Connection>, cmd: &str, params: Value) -> Result<CommandOutcom
             db: &db,
             caller: Some(&caller),
             provisioner: Some(&Git),
-            pipelines: None,
             planning: None,
             prepared: None,
         },

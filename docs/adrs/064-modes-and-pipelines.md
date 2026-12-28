@@ -224,3 +224,22 @@ One task and Feature run:
   watch and records an event only when a thread took it; the PR inbox's repos
   are migrated into threads working in the repository itself, with the old
   global mutes in each and phone notices off.
+- Phase 4 (ADO pipelines and triage): `ado_monitor.rs` reads the pipelines
+  watched from ADO pipeline watch threads (`ado_watchers` keeps each thread's
+  no-replay point; `pipeline_watches` became the state-only `ado_pipelines`).
+  `pipeline_inbox` polls each watched pipeline once and delivers one
+  `ado_run_failed` event per failed run, the runs of one poll as one batch
+  (`pipeline_events::deliver_batch_to`). In failure-report mode,
+  `pipeline_digest` builds the report on the thread's `schedule` input (an
+  input kind validated like ADR 047 schedules) and delivers it as one event.
+  A prompt step may say `entry: triage`: its ISSUE or inconclusive answer
+  becomes the Inbox's triage entry (Fix in a new workstream = a branch-off
+  from the thread with the answer as its brief; Open thread). Before each
+  turn, a runtime `prepare` hook gives an ADO thread with a repo its own
+  long-lived worktree (made once, `monitor/<slug>`) and brings it to the
+  default branch's tip when clean, or notes in the prompt and log that it has
+  local changes. The Inbox keeps `pipeline_events`, `pipeline_digests` and
+  `pipeline_triages` as its views, written only for what a thread took. The
+  Pipelines dialog, the triage cap, the headless triages and the
+  `inbox.pipeline*` / `inbox.triage*` commands (now hints to `pipeline.*`)
+  are gone; old watches migrate into threads (`migrate_ado`).

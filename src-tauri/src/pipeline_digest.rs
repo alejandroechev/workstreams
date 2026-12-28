@@ -1,10 +1,12 @@
-//! The daily failure digest of Daily-failures pipelines (ADR 045).
+//! Failure reports (ADR 045, ADR 047; monitors as pipelines).
 //!
-//! A pipeline in Daily failures mode notifies no single run. Its runs are
-//! kept here instead, and once a day, at one global digest time, each such
-//! pipeline with at least one failed run since its previous digest gets one
-//! Inbox entry summarising them. Each failed run also gets the name of its
-//! failing step, from one ADO timeline request, capped per pipeline per day.
+//! A pipeline an ADO pipeline watch thread watches in Failure report mode
+//! notifies no single run. Its runs are kept here instead, and at each slot
+//! of the thread's schedule, a window with at least one failed run becomes
+//! one report: stored here (the Inbox's report view) and handed to the
+//! thread as an event, whose steps triage it or post it. Each failed run also
+//! gets the name of its failing step, from one ADO timeline request, capped
+//! per pipeline per day.
 //!
 //! Everything clock-dependent takes a [`Clock`], so tests drive time (DST
 //! days included) without waiting for it.
@@ -112,7 +114,7 @@ pub(crate) fn store_runs(
         db.execute(
             "INSERT INTO pipeline_digest_runs
             (watch_id,run_id,run_number,result,branch,trigger_label,finished_at,commit_sha,seen_at)
-            SELECT ?1,?2,?3,?4,?5,?6,?7,?8,strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM pipeline_watches
+            SELECT ?1,?2,?3,?4,?5,?6,?7,?8,strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM ado_pipelines
             WHERE id=?1 AND julianday(?7) > julianday(notify_after)
             AND NOT EXISTS (SELECT 1 FROM pipeline_digest_consumed c WHERE c.watch_id=?1 AND c.run_id=?2)
             ON CONFLICT(watch_id,run_id) DO UPDATE SET result=excluded.result,
@@ -355,32 +357,6 @@ pub fn stored_schedule(text: Option<&str>) -> Schedule {
         .unwrap_or_else(|| Schedule::parse(DEFAULT_SCHEDULE).expect("valid default"))
 }
 
-/// Sets a Failure-report pipeline's schedule; it applies from its next slot.
-pub fn set_schedule(db: &Connection, watch_id: &str, schedule: &Schedule) -> Result<(), String> {
-    let mode: Option<String> = db
-        .query_row(
-            "SELECT mode FROM pipeline_watches WHERE id=?1",
-            [watch_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    match mode.as_deref() {
-        None => Err("That pipeline isn't watched".into()),
-        Some("failure_report") => db
-            .execute(
-                "UPDATE pipeline_watches SET report_schedule=?2 WHERE id=?1",
-                params![watch_id, schedule.as_str()],
-            )
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
-        Some(_) => Err(
-            "A schedule can only be set for a pipeline in Failure report mode; switch its mode to failure_report first"
-                .into(),
-        ),
-    }
-}
-
 /// Moves Daily-failures pipelines (ADR 045) to Failure report, once: every 1
 /// day at the old global digest time (09:00 when none was set), keeping their
 /// window and kept runs; auto-investigate becomes triage. The global time is
@@ -428,21 +404,30 @@ pub fn period_label(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
 
 // ── Posting digests ─────────────────────────────────────────────────────
 
-/// What a due digest pass did for one pipeline.
+/// What a due report pass did for one pipeline.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Posted {
     pub digest_id: String,
     pub watch_id: String,
-    /// The headless triage started instead of posting it (ADR 047).
-    pub triage: Option<String>,
+    /// The thread runs the report started (the caller kicks them).
+    pub started: Vec<String>,
+    /// Whether the Inbox shows the report itself (a thread with triage off took it).
+    pub shown: bool,
 }
 
-/// Posts every report that is due: each Failure-report pipeline whose next
-/// slot (from its schedule, after its window began) has come gets one entry
-/// if it had a failed run in the window (at most the larger of 7 days and its
-/// period), and its next window starts now. While the Inbox is muted, a due
-/// report is dropped and its window still moves on. Returns the reports posted.
-pub fn run_due(db: &Connection, clock: &Clock) -> Result<Vec<Posted>, String> {
+/// Makes every report that is due: each pipeline with an open report window
+/// (a Failure-report thread watches it) whose next slot on its thread's
+/// schedule (the oldest such thread's) has come gets one report if it had a
+/// failed run in the window (at most the larger of 7 days and its period),
+/// handed to its Failure-report threads; and its next window starts now.
+/// While the Inbox is muted, a due report is dropped and its window still
+/// moves on. Returns the reports made.
+pub fn run_due(
+    db: &Connection,
+    session_root: &std::path::Path,
+    clock: &Clock,
+    notices: &mut Vec<crate::pipelines::Notice>,
+) -> Result<Vec<Posted>, String> {
     let now = clock.stamp();
     type Watch = (
         String,
@@ -453,7 +438,7 @@ pub fn run_due(db: &Connection, clock: &Clock) -> Result<Vec<Posted>, String> {
     );
     let watches: Vec<Watch> = {
         let mut stmt = db
-            .prepare("SELECT id, digest_since, report_schedule, covered_back_to, covered_at FROM pipeline_watches WHERE mode='failure_report' ORDER BY id")
+            .prepare("SELECT id, subject, digest_since, covered_back_to, covered_at FROM ado_pipelines WHERE digest_since IS NOT NULL ORDER BY id")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
@@ -464,25 +449,30 @@ pub fn run_due(db: &Connection, clock: &Clock) -> Result<Vec<Posted>, String> {
             .map_err(|e| e.to_string())?
     };
     let muted = crate::inbox_mute::is_muted_at(db, clock.now)?;
+    let watchers = crate::ado_monitor::watchers(db)?;
     let mut posted = Vec::new();
-    for (watch_id, since, schedule, covered, covered_at) in watches {
-        let Some(since) = since.as_deref().and_then(parse_time) else {
-            db.execute(
-                "UPDATE pipeline_watches SET digest_since=?2 WHERE id=?1",
-                params![watch_id, now],
-            )
-            .map_err(|e| e.to_string())?;
+    for (watch_id, subject, since, covered, covered_at) in watches {
+        let Some(subject) = subject else {
             continue;
         };
-        let schedule = stored_schedule(schedule.as_deref());
+        let Some(schedule) = watchers
+            .iter()
+            .find(|w| w.subject == subject && w.mode == crate::ado_monitor::Mode::FailureReport)
+            .map(|w| w.schedule.clone())
+        else {
+            continue;
+        };
+        let Some(since) = since.as_deref().and_then(parse_time) else {
+            continue;
+        };
         let next = schedule.next_slot(since, clock.zone);
         if next > clock.now {
             continue;
         }
         // Recovering missed slots (more than one passed, the app was closed):
         // the report covers at most the larger of 7 days and the period, and
-        // older runs are dropped unreported. A normal or deferred window keeps
-        // every run it holds.
+        // older runs are dropped unreported. A normal window keeps every run
+        // it holds.
         let oldest = (schedule.next_slot(next, clock.zone) <= clock.now)
             .then(|| clock.now - schedule.max_window());
         let window_start = oldest.map_or(since, |oldest| since.max(oldest));
@@ -507,41 +497,13 @@ pub fn run_due(db: &Connection, clock: &Clock) -> Result<Vec<Posted>, String> {
             })
             .collect();
         let failed = runs.iter().filter(|r| r.result == "failed").count();
-        // Triage on (ADR 047): the report goes to a headless triage instead,
-        // unless the rolling cap is reached (then it posts as usual). While a
-        // triage of the pipeline still runs, the slot posts and starts
-        // nothing, and its runs wait for the next one.
-        let mut triaged = false;
-        if !muted && failed > 0 {
-            // While any triage of this ADO pipeline runs (automatic or Triage
-            // now), the slot posts and starts nothing; its runs wait.
-            let admitted = if crate::pipeline_triage::running_for(&tx, &watch_id)? {
-                crate::pipeline_triage::Admit::Running
-            } else if crate::pipeline_triage::is_on(&tx, &watch_id)? {
-                crate::pipeline_triage::admit(&tx, &watch_id, true, clock)?
-            } else {
-                crate::pipeline_triage::Admit::Cap
-            };
-            match admitted {
-                crate::pipeline_triage::Admit::Running => {
-                    tx.execute(
-                        "UPDATE pipeline_watches SET digest_since=?2 WHERE id=?1",
-                        params![watch_id, now],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    tx.commit().map_err(|e| e.to_string())?;
-                    continue;
-                }
-                crate::pipeline_triage::Admit::Go => triaged = true,
-                crate::pipeline_triage::Admit::Cap => {}
-            }
-        }
+        let mut made = None;
         if muted || failed == 0 {
             drop_undigested(&tx, &watch_id)?;
         } else {
             let id = uuid::Uuid::new_v4().to_string();
             let newest = runs.last().map(|r| r.result.clone()).unwrap_or_default();
-            // A run seen only after the previous digest (it finished just
+            // A run seen only after the previous report (it finished just
             // before it) is counted here, and the window shown covers it.
             let window_start = runs
                 .iter()
@@ -562,32 +524,37 @@ pub fn run_due(db: &Connection, clock: &Clock) -> Result<Vec<Posted>, String> {
                 .map_err(|e| e.to_string())?;
             }
             drop_undigested(&tx, &watch_id)?;
-            let triage = if triaged {
-                let report = digest_by_id(&tx, &id)?.ok_or("The report was not stored")?;
-                let triage =
-                    crate::pipeline_triage::insert(&tx, &watch_id, &report, "report", true, clock)?;
-                // Not in the Inbox: the triage carries it. Read, so retention expires it.
-                tx.execute(
-                    "UPDATE pipeline_digests SET triage_id=?2, is_read=1 WHERE id=?1",
-                    params![id, triage],
-                )
-                .map_err(|e| e.to_string())?;
-                Some(triage)
-            } else {
-                None
-            };
-            posted.push(Posted {
-                digest_id: id,
-                watch_id: watch_id.clone(),
-                triage,
-            });
+            made = Some(id);
         }
         tx.execute(
-            "UPDATE pipeline_watches SET digest_since=?2 WHERE id=?1",
+            "UPDATE ado_pipelines SET digest_since=?2 WHERE id=?1",
             params![watch_id, now],
         )
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
+        let Some(id) = made else {
+            continue;
+        };
+        let report = digest_by_id(db, &id)?.ok_or("The report was not stored")?;
+        let (started, shown) =
+            crate::ado_monitor::deliver_report(db, session_root, &subject, &report, notices)?;
+        if shown {
+            notices.push(crate::pipelines::Notice::Inbox);
+        } else {
+            // Only its thread's triage speaks for it: not in the Inbox. Read,
+            // so retention expires it.
+            db.execute(
+                "UPDATE pipeline_digests SET triage_id='thread', is_read=1 WHERE id=?1",
+                [&id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        posted.push(Posted {
+            digest_id: id,
+            watch_id,
+            started,
+            shown,
+        });
     }
     Ok(posted)
 }
@@ -796,8 +763,8 @@ pub fn failing_step(timeline: &serde_json::Value) -> Option<String> {
 
 /// Fetches the failing step of each of a pipeline's failed runs that has a
 /// fetch slot and no step yet: one timeline request per run, without the
-/// database lock. Before each request the pipeline must still be watched in
-/// Daily failures, and the run must fit the day's budget: at most
+/// database lock. Before each request the pipeline must still have an open
+/// report window, and the run must fit the day's budget: at most
 /// [`FETCHES_PER_DAY`] distinct runs per pipeline per local day, retries
 /// carried over from earlier days included (what doesn't fit waits for a
 /// later day). A failed request leaves the run waiting; a fetched run is
@@ -869,8 +836,8 @@ pub(crate) fn fetch_steps(
     }
 }
 
-/// Whether a timeline request for `run_id` may go out now: the pipeline is
-/// still watched in Daily failures, and the run was already asked for today
+/// Whether a timeline request for `run_id` may go out now: the pipeline still
+/// has an open report window, and the run was already asked for today
 /// or today has room for one more distinct run. Records it when it may.
 fn reserve_request(
     db: &Connection,
@@ -880,7 +847,7 @@ fn reserve_request(
 ) -> Result<bool, String> {
     let daily: bool = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pipeline_watches WHERE id=?1 AND mode='failure_report')",
+            "SELECT EXISTS(SELECT 1 FROM ado_pipelines WHERE id=?1 AND digest_since IS NOT NULL)",
             [watch_id],
             |r| r.get(0),
         )
@@ -907,16 +874,6 @@ fn reserve_request(
         params![watch_id, run_id, day],
     )
     .map(|_| true)
-    .map_err(|e| e.to_string())
-}
-
-/// Forgets one buffered run: it will never be in a digest.
-pub(crate) fn drop_run(db: &Connection, watch_id: &str, run_id: u64) -> Result<(), String> {
-    db.execute(
-        "UPDATE pipeline_digest_runs SET digest_id='dropped' WHERE watch_id=?1 AND run_id=?2 AND digest_id IS NULL",
-        params![watch_id, run_id],
-    )
-    .map(|_| ())
     .map_err(|e| e.to_string())
 }
 
@@ -970,56 +927,55 @@ fn runs_where(db: &Connection, condition: &str, key: &str) -> Result<Vec<KeptRun
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::pipeline_inbox::{self as inbox, PipelineMode, ResolvedPipeline};
+    use crate::pipeline_inbox::{self as inbox};
 
-    pub(crate) fn db() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        crate::db::init_db(&conn).unwrap();
-        conn
+    pub(crate) use crate::ado_monitor::tests::{db, run, target, watch};
+    use crate::ado_monitor::tests::{set_input, thread_of};
+    use crate::ado_monitor::Mode as PipelineMode;
+    use std::path::Path;
+
+    /// A report thread's schedule (its `schedule` input).
+    fn set_schedule(db: &Connection, state: &str, schedule: &Schedule) -> Result<(), String> {
+        set_input(db, &thread_of(db, state), "schedule", &schedule.as_str());
+        Ok(())
     }
 
-    pub(crate) fn watch(db: &Connection, id: u64, name: &str, mode: PipelineMode) -> String {
-        let p = inbox::add(
+    /// [`super::run_due`] with no session folder and the notices dropped.
+    pub(crate) fn run_due(db: &Connection, clock: &Clock) -> Result<Vec<Posted>, String> {
+        super::run_due(db, Path::new("/nonexistent"), clock, &mut vec![])
+    }
+
+    fn apply_on(
+        db: &Connection,
+        target: &inbox::PipelineTarget,
+        runs: &[Run],
+        day: &str,
+    ) -> Result<Vec<String>, String> {
+        inbox::apply_runs_on(
             db,
-            &ResolvedPipeline {
-                organization: "skype".into(),
-                project_id: "proj".into(),
-                project_name: "SCC".into(),
-                definition_id: id,
-                name: name.into(),
-                repository: None,
-                default_branch: Some("main".into()),
-            },
-            Some(mode),
+            Path::new("/nonexistent"),
+            target,
+            runs,
+            day,
+            &mut vec![],
         )
-        .unwrap();
-        db.execute(
-            "UPDATE pipeline_watches SET notify_after='2026-01-01T00:00:00.000Z' WHERE id=?1",
-            [&p.id],
-        )
-        .unwrap();
-        p.id
     }
 
-    pub(crate) fn run(id: u64, result: &str, finished: &str) -> Run {
-        Run {
-            id,
-            number: format!("2026.{id}"),
-            result: result.into(),
-            branch: "main".into(),
-            trigger: "Scheduled".into(),
-            finished_at: finished.into(),
-            repository: None,
-            commit: format!("sha{id}"),
-        }
+    fn check(
+        db: &std::sync::Mutex<Connection>,
+        http: Result<&dyn crate::pr_inbox::JsonTransport, &str>,
+        targets: &[inbox::PipelineTarget],
+    ) {
+        inbox::check_all(db, Path::new("/nonexistent"), http, targets)
     }
 
-    pub(crate) fn target(db: &Connection, id: &str) -> inbox::PipelineTarget {
-        inbox::targets(db)
-            .unwrap()
-            .into_iter()
-            .find(|t| t.id == id)
-            .unwrap()
+    fn check_on(
+        db: &std::sync::Mutex<Connection>,
+        http: Result<&dyn crate::pr_inbox::JsonTransport, &str>,
+        targets: &[inbox::PipelineTarget],
+        day: &dyn Fn() -> String,
+    ) {
+        inbox::check_all_on(db, Path::new("/nonexistent"), http, targets, day)
     }
 
     #[test]
@@ -1036,8 +992,8 @@ pub(crate) mod tests {
             feature,
             run(5, "failed", "2025-12-31T23:00:00Z"),
         ];
-        inbox::apply_runs_on(&db, &target(&db, &daily), &runs, "2026-03-01").unwrap();
-        inbox::apply_runs_on(&db, &target(&db, &failures), &runs[..1], "2026-03-01").unwrap();
+        apply_on(&db, &target(&db, &daily), &runs, "2026-03-01").unwrap();
+        apply_on(&db, &target(&db, &failures), &runs[..1], "2026-03-01").unwrap();
         let kept = undigested(&db, &daily).unwrap();
         assert_eq!(
             kept.iter()
@@ -1067,59 +1023,8 @@ pub(crate) mod tests {
             "only the Failures pipeline notifies"
         );
         // Seen again: nothing doubles.
-        inbox::apply_runs_on(&db, &target(&db, &daily), &runs, "2026-03-01").unwrap();
+        apply_on(&db, &target(&db, &daily), &runs, "2026-03-01").unwrap();
         assert_eq!(undigested(&db, &daily).unwrap().len(), 3);
-    }
-
-    #[test]
-    fn entering_or_leaving_daily_failures_drops_kept_runs_and_removal_forgets_them() {
-        let db = db();
-        let daily = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
-        let since = |db: &Connection| -> Option<String> {
-            db.query_row(
-                "SELECT digest_since FROM pipeline_watches WHERE id=?1",
-                [&daily],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        assert!(
-            since(&db).is_some(),
-            "added in Daily failures: its window starts now"
-        );
-        let t = target(&db, &daily);
-        inbox::apply_runs_on(
-            &db,
-            &t,
-            &[run(1, "failed", "2026-03-01T08:00:00Z")],
-            "2026-03-01",
-        )
-        .unwrap();
-        inbox::set_mode(&db, &daily, PipelineMode::Failures).unwrap();
-        assert!(undigested(&db, &daily).unwrap().is_empty());
-        assert!(since(&db).is_none());
-        inbox::set_mode(&db, &daily, PipelineMode::FailureReport).unwrap();
-        assert!(since(&db).is_some());
-        db.execute(
-            "UPDATE pipeline_watches SET notify_after='2026-01-01T00:00:00.000Z'",
-            [],
-        )
-        .unwrap();
-        let t = target(&db, &daily);
-        inbox::apply_runs_on(
-            &db,
-            &t,
-            &[run(2, "failed", "2026-03-01T09:00:00Z")],
-            "2026-03-01",
-        )
-        .unwrap();
-        inbox::remove(&db, &daily).unwrap();
-        let left: i64 = db
-            .query_row("SELECT COUNT(*) FROM pipeline_digest_runs", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(left, 0);
     }
 
     /// Serves each pipeline's runs and each run's timeline, and counts requests.
@@ -1209,7 +1114,7 @@ pub(crate) mod tests {
         let conn = db();
         let daily = watch(&conn, 1, "CI-Main", PipelineMode::FailureReport);
         watch(&conn, 2, "Failures", PipelineMode::Failures);
-        watch(&conn, 3, "Both", PipelineMode::Both);
+        watch(&conn, 3, "Both", PipelineMode::Failures);
         let mut runs = std::collections::HashMap::new();
         runs.insert(1, wire_runs(1..=25, "failed"));
         runs.insert(2, wire_runs(101..=103, "failed"));
@@ -1222,7 +1127,7 @@ pub(crate) mod tests {
         };
         let all = inbox::targets(&conn).unwrap();
         let shared = std::sync::Mutex::new(conn);
-        inbox::check_all(&shared, Ok(&ado), &all);
+        check(&shared, Ok(&ado), &all);
         let first = ado.timeline_requests();
         assert_eq!(first.len(), 20, "{first:?}");
         assert!(
@@ -1249,9 +1154,9 @@ pub(crate) mod tests {
                 (Some("Integration tests"), "fetched")
             );
         }
-        inbox::check_all(&shared, Ok(&ado), &all);
+        check(&shared, Ok(&ado), &all);
         assert_eq!(ado.timeline_requests().len(), 21, "one retry");
-        inbox::check_all(&shared, Ok(&ado), &all);
+        check(&shared, Ok(&ado), &all);
         assert_eq!(ado.timeline_requests().len(), 21, "never fetched twice");
         let conn = shared.lock().unwrap();
         let retried = undigested(&conn, &daily)
@@ -1290,86 +1195,6 @@ pub(crate) mod tests {
     }
 
     // ── Migrating Daily failures (US-3) ──
-
-    /// AT-3b: a database from before Failure report, started twice: Daily
-    /// failures becomes every 1 day at the old global time, auto-investigate
-    /// becomes triage, kept runs stay, and the second start changes nothing.
-    #[test]
-    fn daily_failures_migrates_once_to_failure_report_at_the_old_time() {
-        let db = db();
-        let a = watch(&db, 1, "A", PipelineMode::Failures);
-        let b = watch(&db, 2, "B", PipelineMode::Failures);
-        watch(&db, 3, "C", PipelineMode::Both);
-        // The schema before this change.
-        db.execute_batch(
-            "ALTER TABLE pipeline_watches DROP COLUMN report_schedule;
-            ALTER TABLE pipeline_watches DROP COLUMN triage;",
-        )
-        .unwrap();
-        db.execute_batch(&format!(
-            "UPDATE pipeline_watches SET mode='daily_failures', digest_since='2026-03-01T12:00:00.000Z' WHERE id IN ('{a}','{b}');
-            UPDATE pipeline_watches SET auto_investigate='digest' WHERE id='{a}';
-            INSERT INTO settings (key, value) VALUES ('pipeline_digest_time', '08:30');"
-        ))
-        .unwrap();
-        for n in 1..=3 {
-            db.execute(
-                "INSERT INTO pipeline_digest_runs (watch_id,run_id,run_number,result,branch,trigger_label,finished_at,seen_at)
-                VALUES (?1, ?2, 'n', 'failed', 'main', 'x', '2026-03-01T13:00:00Z', 'x')",
-                params![a, n],
-            )
-            .unwrap();
-        }
-        type Row = (String, String, Option<String>, String, Option<String>);
-        let state = |db: &Connection| -> Vec<Row> {
-            let mut stmt = db
-                .prepare("SELECT name, mode, report_schedule, triage, digest_since FROM pipeline_watches ORDER BY name")
-                .unwrap();
-            stmt.query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
-        };
-        crate::db::init_db(&db).unwrap();
-        let first = state(&db);
-        let window = Some("2026-03-01T12:00:00.000Z".to_string());
-        assert_eq!(
-            first[..2],
-            [
-                (
-                    "A".into(),
-                    "failure_report".into(),
-                    Some("days:1@08:30".into()),
-                    "on".into(),
-                    window.clone()
-                ),
-                (
-                    "B".into(),
-                    "failure_report".into(),
-                    Some("days:1@08:30".into()),
-                    "off".into(),
-                    window
-                ),
-            ]
-        );
-        assert_eq!((first[2].1.as_str(), first[2].2.as_deref()), ("both", None));
-        assert_eq!(undigested(&db, &a).unwrap().len(), 3, "kept runs stay");
-        crate::db::init_db(&db).unwrap();
-        assert_eq!(state(&db), first, "the second start changes nothing");
-        assert_eq!(undigested(&db, &a).unwrap().len(), 3);
-        // Without a stored time, 09:00.
-        let db = super::tests::db();
-        let d = watch(&db, 4, "D", PipelineMode::Failures);
-        db.execute(
-            "UPDATE pipeline_watches SET mode='daily_failures' WHERE id=?1",
-            [&d],
-        )
-        .unwrap();
-        crate::db::init_db(&db).unwrap();
-        assert_eq!(state(&db)[0].2.as_deref(), Some("days:1@09:00"));
-    }
 
     // ── Report schedules ──
 
@@ -1629,7 +1454,7 @@ pub(crate) mod tests {
         let h = watch(&conn, 1, "H", PipelineMode::FailureReport);
         set_schedule(&conn, &h, &Schedule::parse("4h").unwrap()).unwrap();
         conn.execute(
-            "UPDATE pipeline_watches SET digest_since='2026-03-02T11:00:00.000Z' WHERE id=?1",
+            "UPDATE ado_pipelines SET digest_since='2026-03-02T11:00:00.000Z' WHERE id=?1",
             [&h],
         )
         .unwrap();
@@ -1646,7 +1471,7 @@ pub(crate) mod tests {
         };
         // The first check reaches 11 pages back: not the window's start.
         let all = inbox::targets(&shared.lock().unwrap()).unwrap();
-        inbox::check_all_on(&shared, Ok(&ado), &all, &|| "2026-03-03".to_string());
+        check_on(&shared, Ok(&ado), &all, &|| "2026-03-03".to_string());
         assert_eq!(*ado.asked.lock().unwrap(), 11);
         {
             let conn = shared.lock().unwrap();
@@ -1656,7 +1481,7 @@ pub(crate) mod tests {
             );
             let since: String = conn
                 .query_row(
-                    "SELECT digest_since FROM pipeline_watches WHERE id=?1",
+                    "SELECT digest_since FROM ado_pipelines WHERE id=?1",
                     [&h],
                     |r| r.get(0),
                 )
@@ -1668,7 +1493,7 @@ pub(crate) mod tests {
         }
         // The next check carries on from there and reaches it.
         let all = inbox::targets(&shared.lock().unwrap()).unwrap();
-        inbox::check_all_on(&shared, Ok(&ado), &all, &|| "2026-03-03".to_string());
+        check_on(&shared, Ok(&ado), &all, &|| "2026-03-03".to_string());
         {
             let conn = shared.lock().unwrap();
             assert_eq!(run_due(&conn, &restart).unwrap().len(), 1);
@@ -1678,7 +1503,7 @@ pub(crate) mod tests {
         // Covered: a later check asks one page.
         *ado.asked.lock().unwrap() = 0;
         let all = inbox::targets(&shared.lock().unwrap()).unwrap();
-        inbox::check_all_on(&shared, Ok(&ado), &all, &|| "2026-03-03".to_string());
+        check_on(&shared, Ok(&ado), &all, &|| "2026-03-03".to_string());
         assert_eq!(*ado.asked.lock().unwrap(), 1);
     }
 
@@ -1707,84 +1532,6 @@ pub(crate) mod tests {
             vec![1]
         );
         assert_eq!(report.window_start, "2026-03-30T12:00:00.000Z");
-    }
-
-    /// r1-f2: runs held while a triage ran are reported at a later slot,
-    /// however old.
-    #[test]
-    fn a_deferred_week_reports_its_older_runs() {
-        let db = db();
-        let zone = TestZone::fixed(-3);
-        let w = watch(&db, 1, "W", PipelineMode::FailureReport);
-        set_schedule(&db, &w, &Schedule::parse("weekly:mon@09:00").unwrap()).unwrap();
-        since(&db, &w, "2026-03-02T12:00:00.000Z");
-        finish(&db, &w, &[run(1, "failed", "2026-03-02T13:00:00Z")]);
-        let manual =
-            crate::pipeline_triage::begin_now(&db, &w, &local_clock(&zone, "2026-03-02 11:00"))
-                .unwrap();
-        assert!(run_due(&db, &local_clock(&zone, "2026-03-09 09:00"))
-            .unwrap()
-            .is_empty());
-        db.execute(
-            "UPDATE pipeline_triages SET status='no_issue' WHERE id=?1",
-            [&manual],
-        )
-        .unwrap();
-        assert_eq!(
-            run_due(&db, &local_clock(&zone, "2026-03-16 09:00"))
-                .unwrap()
-                .len(),
-            1
-        );
-        let report = &digests(&db).unwrap()[0];
-        assert_eq!(
-            report.runs.iter().map(|r| r.run_id).collect::<Vec<_>>(),
-            vec![1]
-        );
-        assert!(parse_time(&report.window_start).unwrap() <= at("2026-03-02T13:00:00Z"));
-    }
-
-    #[test]
-    fn the_schedule_is_only_set_in_failure_report_and_shown_on_the_row() {
-        let db = db();
-        let report = watch(&db, 1, "CI", PipelineMode::FailureReport);
-        let other = watch(&db, 2, "B", PipelineMode::Failures);
-        let row = |id: &str| {
-            inbox::list(&db)
-                .unwrap()
-                .into_iter()
-                .find(|p| p.id == id)
-                .unwrap()
-        };
-        assert_eq!(
-            row(&report).report_schedule.as_deref(),
-            Some("days:1@09:00")
-        );
-        assert_eq!(
-            row(&report).schedule_label.as_deref(),
-            Some("every day at 09:00")
-        );
-        set_schedule(
-            &db,
-            &report,
-            &Schedule::parse("weekly:mon,thu@09:00").unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            row(&report).schedule_label.as_deref(),
-            Some("Mon, Thu at 09:00")
-        );
-        let refused = set_schedule(&db, &other, &Schedule::parse("4h").unwrap()).unwrap_err();
-        assert!(refused.contains("Failure report"), "{refused}");
-        assert_eq!(row(&other).schedule_label, None);
-        inbox::set_mode_with(
-            &db,
-            &other,
-            PipelineMode::FailureReport,
-            Some(&Schedule::parse("2d@07:15").unwrap()),
-        )
-        .unwrap();
-        assert_eq!(row(&other).report_schedule.as_deref(), Some("days:2@07:15"));
     }
 
     // ── The digest ──
@@ -1846,7 +1593,7 @@ pub(crate) mod tests {
 
     pub(crate) fn since(db: &Connection, id: &str, text: &str) {
         db.execute(
-            "UPDATE pipeline_watches SET digest_since=?2, notify_after='2020-01-01T00:00:00.000Z',
+            "UPDATE ado_pipelines SET digest_since=?2, notify_after='2020-01-01T00:00:00.000Z',
             covered_back_to='1970-01-01T00:00:00.000Z', covered_at='9999-12-31T00:00:00.000Z' WHERE id=?1",
             params![id, text],
         )
@@ -1854,7 +1601,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn finish(db: &Connection, id: &str, runs: &[Run]) {
-        inbox::apply_runs_on(db, &target(db, id), runs, "2026-03-02").unwrap();
+        apply_on(db, &target(db, id), runs, "2026-03-02").unwrap();
     }
 
     /// AT-2: one entry per failing pipeline, counts and states, nothing for a
@@ -2094,14 +1841,14 @@ pub(crate) mod tests {
         let failures = watch(&db, 1, "CI", PipelineMode::Failures);
         let daily = watch(&db, 2, "Daily", PipelineMode::FailureReport);
         crate::inbox_mute::mute_at(&db, None, at("2026-03-01T10:00:00Z")).unwrap();
-        inbox::apply_runs_on(
+        apply_on(
             &db,
             &target(&db, &failures),
             &[run(1, "failed", "2026-03-01T11:00:00Z")],
             "2026-03-01",
         )
         .unwrap();
-        inbox::apply_runs_on(
+        apply_on(
             &db,
             &target(&db, &daily),
             &[run(2, "failed", "2026-03-01T11:00:00Z")],
@@ -2116,7 +1863,7 @@ pub(crate) mod tests {
             "the last result still shows"
         );
         crate::inbox_mute::unmute_at(&db, at("2026-03-01T12:00:00Z")).unwrap();
-        inbox::apply_runs_on(
+        apply_on(
             &db,
             &target(&db, &failures),
             &[run(1, "failed", "2026-03-01T11:00:00Z")],
@@ -2127,7 +1874,7 @@ pub(crate) mod tests {
             inbox::items(&db).unwrap().is_empty(),
             "no replay after unmuting"
         );
-        inbox::apply_runs_on(
+        apply_on(
             &db,
             &target(&db, &failures),
             &[run(3, "failed", "2026-03-01T12:30:00Z")],
@@ -2160,16 +1907,16 @@ pub(crate) mod tests {
         };
         let shared = std::sync::Mutex::new(conn);
         let all = inbox::targets(&shared.lock().unwrap()).unwrap();
-        inbox::check_all_on(&shared, Ok(&ado), &all, &|| "2026-03-01".to_string());
+        check_on(&shared, Ok(&ado), &all, &|| "2026-03-01".to_string());
         assert_eq!(ado.timeline_requests().len(), 20);
         ado.runs.insert(1, wire_runs_on(21..=40, "2026-03-02"));
         ado.asked.lock().unwrap().clear();
-        inbox::check_all_on(&shared, Ok(&ado), &all, &|| "2026-03-02".to_string());
-        inbox::check_all_on(&shared, Ok(&ado), &all, &|| "2026-03-02".to_string());
+        check_on(&shared, Ok(&ado), &all, &|| "2026-03-02".to_string());
+        check_on(&shared, Ok(&ado), &all, &|| "2026-03-02".to_string());
         let day2: std::collections::HashSet<u64> = ado.timeline_requests().into_iter().collect();
         assert_eq!(day2.len(), 20, "{day2:?}");
         ado.asked.lock().unwrap().clear();
-        inbox::check_all_on(&shared, Ok(&ado), &all, &|| "2026-03-03".to_string());
+        check_on(&shared, Ok(&ado), &all, &|| "2026-03-03".to_string());
         assert!(
             !ado.timeline_requests().is_empty(),
             "what waited is asked on a later day"
@@ -2185,7 +1932,7 @@ pub(crate) mod tests {
         // 20 asked yesterday already; the poll starts at 23:59.
         for run in 1001..=1020 {
             conn.execute(
-                "INSERT INTO pipeline_step_requests (watch_id, run_id, day) SELECT id, ?1, '2026-03-01' FROM pipeline_watches",
+                "INSERT INTO pipeline_step_requests (watch_id, run_id, day) SELECT id, ?1, '2026-03-01' FROM ado_pipelines",
                 [run],
             )
             .unwrap();
@@ -2209,7 +1956,7 @@ pub(crate) mod tests {
             }
             .to_string()
         };
-        inbox::check_all_on(&shared, Ok(&ado), &all, &day);
+        check_on(&shared, Ok(&ado), &all, &day);
         let asked = ado.timeline_requests().len();
         assert_eq!(
             asked, 20,
@@ -2240,7 +1987,7 @@ pub(crate) mod tests {
         };
         let shared = std::sync::Mutex::new(conn);
         let all = inbox::targets(&shared.lock().unwrap()).unwrap();
-        inbox::check_all_on(&shared, Ok(&ado), &all, &|| "2026-03-01".to_string());
+        check_on(&shared, Ok(&ado), &all, &|| "2026-03-01".to_string());
         assert_eq!(ado.timeline_requests().len(), 2);
         {
             let conn = shared.lock().unwrap();
@@ -2252,12 +1999,13 @@ pub(crate) mod tests {
                     .len(),
                 1
             );
-            inbox::set_mode(&conn, &id, PipelineMode::Failures).unwrap();
+            set_input(&conn, &thread_of(&conn, &id), "mode", "failures");
+            crate::ado_monitor::sync(&conn).unwrap();
         }
         // The old target (revision) and a fresh one both ask nothing more.
-        inbox::check_all_on(&shared, Ok(&ado), &all, &|| "2026-03-02".to_string());
+        check_on(&shared, Ok(&ado), &all, &|| "2026-03-02".to_string());
         let fresh = inbox::targets(&shared.lock().unwrap()).unwrap();
-        inbox::check_all_on(&shared, Ok(&ado), &fresh, &|| "2026-03-02".to_string());
+        check_on(&shared, Ok(&ado), &fresh, &|| "2026-03-02".to_string());
         assert_eq!(ado.timeline_requests().len(), 2);
     }
 
@@ -2280,14 +2028,14 @@ pub(crate) mod tests {
         // Restarted Tuesday 10:00 local: the first check sees a run from 08:30.
         let restart = local_clock(&zone, "2026-03-03 10:00");
         let late = run(5, "failed", "2026-03-03T11:30:00Z");
-        inbox::apply_runs_on(
+        apply_on(
             &db,
             &target(&db, &failures),
             std::slice::from_ref(&late),
             "2026-03-03",
         )
         .unwrap();
-        inbox::apply_runs_on(&db, &target(&db, &daily), &[late], "2026-03-03").unwrap();
+        apply_on(&db, &target(&db, &daily), &[late], "2026-03-03").unwrap();
         assert!(!crate::inbox_mute::is_muted_at(&db, restart.now).unwrap());
         assert_eq!(
             inbox::items(&db).unwrap().len(),
@@ -2358,56 +2106,19 @@ pub(crate) mod tests {
         );
     }
 
-    /// r2-f8: narrowing the branch scope drops buffered runs now out of scope.
-    #[test]
-    fn narrowing_the_branch_scope_drops_buffered_out_of_scope_runs() {
-        let db = db();
-        let zone = TestZone::fixed(-3);
-        let ci = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
-        inbox::set_branches(&db, &ci, inbox::BranchScope::All).unwrap();
-        since(&db, &ci, "2026-03-01T12:00:00.000Z");
-        let mut feature = run(1, "failed", "2026-03-01T15:00:00Z");
-        feature.branch = "feature/x".into();
-        finish(
-            &db,
-            &ci,
-            &[feature, run(2, "failed", "2026-03-01T16:00:00Z")],
-        );
-        assert_eq!(undigested(&db, &ci).unwrap().len(), 2);
-        inbox::set_branches(&db, &ci, inbox::BranchScope::Default).unwrap();
-        assert_eq!(
-            undigested(&db, &ci)
-                .unwrap()
-                .iter()
-                .map(|r| r.run_id)
-                .collect::<Vec<_>>(),
-            vec![2]
-        );
-        since(&db, &ci, "2026-03-01T12:00:00.000Z");
-        run_due(&db, &local_clock(&zone, "2026-03-02 09:00")).unwrap();
-        assert_eq!(
-            digests(&db).unwrap()[0]
-                .runs
-                .iter()
-                .map(|r| r.run_id)
-                .collect::<Vec<_>>(),
-            vec![2]
-        );
-    }
-
     #[test]
     fn a_retried_run_takes_its_new_result_until_a_digest_covers_it() {
         let db = db();
         let daily = watch(&db, 1, "CI-Main", PipelineMode::FailureReport);
         let t = target(&db, &daily);
-        inbox::apply_runs_on(
+        apply_on(
             &db,
             &t,
             &[run(7, "succeeded", "2026-03-01T08:00:00Z")],
             "2026-03-01",
         )
         .unwrap();
-        inbox::apply_runs_on(
+        apply_on(
             &db,
             &t,
             &[run(7, "failed", "2026-03-01T09:00:00Z")],
@@ -2429,7 +2140,7 @@ pub(crate) mod tests {
         let runs: Vec<Run> = (1..=25)
             .map(|i| run(i, "failed", &format!("2026-03-01T08:{i:02}:00Z")))
             .collect();
-        inbox::apply_runs_on(&db, &t, &runs, "2026-03-01").unwrap();
+        apply_on(&db, &t, &runs, "2026-03-01").unwrap();
         let states: Vec<String> = undigested(&db, &daily)
             .unwrap()
             .into_iter()
@@ -2438,7 +2149,7 @@ pub(crate) mod tests {
         assert_eq!(states.iter().filter(|s| *s == "pending").count(), 20);
         assert_eq!(states.iter().filter(|s| *s == "not_fetched").count(), 5);
         // A new local day has slots again.
-        inbox::apply_runs_on(
+        apply_on(
             &db,
             &t,
             &[run(26, "failed", "2026-03-02T08:00:00Z")],

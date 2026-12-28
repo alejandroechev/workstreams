@@ -3,6 +3,7 @@ import { EVENT_SOURCE_LABELS, eventSubject, mainInput, type TemplateEntry, type 
 import { chooseTemplate, whenChoices, WHEN_LABELS, type PipelineSetup } from "../../domain/pipeline-setup";
 import { inputStyle } from "../../schedules/styles";
 import { FrequencyFields } from "./FrequencyFields";
+import { parseSchedule, scheduleLabel } from "../../domain/pipeline-digest";
 
 interface Props {
   templates: TemplateEntry[];
@@ -128,7 +129,7 @@ export function PipelineSetupForm({ templates, value, onChange, startFrom = fals
   );
 }
 
-/** One input: a choice, a repository, a secret, or text. */
+/** One input: a choice, a repository, a failure report's schedule, a secret, or text. */
 function InputField({ input, value, onChange, projects }: { input: TemplateInput; value: string; onChange: (text: string) => void; projects?: Array<{ id: string; name: string }> }) {
   const testId = `pipeline-input-${input.id}`;
   if (input.options) {
@@ -144,6 +145,20 @@ function InputField({ input, value, onChange, projects }: { input: TemplateInput
         <option value="">Choose a repository</option>
         {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
       </select>
+    );
+  }
+  if (input.kind === "schedule") {
+    const read = value.trim() ? parseSchedule(value) : null;
+    return (
+      <span style={{ display: "inline-flex", gap: 8, alignItems: "center", flex: 1 }}>
+        <input data-testid={testId} type="text" value={value} placeholder="4h, 2d@09:00 or weekly:mon,thu@09:00" onChange={(e) => onChange(e.target.value)}
+          onKeyDown={(e) => e.stopPropagation()} style={inputStyle} />
+        {read && (
+          <span data-testid={`${testId}-label`} style={{ fontSize: 11, color: read.ok ? "#a6adc8" : "#f38ba8" }}>
+            {read.ok ? scheduleLabel(read.value) : read.error}
+          </span>
+        )}
+      </span>
     );
   }
   if (input.multiline) {

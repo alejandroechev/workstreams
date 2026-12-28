@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { MemoryBackend } from "../memory-backend";
 import type { PrInboxItem } from "../../domain/pr-inbox";
 
-const EMPTY = { items: [], repos: [], pipelines: [], pipeline_items: [], agent_messages: [], pipeline_digests: [], pipeline_triages: [], triage_cap: 10, mute: { muted: false, until: null } };
+const EMPTY = { items: [], repos: [], pipelines: [], pipeline_items: [], agent_messages: [], pipeline_digests: [], pipeline_triages: [], mute: { muted: false, until: null } };
 
 const event = (id: string, projectId: string, over: Partial<PrInboxItem> = {}): PrInboxItem => ({
   id, project_id: projectId, repo_name: "Repo", pr_id: 3, kind: "comment", title: "Review this", summary: "Ana commented: nit",

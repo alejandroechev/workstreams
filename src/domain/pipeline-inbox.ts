@@ -1,27 +1,11 @@
 import { countUnreadPrs, parseAdoRemote, type PrInboxItem } from "./pr-inbox";
-import type { TriageBrief, TriageSetting } from "./pipeline-triage";
 
 /**
- * Which finished runs of a watched pipeline notify (ADR 038). Mirrors the
- * native `PipelineMode`. Failure report notifies no single run: failed runs
- * are kept for one report entry per pipeline at each slot of its own
- * schedule (ADR 047).
+ * The ADO pipeline poller's view (ADR 038, monitors as pipelines): which
+ * pipelines ADO pipeline watch threads watch, as last polled, and the failed
+ * runs threads with triage off keep in the Inbox. Mirrors
+ * `src-tauri/src/pipeline_inbox.rs`.
  */
-export type PipelineMode = "off" | "failures" | "successes" | "both" | "failure_report";
-
-export const PIPELINE_MODES: PipelineMode[] = ["off", "failures", "successes", "both", "failure_report"];
-
-export const PIPELINE_MODE_LABELS: Record<PipelineMode, string> = {
-  off: "Off",
-  failures: "Failures",
-  successes: "Successes",
-  both: "Both",
-  failure_report: "Failure report",
-};
-
-export function isPipelineMode(value: string): value is PipelineMode {
-  return (PIPELINE_MODES as string[]).includes(value);
-}
 
 /** Whose runs notify: the repo's default branch (the default), or every branch. */
 export type BranchScope = "default" | "all";
@@ -36,16 +20,6 @@ export function isBranchScope(value: string): value is BranchScope {
 export function branchScopeIncludes(scope: BranchScope, branch: string, defaultBranch: string | null): boolean {
   if (scope === "all") return true;
   return defaultBranch ? branch === defaultBranch : branch === "main" || branch === "master";
-}
-
-/**
- * Only `failed` is a failure and only `succeeded` a success: partial successes
- * and cancels never notify, though they still show as a pipeline's last result.
- */
-export function pipelineModeWatches(mode: PipelineMode, result: string): boolean {
-  if (result === "failed") return mode === "failures" || mode === "both";
-  if (result === "succeeded") return mode === "successes" || mode === "both";
-  return false;
 }
 
 const RESULT_LABELS: Record<string, string> = {
@@ -74,14 +48,6 @@ export interface RepoRef {
   name: string;
 }
 
-/** What a pipeline's repo chip shows (computed natively; mirrored here for the in-memory backend). */
-export interface PipelineRepoView {
-  repos: RepoRef[];
-  auto_repos: RepoRef[];
-  repo_source: "auto" | "manual";
-  repo_label: string | null;
-}
-
 /** "Project/repo" for Azure Repos, "owner/repo" for GitHub. */
 export function adoRepoDisplay(repo: AdoRepoRef): string {
   return repo.kind === "github" ? repo.name : `${repo.project}/${repo.name}`;
@@ -100,29 +66,18 @@ export function remoteKey(remote: string | null): string | null {
   return gh ? `github:${gh[1]}/${gh[2]}`.toLowerCase() : null;
 }
 
-/**
- * A pipeline's repos: the override when set (`none`, or a repo id; a repo
- * that no longer exists counts as unset), otherwise every repo whose remote
- * matches ADO's.
- */
-export function pipelineRepoView(
+/** What a pipeline's repo chip says: the Workstreams repos matching ADO's, else ADO's own name. */
+export function pipelineRepoLabel(
   ado: AdoRepoRef | null,
-  override: string | null,
   repos: Array<{ id: string; name: string; git_remote: string | null; archived?: boolean }>,
-): PipelineRepoView {
+): string | null {
   const key = ado ? repoKey(ado) : null;
-  // Archived repos never match automatically; an override may still name one.
-  const autoRepos = key ? repos.filter((r) => !r.archived && remoteKey(r.git_remote) === key).map(({ id, name }) => ({ id, name })) : [];
-  const chosen = override === "none" ? [] : override ? repos.filter((r) => r.id === override).map(({ id, name }) => ({ id, name })) : null;
-  const manual = override === "none" || (chosen !== null && chosen.length > 0);
-  const shown = manual ? chosen! : autoRepos;
-  const label = shown.length === 0
-    ? (!manual && ado ? adoRepoDisplay(ado) : null)
-    : shown.length === 1 ? shown[0].name : `${shown[0].name} +${shown.length - 1}`;
-  return { repos: shown, auto_repos: autoRepos, repo_source: manual ? "manual" : "auto", repo_label: label };
+  const shown = key ? repos.filter((r) => !r.archived && remoteKey(r.git_remote) === key) : [];
+  if (shown.length === 0) return ado ? adoRepoDisplay(ado) : null;
+  return shown.length === 1 ? shown[0].name : `${shown[0].name} +${shown.length - 1}`;
 }
 
-/** A watched pipeline, as the Pipelines manager lists it. */
+/** A pipeline ADO pipeline watch threads watch, as the poller last saw it. */
 export interface PipelineStatus {
   id: string;
   organization: string;
@@ -130,9 +85,6 @@ export interface PipelineStatus {
   definition_id: number;
   name: string;
   url: string;
-  mode: PipelineMode;
-  /** Whose runs notify: the default branch's, or every branch's. */
-  branches: BranchScope;
   /** The repo's default branch, when ADO has said. */
   default_branch: string | null;
   last_result: string | null;
@@ -143,26 +95,13 @@ export interface PipelineStatus {
   error: string | null;
   /** The repo ADO says it builds, when known. */
   ado_repo: AdoRepoRef | null;
-  /** Its Workstreams repos as shown: the override, or the automatic match. */
-  repos: RepoRef[];
-  /** What Automatic would show. */
-  auto_repos: RepoRef[];
-  repo_source: "auto" | "manual";
   /** The repo chip's text, or null for no repo. */
   repo_label: string | null;
-  /** A Failure-report pipeline's schedule, stored form (`hours:4`, `days:2@09:00`, `weekly:mon,thu@09:00`). */
-  report_schedule?: string | null;
-  /** The schedule as its row says it: "every 4 h", "Mon, Thu at 09:00". */
-  schedule_label?: string | null;
-  /** Whether a due report with failures is triaged first (ADR 047); only in Failure report. */
-  triage?: TriageSetting;
-  /** Its newest triage, for the row's chip. */
-  last_triage?: TriageBrief | null;
-  /** Its last 10 triages, newest first. */
-  triages?: TriageBrief[];
+  /** The threads watching it. */
+  threads: string[];
 }
 
-/** One notification: a run that finished with a result its pipeline's mode watches. */
+/** One notification: a failed run a thread with triage off took. */
 export interface PipelineItem {
   id: string;
   pipeline_id: string;
@@ -248,50 +187,4 @@ export function countUnreadInbox(snapshot: {
   const unread = (list: Array<{ is_read: boolean }> | undefined) => (list ?? []).filter((entry) => !entry.is_read).length;
   return countUnreadPrs(snapshot.items) + unread(snapshot.pipeline_items) + unread(snapshot.pipeline_digests)
     + unread(snapshot.pipeline_triages) + unread(snapshot.agent_messages);
-}
-
-export interface PipelineLink {
-  organization: string;
-  project: string;
-  target: { kind: "run" | "definition"; id: number };
-}
-
-/**
- * What a pasted link points at, or `null` when it isn't an ADO pipeline or
- * run link. The native side parses again and is authoritative; this serves
- * the in-memory backend.
- */
-export function parsePipelineLink(text: string): PipelineLink | null {
-  let url: URL;
-  try {
-    url = new URL(text.trim());
-  } catch {
-    return null;
-  }
-  if (url.protocol !== "https:" || url.port || url.username) return null;
-  const path = url.pathname.replace(/^\/+|\/+$/g, "").split("/").map((s) => {
-    try { return decodeURIComponent(s); } catch { return ""; }
-  });
-  const host = url.hostname.toLowerCase();
-  let organization: string;
-  let rest: string[];
-  if (host === "dev.azure.com" && path.length >= 3) {
-    organization = path[0];
-    rest = path.slice(1);
-  } else if (host.endsWith(".visualstudio.com") && !host.slice(0, -".visualstudio.com".length).includes(".") && path.length >= 2) {
-    organization = host.slice(0, -".visualstudio.com".length);
-    rest = path;
-  } else return null;
-  const project = rest[0];
-  const valid = (s: string) => s.length > 0 && s !== "." && s !== ".." && !/[/\\]/.test(s);
-  if (rest[1] !== "_build" || !valid(organization) || !valid(project)) return null;
-  const param = (key: string) => {
-    for (const [k, v] of url.searchParams) if (k.toLowerCase() === key.toLowerCase()) return v;
-    return null;
-  };
-  const run = param("buildId");
-  const definition = run === null ? param("definitionId") : null;
-  const raw = run ?? definition;
-  if (raw === null || !/^\d+$/.test(raw)) return null;
-  return { organization, project, target: { kind: run !== null ? "run" : "definition", id: Number(raw) } };
 }

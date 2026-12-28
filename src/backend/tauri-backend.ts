@@ -10,10 +10,8 @@ import { TauriPairBoards } from "./tauri-pair-boards";
 import type { PairBoardsPort, PairPilotPort } from "../domain/pair-pilot/types";
 import { tauriTopics, type TopicsPort } from "./topics-port";
 import type { PrInboxSnapshot, PrInboxMute } from "../domain/pr-inbox";
-import type { BranchScope, PipelineMode, PipelineStatus } from "../domain/pipeline-inbox";
 import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem } from "../domain/sync-monitor";
 import type { InboxMuteState } from "../domain/inbox-mute";
-import type { TriageOpened, TriageSetting } from "../domain/pipeline-triage";
 import type { Change, KtloFeature, OrphanHidden, OrphanReport, PlanningConnection, PlanningData, PlanningState, PublishResult } from "../domain/planning";
 import type { Project, Workstream, Tile, TileType, WorkstreamLayout, CopilotConfigItem, WorkstreamMode } from "../domain/types";
 import type { SessionFileComment } from "../domain/file-comments";
@@ -31,10 +29,6 @@ export class TauriBackend implements Backend {
 
   async setPrInboxRead(id: string, isRead: boolean): Promise<void> {
     await invoke("set_pr_inbox_read", { id, isRead });
-  }
-
-  async addPipelineWatch(url: string, mode?: PipelineMode): Promise<PipelineStatus> {
-    return invoke<PipelineStatus>("add_pipeline_watch", { url, mode: mode ?? null });
   }
 
   async planningState(): Promise<PlanningState> {
@@ -105,44 +99,8 @@ export class TauriBackend implements Backend {
     return invoke<OrphanHidden>("planning_unhide_orphan", { kind, id });
   }
 
-  async setPipelineWatchMode(id: string, mode: PipelineMode, schedule?: string | null): Promise<void> {
-    await invoke("set_pipeline_watch_mode", { id, mode, schedule: schedule ?? null });
-  }
-
-  async setPipelineWatchBranches(id: string, branches: BranchScope): Promise<void> {
-    await invoke("set_pipeline_watch_branches", { id, branches });
-  }
-
   async setInboxMute(muted: boolean, until?: string | null): Promise<InboxMuteState> {
     return invoke<InboxMuteState>("set_inbox_mute", { muted, until: until ?? null });
-  }
-
-  async setPipelineReportSchedule(id: string, schedule: string): Promise<void> {
-    await invoke("set_pipeline_report_schedule", { id, schedule });
-  }
-
-  async setPipelineTriage(id: string, value: TriageSetting): Promise<void> {
-    await invoke("set_pipeline_triage", { id, value });
-  }
-
-  async setPipelineTriageCap(value: number): Promise<number> {
-    return invoke<number>("set_pipeline_triage_cap", { value });
-  }
-
-  async triagePipelineNow(source: string): Promise<string> {
-    return invoke<string>("triage_pipeline_now", { source });
-  }
-
-  async openTriageWorkstream(id: string): Promise<TriageOpened> {
-    return invoke<TriageOpened>("open_triage_workstream", { id });
-  }
-
-  async setPipelineWatchRepo(id: string, repo: string): Promise<void> {
-    await invoke("set_pipeline_watch_repo", { id, repo });
-  }
-
-  async removePipelineWatch(id: string): Promise<void> {
-    await invoke("remove_pipeline_watch", { id });
   }
 
   async mutePrInboxEvent(id: string): Promise<PrInboxMute> {

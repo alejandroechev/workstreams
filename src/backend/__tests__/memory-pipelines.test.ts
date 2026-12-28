@@ -350,7 +350,7 @@ describe("monitor events (mirror of pipeline_events.rs)", () => {
     expect(all[0].trigger).toBe("event");
   });
 
-  it("posts a NO_ISSUE triage nowhere and an ISSUE once, with no finish notice", async () => {
+  it("posts a NO_ISSUE triage nowhere and an ISSUE once, as a triage entry, with no finish notice", async () => {
     const { backend, p } = await thread(watch());
     p.setScript([{ outcome: "ok", times: 1, text: "NO_ISSUE: flaky network" }, { outcome: "ok", text: "ISSUE: the build script broke" }]);
     const quiet = (await p.deliverEvent(failed(1))).started[0];
@@ -358,10 +358,11 @@ describe("monitor events (mirror of pipeline_events.rs)", () => {
     expect(await inbox(backend)).toHaveLength(0);
     const loud = (await p.deliverEvent(failed(2))).started[0];
     await until(() => runOf(p, loud), (r) => r.status === "done");
-    const items = await inbox(backend);
-    expect(items).toHaveLength(1);
-    expect(items[0]).toMatchObject({ level: "needs-you" });
-    expect(items[0].body).toContain("ISSUE: the build script broke");
+    // An ADO pipeline watch's ISSUE is the Inbox's triage entry, not a message (Phase 4).
+    expect(await inbox(backend)).toHaveLength(0);
+    const entries = (await backend.getPrInbox()).pipeline_triages!;
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ status: "issue", summary: "the build script broke" });
   });
 
   it("runs a Notify-only thread without spawning Copilot", async () => {

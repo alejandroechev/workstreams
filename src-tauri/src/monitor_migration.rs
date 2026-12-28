@@ -266,9 +266,278 @@ pub fn migrate_pr(conn: &Connection) -> Result<Vec<String>, String> {
     Ok(made)
 }
 
-/// Every source's migration, at start (sync server, then PR reviews; ADO
-/// pipelines follow in a later phase). A failure is logged and leaves the old
-/// configuration for the next start.
+/// One `pipeline_watches` row, as the migration reads it.
+struct Watch {
+    id: String,
+    organization: String,
+    project_name: String,
+    definition_id: u64,
+    name: String,
+    mode: String,
+    branches: String,
+    schedule: Option<String>,
+    triage: String,
+    repo_override: Option<String>,
+    ado_repo: Option<String>,
+    notify_after: Option<String>,
+    last_finished_at: Option<String>,
+}
+
+/// The old Pipelines dialog's settings and ledgers that went with it.
+const ADO_SETTINGS: [&str; 2] = ["pipeline_triage_cap", "pipeline_digest_time"];
+const ADO_DEAD_TABLES: [&str; 2] = ["pipeline_triage_starts", "pipeline_auto_starts"];
+/// `pipeline_watches` columns that were configuration (the threads' now).
+const ADO_CONFIG_COLUMNS: [&str; 6] = [
+    "mode",
+    "branches",
+    "report_schedule",
+    "triage",
+    "repo_override",
+    "auto_investigate",
+];
+
+/// The repository a watch's thread works in: its repo set by hand ("none":
+/// none), else the first Workstreams repo matching the repo ADO says it builds.
+fn watch_repo(conn: &Connection, watch: &Watch) -> Result<Option<String>, String> {
+    match watch.repo_override.as_deref() {
+        Some("none") => return Ok(None),
+        Some(id) => {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if exists {
+                return Ok(Some(id.to_string()));
+            }
+        }
+        None => {}
+    }
+    Ok(
+        crate::pipeline_inbox::repos_matching(conn, watch.ado_repo.clone())?
+            .into_iter()
+            .next()
+            .map(|r| r.id),
+    )
+}
+
+/// The pipeline watches become ADO pipeline watch threads (US-10, C1): one
+/// per watched pipeline, named after it, in topic "ADO pipelines", on the ADO
+/// pipeline watch template with its link, branches, mode (`successes` and
+/// `both` watched failures too, so they watch failures), report schedule
+/// and triage setting, On an event, in Pipeline mode, with no phone notices
+/// (pipelines never went to the phone). It works in the pipeline's first
+/// linked repository (its own worktree of it is made at its first triage,
+/// so this stays fast and offline), else in a folder of its own. A watch that
+/// was `off` becomes a paused thread. A pipeline that already has an ADO
+/// pipeline watch thread gets no other. The poller's state stays, as
+/// `ado_pipelines` (the same ids, so the Inbox's runs, reports and triage
+/// entries stay), with each thread taking only runs that finished after the
+/// newest one the old watch had seen, and the report window going on where it
+/// was; old triage entries point at their thread. Then the configuration
+/// columns, the triage cap and its ledgers go, after the shared backup.
+/// Returns the threads made.
+pub fn migrate_ado(conn: &Connection, home: &Path) -> Result<Vec<String>, String> {
+    if !table_exists(conn, "pipeline_watches")? {
+        return Ok(vec![]);
+    }
+    // A fresh database made an empty one at start; one with rows means
+    // something went wrong before, and a person should look.
+    if table_exists(conn, "ado_pipelines")? {
+        let empty: bool = conn
+            .query_row("SELECT NOT EXISTS(SELECT 1 FROM ado_pipelines)", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| e.to_string())?;
+        if !empty {
+            return Err("Both pipeline_watches and a non-empty ado_pipelines exist; leaving them for a person to look at.".into());
+        }
+    }
+    backup(conn)?;
+    let columns: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('pipeline_watches')")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .map_err(|e| e.to_string())?;
+    let has = |c: &str| columns.iter().any(|x| x == c);
+    let column = |c: &str, fallback: &str| {
+        if has(c) {
+            c.to_string()
+        } else {
+            fallback.to_string()
+        }
+    };
+    let watches: Vec<Watch> = conn
+        .prepare(&format!(
+            "SELECT id, organization, project_name, definition_id, name, {}, {}, {}, {}, {}, {}, notify_after, last_finished_at
+             FROM pipeline_watches ORDER BY name COLLATE NOCASE, id",
+            column("mode", "'failures'"),
+            column("branches", "'default'"),
+            column("report_schedule", "NULL"),
+            column("triage", "'off'"),
+            column("repo_override", "NULL"),
+            column("ado_repo", "NULL"),
+        ))
+        .and_then(|mut s| {
+            s.query_map([], |r| {
+                Ok(Watch {
+                    id: r.get(0)?,
+                    organization: r.get(1)?,
+                    project_name: r.get(2)?,
+                    definition_id: r.get(3)?,
+                    name: r.get(4)?,
+                    mode: r.get(5)?,
+                    branches: r.get(6)?,
+                    schedule: r.get(7)?,
+                    triage: r.get(8)?,
+                    repo_override: r.get(9)?,
+                    ado_repo: r.get(10)?,
+                    notify_after: r.get(11)?,
+                    last_finished_at: r.get(12)?,
+                })
+            })?
+            .collect()
+        })
+        .map_err(|e| e.to_string())?;
+    let has_thread: std::collections::HashSet<String> = crate::pipelines::pipelines(conn)?
+        .into_iter()
+        .filter(|p| {
+            p.config
+                .template
+                .trigger
+                .as_ref()
+                .is_some_and(|t| t.event == crate::ado_monitor::SOURCE)
+        })
+        .filter_map(|p| p.config.trigger.map(|t| t.subject))
+        .collect();
+    let mut made = vec![];
+    let mut subjects: Vec<(String, String)> = vec![];
+    for watch in &watches {
+        let link = crate::pipeline_inbox::pipeline_url(
+            &watch.organization,
+            &watch.project_name,
+            watch.definition_id,
+        );
+        let subject =
+            crate::pipeline_templates::normalize_subject(crate::ado_monitor::SOURCE, &link);
+        subjects.push((watch.id.clone(), subject.clone()));
+        if has_thread.contains(&subject) {
+            continue;
+        }
+        let mode = crate::ado_monitor::Mode::parse(&watch.mode);
+        let inputs = BTreeMap::from([
+            ("pipeline".to_string(), link),
+            (
+                "branches".to_string(),
+                crate::pipeline_inbox::BranchScope::parse(&watch.branches)
+                    .unwrap_or(crate::pipeline_inbox::BranchScope::Default)
+                    .as_str()
+                    .to_string(),
+            ),
+            ("mode".to_string(), mode.as_str().to_string()),
+            (
+                "schedule".to_string(),
+                crate::pipeline_digest::stored_schedule(watch.schedule.as_deref()).as_str(),
+            ),
+            (
+                "triage".to_string(),
+                if watch.triage == "on" { "on" } else { "off" }.to_string(),
+            ),
+        ]);
+        let options = StartOptions {
+            goal: format!("Watch the {} pipeline", watch.name),
+            name: Some(watch.name.clone()),
+            work_mode: Some("pipeline".into()),
+            pipeline: Some(PipelineStart {
+                template_id: crate::ado_monitor::TEMPLATE.into(),
+                inputs,
+                when: "event".into(),
+                ..PipelineStart::default()
+            }),
+            ..StartOptions::default()
+        };
+        let started = match watch_repo(conn, watch)? {
+            Some(project) => handoff::start_in_repository(conn, &options, &project)?,
+            None => handoff::start_in_own_folder(conn, &options, home)?,
+        };
+        let id = started.workstream_id;
+        let saved = crate::pipelines::pipeline(conn, &id)?
+            .ok_or("The ADO pipeline watch thread has no pipeline.")?;
+        let mut config = saved.config;
+        // Pipelines never went to the phone: they don't now, until turned on.
+        config.phone = "none".into();
+        crate::pipelines::set_config(conn, &id, &config)?;
+        if watch.mode == "off" {
+            crate::pipeline_schedule::set_paused(conn, &id, true, crate::pipelines::now_ms())?;
+        } else {
+            // No replay: it takes only runs after the newest the watch had seen.
+            let since = [
+                watch.notify_after.as_deref(),
+                watch.last_finished_at.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(crate::pipeline_digest::parse_time)
+            .max()
+            .map(crate::pipeline_digest::stamp)
+            .unwrap_or_else(|| crate::pipeline_digest::Clock::system().stamp());
+            let branches = config.inputs.get("branches").cloned().unwrap_or_default();
+            conn.execute(
+                "INSERT OR REPLACE INTO ado_watchers (workstream_id, subject, config_key, since) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![id, subject, format!("{}|{branches}", mode.as_str()), since],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        conn.execute(
+            "UPDATE pipeline_triages SET thread_id = ?2 WHERE watch_id = ?1",
+            [&watch.id, &id],
+        )
+        .map_err(|e| e.to_string())?;
+        made.push(id);
+    }
+    // The poller's state, under its own name, without the configuration.
+    if table_exists(conn, "ado_pipelines")? {
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS ado_pipelines_subject_idx; DROP TABLE ado_pipelines;",
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    conn.execute_batch("ALTER TABLE pipeline_watches RENAME TO ado_pipelines;")
+        .map_err(|e| e.to_string())?;
+    if !has("subject") {
+        conn.execute_batch("ALTER TABLE ado_pipelines ADD COLUMN subject TEXT;")
+            .map_err(|e| e.to_string())?;
+    }
+    for (id, subject) in &subjects {
+        conn.execute(
+            "UPDATE ado_pipelines SET subject = ?2 WHERE id = ?1",
+            [id, subject],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ado_pipelines_subject_idx ON ado_pipelines (subject);",
+    )
+    .map_err(|e| e.to_string())?;
+    for column in ADO_CONFIG_COLUMNS.iter().filter(|c| has(c)) {
+        conn.execute_batch(&format!("ALTER TABLE ado_pipelines DROP COLUMN {column};"))
+            .map_err(|e| e.to_string())?;
+    }
+    for table in ADO_DEAD_TABLES {
+        conn.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))
+            .map_err(|e| e.to_string())?;
+    }
+    for key in ADO_SETTINGS {
+        conn.execute("DELETE FROM settings WHERE key = ?1", [key])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(made)
+}
+
+/// Every source's migration, at start: the sync server, then PR reviews, then
+/// ADO pipelines. A failure is logged and leaves the old configuration for
+/// the next start.
 pub fn migrate_all(conn: &Connection, home: &Path) {
     match migrate_sync(conn, home) {
         Ok(Some(id)) => eprintln!("[monitors] the sync monitor is now the Sync server thread {id}"),
@@ -282,6 +551,14 @@ pub fn migrate_all(conn: &Connection, home: &Path) {
         ),
         Ok(_) => {}
         Err(error) => eprintln!("[monitors] couldn't migrate the PR inbox: {error}"),
+    }
+    match migrate_ado(conn, home) {
+        Ok(made) if !made.is_empty() => eprintln!(
+            "[monitors] the pipeline watches are now ADO pipeline watch threads: {}",
+            made.join(", ")
+        ),
+        Ok(_) => {}
+        Err(error) => eprintln!("[monitors] couldn't migrate the pipeline watches: {error}"),
     }
 }
 
@@ -621,6 +898,315 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The Pipelines dialog's table as it was before ADO pipeline watch
+    /// threads: four watches (a failure report with triage in a repo that
+    /// matches, failures, successes, off), a report window, a run notified,
+    /// a kept report and an old triage entry, the cap and its ledger.
+    fn legacy_pipeline_watches(conn: &Connection) {
+        // As on a database from before: its runs reference the watches.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pipeline_watches (
+                id TEXT PRIMARY KEY, organization TEXT NOT NULL, project_id TEXT NOT NULL, project_name TEXT NOT NULL,
+                definition_id INTEGER NOT NULL, name TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'failures',
+                revision INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, notify_after TEXT NOT NULL,
+                last_run_id INTEGER, last_run_number TEXT, last_result TEXT, last_finished_at TEXT, last_checked TEXT, error TEXT,
+                ado_repo TEXT, repo_override TEXT, repo_backfilled INTEGER NOT NULL DEFAULT 0,
+                branches TEXT NOT NULL DEFAULT 'default', default_branch TEXT, default_branch_checked INTEGER NOT NULL DEFAULT 0,
+                default_branch_version INTEGER NOT NULL DEFAULT 0, digest_since TEXT, auto_investigate TEXT NOT NULL DEFAULT 'off',
+                report_schedule TEXT, triage TEXT NOT NULL DEFAULT 'off', covered_back_to TEXT, covered_at TEXT,
+                UNIQUE(organization COLLATE NOCASE, project_id COLLATE NOCASE, definition_id));
+             CREATE TABLE pipeline_triage_starts (id TEXT PRIMARY KEY, at TEXT NOT NULL);
+             INSERT INTO pipeline_triage_starts VALUES ('t0', 'x');
+             INSERT INTO settings (key, value) VALUES ('pipeline_triage_cap', '7');
+             INSERT INTO projects (id, name, directory, git_remote, created_at, updated_at) VALUES
+                ('p-mc', 'media_components', '/code/mc', 'https://dev.azure.com/skype/SCC/_git/media_components', 'x', 'x');
+             INSERT INTO pipeline_watches (id, organization, project_id, project_name, definition_id, name, mode, created_at, notify_after,
+                last_finished_at, ado_repo, branches, default_branch, digest_since, report_schedule, triage, covered_back_to, covered_at) VALUES
+                ('w-report', 'skype', 'guid', 'SCC', 32415, 'media_components_agency', 'failure_report', 'x', '2026-11-27T21:13:23.105Z',
+                 '2026-12-23T18:00:00Z', '{\"id\":\"g\",\"kind\":\"azure\",\"organization\":\"skype\",\"project\":\"SCC\",\"name\":\"media_components\"}',
+                 'default', 'main', '2026-12-23T19:20:20.918Z', 'hours:4', 'on', '2026-12-23T19:20:20.918Z', '2026-12-23T19:30:00.000Z'),
+                ('w-fail', 'skype', 'guid', 'SCC', 33995, 'Agency NgcServer Update', 'failures', 'x', '2026-11-27T21:11:52.246Z',
+                 '2026-12-23T17:00:00Z', NULL, 'all', 'master', NULL, 'days:1@09:00', 'off', NULL, NULL),
+                ('w-both', 'skype', 'guid', 'SCC', 34000, 'Both', 'both', 'x', '2026-11-01T00:00:00.000Z',
+                 NULL, NULL, 'default', 'main', NULL, NULL, 'off', NULL, NULL),
+                ('w-off', 'skype', 'guid', 'SCC', 13548, 'Flake Detector', 'off', 'x', '2026-11-24T19:06:14.851Z',
+                 NULL, NULL, 'default', 'master', NULL, NULL, 'off', NULL, NULL);
+             INSERT INTO pipeline_events (id, watch_id, run_id, run_number, result, branch, trigger_label, finished_at, created_at)
+                VALUES ('e1', 'w-fail', 5, '5', 'failed', 'main', 'CI', '2026-12-23T17:00:00Z', 'x');
+             INSERT INTO pipeline_digests (id, watch_id, window_start, window_end, total, failed, newest_result, created_at)
+                VALUES ('d1', 'w-report', 'a', 'b', 2, 1, 'failed', '2026-12-23T19:20:20.918Z');
+             INSERT INTO pipeline_triages (id, watch_id, source, status, verdict, summary, session_id, report_json, in_inbox, started_at)
+                VALUES ('t1', 'w-report', 'report', 'issue', 'ISSUE', 'broke', 's',
+                '{\"id\":\"d0\",\"pipeline_id\":\"w-report\",\"pipeline_name\":\"media_components_agency\",\"project\":\"SCC\",\"organization\":\"skype\",\"repo\":null,\"window_start\":\"a\",\"window_end\":\"b\",\"total\":1,\"failed\":1,\"state\":\"still_failing\",\"runs\":[],\"is_read\":false,\"created_at\":\"b\",\"investigation\":null}',
+                1, '2026-12-20T00:00:00.000Z');",
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    }
+
+    fn input(conn: &Connection, ws: &str, key: &str) -> String {
+        crate::pipelines::pipeline(conn, ws)
+            .unwrap()
+            .unwrap()
+            .config
+            .inputs[key]
+            .clone()
+    }
+
+    /// AT-11 (ADO part): one thread per watch, its settings kept, the off one
+    /// paused, the poller's state kept under its new name, no replay, the old
+    /// configuration gone after the backup, and a second run changes nothing.
+    #[test]
+    fn the_pipeline_watches_become_ado_pipeline_watch_threads_and_nothing_replays() {
+        let dir = temp_dir();
+        let conn = file_db(&dir);
+        legacy_pipeline_watches(&conn);
+        let made = migrate_ado(&conn, &dir).unwrap();
+        assert_eq!(made.len(), 4);
+        let threads: Vec<(String, String, String, String, String, Option<String>)> = conn
+            .prepare(
+                "SELECT w.id, w.name, w.mode, t.name, w.directory, w.project_id FROM workstreams w
+                 JOIN topics t ON t.id = w.topic_id ORDER BY w.name",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let named = |name: &str| threads.iter().find(|t| t.1 == name).unwrap().clone();
+        for t in &threads {
+            assert_eq!(
+                (t.2.as_str(), t.3.as_str()),
+                ("pipeline", "ADO pipelines"),
+                "{}",
+                t.1
+            );
+        }
+        let report = named("media_components_agency");
+        assert_eq!(
+            (report.4.as_str(), report.5.as_deref()),
+            ("/code/mc", Some("p-mc")),
+            "its repo"
+        );
+        assert_eq!(input(&conn, &report.0, "mode"), "failure_report");
+        assert_eq!(input(&conn, &report.0, "schedule"), "hours:4");
+        assert_eq!(input(&conn, &report.0, "triage"), "on");
+        assert_eq!(
+            input(&conn, &report.0, "pipeline"),
+            "https://dev.azure.com/skype/SCC/_build?definitionId=32415"
+        );
+        let failures = named("Agency NgcServer Update");
+        assert!(
+            failures
+                .4
+                .starts_with(&*dir.join("folders").to_string_lossy()),
+            "no repo: its own folder"
+        );
+        assert_eq!(input(&conn, &failures.0, "mode"), "failures");
+        assert_eq!(input(&conn, &failures.0, "branches"), "all");
+        assert_eq!(input(&conn, &failures.0, "triage"), "off");
+        assert_eq!(
+            input(&conn, &named("Both").0, "mode"),
+            "failures",
+            "both watched failures too"
+        );
+        let flake = crate::pipelines::pipeline(&conn, &named("Flake Detector").0)
+            .unwrap()
+            .unwrap();
+        assert!(flake.paused, "off: a paused thread");
+        for t in &threads {
+            let p = crate::pipelines::pipeline(&conn, &t.0).unwrap().unwrap();
+            assert_eq!(p.config.template.id, "ado-pipeline-watch");
+            assert_eq!(p.config.phone, "none");
+            assert_eq!(p.config.trigger.as_ref().unwrap().source, "ado_run_failed");
+        }
+        // The poller's state, renamed, with the same ids and no configuration.
+        assert!(!table_exists(&conn, "pipeline_watches").unwrap());
+        let columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('ado_pipelines')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for gone in [
+            "mode",
+            "branches",
+            "report_schedule",
+            "triage",
+            "repo_override",
+            "auto_investigate",
+        ] {
+            assert!(!columns.iter().any(|c| c == gone), "{gone}");
+        }
+        let (subject, since): (String, String) = conn
+            .query_row(
+                "SELECT subject, digest_since FROM ado_pipelines WHERE id='w-report'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (subject.as_str(), since.as_str()),
+            ("skype/scc/32415", "2026-12-23T19:20:20.918Z")
+        );
+        let watched_since: String = conn
+            .query_row(
+                "SELECT since FROM ado_watchers WHERE workstream_id=?1",
+                [&failures.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            watched_since, "2026-12-23T17:00:00.000Z",
+            "after the newest run the watch saw"
+        );
+        // The Inbox's entries stay, and the old triage points at its thread.
+        assert_eq!(crate::pipeline_inbox::items(&conn).unwrap().len(), 1);
+        assert_eq!(crate::pipeline_digest::digests(&conn).unwrap().len(), 1);
+        let entry = &crate::pipeline_triage::entries(&conn).unwrap()[0];
+        assert_eq!(entry.thread_id.as_deref(), Some(report.0.as_str()));
+        assert_eq!(entry.pipeline_name, "media_components_agency");
+        assert!(!table_exists(&conn, "pipeline_triage_starts").unwrap());
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM settings WHERE key = 'pipeline_triage_cap'"
+            ),
+            0
+        );
+        // The next poll's state: the paused thread is not watched; nothing replays.
+        let watched = crate::ado_monitor::sync(&conn).unwrap();
+        assert_eq!(watched.len(), 3);
+        let runs = [crate::ado_monitor::tests::run(
+            5,
+            "failed",
+            "2026-12-23T17:00:00Z",
+        )];
+        let target = crate::pipeline_inbox::targets(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == "w-fail")
+            .unwrap();
+        crate::pipeline_inbox::apply_runs_on(
+            &conn,
+            Path::new("/nonexistent"),
+            &target,
+            &runs,
+            "2026-12-23",
+            &mut vec![],
+        )
+        .unwrap();
+        assert!(crate::pipelines::list(&conn, Some(&failures.0))
+            .unwrap()
+            .is_empty());
+        // The backup has the old table; a second run changes nothing.
+        let old = Connection::open(dir.join("ws.db.before-monitors.bak")).unwrap();
+        assert_eq!(count(&old, "SELECT COUNT(*) FROM pipeline_watches"), 4);
+        let before = count(&conn, "SELECT COUNT(*) FROM workstreams");
+        assert_eq!(migrate_ado(&conn, &dir).unwrap(), Vec::<String>::new());
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM workstreams"), before);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// AT-11 on a copy of a real database (never the real one):
+    /// `WS_MIGRATION_DB=<copy> cargo test --lib real_database_copy -- --ignored --nocapture`.
+    /// Folders of their own go next to the copy.
+    #[test]
+    #[ignore]
+    fn real_database_copy_migrates_once() {
+        let path =
+            std::env::var("WS_MIGRATION_DB").expect("WS_MIGRATION_DB = a copy of the database");
+        let path = Path::new(&path);
+        let home = path.parent().unwrap().join("home");
+        let conn = crate::db::open_db(path).unwrap();
+        let before = |conn: &Connection, sql: &str| {
+            conn.query_row(sql, [], |r| r.get::<_, i64>(0))
+                .unwrap_or(-1)
+        };
+        let inbox = |conn: &Connection| {
+            [
+                "SELECT COUNT(*) FROM pr_inbox_events",
+                "SELECT COUNT(*) FROM pipeline_events",
+                "SELECT COUNT(*) FROM pipeline_digests",
+                "SELECT COUNT(*) FROM pipeline_triages WHERE in_inbox=1",
+                "SELECT COUNT(*) FROM agent_messages",
+                "SELECT COUNT(*) FROM sync_events",
+            ]
+            .map(|sql| before(conn, sql))
+        };
+        let entries = inbox(&conn);
+        println!(
+            "watches before: {}",
+            before(&conn, "SELECT COUNT(*) FROM pipeline_watches")
+        );
+        migrate_all(&conn, &home);
+        let threads: Vec<(String, String, String, String)> = conn
+            .prepare(
+                "SELECT t.name, w.name, w.directory, p.config_json FROM workstreams w JOIN topics t ON t.id = w.topic_id
+                 JOIN pipelines p ON p.workstream_id = w.id WHERE t.name IN ('ADO pipelines', 'PR reviews', 'Sync server')
+                 ORDER BY t.name, w.name",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (topic, name, dir, config) in &threads {
+            let config: serde_json::Value = serde_json::from_str(config).unwrap();
+            let inputs = &config["inputs"];
+            let paused: bool = conn
+                .query_row(
+                    "SELECT p.paused FROM pipelines p JOIN workstreams w ON w.id = p.workstream_id WHERE w.name = ?1",
+                    [name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            println!(
+                "{topic} | {name} | mode={} branches={} schedule={} triage={} watch={} mutes={} phone={} paused={paused} | {dir}",
+                inputs["mode"], inputs["branches"], inputs["schedule"], inputs["triage"], inputs["watch"],
+                config["mutes"].as_object().map_or(0, |m| m.len()), config["phone"]
+            );
+        }
+        let gone: Vec<&str> = [
+            "pipeline_watches",
+            "pr_inbox_config",
+            "pr_inbox_mutes",
+            "pipeline_triage_starts",
+            "pipeline_auto_starts",
+        ]
+        .into_iter()
+        .filter(|t| table_exists(&conn, t).unwrap())
+        .collect();
+        println!("old tables left: {gone:?}");
+        println!(
+            "settings left: {}",
+            before(&conn, "SELECT COUNT(*) FROM settings WHERE key LIKE 'sync_monitor.%' OR key IN ('pipeline_triage_cap', 'pipeline_digest_time')")
+        );
+        println!("inbox entries before {entries:?} after {:?}", inbox(&conn));
+        assert_eq!(entries, inbox(&conn), "Inbox entries stay");
+        let count_threads = |conn: &Connection| before(conn, "SELECT COUNT(*) FROM pipelines");
+        let made = count_threads(&conn);
+        migrate_all(&conn, &home);
+        assert_eq!(count_threads(&conn), made, "a second run changes nothing");
+        // The first poll after it: the state the poller would use.
+        let watched = crate::ado_monitor::sync(&conn).unwrap();
+        println!("ADO threads watching: {}", watched.len());
+        for t in crate::pipeline_inbox::targets(&conn).unwrap() {
+            println!("target {} report_since={:?}", t.subject, t.fingerprint());
+        }
+    }
+
     #[test]
     fn nothing_happens_without_old_settings_or_on_an_in_memory_database() {
         let conn = Connection::open_in_memory().unwrap();
@@ -632,5 +1218,9 @@ mod tests {
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM workstreams"), 0);
         assert_eq!(backup(&conn).unwrap(), None);
         assert_eq!(migrate_pr(&conn).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            migrate_ado(&conn, Path::new("/nonexistent")).unwrap(),
+            Vec::<String>::new()
+        );
     }
 }

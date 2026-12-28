@@ -181,110 +181,83 @@ read=true` marks them. A session may send 20 messages an hour.
 
 ### Pipelines
 
-Open **Pipelines** (in the sidebar, or **Pipelines…** in the Inbox) and paste a
-link to an Azure DevOps pipeline (`…/_build?definitionId=N`) or to one of its runs
-(`…/_build/results?buildId=N`); `dev.azure.com/<org>/…` and
-`<org>.visualstudio.com/…` both work. The pipeline is listed with its ADO
-project, its mode and its last result. It doesn't need to belong to a repo in
-Workstreams.
+An Azure DevOps pipeline is watched by an **ADO pipeline watch** thread: a
+Pipeline workstream in the **ADO pipelines** topic, made in the Start dialog
+(Pipeline → ADO pipeline watch, *On an event*). Its inputs:
 
-| Mode | Notifies |
+| Input | Values |
 | --- | --- |
-| Off | Nothing; the pipeline stays listed with its last result |
-| Failures (default) | Runs that finish `failed` |
-| Successes | Runs that finish `succeeded` |
-| Both | Either |
-| Failure report | No single run; one report per failing pipeline on its own schedule, optionally triaged first (below) |
+| Pipeline link | `…/_build?definitionId=N` (or `org/project/N`); `dev.azure.com/<org>/…` and `<org>.visualstudio.com/…` both work |
+| Branches | Default branch only (default), or All branches |
+| Mode | **Each batch of failures** (default), or **A failure report on a schedule** |
+| Report schedule | Every N hours (1–23), every N days at HH:MM (1–14), or weekdays at HH:MM (local time, DST-safe); default every day at 09:00 |
+| Triage | **On** (default): an agent looks at the failures; **Off**: just tell me |
 
-Partially succeeded and canceled runs never notify. By default only runs of the
-repo's **default branch** notify (the branch menu on each row names it, e.g.
-"Default branch (main)"), so failures on experiment and feature branches stay
-out of the Inbox; pick **All branches** to hear about every branch. Any trigger
-counts. Only runs that finish after you add a pipeline (or change its mode or
-branches) notify. A retried run that changes to a watched result notifies once
-more. Pipelines are checked with the PRs, every two minutes while Workstreams is
-open, with your Azure CLI login. A pipeline whose check fails shows the error
-on its row, and on the sidebar's Pipelines entry. Each run in the Inbox shows
-its result, run number, branch, trigger and finish time; clicking it opens the
-run in ADO and marks it read. See
-[ADR 038](adrs/038-pipeline-notifications.md).
+The pipeline doesn't need to belong to a repo in Workstreams. Workstreams
+checks each watched pipeline once per poll (every two minutes while open,
+with your Azure CLI login), however many threads watch it. Only failed runs
+count, any trigger, and only runs that finish after the thread started (or
+changed its mode or branches): nothing older is replayed. A pipeline whose
+check fails shows the error in the Inbox. A paused or archived thread watches
+nothing. See [ADR 038](adrs/038-pipeline-notifications.md) and
+[ADR 064](adrs/064-modes-and-pipelines.md) (Phase 4 update).
 
-A failed run has a **Triage now** button: a headless Copilot run reads the
-failure and says whether it needs you (see *Triage* below). Failed runs
-investigated before triage existed keep their **Open investigation** button,
-which switches to that workstream.
+**Each batch of failures.** The failed runs of one poll are one event batch
+for the thread (`{{events}}`); runs arriving during a run wait and run as one
+more batch. With triage off, the Notify step lists them in the Inbox under
+their pipeline: result, run number, branch, trigger and finish time; clicking
+one opens it in ADO and marks it read. Runs investigated before triage
+existed keep their **Open investigation** button.
 
-```sh
-workstreams agent call inbox.pipeline_add url='https://dev.azure.com/<org>/<project>/_build/results?buildId=<n>' mode=failures
-workstreams agent call inbox.pipelines
-workstreams agent call inbox.pipeline_mode pipeline=<pipeline-id> mode=both
-workstreams agent call inbox.pipeline_remove id=<pipeline-id>
-workstreams agent call inbox.pipeline_set_repo pipeline=<pipeline-id> repo=<repo-id|none|auto>
-workstreams agent call inbox.triage pipeline=<notification-id>
-```
-
-`inbox.list` returns `pipelines` and `pipeline_items` next to the PR events,
-and `inbox.read id=<notification-id> read=true` works for both kinds.
-
-#### Failure reports
-
-A noisy or flaky pipeline can be set to **Failure report**. Its runs no longer
-notify one by one. Instead each such pipeline reports on **its own schedule**,
-picked on its row in the Pipelines manager: every N hours (1–23, counted from
-entering the mode or the last report), every N days at a time (1–14), or on
-chosen weekdays at a time (local time, DST-safe). Out-of-range values are
-refused with a message. At each slot, a pipeline that had a failed run since
-its previous report gets **one** Inbox entry, titled with the period it covers
-("Failure report — CI-Main · last 4 h"): "5 of 12 failed", *Still failing* or
-*Passed since* (the newest run succeeded), and the last failed run as a link.
-Expand it to see each failed run's number, branch, finish time, link and
-**failing step**. A pipeline with no failures gets no entry. If Workstreams was
-closed at a slot, the report arrives within a poll after the next start,
-covering the gap (at most the larger of 7 days and the period). The failing
-step costs one ADO request per failed run, at most 20 per pipeline per day;
-later runs say "step not fetched". Pipelines that were in Daily failures moved
-to Failure report every day at the old digest time.
+**A failure report on a schedule.** At each slot, a pipeline that had failed
+runs since its previous report runs the thread once with a report titled
+with its period ("Failure report — CI-Main · last 4 h"): "5 of 12 failed",
+*Still failing* or *Passed since*, and each failed run's number, branch,
+finish time, link and **failing step** (one ADO request per failed run, at
+most 20 per pipeline per day; later runs say "step not fetched"). No failures,
+no run. If Workstreams was closed at a slot, the report comes within a poll
+after the next start, covering the gap (at most the larger of 7 days and the
+period). With triage off, the report is posted to the Inbox as it is.
 
 #### Triage
 
-With **Triage: On** (next to the schedule; only in Failure report), a due
-report with failures isn't posted: a **headless Copilot run** triages it first,
-and the row shows **Triaging…**. It runs your configured Copilot command as it
-is, with `-p`, a new session id, `--no-ask-user` and `--output-format json`, no
-terminal, in a hidden worktree of the pipeline's repo (fresh from the default
-branch on origin) or your home folder. It reads the logs with `az`, changes
-nothing, and answers `VERDICT: ISSUE` or `VERDICT: NO_ISSUE` with a summary
-(NO_ISSUE only when every failure is transient or already resolved).
+With triage on, the thread's prompt step looks at the batch or the report in
+the thread's **one session** (which remembers earlier failures), in the
+thread's **own worktree** of the pipeline's repo: made at its first triage
+(next to the repo, on a branch `monitor/<thread>` from the default branch),
+and brought to the default branch's tip before each triage (fetch, then a
+fast-forward, only when it has no local changes; otherwise it is used as it
+is and the triage and the run's log say so). A thread without a repo works
+from its own folder, reading ADO with `az`. The agent changes nothing and
+answers starting with `ISSUE:` or `NO_ISSUE:`.
 
-- **No issue**: nothing reaches the Inbox; the row shows a green **No issue ·
-  time** chip whose popover shows the summary. The worktree is removed.
-- **Issue found**: one Inbox entry "Issue found — CI-Main" with the summary,
-  the report collapsed below, and **Open in new workstream**, which opens a
-  workstream on the triage's worktree with a Copilot session resuming the
-  triage (a second click goes back to it). The chip is red.
-- **Triage inconclusive** (no verdict, a failed run, 60 minutes without an
-  end, a question for you, or the app closed meanwhile): one entry with the
-  reason, the report and Open in new workstream. The chip is amber.
+- **NO_ISSUE**: nothing reaches the Inbox.
+- **ISSUE**, or **inconclusive** (any other answer, a failed step, a timeout):
+  one Inbox entry "Issue found — CI-Main" (or "Triage inconclusive — …") with
+  the answer and the failures collapsed below, and two actions:
+  - **Fix in a new workstream** starts a branch-off from the thread, in a new
+    worktree, whose first message is the triage's answer as its brief;
+  - **Open thread** opens the thread where the triage ran.
 
-**Triage now** on a failed run, a report or a pipeline row starts the same
-triage by hand. One triage runs per pipeline at a time (a slot due meanwhile
-waits for the next one); at most the **triage cap** (Pipelines header,
-default 10) start automatically in any 24 hours, beyond it the plain report is
-posted; while the Inbox is muted none starts. Each row's chip lists its last
-10 triages, and worktrees of triages never opened are removed after 7 days.
-See [ADR 047](adrs/047-failure-reports-and-headless-triage.md).
+The thread's limits replace the old triage cap: at most 10 runs in 24 hours,
+a 60-minute step timeout, the last 10 runs kept (all in its Settings). Hidden
+worktrees of the old headless triages are still removed after 7 days.
 
 ```sh
-workstreams agent call inbox.pipeline_mode pipeline=<pipeline-id> mode=failure_report every=4h
-workstreams agent call inbox.pipeline_mode pipeline=<pipeline-id> mode=failure_report every=weekly:mon,thu@09:00
-workstreams agent call inbox.pipeline_triage pipeline=<pipeline-id> value=on
-workstreams agent call inbox.triage pipeline=<pipeline-id>
-workstreams agent call inbox.triage_cap value=5
+workstreams agent call pipeline.start workstream=<thread> template=ado-pipeline-watch \
+  inputs='{"pipeline":"https://dev.azure.com/<org>/<project>/_build?definitionId=<n>","mode":"failure_report","schedule":"4h","triage":"on"}'
+workstreams agent call pipeline.get workstream=<thread>
 ```
 
-`inbox.list` returns `pipeline_digests`, `pipeline_triages` and `triage_cap`;
-`inbox.pipelines` returns each pipeline's `report_schedule`, `schedule_label`,
-`triage` and `last_triage`.
+`inbox.list` returns `pipelines` (each with the threads watching it),
+`pipeline_items`, `pipeline_digests` and `pipeline_triages`; `inbox.read
+id=<id> read=true` works for each. The old `inbox.pipelines`,
+`inbox.pipeline_*` and `inbox.triage*` commands are gone; calling one answers
+with a hint pointing to `pipeline.*`. Pipelines watched before threads become
+threads on first start (one per pipeline, in its mode, schedule, branches and
+triage setting; an Off pipeline becomes a paused thread), after a backup of
+the database (`<db>.before-monitors.bak`); nothing already seen is announced
+again, and the next report continues where the last one ended.
 
 ### Mute all
 

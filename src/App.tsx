@@ -13,13 +13,12 @@ import { fileBufferRegistry } from "./files/FileBufferRegistry";
 import WorkstreamSidebar from "./workstream/WorkstreamSidebar";
 import { usePrInbox } from "./workstream/usePrInbox";
 import { PrInboxModal } from "./workstream/PrInboxModal";
-import { openTriage } from "./workstream/open-triage";
+import { fixOptions, type TriageEntry } from "./domain/pipeline-triage";
 import type { AgentMessage } from "./domain/agent-messages";
 import { revealTile } from "./tiling/reveal-tile";
 import { dispatchExplorerNavigate, explorerConfigOpening, explorerTileFor } from "./domain/explorer-nav";
 import { useSyncMonitor } from "./sync-monitor/useSyncMonitor";
 import { statusLevel } from "./domain/sync-monitor";
-import { PipelinesModal } from "./workstream/PipelinesModal";
 import { PlanningView } from "./planning/PlanningView";
 import { usePlanning } from "./planning/usePlanning";
 import ProjectCreateForm from "./workstream/ProjectCreateForm";
@@ -90,7 +89,6 @@ export default function App() {
   const backend = useBackend();
   const inbox = usePrInbox(backend);
   const [showInbox, setShowInbox] = useState(false);
-  const [showPipelines, setShowPipelines] = useState(false);
   const [showPlanning, setShowPlanning] = useState(false);
   const syncMonitor = useSyncMonitor(backend);
   const planning = usePlanning(backend, showPlanning);
@@ -1577,6 +1575,19 @@ export default function App() {
   const pipelinePort = useMemo(() => backend.pipelines(), [backend]);
   const pipelineState = usePipelineHeadlines(pipelinePort);
   const pipelineHeadlineMap = pipelineState.headlines;
+  /**
+   * Fix in a new workstream (monitors as pipelines): a branch-off from the
+   * triage's thread, the triage's answer as its brief, in a new worktree of
+   * the thread's repo; the Inbox closes and it opens.
+   */
+  const fixTriage = useCallback(async (entry: TriageEntry) => {
+    const options = fixOptions(entry);
+    if (!options) return;
+    setShowInbox(false);
+    openStarted(await topicsPort.start(options), true);
+    await inbox.setRead(entry.id, true);
+  }, [topicsPort, openStarted, inbox]);
+
   const startFromDialog = useCallback(async (options: StartOptions) => {
     if (options.parentWorkstreamId && options.mode !== "fork") await topicsPort.askForBrief(options);
     else openStarted(await topicsPort.start(options), !options.parentWorkstreamId);
@@ -2092,28 +2103,6 @@ export default function App() {
   }, [wsStates, activeWsId]);
 
   /**
-   * Open in new workstream (ADR 047): the triage's workstream with a Copilot
-   * tile resuming its session, made once; then the Inbox closes and it opens.
-   */
-  const openTriageWorkstream = useCallback(
-    async (triageId: string) => {
-      await openTriage({
-        backend,
-        refreshWorkstreams: async () => {
-          const list = await backend.listWorkstreams();
-          workstreamsRef.current = list;
-          setWorkstreams(list);
-        },
-        onTileCreated: upsertTileLocally,
-        select: (id) => { setShowInbox(false); selectWorkstream(id); },
-      }, triageId);
-      inbox.refresh();
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [backend, inbox, selectWorkstream],
-  );
-
-  /**
    * Delivers a phone message to an existing session tile: stops it and
    * resumes the same Copilot session there with the message as its prompt.
    */
@@ -2325,36 +2314,19 @@ export default function App() {
       {showInbox && (
         <PrInboxModal snapshot={inbox.snapshot} error={inbox.error} loading={inbox.loading}
           onRead={inbox.setRead} onMute={inbox.mute}
-          onOpenPipelines={() => setShowPipelines(true)}
           syncEvents={syncMonitor.state?.events ?? []}
           onSyncRead={syncMonitor.setRead}
-          onTriageNow={async (source) => { await inbox.triageNow(source); }}
-          onOpenTriage={openTriageWorkstream}
+          onFixTriage={fixTriage}
           onSetMute={inbox.setMute}
           onOpenWorkstream={(id) => { setShowInbox(false); selectWorkstream(id); }}
           onOpenAgentMessage={openAgentMessage}
           onClose={() => setShowInbox(false)} />
       )}
       {showPlanning && <PlanningView planning={planning} onClose={() => setShowPlanning(false)} />}
-      {showPipelines && (
-        <PipelinesModal pipelines={inbox.snapshot.pipelines ?? []}
-          onAdd={inbox.addPipeline} onSetMode={inbox.setPipelineMode} onSetBranches={inbox.setPipelineBranches} onRemove={inbox.removePipeline}
-          onSetRepo={inbox.setPipelineRepo}
-          onSetTriage={inbox.setPipelineTriage}
-          onSetSchedule={inbox.setPipelineSchedule}
-          onTriageNow={async (id) => { await inbox.triageNow(id); }}
-          triageCap={inbox.snapshot.triage_cap ?? 10}
-          onSetTriageCap={inbox.setTriageCap}
-          onOpenTriage={async (id) => { setShowPipelines(false); await openTriageWorkstream(id); }}
-          onShowInbox={() => { setShowPipelines(false); setShowInbox(true); }}
-          repos={projects.filter((p) => !p.archived).map((p) => ({ id: p.id, name: p.name }))}
-          onClose={() => setShowPipelines(false)} />
-      )}
       <WorkstreamSidebar
         onOpenInbox={() => setShowInbox(true)}
         inboxUnread={countUnreadInbox(inbox.snapshot) + (syncMonitor.state?.events ?? []).filter((e) => !e.is_read).length}
         inboxMuted={!!inbox.snapshot.mute?.muted}
-        onOpenPipelines={() => setShowPipelines(true)}
         onOpenPlanning={() => setShowPlanning(true)}
         onOpenSync={() => {
           // The monitor lives in the Sync server thread; without one, start it.
@@ -2364,7 +2336,6 @@ export default function App() {
         }}
         syncThread={!!syncMonitor.state?.workstream_id}
         syncLevel={statusLevel(!!syncMonitor.state?.configured, syncMonitor.state?.problems ?? [])}
-        pipelinesError={(inbox.snapshot.pipelines ?? []).some((pipeline) => !!pipeline.error)}
         inboxRepos={inbox.loading ? undefined : inbox.snapshot.repos}
         inboxError={inbox.error}
         projects={projects}

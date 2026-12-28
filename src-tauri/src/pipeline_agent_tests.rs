@@ -42,7 +42,6 @@ fn call(db: &Connection, cmd: &str, params: Value) -> Result<CommandOutcome, Age
             db,
             caller: Some(&caller),
             provisioner: None,
-            pipelines: None,
             planning: None,
             prepared: None,
         },

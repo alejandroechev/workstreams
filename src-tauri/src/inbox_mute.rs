@@ -180,12 +180,12 @@ fn lift_inside(db: &Connection, was: &MuteState, at: DateTime<Utc>) -> Result<()
         db.execute("DELETE FROM settings WHERE key=?1", [SINCE_KEY])
             .map_err(|e| e.to_string())?;
         db.execute(
-            "UPDATE pipeline_watches SET notify_after=?1 WHERE julianday(notify_after) < julianday(?1)",
+            "UPDATE ado_pipelines SET notify_after=?1 WHERE julianday(notify_after) < julianday(?1)",
             [&at],
         )
         .map_err(|e| e.to_string())?;
         db.execute(
-            "UPDATE pipeline_watches SET digest_since=?1 WHERE mode='failure_report'",
+            "UPDATE ado_pipelines SET digest_since=?1 WHERE digest_since IS NOT NULL",
             [&at],
         )
         .map_err(|e| e.to_string())?;
@@ -242,7 +242,7 @@ mod tests {
         );
         // Lifted as of its end, not as of when it was noticed.
         db.execute_batch(
-            "INSERT INTO pipeline_watches (id,organization,project_id,project_name,definition_id,name,created_at,notify_after)
+            "INSERT INTO ado_pipelines (id,organization,project_id,project_name,definition_id,name,created_at,notify_after)
             VALUES ('w','o','p','P',1,'CI','t','2026-01-01T00:00:00.000Z')",
         )
         .unwrap();
@@ -254,9 +254,7 @@ mod tests {
         .unwrap();
         assert!(!is_muted_at(&db, at("2026-03-06T10:00:00Z")).unwrap());
         let after: String = db
-            .query_row("SELECT notify_after FROM pipeline_watches", [], |r| {
-                r.get(0)
-            })
+            .query_row("SELECT notify_after FROM ado_pipelines", [], |r| r.get(0))
             .unwrap();
         assert_eq!(after, "2026-03-05T08:00:00.000Z");
     }

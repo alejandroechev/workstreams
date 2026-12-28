@@ -147,6 +147,7 @@ describe("monitor templates: triggers, notify-when, Notify steps and limits", ()
     id: "watch", name: "Watch", topic: "ADO pipelines",
     inputs: [
       { id: "pipeline", label: "Pipeline link", main: false },
+      { id: "schedule", label: "Report schedule", kind: "schedule", default: "days:1@09:00" },
       { id: "triage", label: "Triage", options: [{ value: "on", label: "On" }, { value: "off", label: "Off" }], default: "on" },
     ],
     trigger: { event: "ado_run_failed", subject: "{{inputs.pipeline}}" },
@@ -195,13 +196,14 @@ describe("monitor templates: triggers, notify-when, Notify steps and limits", ()
       steps: [
         { id: "a", type: "prompt", label: "A", prompt: "{{events}}", notify: "marker", level: "loud", when_input: "x=c" },
         { id: "b", type: "gate", label: "B", text: "t", notify: "always", when_input: "nope", inbox: false },
-        { id: "c", type: "notify", label: "C", text: " " },
+        { id: "c", type: "notify", label: "C", text: " ", entry: "triage" },
+        { id: "d", type: "prompt", label: "D", prompt: "p", entry: "report" },
       ],
     } as unknown as PipelineTemplate;
     expect(validateTemplate(bad)).toEqual([
       "topic: give the topic a name, or leave it out.",
       "phone: none, finish or every.",
-      "inputs.x: kind must be text or project.",
+      "inputs.x: kind must be text, project or schedule.",
       "inputs.x: the default isn't one of its options.",
       "trigger: unknown event source “mail”: sync_problem, pr_event, ado_run_failed.",
       "trigger: unknown placeholder {{inputs.y}}.",
@@ -212,9 +214,12 @@ describe("monitor templates: triggers, notify-when, Notify steps and limits", ()
       "steps.b: only a prompt step notifies when its answer says so.",
       "steps.b: when_input must be <input id>=<value> with one of the template's inputs.",
       "steps.c: say what it posts (text).",
+      "steps.c: only a prompt step's notice can be a triage entry (entry).",
+      "steps.d: entry must be triage; got “report”.",
     ]);
-    const config = { ...defaultConfig(watch, { pipeline: link, triage: "maybe" }), limits: { cap24h: 0, timeoutMinutes: 2000, keepRuns: 1.5 }, stepNotify: { post: { when: "always" as const }, triage: { when: "marker" as const } } };
+    const config = { ...defaultConfig(watch, { pipeline: link, triage: "maybe", schedule: "30h" }), limits: { cap24h: 0, timeoutMinutes: 2000, keepRuns: 1.5 }, stepNotify: { post: { when: "always" as const }, triage: { when: "marker" as const } } };
     expect(validateConfig(config)).toEqual([
+      "Report schedule: Every N hours must be 1 to 23; got '30'.",
       "Triage: choose one of On, Off.",
       "The 24-hour cap must be a whole number from 1 to 1000.",
       "The timeout must be 1 to 1440 minutes.",

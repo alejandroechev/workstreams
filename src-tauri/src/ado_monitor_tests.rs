@@ -1,0 +1,735 @@
+//! Tests of `ado_monitor.rs`, which includes them under `#[cfg(test)]`.
+
+use super::*;
+use crate::pipeline_inbox::{self as inbox, Run};
+use crate::pipeline_templates::{builtins, Config};
+use std::collections::BTreeMap;
+
+/// Before every run the tests feed in: a thread synced at it takes them all.
+pub(crate) const OLD: &str = "2026-01-01T00:00:00.000Z";
+
+pub(crate) fn db() -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    crate::db::init_db(&conn).unwrap();
+    conn
+}
+
+pub(crate) fn link(definition: u64) -> String {
+    format!("https://dev.azure.com/skype/SCC/_build?definitionId={definition}")
+}
+
+pub(crate) fn subject(definition: u64) -> String {
+    format!("skype/scc/{definition}")
+}
+
+/// An ADO pipeline watch thread on a pipeline (triage off unless `inputs`
+/// say), in Pipeline mode with its Pipeline tile. Returns the workstream.
+pub(crate) fn thread(
+    db: &Connection,
+    definition: u64,
+    name: &str,
+    inputs: &[(&str, &str)],
+) -> String {
+    let ws = crate::insert_workstream(
+        db,
+        crate::NewWorkstream {
+            name: name.into(),
+            directory: Some(format!("/w/{name}")),
+            description: None,
+            project_id: None,
+            workstream_type: None,
+            worktree_branch: None,
+            created_by_session: None,
+            topic_id: None,
+            parent_id: None,
+        },
+    )
+    .unwrap()
+    .id;
+    db.execute("UPDATE workstreams SET mode='pipeline' WHERE id=?1", [&ws])
+        .unwrap();
+    crate::insert_tile(db, &ws, "pipeline", Some(name.into()), Some("{}".into())).unwrap();
+    let template = builtins().into_iter().find(|t| t.id == TEMPLATE).unwrap();
+    let mut given = BTreeMap::from([
+        ("pipeline".to_string(), link(definition)),
+        ("triage".to_string(), "off".to_string()),
+    ]);
+    for (k, v) in inputs {
+        given.insert(k.to_string(), v.to_string());
+    }
+    crate::pipelines::set_config(db, &ws, &Config::new(template, given)).unwrap();
+    ws
+}
+
+/// Changes one input of a thread's saved settings.
+pub(crate) fn set_input(db: &Connection, ws: &str, key: &str, value: &str) {
+    let mut config = crate::pipelines::pipeline(db, ws).unwrap().unwrap().config;
+    config.inputs.insert(key.into(), value.into());
+    crate::pipelines::set_config(db, ws, &config.normalized()).unwrap();
+}
+
+/// A watched pipeline as the old tests knew one: a thread in `mode`, synced
+/// at [`OLD`], its default branch `main` known. Returns the state id.
+pub(crate) fn watch(db: &Connection, definition: u64, name: &str, mode: Mode) -> String {
+    thread(db, definition, name, &[("mode", mode.as_str())]);
+    sync_at(db, OLD).unwrap();
+    let id = state_id(db, &subject(definition)).unwrap().unwrap();
+    db.execute(
+        "UPDATE ado_pipelines SET name=?2, default_branch='main', default_branch_checked=1, default_branch_version=2, repo_backfilled=1 WHERE id=?1",
+        params![id, name],
+    )
+    .unwrap();
+    id
+}
+
+/// The (first) thread watching a pipeline, by state id.
+pub(crate) fn thread_of(db: &Connection, state: &str) -> String {
+    db.query_row(
+        "SELECT w.workstream_id FROM ado_watchers w JOIN ado_pipelines p ON p.subject = w.subject
+         WHERE p.id = ?1 ORDER BY w.rowid LIMIT 1",
+        [state],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+pub(crate) fn target(db: &Connection, id: &str) -> PipelineTarget {
+    inbox::targets(db)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == id)
+        .unwrap()
+}
+
+pub(crate) fn apply(db: &Connection, id: &str, runs: &[Run]) -> Vec<String> {
+    inbox::apply_runs_on(
+        db,
+        Path::new("/nonexistent"),
+        &target(db, id),
+        runs,
+        "2026-03-02",
+        &mut vec![],
+    )
+    .unwrap()
+}
+
+pub(crate) fn run(id: u64, result: &str, finished: &str) -> Run {
+    Run {
+        id,
+        number: format!("2026.{id}"),
+        result: result.into(),
+        branch: "main".into(),
+        trigger: "Scheduled".into(),
+        finished_at: finished.into(),
+        repository: None,
+        commit: format!("sha{id}"),
+    }
+}
+
+pub(crate) fn runs_of(db: &Connection, ws: &str) -> Vec<crate::pipelines::PipelineRun> {
+    crate::pipelines::list(db, Some(ws)).unwrap()
+}
+
+fn titles(run: &crate::pipelines::PipelineRun) -> Vec<String> {
+    run.config.batch.iter().map(|e| e.title.clone()).collect()
+}
+
+fn inbox_runs(db: &Connection) -> Vec<u64> {
+    inbox::items(db)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.run_id)
+        .collect()
+}
+
+/// The thread's newest run, marked done so the next events start another.
+fn finished_run(db: &Connection, ws: &str) -> crate::pipelines::PipelineRun {
+    let run = runs_of(db, ws).remove(0);
+    db.execute(
+        "UPDATE pipeline_runs SET status='done' WHERE id=?1",
+        [&run.id],
+    )
+    .unwrap();
+    run
+}
+
+fn spawn_of(run: &PipelineRun) -> crate::pipeline_engine::Spawn {
+    let mut engine = run.engine.clone();
+    crate::pipeline_engine::advance(&mut engine, &run.config);
+    crate::pipeline_engine::begin_step(&mut engine, &run.config).unwrap()
+}
+
+// ── Threads and state ──
+
+#[test]
+fn sync_keeps_state_per_pipeline_and_forgets_a_thread_that_stopped_watching() {
+    let db = db();
+    let a = thread(&db, 1, "A", &[]);
+    let b = thread(&db, 1, "B", &[("mode", "failure_report")]);
+    let c = thread(&db, 2, "C", &[]);
+    let watching = sync_at(&db, OLD).unwrap();
+    assert_eq!(
+        watching
+            .iter()
+            .map(|w| w.workstream_id.clone())
+            .collect::<Vec<_>>(),
+        [a.clone(), b.clone(), c.clone()]
+    );
+    assert_eq!(watching[1].mode, Mode::FailureReport);
+    assert_eq!(watching[1].schedule.as_str(), "days:1@09:00");
+    let rows: Vec<(String, String, Option<String>)> = db
+        .prepare("SELECT subject, notify_after, digest_since FROM ado_pipelines ORDER BY subject")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (subject(1), OLD.to_string(), Some(OLD.to_string())),
+            (subject(2), OLD.to_string(), None)
+        ],
+        "one state per pipeline; a report window only with a report thread"
+    );
+    // Paused: forgotten, so resuming starts afresh; its pipeline's report closes.
+    crate::pipeline_schedule::set_paused(&db, &b, true, 0).unwrap();
+    sync_at(&db, "2026-02-01T00:00:00.000Z").unwrap();
+    let watchers: i64 = db
+        .query_row("SELECT COUNT(*) FROM ado_watchers", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(watchers, 2);
+    let since: Option<String> = db
+        .query_row(
+            "SELECT digest_since FROM ado_pipelines WHERE subject=?1",
+            [subject(1)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(since, None);
+    // A changed branch scope takes only runs from now on.
+    set_input(&db, &a, "branches", "all");
+    sync_at(&db, "2026-02-02T00:00:00.000Z").unwrap();
+    let since = |ws: &str| -> String {
+        db.query_row(
+            "SELECT since FROM ado_watchers WHERE workstream_id=?1",
+            [ws],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(since(&a), "2026-02-02T00:00:00.000Z");
+    assert_eq!(since(&c), OLD);
+}
+
+/// AT-1, AT-9 (X): a poll's failed runs reach only the thread watching that
+/// pipeline in Failures mode, as one batch.
+#[test]
+fn a_polls_failures_are_one_batch_for_the_thread_watching_that_pipeline_only() {
+    let db = db();
+    let x = watch(&db, 1, "X", Mode::Failures);
+    let y = watch(&db, 2, "Y", Mode::Failures);
+    let started = apply(
+        &db,
+        &x,
+        &[
+            run(7, "failed", "2026-03-02T10:00:00Z"),
+            run(8, "succeeded", "2026-03-02T10:30:00Z"),
+            run(9, "failed", "2026-03-02T11:00:00Z"),
+        ],
+    );
+    let xs = runs_of(&db, &thread_of(&db, &x));
+    assert_eq!(started, [xs[0].id.clone()]);
+    assert_eq!(xs.len(), 1);
+    assert_eq!(xs[0].trigger, "event");
+    assert_eq!(
+        titles(&xs[0]),
+        ["Run 2026.7 failed on main", "Run 2026.9 failed on main"]
+    );
+    let first = &xs[0].config.batch[0];
+    assert_eq!(
+        first.payload["detail"],
+        "Branch: main\nTrigger: Scheduled\nFinished: 2026-03-02T10:00:00Z\nCommit: sha7"
+    );
+    assert_eq!(
+        first.payload["url"],
+        "https://dev.azure.com/skype/SCC/_build/results?buildId=7"
+    );
+    assert!(runs_of(&db, &thread_of(&db, &y)).is_empty());
+    // Triage off: the Inbox keeps them in its Pipelines section, as before.
+    assert_eq!(inbox_runs(&db), [9, 7]);
+    // Seen again: nothing doubles.
+    apply(&db, &x, &[run(7, "failed", "2026-03-02T10:00:00Z")]);
+    let events: i64 = db
+        .query_row("SELECT COUNT(*) FROM monitor_events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(events, 2);
+    assert_eq!(inbox_runs(&db).len(), 2);
+}
+
+#[test]
+fn with_triage_on_a_failed_run_leaves_no_inbox_entry_by_itself() {
+    let db = db();
+    let x = watch(&db, 1, "X", Mode::Failures);
+    set_input(&db, &thread_of(&db, &x), "triage", "on");
+    apply(&db, &x, &[run(7, "failed", "2026-03-02T10:00:00Z")]);
+    assert_eq!(runs_of(&db, &thread_of(&db, &x)).len(), 1);
+    assert!(inbox_runs(&db).is_empty());
+}
+
+#[test]
+fn runs_off_its_branches_before_it_watched_or_expired_never_reach_a_thread() {
+    let db = db();
+    let x = watch(&db, 1, "X", Mode::Failures);
+    let ws = thread_of(&db, &x);
+    let mut feature = run(2, "failed", "2026-03-02T10:00:00Z");
+    feature.branch = "feature/x".into();
+    db.execute(
+        "INSERT INTO inbox_tombstones (key, expired_at) VALUES (?1, 'x')",
+        [crate::inbox_retention::pipeline_key(&x, 3, "failed")],
+    )
+    .unwrap();
+    apply(
+        &db,
+        &x,
+        &[
+            run(1, "failed", "2025-12-31T23:00:00Z"),
+            feature.clone(),
+            run(3, "failed", "2026-03-02T11:00:00Z"),
+        ],
+    );
+    assert!(runs_of(&db, &ws).is_empty());
+    // All branches, from now on: an older feature-branch run doesn't replay.
+    set_input(&db, &ws, "branches", "all");
+    apply(&db, &x, &[feature]);
+    assert!(runs_of(&db, &ws).is_empty());
+    let mut fresh = run(4, "failed", "2999-01-01T00:00:00Z");
+    fresh.branch = "feature/y".into();
+    apply(&db, &x, &[fresh]);
+    assert_eq!(runs_of(&db, &ws).len(), 1);
+}
+
+#[test]
+fn nothing_reaches_a_thread_while_the_inbox_is_muted() {
+    let db = db();
+    let x = watch(&db, 1, "X", Mode::Failures);
+    crate::inbox_mute::mute(&db, None).unwrap();
+    apply(&db, &x, &[run(7, "failed", "2026-03-02T10:00:00Z")]);
+    assert!(runs_of(&db, &thread_of(&db, &x)).is_empty());
+    assert!(inbox_runs(&db).is_empty());
+}
+
+// ── Reports ──
+
+fn report(db: &Connection, state: &str, first: u64) -> PipelineDigest {
+    let id = uuid::Uuid::new_v4().to_string();
+    db.execute(
+        "INSERT INTO pipeline_digests (id, watch_id, window_start, window_end, total, failed, newest_result, created_at)
+         VALUES (?1, ?2, '2026-03-02T08:00:00.000Z', '2026-03-02T12:00:00.000Z', 3, 2, 'failed', '2026-03-02T12:00:00.000Z')",
+        params![id, state],
+    )
+    .unwrap();
+    for (run, step) in [(first, Some("Run tests")), (first + 1, None)] {
+        db.execute(
+            "INSERT INTO pipeline_digest_runs (watch_id, run_id, run_number, result, branch, trigger_label, finished_at, step, step_state, digest_id, seen_at)
+             VALUES (?1, ?2, ?3, 'failed', 'main', 'CI', ?4, ?5, ?6, ?7, 'x')",
+            params![
+                state,
+                run,
+                format!("2026.{run}"),
+                format!("2026-03-02T1{}:00:00Z", run - first + 1),
+                step,
+                if step.is_some() { "fetched" } else { "not_fetched" },
+                id
+            ],
+        )
+        .unwrap();
+    }
+    crate::pipeline_digest::digest_by_id(db, &id)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn a_report_event_names_its_period_and_each_failed_runs_failing_step() {
+    let db = db();
+    let y = watch(&db, 3, "Nightly", Mode::FailureReport);
+    let made = report(&db, &y, 1);
+    let event = report_event(&subject(3), &made);
+    assert_eq!(event.title, "Failure report — Nightly · last 4 h");
+    assert_eq!(event.dedup_key, format!("report:{}", made.id));
+    let detail = event.payload["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with("2 of 3 runs failed in the last 4 h; still failing."),
+        "{detail}"
+    );
+    assert!(detail.contains("- Run 2026.1 on main (CI), 2026-03-02T11:00:00Z: failing step: Run tests. https://dev.azure.com/skype/SCC/_build/results?buildId=1"), "{detail}");
+    assert!(
+        detail.contains("Run 2026.2 on main (CI), 2026-03-02T12:00:00Z: failing step not fetched (over today's limit)."),
+        "{detail}"
+    );
+}
+
+#[test]
+fn a_report_reaches_its_report_threads_and_shows_in_the_inbox_only_with_triage_off() {
+    let db = db();
+    let y = watch(&db, 3, "Nightly", Mode::FailureReport);
+    let plain = thread_of(&db, &y);
+    let triaging = thread(
+        &db,
+        3,
+        "Nightly triage",
+        &[("mode", "failure_report"), ("triage", "on")],
+    );
+    let failures = thread(&db, 3, "Nightly failures", &[]);
+    sync_at(&db, OLD).unwrap();
+    let made = report(&db, &y, 1);
+    let (started, shown) = deliver_report(
+        &db,
+        Path::new("/nonexistent"),
+        &subject(3),
+        &made,
+        &mut vec![],
+    )
+    .unwrap();
+    assert_eq!(started.len(), 2);
+    assert!(shown);
+    assert_eq!(runs_of(&db, &plain).len(), 1);
+    assert_eq!(runs_of(&db, &triaging).len(), 1);
+    assert!(
+        runs_of(&db, &failures).is_empty(),
+        "a Failures thread takes no report"
+    );
+    set_input(&db, &plain, "triage", "on");
+    let next = report(&db, &y, 3);
+    let (_, shown) = deliver_report(
+        &db,
+        Path::new("/nonexistent"),
+        &subject(3),
+        &next,
+        &mut vec![],
+    )
+    .unwrap();
+    assert!(!shown);
+}
+
+// ── Triage entries ──
+
+#[test]
+fn an_issue_posts_one_triage_entry_with_its_report_session_and_thread() {
+    let db = db();
+    let x = watch(&db, 1, "X", Mode::Failures);
+    let ws = thread_of(&db, &x);
+    set_input(&db, &ws, "triage", "on");
+    apply(
+        &db,
+        &x,
+        &[
+            run(7, "failed", "2026-03-02T10:00:00Z"),
+            run(9, "failed", "2026-03-02T11:00:00Z"),
+        ],
+    );
+    let run = finished_run(&db, &ws);
+    let step = run.config.step("triage").unwrap().clone();
+    assert!(post_triage(
+        &db,
+        &run,
+        &step,
+        "**ISSUE:** the build script broke\nSee step 3."
+    )
+    .unwrap());
+    let entries = crate::pipeline_triage::entries(&db).unwrap();
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    assert_eq!(
+        (entry.brief.status.as_str(), entry.brief.verdict.as_deref()),
+        ("issue", Some("ISSUE"))
+    );
+    assert_eq!(
+        entry.brief.summary.as_deref(),
+        Some("the build script broke\nSee step 3.")
+    );
+    assert_eq!(entry.thread_id.as_deref(), Some(ws.as_str()));
+    assert_eq!(entry.session_id, run.session_id);
+    assert_eq!(entry.pipeline_name, "X");
+    assert_eq!(
+        entry
+            .report
+            .runs
+            .iter()
+            .map(|r| r.run_id)
+            .collect::<Vec<_>>(),
+        [9, 7]
+    );
+    assert_eq!((entry.report.failed, entry.report.total), (2, 2));
+    assert!(!entry.is_read);
+
+    // Anything else that notifies is inconclusive, with why.
+    assert!(post_triage(&db, &run, &step, "I could not read the logs.").unwrap());
+    let entries = crate::pipeline_triage::entries(&db).unwrap();
+    let inconclusive = entries
+        .iter()
+        .find(|e| e.brief.status == "inconclusive")
+        .unwrap();
+    assert_eq!(
+        inconclusive.brief.reason.as_deref(),
+        Some("The triage's reply didn't start with ISSUE: or NO_ISSUE:")
+    );
+    // Muted: nothing.
+    crate::inbox_mute::mute(&db, None).unwrap();
+    assert!(!post_triage(&db, &run, &step, "ISSUE: again").unwrap());
+}
+
+/// AT-3, AT-10 (Rust): the triage step's NO_ISSUE ends quietly; its ISSUE is
+/// the triage entry, not a message.
+#[test]
+fn the_engine_posts_a_triage_steps_issue_as_a_triage_entry() {
+    let db = db();
+    let x = watch(&db, 1, "X", Mode::Failures);
+    let ws = thread_of(&db, &x);
+    set_input(&db, &ws, "triage", "on");
+    for (n, answer, entries) in [
+        (7, "NO_ISSUE: a flaky agent", 0),
+        (8, "ISSUE: the build broke", 1),
+    ] {
+        apply(
+            &db,
+            &x,
+            &[run(n, "failed", &format!("2026-03-02T1{n}:00:00Z"))],
+        );
+        let mut run = crate::pipelines::current(&db, &ws).unwrap().unwrap();
+        let mut effects = crate::pipeline_engine::advance(&mut run.engine, &run.config);
+        crate::pipeline_engine::begin_step(&mut run.engine, &run.config).unwrap();
+        effects.extend(crate::pipeline_engine::complete_step(
+            &mut run.engine,
+            &run.config,
+            crate::pipeline_engine::Outcome::Ok {
+                answer: Some(answer.into()),
+            },
+        ));
+        effects.extend(crate::pipeline_engine::advance(
+            &mut run.engine,
+            &run.config,
+        ));
+        crate::pipelines::commit(&db, &mut run, &effects, &mut vec![]).unwrap();
+        db.execute(
+            "UPDATE pipeline_runs SET status='done' WHERE id=?1",
+            [&run.id],
+        )
+        .unwrap();
+        assert_eq!(
+            crate::pipeline_triage::entries(&db).unwrap().len(),
+            entries,
+            "{answer}"
+        );
+        let messages: i64 = db
+            .query_row("SELECT COUNT(*) FROM agent_messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(messages, 0, "{answer}");
+    }
+}
+
+// ── The thread's worktree (real git, in target/tmp) ──
+
+fn sh(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A repo cloned from a bare origin (so origin/HEAD names main), and the
+/// checkout that pushes to that origin.
+struct Repos {
+    base: std::path::PathBuf,
+    repo: std::path::PathBuf,
+    upstream: std::path::PathBuf,
+}
+
+impl Repos {
+    fn new() -> Repos {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("ws-ado-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        sh(&base, &["init", "--bare", "-b", "main", "origin.git"]);
+        sh(&base, &["clone", "origin.git", "upstream"]);
+        let upstream = base.join("upstream");
+        std::fs::write(upstream.join("a.txt"), "one").unwrap();
+        sh(&upstream, &["add", "."]);
+        sh(&upstream, &["commit", "-m", "one"]);
+        sh(&upstream, &["push", "origin", "HEAD:main"]);
+        sh(&base, &["clone", "origin.git", "repo"]);
+        Repos {
+            repo: base.join("repo"),
+            upstream,
+            base,
+        }
+    }
+
+    fn push(&self, text: &str) -> String {
+        std::fs::write(self.upstream.join("a.txt"), text).unwrap();
+        sh(&self.upstream, &["commit", "-am", text]);
+        sh(&self.upstream, &["push", "origin", "HEAD:main"]);
+        sh(&self.upstream, &["rev-parse", "HEAD"])
+    }
+}
+
+impl Drop for Repos {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
+}
+
+#[test]
+fn a_worktree_is_brought_to_the_tip_only_when_clean_and_behind() {
+    let repos = Repos::new();
+    let repo = repos.repo.to_string_lossy().to_string();
+    let (path, branch) = create_worktree(&repo, "Nightly Build!", "main").unwrap();
+    assert_eq!(branch, "monitor/nightly-build");
+    assert!(Path::new(&path).is_dir());
+    assert!(
+        path.starts_with(&*repos.base.to_string_lossy()),
+        "where worktrees go: {path}"
+    );
+    let tip = sh(&repos.repo, &["rev-parse", "origin/main"]);
+    assert_eq!(sh(Path::new(&path), &["rev-parse", "HEAD"]), tip);
+    assert_eq!(update_worktree(&path, "main"), Update::AtTip(short(&tip)));
+    // Behind: fast-forwarded to the new tip.
+    let newer = repos.push("two");
+    assert_eq!(update_worktree(&path, "main"), Update::Moved(short(&newer)));
+    assert_eq!(sh(Path::new(&path), &["rev-parse", "HEAD"]), newer);
+    // Local changes: left as it is, even when behind.
+    repos.push("three");
+    std::fs::write(Path::new(&path).join("a.txt"), "mine").unwrap();
+    assert_eq!(update_worktree(&path, "main"), Update::Dirty);
+    assert_eq!(sh(Path::new(&path), &["rev-parse", "HEAD"]), newer);
+    // A commit of its own: left as it is.
+    sh(Path::new(&path), &["commit", "-am", "mine"]);
+    assert_eq!(update_worktree(&path, "main"), Update::Diverged);
+    // A second worktree of the same name gets the next branch.
+    let (_, second) = create_worktree(&repo, "Nightly Build!", "main").unwrap();
+    assert_eq!(second, "monitor/nightly-build-2");
+}
+
+/// AT-10 (Rust): two triages run in the thread's one session and its one
+/// worktree, made at the first and brought to the tip before each; with
+/// local changes the run says so and works on it as it is.
+#[test]
+fn every_triage_of_a_thread_runs_in_its_own_worktree_on_its_one_session() {
+    let repos = Repos::new();
+    let conn = db();
+    conn.execute(
+        "INSERT INTO projects (id, name, directory, created_at, updated_at) VALUES ('p', 'App', ?1, 'x', 'x')",
+        [repos.repo.to_string_lossy()],
+    )
+    .unwrap();
+    let x = watch(&conn, 1, "Nightly", Mode::Failures);
+    let ws = thread_of(&conn, &x);
+    set_input(&conn, &ws, "triage", "on");
+    conn.execute(
+        "UPDATE workstreams SET project_id='p', directory=?2, workstream_type='base_repo' WHERE id=?1",
+        params![ws, repos.repo.to_string_lossy()],
+    )
+    .unwrap();
+    apply(&conn, &x, &[run(1, "failed", "2026-03-02T10:00:00Z")]);
+    let first = finished_run(&conn, &ws);
+    let db = Mutex::new(conn);
+    let made = prepare_turn(&db, &first, &spawn_of(&first)).unwrap();
+    let path = made.cwd.clone().unwrap();
+    assert_ne!(
+        path,
+        repos.repo.to_string_lossy(),
+        "not the repository's own folder"
+    );
+    assert_eq!(made.note, None);
+    assert!(made
+        .log
+        .unwrap()
+        .starts_with("Made this thread's worktree of App at "));
+    {
+        let conn = db.lock().unwrap();
+        let (directory, kind, branch): (String, String, String) = conn
+            .query_row(
+                "SELECT directory, workstream_type, worktree_branch FROM workstreams WHERE id=?1",
+                [&ws],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (directory.as_str(), kind.as_str(), branch.as_str()),
+            (path.as_str(), "worktree", "monitor/nightly")
+        );
+    }
+    // The next failure: the same session and worktree, brought to the new tip.
+    let tip = repos.push("two");
+    let second = {
+        let conn = db.lock().unwrap();
+        apply(&conn, &x, &[run(2, "failed", "2026-03-02T11:00:00Z")]);
+        runs_of(&conn, &ws).remove(0)
+    };
+    assert_ne!(second.id, first.id);
+    assert_eq!(
+        second.session_id, first.session_id,
+        "the thread's one session"
+    );
+    let moved = prepare_turn(&db, &second, &spawn_of(&second)).unwrap();
+    assert_eq!(moved.cwd.as_deref(), Some(path.as_str()));
+    assert_eq!(moved.note, None);
+    assert_eq!(
+        moved.log.as_deref(),
+        Some(
+            format!(
+                "Brought the worktree to origin/main's tip ({}).",
+                short(&tip)
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(sh(Path::new(&path), &["rev-parse", "HEAD"]), tip);
+    // Local changes: kept, and the prompt and log say so.
+    std::fs::write(Path::new(&path).join("a.txt"), "mine").unwrap();
+    repos.push("three");
+    let dirty = prepare_turn(&db, &second, &spawn_of(&second)).unwrap();
+    assert_eq!(dirty.cwd.as_deref(), Some(path.as_str()));
+    let note = dirty.note.unwrap();
+    assert!(
+        note.contains("has local changes, so it wasn't brought to origin/main's tip"),
+        "{note}"
+    );
+    assert_eq!(dirty.log.as_deref(), Some(note.as_str()));
+    assert_eq!(sh(Path::new(&path), &["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
+fn a_thread_without_a_repository_is_told_so_and_other_turns_are_left_alone() {
+    let conn = db();
+    let x = watch(&conn, 1, "Nightly", Mode::Failures);
+    let ws = thread_of(&conn, &x);
+    set_input(&conn, &ws, "triage", "on");
+    apply(&conn, &x, &[run(1, "failed", "2026-03-02T10:00:00Z")]);
+    let run = finished_run(&conn, &ws);
+    let spawn = spawn_of(&run);
+    let db = Mutex::new(conn);
+    let prep = prepare_turn(&db, &run, &spawn).unwrap();
+    assert_eq!(prep.cwd, None);
+    assert!(prep.note.unwrap().contains("no repository"));
+    let mut other = run.clone();
+    other.config.template.trigger = None;
+    assert_eq!(prepare_turn(&db, &other, &spawn), None);
+}

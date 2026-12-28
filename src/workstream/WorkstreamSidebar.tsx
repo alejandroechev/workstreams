@@ -38,7 +38,6 @@ import {
   PencilSquareIcon,
   RectangleStackIcon,
   ArchiveBoxIcon,
-  RocketLaunchIcon,
   CalendarDaysIcon,
 } from "@heroicons/react/20/solid";
 import { getAppSettings } from "../domain/app-settings";
@@ -86,8 +85,6 @@ interface Props {
   searchFocusToken?: number;
   onSelectWorkstream: (id: string) => void;
   onOpenInbox?: () => void;
-  /** Opens the Pipelines manager (ADR 038). */
-  onOpenPipelines?: () => void;
   /** Opens Planning: your ADO sprint and features (ADR 039). */
   onOpenPlanning?: () => void;
   /** Opens the Sync server thread, where the monitor is configured, or starts one (ADR 040). */
@@ -96,8 +93,6 @@ interface Props {
   syncLevel?: StatusLevel;
   /** A Sync server thread exists (the dot opens it rather than starting one). */
   syncThread?: boolean;
-  /** A watched pipeline's last check failed. */
-  pipelinesError?: boolean;
   /** Pull requests with at least one unread event, not the event count. */
   inboxUnread?: number;
   /** Mute all is on (ADR 045): a muted bell replaces the count. */
@@ -222,12 +217,10 @@ export default function WorkstreamSidebar({
   searchFocusToken,
   onSelectWorkstream,
   onOpenInbox,
-  onOpenPipelines,
   onOpenPlanning,
   onOpenSync,
   syncLevel = "off",
   syncThread = true,
-  pipelinesError = false,
   inboxUnread = 0,
   inboxMuted = false,
   inboxRepos,
@@ -1042,22 +1035,6 @@ export default function WorkstreamSidebar({
           >
             <span aria-hidden="true" style={{ width: 9, height: 9, margin: "0 2px", borderRadius: "50%", background: STATUS_COLORS[syncLevel], flexShrink: 0 }} />
             <span style={{ flex: 1, textAlign: "left" }}>Sync server</span>
-          </button>
-        )}
-        {onOpenPipelines && (
-          <button
-            data-testid="pipelines-button"
-            onClick={onOpenPipelines}
-            title="Choose which Azure DevOps pipelines notify the Inbox"
-            style={{ ...footerButtonStyle, color: "#6c7086" }}
-            onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.background = "#1e1e2e"; }}
-            onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.background = "transparent"; }}
-          >
-            <RocketLaunchIcon style={{ width: 14, height: 14 }} />
-            <span style={{ flex: 1, textAlign: "left" }}>Pipelines</span>
-            {pipelinesError && (
-              <ExclamationTriangleIcon aria-label="A pipeline check failed" style={{ width: 14, height: 14, color: "#f9e2af" }} />
-            )}
           </button>
         )}
         <button

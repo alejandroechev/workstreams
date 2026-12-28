@@ -8,10 +8,8 @@ import type { PipelineRun, PipelineRunDetail } from "../domain/pipeline-engine";
 import type { PipelineConfig, PipelineSettings, PipelineTemplate, StoredMonitorEvent, TemplateEntry } from "../domain/pipelines";
 import type { PairBoardsPort, PairPilotPort } from "../domain/pair-pilot/types";
 import type { PrInboxMute, PrInboxSnapshot } from "../domain/pr-inbox";
-import type { BranchScope, PipelineMode, PipelineStatus } from "../domain/pipeline-inbox";
 import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem } from "../domain/sync-monitor";
 import type { InboxMuteState } from "../domain/inbox-mute";
-import type { TriageOpened, TriageSetting } from "../domain/pipeline-triage";
 import type { Change, KtloFeature, OrphanHidden, OrphanReport, PlanningConnection, PlanningData, PlanningState, PublishResult } from "../domain/planning";
 import type { Project, Workstream, Tile, TileType, WorkstreamLayout, CopilotConfigItem, WorkstreamMode } from "../domain/types";
 import type { SessionFileComment } from "../domain/file-comments";
@@ -50,26 +48,6 @@ export interface Backend {
    * reviews threads' settings; marks the repo's matching ones read.
    */
   mutePrInboxEvent(id: string): Promise<PrInboxMute>;
-  /** Watches the ADO pipeline a pipeline or run link points at (ADR 038). Default mode: failures. */
-  addPipelineWatch(url: string, mode?: PipelineMode): Promise<PipelineStatus>;
-  /** Changes what a watched pipeline notifies; runs that finished before never replay. `schedule` is for failure_report (ADR 047). */
-  setPipelineWatchMode(id: string, mode: PipelineMode, schedule?: string | null): Promise<void>;
-  /** Sets a Failure-report pipeline's schedule (`hours:4`, `days:2@09:00`, `weekly:mon,thu@09:00`); refused in other modes. */
-  setPipelineReportSchedule(id: string, schedule: string): Promise<void>;
-  /** Whether a Failure-report pipeline's due reports are triaged headlessly first (ADR 047); refused in other modes. */
-  setPipelineTriage(id: string, value: TriageSetting): Promise<void>;
-  /** The cap on automatic triages per rolling 24 hours (0-100); returns it. */
-  setPipelineTriageCap(value: number): Promise<number>;
-  /** Triage now: a headless triage of a run notification, a report or a pipeline (by id); returns the triage's id. */
-  triagePipelineNow(source: string): Promise<string>;
-  /** Open in new workstream: makes (once) the workstream on a triage's worktree, or standalone at home. */
-  openTriageWorkstream(id: string): Promise<TriageOpened>;
-  /** Whose runs notify: the repo's default branch, or every branch. */
-  setPipelineWatchBranches(id: string, branches: BranchScope): Promise<void>;
-  /** Stops watching a pipeline and drops its notifications. */
-  removePipelineWatch(id: string): Promise<void>;
-  /** Sets a pipeline's repo by hand: a repo id, "none", or "auto" to follow what ADO says again. */
-  setPipelineWatchRepo(id: string, repo: string): Promise<void>;
   /** Mute all (ADR 045): on, until turned off or until `until` (ISO 8601), or off. */
   setInboxMute(muted: boolean, until?: string | null): Promise<InboxMuteState>;
   // Planning (ADR 039)

@@ -8,6 +8,7 @@ pub mod pull_requests;
 // different permission model (a security descriptor at creation rather than a
 // chmod) -- see ADR 026. Gated so the desktop app still builds and ships on
 // Windows without the agent channel, rather than failing to compile at all.
+pub mod ado_monitor;
 mod ado_planning;
 #[cfg(unix)]
 pub mod agent_socket;
@@ -1037,67 +1038,6 @@ async fn planning_publish(
     .map_err(|e| e.to_string())?
 }
 
-/// Starts watching the pipeline a pasted link points at (ADR 038). Resolving
-/// the link asks ADO, so it runs off the IPC thread and without the DB lock.
-#[tauri::command]
-async fn add_pipeline_watch(
-    state: State<'_, AppState>,
-    url: String,
-    mode: Option<String>,
-) -> Result<pipeline_inbox::PipelineStatus, String> {
-    use pipeline_inbox::PipelineResolver;
-    let mode = mode
-        .as_deref()
-        .map(pipeline_inbox::PipelineMode::parse)
-        .transpose()?;
-    let db = Arc::clone(&state.db);
-    tauri::async_runtime::spawn_blocking(move || {
-        let resolved = pipeline_inbox::AdoResolver.resolve(&url)?;
-        let db = db.lock().map_err(|e| e.to_string())?;
-        pipeline_inbox::add(&db, &resolved, mode)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-fn set_pipeline_watch_mode(
-    state: State<'_, AppState>,
-    id: String,
-    mode: String,
-    schedule: Option<String>,
-) -> Result<(), String> {
-    let mode = pipeline_inbox::PipelineMode::parse(&mode)?;
-    let schedule = schedule
-        .as_deref()
-        .map(pipeline_digest::Schedule::parse)
-        .transpose()?;
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    pipeline_inbox::set_mode_with(&db, &id, mode, schedule.as_ref())
-}
-
-#[tauri::command]
-fn set_pipeline_watch_branches(
-    state: State<'_, AppState>,
-    id: String,
-    branches: String,
-) -> Result<(), String> {
-    let branches = pipeline_inbox::BranchScope::parse(&branches)?;
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    pipeline_inbox::set_branches(&db, &id, branches)
-}
-
-/// Sets a pipeline's repo by hand: a repo id, "none", or "auto" to follow ADO.
-#[tauri::command]
-fn set_pipeline_watch_repo(
-    state: State<'_, AppState>,
-    id: String,
-    repo: String,
-) -> Result<(), String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    pipeline_inbox::set_repo(&db, &id, &repo)
-}
-
 /// Mute all (ADR 045): on (until turned off, or until `until`), or off.
 #[tauri::command]
 fn set_inbox_mute(
@@ -1111,67 +1051,6 @@ fn set_inbox_mute(
     } else {
         inbox_mute::unmute(&db)
     }
-}
-
-/// Whether a Failure-report pipeline's due reports are triaged first (ADR 047).
-#[tauri::command]
-fn set_pipeline_triage(
-    state: State<'_, AppState>,
-    id: String,
-    value: String,
-) -> Result<(), String> {
-    let value = pipeline_triage::TriageSetting::parse(&value)?;
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    pipeline_triage::set_triage(&db, &id, value)
-}
-
-/// The cap on automatic triages per rolling 24 hours (ADR 047).
-#[tauri::command]
-fn set_pipeline_triage_cap(state: State<'_, AppState>, value: i64) -> Result<i64, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    pipeline_triage::set_cap(&db, value)
-}
-
-/// Triage now (ADR 047): a headless triage of a run notification, a report or
-/// a pipeline's current failures; returns its id. It runs in the background.
-#[tauri::command]
-fn triage_pipeline_now(state: State<'_, AppState>, source: String) -> Result<String, String> {
-    let id = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        pipeline_triage::begin_now(&db, &source, &pipeline_digest::Clock::system())?
-    };
-    pipeline_triage::start(&id);
-    Ok(id)
-}
-
-/// Open in new workstream (ADR 047): makes (once) the workstream on a
-/// triage's worktree, or standalone at home; the app adds the tile resuming
-/// its session.
-#[tauri::command]
-fn open_triage_workstream(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<pipeline_triage::Opened, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    pipeline_triage::open_workstream(&db, &id, &pipeline_investigate::home_dir())
-}
-
-/// Sets a Failure-report pipeline's schedule (ADR 047).
-#[tauri::command]
-fn set_pipeline_report_schedule(
-    state: State<'_, AppState>,
-    id: String,
-    schedule: String,
-) -> Result<(), String> {
-    let schedule = pipeline_digest::Schedule::parse(&schedule)?;
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    pipeline_digest::set_schedule(&db, &id, &schedule)
-}
-
-#[tauri::command]
-fn remove_pipeline_watch(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    pipeline_inbox::remove(&db, &id)
 }
 
 #[tauri::command]
@@ -2222,7 +2101,6 @@ fn serve_agent_request(
             db: &conn,
             caller: caller.as_ref(),
             provisioner: Some(&AppProvisioner { app: app.clone() }),
-            pipelines: Some(&pipeline_inbox::AdoResolver),
             planning: Some(&ado_planning::AdoPlanning),
             prepared: Some(&prepared),
         },
@@ -6705,8 +6583,7 @@ pub fn run() {
     if let Some(home) = dirs::home_dir() {
         monitor_migration::migrate_all(&conn, &home);
     }
-    // Triages left running died with the app (ADR 047); before the poller
-    // can start new ones.
+    // Headless triages (ADR 047) left running died with the app.
     if let Err(error) = pipeline_triage::interrupt_running(&conn, &pipeline_digest::Clock::system())
     {
         eprintln!("[triage] Startup reconciliation failed: {error}");
@@ -6727,10 +6604,6 @@ pub fn run() {
     let fs_watcher_clone = fs_watcher.clone();
 
     let db = Arc::new(Mutex::new(conn));
-    {
-        let db = Arc::clone(&db);
-        pipeline_triage::install(move |id| pipeline_triage::spawn_system(Arc::clone(&db), id));
-    }
     let app_state = AppState {
         _inbox_poller: pr_inbox::InboxPoller::start(Arc::clone(&db)),
         _inbox_retention: inbox_retention::RetentionWorker::start(Arc::clone(&db)),
@@ -6814,6 +6687,8 @@ pub fn run() {
                                 .map(|dir| session_poller::check_process_alive(&dir))
                                 .unwrap_or(false)
                         }),
+                        // An ADO pipeline watch's triage runs in its thread's worktree.
+                        prepare: Arc::new(ado_monitor::prepare_turn),
                     },
                 ));
             }
@@ -6893,7 +6768,6 @@ pub fn run() {
             native_speech::speech_pause,
             native_speech::speech_resume,
             get_pr_inbox,
-            add_pipeline_watch,
             planning_state,
             planning_connect,
             planning_fetch,
@@ -6911,15 +6785,6 @@ pub fn run() {
             planning_set_ktlo,
             planning_hide_orphan,
             planning_unhide_orphan,
-            set_pipeline_watch_mode,
-            set_pipeline_watch_branches,
-            set_pipeline_watch_repo,
-            remove_pipeline_watch,
-            set_pipeline_report_schedule,
-            set_pipeline_triage,
-            set_pipeline_triage_cap,
-            triage_pipeline_now,
-            open_triage_workstream,
             set_inbox_mute,
             set_pr_inbox_read,
             mute_pr_inbox_event,
@@ -7143,7 +7008,6 @@ pub fn run() {
                 // Nothing new starts, every generation is cancelled, and their
                 // workers get up to 2 s to remove their run folders (ADR 048).
                 diagram_image::jobs().shutdown(std::time::Duration::from_secs(2));
-                pipeline_triage::kill_all();
             }
         });
 }

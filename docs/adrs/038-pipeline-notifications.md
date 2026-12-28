@@ -8,6 +8,8 @@ date: 2026-10-26
 
 ## Status
 
+> **Being superseded by monitor threads (ADR 067, monitors as pipelines Phase 4): a pipeline is watched by an ADO pipeline watch thread made in the Start dialog, not added in a Pipelines dialog; only failed runs are delivered (to the threads watching the pipeline, as one batch per poll); the Inbox keeps its pipeline run view for threads with triage off. See ADR 064's Phase 4 update.**
+
 Accepted (2026-10-26). Extends [ADR 030](030-ado-pr-inbox.md) and
 [ADR 031](031-pr-inbox-event-stream.md); the PR inbox becomes the **Inbox**.
 Its Investigate amendment is superseded by

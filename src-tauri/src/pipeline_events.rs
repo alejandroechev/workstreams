@@ -168,55 +168,93 @@ pub fn deliver_event(
     event: &Event,
     notices: &mut Vec<Notice>,
 ) -> Result<Delivery, String> {
-    if !templates::EVENT_SOURCES.contains(&event.source.as_str()) {
-        return Err(format!(
-            "Unknown event source “{}”: {}.",
-            event.source,
-            templates::EVENT_SOURCES.join(", ")
-        ));
-    }
-    if event.dedup_key.trim().is_empty() || event.title.trim().is_empty() {
-        return Err("An event needs a dedup key and a title.".into());
-    }
-    let subject = templates::normalize_subject(&event.source, &event.subject);
+    deliver_batch_to(
+        conn,
+        session_root,
+        std::slice::from_ref(event),
+        &|_| true,
+        notices,
+    )
+}
+
+/// What a source checks a thread against before it takes an event: its
+/// mode or branches, for a source whose threads watch one subject in
+/// different ways (the ADO pipeline watch).
+pub type Accept<'a> = &'a dyn Fn(&pipelines::Pipeline) -> bool;
+
+/// Routes events a poll found together: each goes to the subscribed threads
+/// `accept` takes, and then each thread that stored one starts one run with
+/// all of them when it can (two failures in one poll are one batch).
+pub fn deliver_batch_to(
+    conn: &Connection,
+    session_root: &Path,
+    events: &[Event],
+    accept: Accept<'_>,
+    notices: &mut Vec<Notice>,
+) -> Result<Delivery, String> {
     let mut delivery = Delivery::default();
-    let kind = event.payload.get("kind").and_then(Value::as_str);
-    for workstream in subscribers(conn, &event.source, &subject)? {
-        if let Some(kind) = kind {
-            let config = pipelines::pipeline(conn, &workstream)?.map(|p| p.config);
-            if config.is_some_and(|c| c.muted(kind, event.at)) {
-                delivery.muted.push(workstream);
+    let mut stored_in: Vec<(String, i64)> = vec![];
+    for event in events {
+        if !templates::EVENT_SOURCES.contains(&event.source.as_str()) {
+            return Err(format!(
+                "Unknown event source “{}”: {}.",
+                event.source,
+                templates::EVENT_SOURCES.join(", ")
+            ));
+        }
+        if event.dedup_key.trim().is_empty() || event.title.trim().is_empty() {
+            return Err("An event needs a dedup key and a title.".into());
+        }
+        let subject = templates::normalize_subject(&event.source, &event.subject);
+        let kind = event.payload.get("kind").and_then(Value::as_str);
+        for workstream in subscribers(conn, &event.source, &subject)? {
+            let config = pipelines::pipeline(conn, &workstream)?;
+            if !config.as_ref().is_some_and(accept) {
                 continue;
             }
-        }
-        let stored = conn
-            .execute(
-                "INSERT OR IGNORE INTO monitor_events (workstream_id, source, subject, dedup_key, title, payload_json, received_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    workstream,
-                    event.source,
-                    subject,
-                    event.dedup_key.trim(),
-                    event.title.trim(),
-                    event.payload.to_string(),
-                    event.at
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        if stored == 0 {
-            delivery.duplicates.push(workstream);
-            continue;
-        }
-        let before = skipped_count(conn, &workstream)?;
-        match drain(conn, session_root, &workstream, event.at, notices)? {
-            Some(run) => delivery.started.push(run),
-            None if skipped_count(conn, &workstream)? > before => {
-                delivery.skipped.push(workstream.clone())
+            if let Some(kind) = kind {
+                if config.is_some_and(|p| p.config.muted(kind, event.at)) {
+                    delivery.muted.push(workstream);
+                    continue;
+                }
             }
+            let stored = conn
+                .execute(
+                    "INSERT OR IGNORE INTO monitor_events (workstream_id, source, subject, dedup_key, title, payload_json, received_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        workstream,
+                        event.source,
+                        subject,
+                        event.dedup_key.trim(),
+                        event.title.trim(),
+                        event.payload.to_string(),
+                        event.at
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            if stored == 0 {
+                if !delivery.duplicates.contains(&workstream) {
+                    delivery.duplicates.push(workstream);
+                }
+                continue;
+            }
+            if !delivery.queued.contains(&workstream) {
+                delivery.queued.push(workstream.clone());
+            }
+            match stored_in.iter_mut().find(|(w, _)| *w == workstream) {
+                Some((_, at)) => *at = (*at).max(event.at),
+                None => stored_in.push((workstream, event.at)),
+            }
+        }
+    }
+    for (workstream, at) in stored_in {
+        let before = skipped_count(conn, &workstream)?;
+        match drain(conn, session_root, &workstream, at, notices)? {
+            Some(run) => delivery.started.push(run),
+            None if skipped_count(conn, &workstream)? > before => delivery.skipped.push(workstream),
             None => {}
         }
-        delivery.queued.push(workstream);
     }
     Ok(delivery)
 }

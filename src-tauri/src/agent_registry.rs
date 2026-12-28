@@ -305,9 +305,6 @@ pub struct CommandContext<'a> {
     pub caller: Option<&'a Caller>,
     /// `None` in tests that exercise no provisioning command.
     pub provisioner: Option<&'a dyn Provisioner>,
-    /// Resolves pasted pipeline links (ADR 038). Asks ADO, so like
-    /// worktree creation it runs while the request holds the DB lock.
-    pub pipelines: Option<&'a dyn crate::pipeline_inbox::PipelineResolver>,
     /// Reads and publishes Planning data (ADR 039); asks ADO under the lock,
     /// like worktree creation.
     pub planning: Option<&'a dyn crate::ado_planning::PlanningGateway>,
@@ -629,62 +626,6 @@ pub const COMMANDS: &[Command] = &[
         handler: planning_publish,
     },
     Command {
-        id: "inbox.pipelines",
-        log_params: &[],
-        summary: "List watched ADO pipelines: mode, last result, error, repo (ado_repo = what ADO says it builds; repos = its Workstreams repos; repo_source = auto | manual), and for failure_report its schedule (report_schedule, schedule_label), triage (on | off), last_triage {status: running | no_issue | issue | inconclusive, verdict, started_at, ended_at, summary} and triages (the last 10)",
-        requires_identity: true,
-        destructive: false,
-        handler: inbox_pipelines,
-    },
-    Command {
-        id: "inbox.pipeline_add",
-        log_params: &["mode"],
-        summary: "Watch the ADO pipeline a link points at (params: url = a pipeline or run link, mode=off|failures|successes|both|failure_report, default failures; failure_report starts every day at 09:00)",
-        requires_identity: true,
-        destructive: false,
-        handler: inbox_pipeline_add,
-    },
-    Command {
-        id: "inbox.pipeline_mode",
-        log_params: &["pipeline", "id", "mode", "every"],
-        summary: "Change what a watched pipeline notifies (params: pipeline = its id (or id=), mode=off|failures|successes|both|failure_report, every = the report schedule for failure_report: 4h (every 1-23 hours), 2d@09:00 (every 1-14 days at a local time) or weekly:mon,thu@09:00; failure_report posts one report entry per slot with failures instead of one per failed run; with every= on a pipeline already in failure_report only its schedule changes)",
-        requires_identity: true,
-        destructive: false,
-        handler: inbox_pipeline_mode,
-    },
-    Command {
-        id: "inbox.pipeline_branches",
-        log_params: &["id", "branches"],
-        summary: "Choose whose runs of a watched pipeline notify: the repo's default branch, or every branch (params: id, branches=default|all)",
-        requires_identity: true,
-        destructive: false,
-        handler: inbox_pipeline_branches,
-    },
-    Command {
-        id: "inbox.pipeline_triage",
-        log_params: &["pipeline", "value"],
-        summary: "Whether a Failure-report pipeline's due reports with failures are triaged first by a headless Copilot run (params: pipeline = its id, value=on|off); refused for a pipeline in any other mode. A NO_ISSUE verdict posts nothing; ISSUE or an inconclusive run posts one Inbox entry; at most the triage cap (inbox.triage_cap) start automatically in any 24 hours",
-        requires_identity: true,
-        destructive: false,
-        handler: inbox_pipeline_triage,
-    },
-    Command {
-        id: "inbox.triage",
-        log_params: &["pipeline"],
-        summary: "Triage now: start a headless triage of a pipeline's current failed runs (params: pipeline = its id, or a failure report id, or a failed run notification id); not counted against the cap; refused while one of that pipeline runs or while the Inbox is muted. Returns {id}; inbox.pipelines shows it as the pipeline's last_triage",
-        requires_identity: true,
-        destructive: false,
-        handler: inbox_triage,
-    },
-    Command {
-        id: "inbox.triage_cap",
-        log_params: &["value"],
-        summary: "Read or set the cap on automatic triages per rolling 24 hours (params: value=0-100, omit to read; default 10). At the cap a due report is posted as usual",
-        requires_identity: true,
-        destructive: false,
-        handler: inbox_triage_cap,
-    },
-    Command {
         id: "inbox.mute_all_on",
         log_params: &["until"],
         summary: "Mute all: record nothing new in the Inbox from any source (PRs, pipelines, digests, agent messages, schedule notices, sync alerts) until turned off, or until a time (params: until = RFC 3339, e.g. 2026-12-01T08:00:00Z, optional). Muted events are dropped, never replayed. Not inbox.mute, which silences one kind of PR event",
@@ -699,22 +640,6 @@ pub const COMMANDS: &[Command] = &[
         requires_identity: true,
         destructive: false,
         handler: inbox_mute_all_off,
-    },
-    Command {
-        id: "inbox.pipeline_set_repo",
-        log_params: &["pipeline", "repo"],
-        summary: "Set a watched pipeline's repo by hand (params: pipeline = its id, repo = a repo id, none, or auto to follow ADO again)",
-        requires_identity: true,
-        destructive: false,
-        handler: inbox_pipeline_set_repo,
-    },
-    Command {
-        id: "inbox.pipeline_remove",
-        log_params: &["id"],
-        summary: "Stop watching a pipeline and drop its notifications (params: id)",
-        requires_identity: true,
-        destructive: true,
-        handler: inbox_pipeline_remove,
     },
     Command {
         id: "agent.ping",
@@ -1101,7 +1026,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pipeline.start",
         log_params: &["workstream", "template", "when", "start_at"],
-        summary: "Choose a workstream's pipeline and start it (params: workstream = id or name, default yours; template = id, default one-task (monitors: ado-pipeline-watch, pr-reviews, sync-server, which move the workstream to their topic); input = its main input (the prompt, the idea; input=@- reads stdin); inputs = JSON of the others; start_at = a step id, earlier steps skipped; when = now (default) | manual (waits for pipeline.run_now) | schedule | event (default for a template with an event trigger: runs on each batch of events it watches); frequency = every:30m | hourly | daily:09:00 | weekly:mon:09:00 (at least every 5 minutes); config = JSON of settings: skip {step: true}, stepModels, model, agentMayAsk, phone none|finish|every, events [{id, when, text}], limits {cap24h, timeoutMinutes, keepRuns}, stepNotify {step: {when: always|never|marker, marker, quiet}}, mutes {kind: until ms} for a monitor (a PR reviews thread's kinds: assigned, comment, vote, policy, closed, or kind:subject[:outcome])). Runs on the workstream's own session; returns the run or the saved pipeline",
+        summary: "Choose a workstream's pipeline and start it (params: workstream = id or name, default yours; template = id, default one-task (monitors: ado-pipeline-watch, pr-reviews, sync-server, which move the workstream to their topic); input = its main input (the prompt, the idea; input=@- reads stdin); inputs = JSON of the others (an ado-pipeline-watch's: pipeline = its link, branches = default | all, mode = failures | failure_report, schedule = 4h | 2d@09:00 | weekly:mon,thu@09:00 for a failure report, triage = on | off); start_at = a step id, earlier steps skipped; when = now (default) | manual (waits for pipeline.run_now) | schedule | event (default for a template with an event trigger: runs on each batch of events it watches); frequency = every:30m | hourly | daily:09:00 | weekly:mon:09:00 (at least every 5 minutes); config = JSON of settings: skip {step: true}, stepModels, model, agentMayAsk, phone none|finish|every, events [{id, when, text}], limits {cap24h, timeoutMinutes, keepRuns}, stepNotify {step: {when: always|never|marker, marker, quiet}}, mutes {kind: until ms} for a monitor (a PR reviews thread's kinds: assigned, comment, vote, policy, closed, or kind:subject[:outcome])). Runs on the workstream's own session; returns the run or the saved pipeline",
         requires_identity: true,
         destructive: false,
         handler: crate::pipeline_agent::pipeline_start,
@@ -1269,191 +1194,6 @@ fn inbox_list(
     Ok(CommandOutcome::read(serde_json::json!(snapshot)))
 }
 
-fn pipeline_mode_param(
-    params: &serde_json::Value,
-) -> Result<Option<crate::pipeline_inbox::PipelineMode>, AgentError> {
-    params
-        .get("mode")
-        .and_then(|value| value.as_str())
-        .map(|mode| {
-            crate::pipeline_inbox::PipelineMode::parse(mode).map_err(|e| {
-                AgentError::new(
-                    "INVALID_PARAM",
-                    e,
-                    "Pass mode=off, mode=failures, mode=successes, mode=both or mode=failure_report.",
-                )
-            })
-        })
-        .transpose()
-}
-
-fn inbox_pipelines(
-    context: &CommandContext,
-    _: &serde_json::Value,
-) -> Result<CommandOutcome, AgentError> {
-    let rows = crate::pipeline_inbox::list(context.db).map_err(inbox_error)?;
-    Ok(CommandOutcome::read(serde_json::json!(rows)))
-}
-
-fn inbox_pipeline_add(
-    context: &CommandContext,
-    params: &serde_json::Value,
-) -> Result<CommandOutcome, AgentError> {
-    let url = required_str(params, "url")?;
-    let mode = pipeline_mode_param(params)?;
-    let resolver = context.pipelines.ok_or_else(|| {
-        AgentError::new(
-            "NO_RESOLVER",
-            "This build cannot read ADO pipelines",
-            "Report this as a bug.",
-        )
-    })?;
-    let pipeline = resolver.resolve(&url).map_err(inbox_error)?;
-    let added = crate::pipeline_inbox::add(context.db, &pipeline, mode).map_err(inbox_error)?;
-    let id = added.id.clone();
-    Ok(CommandOutcome::changed(
-        serde_json::json!(added),
-        StateChange::new("pr_inbox", id, "pipeline_added"),
-    ))
-}
-
-fn inbox_pipeline_mode(
-    context: &CommandContext,
-    params: &serde_json::Value,
-) -> Result<CommandOutcome, AgentError> {
-    let id = match optional_str(params, "pipeline") {
-        Some(id) => id,
-        None => required_str(params, "id")?,
-    };
-    let mode = pipeline_mode_param(params)?.ok_or_else(|| {
-        AgentError::new(
-            "INVALID_PARAM",
-            "mode is required",
-            "Pass mode=off, mode=failures, mode=successes, mode=both or mode=failure_report.",
-        )
-    })?;
-    let schedule = optional_str(params, "every")
-        .map(|every| {
-            if mode != crate::pipeline_inbox::PipelineMode::FailureReport {
-                return Err(AgentError::new(
-                    "INVALID_PARAM",
-                    "every= is only for mode=failure_report",
-                    "Drop every=, or pass mode=failure_report.",
-                ));
-            }
-            crate::pipeline_digest::Schedule::parse(&every).map_err(|e| {
-                AgentError::new(
-                    "INVALID_PARAM",
-                    e,
-                    "Pass every=4h (1-23 hours), every=2d@09:00 (1-14 days at HH:MM) or every=weekly:mon,thu@09:00.",
-                )
-            })
-        })
-        .transpose()?;
-    let current = crate::pipeline_inbox::list(context.db)
-        .map_err(inbox_error)?
-        .into_iter()
-        .find(|p| p.id == id)
-        .map(|p| p.mode);
-    match (&schedule, current) {
-        // Already reporting: only its schedule changes; its window and kept runs stay.
-        (Some(schedule), Some(crate::pipeline_inbox::PipelineMode::FailureReport)) => {
-            crate::pipeline_digest::set_schedule(context.db, &id, schedule).map_err(inbox_error)?
-        }
-        _ => crate::pipeline_inbox::set_mode_with(context.db, &id, mode, schedule.as_ref())
-            .map_err(inbox_error)?,
-    }
-    let schedule = crate::pipeline_inbox::list(context.db)
-        .map_err(inbox_error)?
-        .into_iter()
-        .find(|p| p.id == id)
-        .and_then(|p| p.report_schedule);
-    Ok(CommandOutcome::changed(
-        serde_json::json!({"id":id,"mode":mode,"report_schedule":schedule}),
-        StateChange::new("pr_inbox", id, "pipeline_mode"),
-    ))
-}
-
-fn inbox_pipeline_branches(
-    context: &CommandContext,
-    params: &serde_json::Value,
-) -> Result<CommandOutcome, AgentError> {
-    let id = required_str(params, "id")?;
-    let branches = crate::pipeline_inbox::BranchScope::parse(&required_str(params, "branches")?)
-        .map_err(|e| {
-            AgentError::new("INVALID_PARAM", e, "Pass branches=default or branches=all.")
-        })?;
-    crate::pipeline_inbox::set_branches(context.db, &id, branches).map_err(inbox_error)?;
-    Ok(CommandOutcome::changed(
-        serde_json::json!({"id":id,"branches":branches}),
-        StateChange::new("pr_inbox", id, "pipeline_branches"),
-    ))
-}
-
-fn inbox_pipeline_triage(
-    context: &CommandContext,
-    params: &serde_json::Value,
-) -> Result<CommandOutcome, AgentError> {
-    let id = required_str(params, "pipeline")?;
-    let value = crate::pipeline_triage::TriageSetting::parse(&required_str(params, "value")?)
-        .map_err(|e| AgentError::new("INVALID_PARAM", e, "Pass value=on or value=off."))?;
-    crate::pipeline_triage::set_triage(context.db, &id, value).map_err(|e| {
-        AgentError::new(
-            "INBOX_ERROR",
-            e,
-            "Set the pipeline to Failure report first: inbox.pipeline_mode pipeline=<id> mode=failure_report every=1d@09:00.",
-        )
-    })?;
-    Ok(CommandOutcome::changed(
-        serde_json::json!({"id": id, "triage": value}),
-        StateChange::new("pr_inbox", id, "pipeline_triage"),
-    ))
-}
-
-fn inbox_triage(
-    context: &CommandContext,
-    params: &serde_json::Value,
-) -> Result<CommandOutcome, AgentError> {
-    let source = required_str(params, "pipeline")?;
-    let id = crate::pipeline_triage::begin_now(
-        context.db,
-        &source,
-        &crate::pipeline_digest::Clock::system(),
-    )
-    .map_err(inbox_error)?;
-    crate::pipeline_triage::start(&id);
-    Ok(CommandOutcome::changed(
-        serde_json::json!({"id": id, "status": "running"}),
-        StateChange::new("pr_inbox", &id, "triage_started"),
-    ))
-}
-
-fn inbox_triage_cap(
-    context: &CommandContext,
-    params: &serde_json::Value,
-) -> Result<CommandOutcome, AgentError> {
-    let Some(value) = params.get("value") else {
-        let cap = crate::pipeline_triage::cap(context.db).map_err(inbox_error)?;
-        return Ok(CommandOutcome::read(serde_json::json!({"cap": cap})));
-    };
-    let parsed = value
-        .as_i64()
-        .or_else(|| value.as_str().and_then(|v| v.trim().parse().ok()))
-        .ok_or_else(|| {
-            AgentError::new(
-                "INVALID_PARAM",
-                "value must be a whole number",
-                "Pass value=0 to value=100.",
-            )
-        })?;
-    let cap = crate::pipeline_triage::set_cap(context.db, parsed)
-        .map_err(|e| AgentError::new("INVALID_PARAM", e, "Pass value=0 to value=100."))?;
-    Ok(CommandOutcome::changed(
-        serde_json::json!({"cap": cap}),
-        StateChange::new("pr_inbox", "triage_cap", "triage_cap"),
-    ))
-}
-
 fn inbox_mute_all_on(
     context: &CommandContext,
     params: &serde_json::Value,
@@ -1480,31 +1220,6 @@ fn inbox_mute_all_off(
     Ok(CommandOutcome::changed(
         serde_json::json!(state),
         StateChange::new("pr_inbox", "mute", "unmuted"),
-    ))
-}
-
-fn inbox_pipeline_set_repo(
-    context: &CommandContext,
-    params: &serde_json::Value,
-) -> Result<CommandOutcome, AgentError> {
-    let id = required_str(params, "pipeline")?;
-    let repo = required_str(params, "repo")?;
-    crate::pipeline_inbox::set_repo(context.db, &id, &repo).map_err(inbox_error)?;
-    Ok(CommandOutcome::changed(
-        serde_json::json!({"id": id, "repo": repo}),
-        StateChange::new("pr_inbox", id, "pipeline_repo"),
-    ))
-}
-
-fn inbox_pipeline_remove(
-    context: &CommandContext,
-    params: &serde_json::Value,
-) -> Result<CommandOutcome, AgentError> {
-    let id = required_str(params, "id")?;
-    crate::pipeline_inbox::remove(context.db, &id).map_err(inbox_error)?;
-    Ok(CommandOutcome::changed(
-        serde_json::json!({"id":id,"removed":true}),
-        StateChange::new("pr_inbox", id, "pipeline_removed"),
     ))
 }
 
@@ -4550,6 +4265,42 @@ const MOVED: &[(&str, &str)] = &[
         "inbox.unmute_all",
         "PR mutes live in each PR reviews thread's settings now (config.mutes): read them with pipeline.get workstream=<thread>, and save them with pipeline.start workstream=<thread> template=pr-reviews when=event config='{\"mutes\":{}}'.",
     ),
+    (
+        "inbox.pipelines",
+        "Watched ADO pipelines are ADO pipeline watch threads now: pipeline.list shows them (template ado-pipeline-watch), and inbox.list shows each pipeline's last result and check error (pipelines).",
+    ),
+    (
+        "inbox.pipeline_add",
+        "An ADO pipeline is watched by an ADO pipeline watch thread now: pipeline.start template=ado-pipeline-watch when=event inputs='{\"pipeline\":\"<pipeline link>\",\"branches\":\"default\",\"mode\":\"failures\",\"triage\":\"on\"}'; list them with pipeline.list.",
+    ),
+    (
+        "inbox.pipeline_mode",
+        "A pipeline is configured in its ADO pipeline watch thread now: its inputs pipeline, branches (default | all), mode (failures | failure_report), schedule (4h, 2d@09:00 or weekly:mon,thu@09:00) and triage (on | off); read them with pipeline.get workstream=<thread>, change them with pipeline.start workstream=<thread> template=ado-pipeline-watch when=event inputs='{...}', and pause it with pipeline.schedule paused=true.",
+    ),
+    (
+        "inbox.pipeline_branches",
+        "A pipeline is configured in its ADO pipeline watch thread now: its inputs pipeline, branches (default | all), mode (failures | failure_report), schedule (4h, 2d@09:00 or weekly:mon,thu@09:00) and triage (on | off); read them with pipeline.get workstream=<thread>, change them with pipeline.start workstream=<thread> template=ado-pipeline-watch when=event inputs='{...}', and pause it with pipeline.schedule paused=true.",
+    ),
+    (
+        "inbox.pipeline_set_repo",
+        "A pipeline's thread works in the repository it was started in (its own worktree of it when triage is on): start a new ADO pipeline watch thread in another repository with pipeline.start template=ado-pipeline-watch.",
+    ),
+    (
+        "inbox.pipeline_remove",
+        "Stop watching a pipeline by pausing its ADO pipeline watch thread (pipeline.schedule workstream=<thread> paused=true) or archiving it.",
+    ),
+    (
+        "inbox.pipeline_triage",
+        "A pipeline is configured in its ADO pipeline watch thread now: its inputs pipeline, branches (default | all), mode (failures | failure_report), schedule (4h, 2d@09:00 or weekly:mon,thu@09:00) and triage (on | off); read them with pipeline.get workstream=<thread>, change them with pipeline.start workstream=<thread> template=ado-pipeline-watch when=event inputs='{...}', and pause it with pipeline.schedule paused=true.",
+    ),
+    (
+        "inbox.triage",
+        "Triage runs in an ADO pipeline watch thread with triage=on (its triage step, in the thread's session and worktree), within the thread's limits (config.limits: cap24h, timeoutMinutes, keepRuns); read them with pipeline.get workstream=<thread>.",
+    ),
+    (
+        "inbox.triage_cap",
+        "Triage runs in an ADO pipeline watch thread with triage=on (its triage step, in the thread's session and worktree), within the thread's limits (config.limits: cap24h, timeoutMinutes, keepRuns); read them with pipeline.get workstream=<thread>.",
+    ),
 ];
 
 /// The error an agent sees when it names a command that does not exist.
@@ -4718,37 +4469,6 @@ mod tests {
         }
     }
 
-    /// Resolves any well-formed pipeline link without ADO: a run id N belongs
-    /// to pipeline N / 1000, named "pipeline-<id>".
-    struct FakeResolver;
-    impl crate::pipeline_inbox::PipelineResolver for FakeResolver {
-        fn resolve(&self, link: &str) -> Result<crate::pipeline_inbox::ResolvedPipeline, String> {
-            use crate::pipeline_inbox::LinkTarget;
-            let link = crate::pipeline_inbox::parse_link(link)?;
-            let definition_id = match link.target {
-                LinkTarget::Definition(id) => id,
-                LinkTarget::Run(run) => run / 1000,
-            };
-            Ok(crate::pipeline_inbox::ResolvedPipeline {
-                repository: Some(crate::pipeline_inbox::AdoRepoRef {
-                    id: format!("repo-{definition_id}-guid"),
-                    kind: "azure".into(),
-                    organization: link.organization.clone(),
-                    project: link.project.clone(),
-                    name: format!("repo-{definition_id}"),
-                }),
-                organization: link.organization,
-                project_id: "guid".into(),
-                project_name: link.project,
-                definition_id,
-                name: format!("pipeline-{definition_id}"),
-                default_branch: None,
-            })
-        }
-    }
-
-    /// A tiny ADO: sprint S22 (current) and S23, feature 100 with stories 1
-    /// (mine, Closed, 1 SP), 2 (mine, New, 3 SP in S22) and 3 (unassigned, 5 SP).
     struct FakePlanning;
     impl crate::ado_planning::PlanningGateway for FakePlanning {
         fn connect(&self, link: &str) -> Result<crate::ado_planning::PlanningConnection, String> {
@@ -4977,7 +4697,6 @@ mod tests {
                 db,
                 caller: Some(caller),
                 provisioner: Some(provisioner),
-                pipelines: Some(&FakeResolver),
                 planning: Some(&FakePlanning),
                 prepared: Some(&prepared),
             },
@@ -5571,7 +5290,6 @@ mod tests {
                 db: &db,
                 caller: Some(&caller),
                 provisioner: None,
-                pipelines: None,
                 planning: None,
                 prepared: None,
             },
@@ -6191,197 +5909,33 @@ mod tests {
         );
     }
 
+    /// Monitors as pipelines, Phase 4: a failed run an ADO pipeline watch
+    /// thread took (triage off) shows in inbox.list and can be read; the old
+    /// Pipelines dialog's commands are gone, with hints to pipeline.*.
     #[test]
-    fn pipeline_repo_commands_show_and_override_the_repo() {
+    fn inbox_lists_ado_threads_runs_and_the_old_pipeline_commands_redirect() {
         let db = memory_db();
         let caller = agent("tile-1", "ws-own");
-        for (id, name, remote) in [
-            (
-                "mc",
-                "media_components",
-                "https://dev.azure.com/skype/SCC/_git/repo-33770",
-            ),
-            (
-                "acs",
-                "acs_media_sdk",
-                "https://dev.azure.com/skype/SCC/_git/acs_media_sdk",
-            ),
-        ] {
-            db.execute(
-                "INSERT INTO projects (id, name, directory, git_remote, color, created_at, updated_at) VALUES (?1, ?2, '/x', ?3, '#fff', 'now', 'now')",
-                rusqlite::params![id, name, remote],
-            )
-            .unwrap();
-        }
-        let added = call(
+        let id = crate::ado_monitor::tests::watch(
             &db,
-            &caller,
-            "inbox.pipeline_add",
-            serde_json::json!({"url":"https://dev.azure.com/skype/SCC/_build?definitionId=33770"}),
-        )
-        .unwrap();
-        let id = added.data["id"].as_str().unwrap().to_string();
-        let shown = |db: &Connection| {
-            call(db, &caller, "inbox.pipelines", serde_json::Value::Null)
-                .unwrap()
-                .data[0]
-                .clone()
-        };
-        let first = shown(&db);
-        assert_eq!(first["ado_repo"]["name"], "repo-33770");
-        assert_eq!(first["repos"][0]["id"], "mc");
-        assert_eq!(first["repo_source"], "auto");
-
-        let set = |repo: &str| {
-            call(
-                &db,
-                &caller,
-                "inbox.pipeline_set_repo",
-                serde_json::json!({"pipeline": id, "repo": repo}),
-            )
-        };
-        set("acs").unwrap();
-        let manual = shown(&db);
-        assert_eq!(
-            (
-                manual["repos"][0]["id"].as_str(),
-                manual["repo_source"].as_str()
-            ),
-            (Some("acs"), Some("manual"))
+            33770,
+            "Watchdog",
+            crate::ado_monitor::Mode::Failures,
         );
-        set("none").unwrap();
-        assert_eq!(shown(&db)["repos"].as_array().unwrap().len(), 0);
-        set("auto").unwrap();
-        assert_eq!(shown(&db), first);
-
-        let err = call(
+        crate::ado_monitor::tests::apply(
             &db,
-            &caller,
-            "inbox.pipeline_set_repo",
-            serde_json::json!({"pipeline": "ghost", "repo": "auto"}),
-        )
-        .unwrap_err();
-        assert!(err.message.contains("isn't watched"), "{}", err.message);
-        let err = set("nope").unwrap_err();
-        assert!(
-            err.message.contains("No repo with id nope"),
-            "{}",
-            err.message
+            &id,
+            &[crate::ado_monitor::tests::run(
+                1,
+                "failed",
+                "2026-03-01T00:00:00Z",
+            )],
         );
-    }
-
-    #[test]
-    fn pipeline_commands_do_what_the_inbox_ui_does() {
-        let db = memory_db();
-        let caller = agent("tile-1", "ws-own");
-        let added = call(&db, &caller, "inbox.pipeline_add",
-            serde_json::json!({"url":"https://dev.azure.com/skype/SCC/_build/results?buildId=33770001&view=logs"})).unwrap();
-        assert_eq!(added.data["name"], "pipeline-33770");
-        assert_eq!(added.data["project"], "SCC");
-        assert_eq!(added.data["mode"], "failures");
-        let id = added.data["id"].as_str().unwrap().to_string();
-
-        let duplicate = call(&db, &caller, "inbox.pipeline_add",
-            serde_json::json!({"url":"https://skype.visualstudio.com/SCC/_build?definitionId=33770"})).unwrap_err();
-        assert!(
-            duplicate.message.contains("Already watching"),
-            "{}",
-            duplicate.message
-        );
-        let bad = call(
-            &db,
-            &caller,
-            "inbox.pipeline_add",
-            serde_json::json!({"url":"https://github.com/o/r/actions/runs/1"}),
-        )
-        .unwrap_err();
-        assert!(
-            bad.message.contains("pipeline or run link"),
-            "{}",
-            bad.message
-        );
-        let with_mode = call(&db, &caller, "inbox.pipeline_add",
-            serde_json::json!({"url":"https://dev.azure.com/skype/SCC/_build?definitionId=7","mode":"both"})).unwrap();
-        assert_eq!(with_mode.data["mode"], "both");
-
-        call(
-            &db,
-            &caller,
-            "inbox.pipeline_mode",
-            serde_json::json!({"id":id,"mode":"successes"}),
-        )
-        .unwrap();
-        let daily = call(
-            &db,
-            &caller,
-            "inbox.pipeline_mode",
-            serde_json::json!({"id":with_mode.data["id"],"mode":"failure_report"}),
-        )
-        .unwrap();
-        assert_eq!(daily.data["mode"], "failure_report");
-        let wrong = call(
-            &db,
-            &caller,
-            "inbox.pipeline_mode",
-            serde_json::json!({"id":id,"mode":"sometimes"}),
-        )
-        .unwrap_err();
-        assert!(wrong.hint.contains("failure_report"), "{}", wrong.hint);
-        let scoped = call(
-            &db,
-            &caller,
-            "inbox.pipeline_branches",
-            serde_json::json!({"id":id,"branches":"all"}),
-        )
-        .unwrap();
-        assert!(scoped.change.is_some());
-        let bad_scope = call(
-            &db,
-            &caller,
-            "inbox.pipeline_branches",
-            serde_json::json!({"id":id,"branches":"feature/x"}),
-        )
-        .unwrap_err();
-        assert_eq!(bad_scope.code, "INVALID_PARAM");
-        let listed = call(&db, &caller, "inbox.pipelines", serde_json::Value::Null).unwrap();
-        let rows = listed.data.as_array().unwrap();
-        assert_eq!(rows.len(), 2);
-        assert!(rows
-            .iter()
-            .any(|r| r["id"] == id.as_str() && r["mode"] == "successes" && r["branches"] == "all"));
-        assert!(rows
-            .iter()
-            .any(|r| r["id"] != id.as_str() && r["branches"] == "default"));
-
-        // A notification for it shows in inbox.list and can be read.
-        db.execute(
-            "UPDATE pipeline_watches SET notify_after='2000-01-01T00:00:00Z'",
-            [],
-        )
-        .unwrap();
-        let target = crate::pipeline_inbox::targets(&db)
-            .unwrap()
-            .into_iter()
-            .find(|t| t.id == id)
-            .unwrap();
-        crate::pipeline_inbox::apply_runs(
-            &db,
-            &target,
-            &[crate::pipeline_inbox::Run {
-                id: 33770001,
-                number: "1".into(),
-                result: "succeeded".into(),
-                branch: "main".into(),
-                trigger: "Scheduled".into(),
-                finished_at: "2026-01-01T00:00:00Z".into(),
-                repository: None,
-                commit: String::new(),
-            }],
-        )
-        .unwrap();
         let inbox = call(&db, &caller, "inbox.list", serde_json::Value::Null).unwrap();
+        assert_eq!(inbox.data["pipelines"][0]["name"], "Watchdog");
+        assert!(inbox.data.get("triage_cap").is_none());
         let item = &inbox.data["pipeline_items"][0];
-        assert_eq!(item["pipeline_name"], "pipeline-33770");
+        assert_eq!(item["pipeline_name"], "Watchdog");
         assert_eq!(item["is_read"], false);
         let event = item["id"].as_str().unwrap().to_string();
         call(
@@ -6393,24 +5947,22 @@ mod tests {
         .unwrap();
         let inbox = call(&db, &caller, "inbox.list", serde_json::Value::Null).unwrap();
         assert_eq!(inbox.data["pipeline_items"][0]["is_read"], true);
-
-        call(
-            &db,
-            &caller,
+        for gone in [
+            "inbox.pipelines",
+            "inbox.pipeline_add",
+            "inbox.pipeline_mode",
+            "inbox.pipeline_branches",
+            "inbox.pipeline_triage",
+            "inbox.triage",
+            "inbox.triage_cap",
+            "inbox.pipeline_set_repo",
             "inbox.pipeline_remove",
-            serde_json::json!({"id":id}),
-        )
-        .unwrap();
-        assert!(call(
-            &db,
-            &caller,
-            "inbox.pipeline_remove",
-            serde_json::json!({"id":id})
-        )
-        .is_err());
-        let inbox = call(&db, &caller, "inbox.list", serde_json::Value::Null).unwrap();
-        assert_eq!(inbox.data["pipelines"].as_array().unwrap().len(), 1);
-        assert!(inbox.data["pipeline_items"].as_array().unwrap().is_empty());
+        ] {
+            let error = call(&db, &caller, gone, serde_json::Value::Null).unwrap_err();
+            assert_eq!(error.code, "UNKNOWN_COMMAND", "{gone}");
+            assert!(error.hint.contains("pipeline."), "{gone}: {}", error.hint);
+            assert!(!COMMANDS.iter().any(|c| c.id == gone), "{gone}");
+        }
     }
 
     #[test]
@@ -6420,7 +5972,6 @@ mod tests {
             db: &db,
             caller: None,
             provisioner: None,
-            pipelines: None,
             planning: None,
             prepared: None,
         };
@@ -6862,194 +6413,6 @@ mod tests {
             serde_json::json!({"id":"missing"})
         )
         .is_err());
-    }
-
-    /// US-9: failure_report takes its schedule with every=, validated; the
-    /// global digest time is gone.
-    #[test]
-    fn failure_report_schedules_are_set_and_validated_through_the_agent_channel() {
-        let db = memory_db();
-        let caller = agent("tile-1", "ws-own");
-        let added = call(
-            &db,
-            &caller,
-            "inbox.pipeline_add",
-            serde_json::json!({"url":"https://dev.azure.com/skype/SCC/_build?definitionId=1"}),
-        )
-        .unwrap();
-        let id = added.data["id"].clone();
-        let set = call(
-            &db,
-            &caller,
-            "inbox.pipeline_mode",
-            serde_json::json!({"pipeline": id, "mode": "failure_report", "every": "2d@09:00"}),
-        )
-        .unwrap();
-        assert_eq!(set.data["report_schedule"], "days:2@09:00");
-        for bad in ["30h", "20d@09:00", "weekly:@09:00"] {
-            let refused = call(
-                &db,
-                &caller,
-                "inbox.pipeline_mode",
-                serde_json::json!({"pipeline": id, "mode": "failure_report", "every": bad}),
-            )
-            .unwrap_err();
-            assert_eq!(refused.code, "INVALID_PARAM", "{bad}");
-        }
-        let weekly = call(
-            &db,
-            &caller,
-            "inbox.pipeline_mode",
-            serde_json::json!({"pipeline": id, "mode": "failure_report", "every": "weekly:mon,thu@09:00"}),
-        )
-        .unwrap();
-        assert_eq!(weekly.data["report_schedule"], "weekly:mon,thu@09:00");
-        let listed = call(&db, &caller, "inbox.pipelines", serde_json::Value::Null).unwrap();
-        assert_eq!(listed.data[0]["schedule_label"], "Mon, Thu at 09:00");
-        let off = call(
-            &db,
-            &caller,
-            "inbox.pipeline_mode",
-            serde_json::json!({"pipeline": id, "mode": "failures", "every": "4h"}),
-        )
-        .unwrap_err();
-        assert!(off.message.contains("failure_report"), "{}", off.message);
-        let gone = call(&db, &caller, "inbox.digest_time", serde_json::Value::Null).unwrap_err();
-        assert_eq!(gone.code, "UNKNOWN_COMMAND");
-        let listed = call(&db, &caller, "inbox.list", serde_json::Value::Null).unwrap();
-        assert!(listed.data.get("digest_time").is_none());
-    }
-
-    /// US-9: triage is set only in Failure report, runs now, is capped and
-    /// listed; the old commands are gone.
-    #[test]
-    fn triage_is_set_started_and_listed_through_the_agent_channel() {
-        let db = memory_db();
-        let caller = agent("tile-1", "ws-own");
-        let report = call(&db, &caller, "inbox.pipeline_add",
-            serde_json::json!({"url":"https://dev.azure.com/skype/SCC/_build?definitionId=1","mode":"failure_report"})).unwrap();
-        let other = call(
-            &db,
-            &caller,
-            "inbox.pipeline_add",
-            serde_json::json!({"url":"https://dev.azure.com/skype/SCC/_build?definitionId=2"}),
-        )
-        .unwrap();
-        let set = call(
-            &db,
-            &caller,
-            "inbox.pipeline_triage",
-            serde_json::json!({"pipeline": report.data["id"], "value": "on"}),
-        )
-        .unwrap();
-        assert_eq!(set.data["triage"], "on");
-        let refused = call(
-            &db,
-            &caller,
-            "inbox.pipeline_triage",
-            serde_json::json!({"pipeline": other.data["id"], "value": "on"}),
-        )
-        .unwrap_err();
-        assert!(
-            refused.message.contains("Failure report"),
-            "{}",
-            refused.message
-        );
-        let bad = call(
-            &db,
-            &caller,
-            "inbox.pipeline_triage",
-            serde_json::json!({"pipeline": report.data["id"], "value": "digest"}),
-        )
-        .unwrap_err();
-        assert_eq!(bad.code, "INVALID_PARAM");
-        // No failures yet: nothing to triage.
-        let empty = call(
-            &db,
-            &caller,
-            "inbox.triage",
-            serde_json::json!({"pipeline": report.data["id"]}),
-        )
-        .unwrap_err();
-        assert!(
-            empty.message.contains("No failed runs"),
-            "{}",
-            empty.message
-        );
-        let id = report.data["id"].as_str().unwrap().to_string();
-        db.execute(
-            "INSERT INTO pipeline_digest_runs (watch_id,run_id,run_number,result,branch,trigger_label,finished_at,seen_at)
-            VALUES (?1, 7, '7', 'failed', 'main', 'x', '2026-03-01T13:00:00Z', 'x')",
-            [&id],
-        )
-        .unwrap();
-        let started = call(
-            &db,
-            &caller,
-            "inbox.triage",
-            serde_json::json!({"pipeline": id}),
-        )
-        .unwrap();
-        assert_eq!(started.data["status"], "running");
-        let again = call(
-            &db,
-            &caller,
-            "inbox.triage",
-            serde_json::json!({"pipeline": id}),
-        )
-        .unwrap_err();
-        assert!(
-            again.message.contains("already running"),
-            "{}",
-            again.message
-        );
-        let listed = call(&db, &caller, "inbox.pipelines", serde_json::Value::Null).unwrap();
-        let row = listed
-            .data
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["id"] == id)
-            .unwrap()
-            .clone();
-        assert_eq!(row["triage"], "on");
-        assert_eq!(row["schedule_label"], "every day at 09:00");
-        assert_eq!(row["last_triage"]["status"], "running");
-        assert_eq!(row["last_triage"]["id"], started.data["id"]);
-        let cap = call(&db, &caller, "inbox.triage_cap", serde_json::Value::Null).unwrap();
-        assert_eq!(cap.data["cap"], 10);
-        let cap = call(
-            &db,
-            &caller,
-            "inbox.triage_cap",
-            serde_json::json!({"value": "4"}),
-        )
-        .unwrap();
-        assert_eq!(cap.data["cap"], 4);
-        assert_eq!(
-            call(
-                &db,
-                &caller,
-                "inbox.triage_cap",
-                serde_json::json!({"value": "500"})
-            )
-            .unwrap_err()
-            .code,
-            "INVALID_PARAM"
-        );
-        for gone in [
-            "inbox.pipeline_auto_investigate",
-            "inbox.investigate",
-            "inbox.digest_time",
-        ] {
-            assert_eq!(
-                call(&db, &caller, gone, serde_json::Value::Null)
-                    .unwrap_err()
-                    .code,
-                "UNKNOWN_COMMAND",
-                "{gone}"
-            );
-        }
     }
 
     #[test]

@@ -6,6 +6,7 @@
  */
 import type { ScheduleFrequency } from "./schedules";
 import builtins from "./pipeline-templates.json";
+import { parseSchedule } from "./pipeline-digest";
 
 export type StepState = "not_started" | "running" | "waiting" | "done" | "failed" | "skipped";
 export type PhoneNotify = "none" | "finish" | "every";
@@ -48,8 +49,8 @@ export interface TemplateInput {
   options?: InputOption[];
   /** Filled in when a run's settings are made. */
   default?: string;
-  /** `project`: one of the app's repositories (its id). */
-  kind?: "text" | "project";
+  /** `project`: one of the app's repositories (its id); `schedule`: a failure report's (`4h`, `2d@09:00`, `weekly:mon,thu@09:00`). */
+  kind?: "text" | "project" | "schedule";
   /** Shown as dots, like a password. */
   secret?: boolean;
 }
@@ -96,6 +97,8 @@ export interface PromptStep extends StepBase {
   quiet_marker?: string;
   /** The Inbox level of its notices (default info). */
   level?: NotifyLevel;
+  /** `triage`: its notice is the Inbox's triage entry (Fix in a new workstream, Open thread), not a message. */
+  entry?: "triage";
 }
 
 export interface GateStep extends StepBase {
@@ -271,15 +274,21 @@ export function defaultConfig(template: PipelineTemplate, given: Record<string, 
 export function normalizeSubject(source: EventSource, raw: string): string {
   const text = raw.trim();
   if (source !== "ado_run_failed") return text;
-  const match = /^https?:\/\/([^/?#]+)\/([^?#]*)(?:\?([^#]*))?/i.exec(text);
-  if (!match) return text;
+  const parts = adoLinkParts(text);
+  return parts ? `${parts.organization}/${parts.project}/${parts.definitionId}`.toLowerCase() : text;
+}
+
+/** An ADO pipeline link's organization, project and definition id, as the link writes them (`ado_link_parts`). */
+export function adoLinkParts(raw: string): { organization: string; project: string; definitionId: string } | null {
+  const match = /^https?:\/\/([^/?#]+)\/([^?#]*)(?:\?([^#]*))?/i.exec(raw.trim());
+  if (!match) return null;
   const [, host, path, query = ""] = match;
   const id = query.split("&").map((p) => p.split("=")).find(([k]) => k.toLowerCase() === "definitionid")?.[1];
   const segments = path.split("/").filter(Boolean).map(percentDecode);
   const lower = host.toLowerCase();
   const [org, project] = lower === "dev.azure.com" ? [segments[0], segments[1]] : lower.endsWith(".visualstudio.com") ? [lower.slice(0, -".visualstudio.com".length), segments[0]] : [undefined, undefined];
-  if (!org || !project || !id || !/^\d+$/.test(id)) return text;
-  return `${org}/${project}/${id}`.toLowerCase();
+  if (!org || !project || !id || !/^\d+$/.test(id)) return null;
+  return { organization: org, project, definitionId: id };
 }
 
 function percentDecode(text: string): string {
@@ -400,7 +409,7 @@ export function validateTemplate(template: PipelineTemplate): string[] {
     inputs.add(input.id);
     byId.set(input.id, input);
     if (!input.label?.trim()) problems.push(`inputs.${input.id}: give it a label.`);
-    if (input.kind !== undefined && input.kind !== "text" && input.kind !== "project") problems.push(`inputs.${input.id}: kind must be text or project.`);
+    if (input.kind !== undefined && !["text", "project", "schedule"].includes(input.kind)) problems.push(`inputs.${input.id}: kind must be text, project or schedule.`);
     if (input.options !== undefined) {
       if (input.options.length === 0 || input.options.some((o) => !o.value?.trim() || !o.label?.trim())) problems.push(`inputs.${input.id}: every option needs a value and a label.`);
       if (input.default !== undefined && !input.options.some((o) => o.value === input.default)) problems.push(`inputs.${input.id}: the default isn't one of its options.`);
@@ -433,6 +442,9 @@ export function validateTemplate(template: PipelineTemplate): string[] {
       for (const key of unknownPlaceholders([step.text], inputs, RUN_KEYS)) problems.push(`${where}: unknown placeholder {{${key}}}.`);
     } else problems.push(`${where}: type must be prompt, gate or notify.`);
     if (step.type !== "notify" && (step as { inbox?: boolean }).inbox !== undefined) problems.push(`${where}: only a Notify step can stay out of the Inbox (inbox).`);
+    const entry = (step as { entry?: string }).entry;
+    if (entry !== undefined && entry !== "triage") problems.push(`${where}: entry must be triage; got “${entry}”.`);
+    else if (entry !== undefined && step.type !== "prompt") problems.push(`${where}: only a prompt step's notice can be a triage entry (entry).`);
     if (step.type !== "prompt" && (loose.notify !== undefined || loose.notify_marker !== undefined || loose.quiet_marker !== undefined)) problems.push(`${where}: only a prompt step notifies when its answer says so.`);
     if ((step.type === "prompt" || step.type === "notify") && step.level !== undefined && !NOTIFY_LEVELS.includes(step.level)) problems.push(`${where}: level must be info, needs-you or failure.`);
     if (step.when_input !== undefined) {
@@ -455,6 +467,10 @@ export function validateConfig(config: PipelineConfig): string[] {
   if (main && !config.inputs[main.id]?.trim()) problems.push(`Fill in “${main.label}”.`);
   for (const input of config.template.inputs) {
     const value = config.inputs[input.id];
+    if (input.kind === "schedule" && value?.trim()) {
+      const schedule = parseSchedule(value);
+      if (!schedule.ok) problems.push(`${input.label}: ${schedule.error}.`);
+    }
     if (input.options && value?.trim() && !input.options.some((o) => o.value === value)) problems.push(`${input.label}: choose one of ${input.options.map((o) => o.label).join(", ")}.`);
   }
   if (!SLUG.test(config.name)) problems.push("The name may only use lowercase letters, digits and dashes.");

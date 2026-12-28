@@ -8,6 +8,8 @@ date: 2026-11-27
 
 ## Status
 
+> **Being superseded by monitor threads (ADR 067, monitors as pipelines Phase 4): triage is the ADO pipeline watch thread's prompt step, in the thread's one session and its own long-lived worktree, answering `ISSUE:` / `NO_ISSUE:`; the headless triages, their hidden worktrees (old ones are still cleaned after 7 days), the triage cap, Triage now and Open in new workstream are gone; an ISSUE entry offers Fix in a new workstream and Open thread. See ADR 064's Phase 4 update.**
+
 Accepted (2026-11-27). Supersedes, in [ADR 045](045-pipeline-digest-and-inbox-mute.md),
 the global digest time, investigating a digest as one batch and
 Auto-investigate (with its follow-ups, claims, reservations and spawn gate),

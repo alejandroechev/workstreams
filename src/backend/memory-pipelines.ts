@@ -60,6 +60,7 @@ import {
   type PipelineSettings,
   type PipelineTemplate,
   type TemplateEntry,
+  type TemplateStep,
 } from "../domain/pipelines";
 import { decidePipelineDue, MAX_CONSECUTIVE_FAILURES, nextRunAfter, validateFrequency, type ScheduleFrequency } from "../domain/schedules";
 import { headlessArgv, needsInputQuestion } from "../domain/headless-turn";
@@ -110,6 +111,10 @@ export interface PipelineHost {
   sessionTodos(sessionId: string): Array<{ id: string; status: string }>;
   copilotCommand(workstreamId: string): string | null;
   emit(event: string, payload: unknown): void;
+  /** A prompt step's notice with `entry: "triage"`: the Inbox's triage entry (`ado_monitor::post_triage`). */
+  postTriage?(run: PipelineRun, step: TemplateStep, answer: string): Promise<void>;
+  /** Places a turn before it spawns (`RuntimeHooks::prepare`): its folder, a note opening its prompt, a log line. */
+  prepareTurn?(run: PipelineRun, spawn: Spawn): { cwd?: string | null; note?: string | null; log?: string | null } | null;
 }
 
 interface Pending {
@@ -269,34 +274,56 @@ export class MemoryPipelines implements PipelinesPort {
 
   /** Routes one event, as a native source would (`deliver_event`): queued per thread, run when it can. */
   async deliverEvent(event: MonitorEvent): Promise<Delivery> {
-    if (!(EVENT_SOURCES as readonly string[]).includes(event.source)) throw new Error(`Unknown event source “${event.source}”: ${EVENT_SOURCES.join(", ")}.`);
-    if (!event.dedupKey.trim() || !event.title.trim()) throw new Error("An event needs a dedup key and a title.");
-    const subject = normalizeSubject(event.source, event.subject);
+    return this.deliverBatch([event]);
+  }
+
+  /**
+   * Routes the events one poll found (`deliver_batch_to`): each to the
+   * subscribed threads `accept` takes (a source whose threads watch one
+   * subject in different ways), then each thread that stored one runs once
+   * with all of them when it can.
+   */
+  async deliverBatch(events: MonitorEvent[], accept: (settings: PipelineSettings) => boolean = () => true): Promise<Delivery> {
     const delivery: Delivery = { queued: [], started: [], skipped: [], duplicates: [], muted: [] };
-    const raw = (event.payload as { kind?: unknown } | null | undefined)?.kind;
-    const kind = typeof raw === "string" ? raw : null;
-    for (const workstreamId of this.subscribers(event.source, subject)) {
-      const config = this.settingsByWs.get(workstreamId)?.config;
-      if (kind && config && isMuted(config, kind, event.at)) {
-        delivery.muted.push(workstreamId);
-        continue;
+    const stored = new Map<string, number>();
+    for (const event of events) {
+      if (!(EVENT_SOURCES as readonly string[]).includes(event.source)) throw new Error(`Unknown event source “${event.source}”: ${EVENT_SOURCES.join(", ")}.`);
+      if (!event.dedupKey.trim() || !event.title.trim()) throw new Error("An event needs a dedup key and a title.");
+      const subject = normalizeSubject(event.source, event.subject);
+      const raw = (event.payload as { kind?: unknown } | null | undefined)?.kind;
+      const kind = typeof raw === "string" ? raw : null;
+      for (const workstreamId of this.subscribers(event.source, subject)) {
+        const settings = this.settingsByWs.get(workstreamId);
+        if (!settings || !accept(settings)) continue;
+        if (kind && isMuted(settings.config, kind, event.at)) {
+          delivery.muted.push(workstreamId);
+          continue;
+        }
+        if (this.monitorEvents.some((e) => e.workstreamId === workstreamId && e.dedupKey === event.dedupKey.trim())) {
+          if (!delivery.duplicates.includes(workstreamId)) delivery.duplicates.push(workstreamId);
+          continue;
+        }
+        this.monitorEvents.push({
+          id: ++this.eventSeq, workstreamId, source: event.source, subject, dedupKey: event.dedupKey.trim(), title: event.title.trim(),
+          payload: structuredClone(event.payload ?? {}), receivedAt: event.at, runId: null, skipped: null,
+        });
+        if (!delivery.queued.includes(workstreamId)) delivery.queued.push(workstreamId);
+        stored.set(workstreamId, Math.max(stored.get(workstreamId) ?? event.at, event.at));
       }
-      if (this.monitorEvents.some((e) => e.workstreamId === workstreamId && e.dedupKey === event.dedupKey.trim())) {
-        delivery.duplicates.push(workstreamId);
-        continue;
-      }
-      this.monitorEvents.push({
-        id: ++this.eventSeq, workstreamId, source: event.source, subject, dedupKey: event.dedupKey.trim(), title: event.title.trim(),
-        payload: structuredClone(event.payload ?? {}), receivedAt: event.at, runId: null, skipped: null,
-      });
+    }
+    for (const [workstreamId, at] of stored) {
       const before = this.monitorEvents.filter((e) => e.workstreamId === workstreamId && e.skipped).length;
-      const run = await this.drain(workstreamId, event.at);
+      const run = await this.drain(workstreamId, at);
       if (run) delivery.started.push(run);
       else if (this.monitorEvents.filter((e) => e.workstreamId === workstreamId && e.skipped).length > before) delivery.skipped.push(workstreamId);
-      delivery.queued.push(workstreamId);
     }
     this.host.emit("state-changed", { entity: "workstream", id: "", action: "updated" });
     return delivery;
+  }
+
+  /** Whether a thread has taken an event with this key (the source's dedup, before it delivers). */
+  hasEvent(workstreamId: string, dedupKey: string): boolean {
+    return this.monitorEvents.some((e) => e.workstreamId === workstreamId && e.dedupKey === dedupKey);
   }
 
   /** A thread's events, newest first. */
@@ -752,7 +779,12 @@ export class MemoryPipelines implements PipelinesPort {
       const def = run.config.template.steps.find((s) => s.id === effect.step);
       // Its events' source keeps their Inbox entries (the PR inbox).
       const phoneOnly = effect.event === "notice" && def?.type === "notify" && def.inbox === false;
-      if (!phoneOnly) {
+      // An ADO pipeline watch's triage: the Inbox's triage entry.
+      const triage = effect.event === "notice" && def?.type === "prompt" && def.entry === "triage" && !!this.host.postTriage;
+      if (triage) {
+        await this.host.postTriage!(run, def!, effect.text);
+        this.host.emit("state-changed", { entity: "pr_inbox", id: "", action: "updated" });
+      } else if (!phoneOnly) {
         await this.host.postInbox(run.workstreamId, tile, level, clip(headline, 120), body, !optional);
         this.host.emit("state-changed", { entity: "agent_message", id: "", action: "added" });
       }
@@ -872,13 +904,17 @@ export class MemoryPipelines implements PipelinesPort {
   }
 
   private async execute(run: PipelineRun, spawn: Spawn): Promise<StepOutcome> {
+    const prep = this.host.prepareTurn?.(run, spawn) ?? null;
+    if (prep?.note) spawn = { ...spawn, prompt: `[Workstreams: ${prep.note}]\n\n${spawn.prompt}` };
+    if (prep?.log) this.log(run.id, spawn.step, "config", prep.log);
+    const cwd = prep?.cwd ?? run.directory;
     const command = this.host.copilotCommand(run.workstreamId);
     const { program, args } = headlessArgv(command, spawn.prompt, run.sessionId, spawn.first);
     if (spawn.model && !/(^|\s)--model(=|\s|$)/.test(command ?? "")) args.push("--model", spawn.model);
     const pid = ++this.nextPid;
     this.spawns.push({
       runId: run.id, workstreamId: run.workstreamId, kind: spawn.kind, step: spawn.step, eventId: spawn.eventId ?? null, prompt: spawn.prompt,
-      model: spawn.model, first: spawn.first, sessionId: run.sessionId, program, args, cwd: run.directory, pid,
+      model: spawn.model, first: spawn.first, sessionId: run.sessionId, program, args, cwd, pid,
     });
     this.announce(run.id);
     const rule = this.matchRule(spawn);

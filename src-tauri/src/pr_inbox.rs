@@ -314,7 +314,8 @@ pub struct RepoStatus {
 pub struct InboxSnapshot {
     pub items: Vec<InboxItem>,
     pub repos: Vec<RepoStatus>,
-    /// Watched pipelines and their run notifications (ADR 038).
+    /// Pipelines ADO pipeline watch threads watch, as the poller last saw
+    /// them, and the failed runs threads with triage off keep (ADR 038).
     #[serde(default)]
     pub pipelines: Vec<crate::pipeline_inbox::PipelineStatus>,
     #[serde(default)]
@@ -322,15 +323,13 @@ pub struct InboxSnapshot {
     /// Messages agents sent (ADR 041).
     #[serde(default)]
     pub agent_messages: Vec<crate::inbox_messages::AgentMessage>,
-    /// Failure reports of Failure-report pipelines (ADR 045, ADR 047).
+    /// Failure reports a thread with triage off took (ADR 045, ADR 047).
     #[serde(default)]
     pub pipeline_digests: Vec<crate::pipeline_digest::PipelineDigest>,
-    /// Triages that found an issue or couldn't decide (ADR 047).
+    /// Triages that found an issue or couldn't decide, from ADO pipeline
+    /// watch threads (and old headless ones, ADR 047).
     #[serde(default)]
     pub pipeline_triages: Vec<crate::pipeline_triage::TriageEntry>,
-    /// The cap on automatic triages per rolling 24 hours.
-    #[serde(default)]
-    pub triage_cap: i64,
     /// Mute all (ADR 045).
     #[serde(default)]
     pub mute: crate::inbox_mute::MuteState,
@@ -1282,7 +1281,6 @@ pub fn snapshot(db: &Connection) -> Result<InboxSnapshot, String> {
         agent_messages: crate::inbox_messages::list(db)?,
         pipeline_digests: crate::pipeline_digest::digests(db)?,
         pipeline_triages: crate::pipeline_triage::entries(db)?,
-        triage_cap: crate::pipeline_triage::cap(db)?,
         mute: crate::inbox_mute::state(db)?,
     })
 }
@@ -1955,6 +1953,7 @@ impl InboxPoller {
                             }
                             crate::pipeline_inbox::check_all(
                                 &db,
+                                &session_root,
                                 transport
                                     .as_ref()
                                     .map(|t| t as &dyn JsonTransport)
@@ -1967,26 +1966,34 @@ impl InboxPoller {
                     }
                     Err(error) => eprintln!("[pr-inbox] Could not read configuration: {error}"),
                 }
-                // A mute whose end has passed lifts, and digests that are due
-                // post (ADR 045); after the checks, so a missed digest covers
-                // what the first check at startup saw.
-                let digested = db.lock().map_err(|e| e.to_string()).and_then(|db| {
+                // A mute whose end has passed lifts, and failure reports that
+                // are due go to their threads (ADR 045, ADR 047); after the
+                // checks, so a missed report covers what the first check at
+                // startup saw.
+                let mut notices = vec![];
+                let reported = db.lock().map_err(|e| e.to_string()).and_then(|db| {
                     crate::inbox_mute::state(&db)?;
-                    crate::pipeline_digest::run_due(&db, &crate::pipeline_digest::Clock::system())
+                    crate::pipeline_digest::run_due(
+                        &db,
+                        &session_root,
+                        &crate::pipeline_digest::Clock::system(),
+                        &mut notices,
+                    )
                 });
-                match digested {
-                    // A report that went to triage runs now, in the background (ADR 047).
+                crate::pipelines::announce(notices);
+                match reported {
                     Ok(posted) => {
-                        for triage in posted.iter().filter_map(|p| p.triage.as_deref()) {
-                            crate::pipeline_triage::start(triage);
+                        for run in posted.iter().flat_map(|p| &p.started) {
+                            crate::pipelines::kick(run);
                         }
                     }
-                    Err(error) => eprintln!("[pipeline-digest] Could not post digests: {error}"),
+                    Err(error) => eprintln!("[pipeline-digest] Could not make reports: {error}"),
                 }
+                // Old headless triages' unopened worktrees still go after 7 days.
                 crate::pipeline_triage::clean_stale(
                     &db,
                     &crate::pipeline_triage::SystemGit::new(),
-                    &crate::pipeline_triage::data_dirs().0,
+                    &crate::pipeline_triage::worktree_root(),
                     &crate::pipeline_digest::Clock::system(),
                 );
                 if stopped.recv_timeout(check_interval)
@@ -2065,24 +2072,11 @@ mod tests {
             0,
             "nothing watched, no credentials"
         );
-        crate::pipeline_inbox::add(
-            &db.lock().unwrap(),
-            &crate::pipeline_inbox::ResolvedPipeline {
-                organization: "o".into(),
-                project_id: "p".into(),
-                project_name: "P".into(),
-                definition_id: 1,
-                name: "nightly".into(),
-                repository: None,
-                default_branch: None,
-            },
-            None,
-        )
-        .unwrap();
+        crate::ado_monitor::tests::thread(&db.lock().unwrap(), 1, "nightly", &[]);
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let rows = crate::pipeline_inbox::list(&db.lock().unwrap()).unwrap();
-            if rows[0].last_result.as_deref() == Some("failed") {
+            if rows.first().and_then(|r| r.last_result.as_deref()) == Some("failed") {
                 break;
             }
             assert!(

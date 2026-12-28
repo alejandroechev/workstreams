@@ -227,18 +227,25 @@ instead of buried behind tabs.
   events: they land in the Inbox grouped per PR, with no agent (its Notify
   step can also tell your phone, once turned on in the thread's settings). Kinds of event are muted in the thread's
   settings, or one at a time with **Stop tracking**; repos the PR inbox
-  watched before are moved into threads on first start. Paste a link to any ADO pipeline to be told when its runs
-  fail or succeed. Agents `/ws-message` you into **Agent messages**, and
+  watched before are moved into threads on first start. An **ADO pipeline
+  watch** thread (in the *ADO pipelines* topic) watches any ADO pipeline by
+  its link and is told about its failed runs, one batch per poll, on the
+  default branch or all. Agents `/ws-message` you into **Agent messages**, and
   pipelines post there too
   ([ADR 030](docs/adrs/030-ado-pr-inbox.md),
   [ADR 038](docs/adrs/038-pipeline-notifications.md),
   [ADR 041](docs/adrs/041-agent-messages-and-inbox-retention.md)).
-  - **Failure reports.** A noisy pipeline can send one report per failing
-    pipeline on its own schedule, with each failed run's failing step.
-  - **Triage.** A headless Copilot run reads the failures in a hidden worktree
-    and answers `VERDICT: ISSUE` or `VERDICT: NO_ISSUE`; only real issues post
-    an entry you can **Open in new workstream**. **Triage now** does the same
-    by hand ([ADR 047](docs/adrs/047-failure-reports-and-headless-triage.md)).
+  - **Failure reports.** A noisy pipeline's thread can instead run once per
+    slot of its own schedule with a report of the failures since the last
+    one, with each failed run's failing step.
+  - **Triage.** With triage on, the thread's agent looks at the failures in
+    the thread's one session and its own worktree of the pipeline's repo
+    (kept at the default branch's tip), and answers `ISSUE:` or `NO_ISSUE:`;
+    only an issue (or an inconclusive triage) posts an entry, with **Fix in a
+    new workstream** (a branch-off with the answer as its brief) and **Open
+    thread** ([ADR 047](docs/adrs/047-failure-reports-and-headless-triage.md),
+    [ADR 064](docs/adrs/064-modes-and-pipelines.md)). Pipelines watched
+    before become threads on first start.
   - **Mute all** silences every source, until you turn it off or until a date
     ([ADR 045](docs/adrs/045-pipeline-digest-and-inbox-mute.md)); a kind of
     event you don't care about can be muted in its monitor thread.

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ArrowTopRightOnSquareIcon, BellSlashIcon, ChevronDownIcon, ChevronUpIcon, MagnifyingGlassIcon, XMarkIcon } from "@heroicons/react/24/outline";
+import { ArrowTopRightOnSquareIcon, BellSlashIcon, ChevronDownIcon, ChevronUpIcon, WrenchScrewdriverIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import {
   describeMute,
   groupPrInboxItems,
@@ -11,7 +11,7 @@ import {
 } from "../domain/pr-inbox";
 import { groupPipelineItems, resultLabel, type PipelineItem } from "../domain/pipeline-inbox";
 import { digestCounts, digestStateLabel, reportTitle, stepLabel, type PipelineDigest } from "../domain/pipeline-digest";
-import { triageTitle } from "../domain/pipeline-triage";
+import { triageTitle, type TriageEntry } from "../domain/pipeline-triage";
 import { digestRunItemId, muteBannerText } from "../domain/inbox-mute";
 import { resultColor } from "./pipeline-result";
 import { groupAgentMessages, levelLabel, previewLines, type AgentMessage } from "../domain/agent-messages";
@@ -27,34 +27,31 @@ interface Props {
   onRead: (id: string, isRead: boolean) => Promise<void>;
   /** Stop tracking events like this one: a mute in its repo's PR reviews thread (ADR 036). */
   onMute?: (id: string) => Promise<void>;
-  /** Opens the Pipelines manager (ADR 038). */
-  onOpenPipelines?: () => void;
   /** Sync server alerts recorded before the Sync server thread (ADR 040), newest first. */
   syncEvents?: SyncEvent[];
   onSyncRead?: (id: string, isRead: boolean) => Promise<void>;
-  /** Triage now (ADR 047): a headless triage of a failed run or a failure report (by its id). */
-  onTriageNow?: (source: string) => Promise<void>;
-  /** Open in new workstream: the triage's workstream resuming its session. */
-  onOpenTriage?: (triageId: string) => Promise<void>;
+  /** Fix in a new workstream: a branch-off from the triage's thread, with its answer as the brief. */
+  onFixTriage?: (entry: TriageEntry) => Promise<void>;
   /** Mute all (ADR 045): on until turned off (`until` null) or until a time, or off. */
   onSetMute?: (muted: boolean, until?: string | null) => Promise<void>;
   /** Goes to the session that sent an agent message (ADR 041). */
   onOpenAgentMessage?: (message: AgentMessage) => void;
-  /** Switches to a workstream, e.g. a run's existing investigation. */
+  /** Switches to a workstream: a triage's thread, or a run's existing investigation. */
   onOpenWorkstream?: (workstreamId: string) => void;
   onClose: () => void;
 }
 
 /**
- * The Inbox: pull request activity (ADR 030/031) and pipeline runs (ADR 038),
- * each in its own section, with one unread count.
+ * The Inbox: pull request activity (ADR 030/031), pipeline runs, failure
+ * reports and triage entries (ADR 038, monitors as pipelines), agent messages
+ * and sync alerts, each in its own section, with one unread count.
  *
  * Chrome deliberately mirrors `RepoManagerModal`: same backdrop, panel border,
  * header/subtitle pair, toolbar note and 12/11px type scale. The inbox is
  * reached from the same sidebar footer, so a different shell read as a
  * different app.
  */
-export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onOpenPipelines, syncEvents = [], onSyncRead, onTriageNow, onOpenTriage, onSetMute, onOpenWorkstream, onOpenAgentMessage, onClose }: Props) {
+export function PrInboxModal({ snapshot, loading, error, onRead, onMute, syncEvents = [], onSyncRead, onFixTriage, onSetMute, onOpenWorkstream, onOpenAgentMessage, onClose }: Props) {
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const toggleExpanded = (id: string) => setExpanded((current) => {
     const next = new Set(current);
@@ -124,36 +121,17 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onOpenP
     await openUrl(run.url);
     if (!run.is_read) await onRead(run.id, true);
   });
-  /**
-   * Triage now (ADR 047), or Open investigation for one made before triage
-   * replaced investigations; never marks anything read.
-   */
-  const triageButton = (itemId: string, investigation: string | null | undefined, what: string) => {
-    if (investigation) {
-      return onOpenWorkstream && (
-        <button
-          data-testid={`pipeline-investigate-${itemId}`}
-          title={`Switch to the workstream investigating ${what}`}
-          onClick={() => onOpenWorkstream(investigation)}
-          style={{ ...buttonStyle, padding: "1px 6px", fontSize: 10, whiteSpace: "nowrap" }}
-        >
-          Open investigation
-        </button>
-      );
-    }
-    return onTriageNow && (
-      <button
-        data-testid={`pipeline-triage-now-${itemId}`}
-        disabled={starting.has(itemId)}
-        title={`Triage now: a headless Copilot run reads ${what} and says whether it needs you; the pipeline's row shows the result`}
-        onClick={() => void start(itemId, onTriageNow)}
-        style={{ ...buttonStyle, padding: "1px 6px", fontSize: 10, whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", gap: 3 }}
-      >
-        <MagnifyingGlassIcon aria-hidden="true" width={10} height={10} />
-        {starting.has(itemId) ? "Starting…" : "Triage now"}
-      </button>
-    );
-  };
+  /** Open investigation, for one made before monitor threads (ADR 038, ADR 045); never marks anything read. */
+  const investigationButton = (itemId: string, investigation: string | null | undefined, what: string) => investigation && onOpenWorkstream && (
+    <button
+      data-testid={`pipeline-investigate-${itemId}`}
+      title={`Switch to the workstream investigating ${what}`}
+      onClick={() => onOpenWorkstream(investigation)}
+      style={{ ...buttonStyle, padding: "1px 6px", fontSize: 10, whiteSpace: "nowrap" }}
+    >
+      Open investigation
+    </button>
+  );
   /** A report's counts, state, last failed run and (expanded) failed runs with their failing step. */
   const reportDetails = (report: PipelineDigest, entryId: string, isRead: boolean, open: boolean, actions: React.ReactNode, expandLabel: string) => {
     const last = report.runs[0];
@@ -205,7 +183,7 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onOpenP
                   {stepLabel(run)}
                 </span>
                 <span style={{ color: "#6c7086", whiteSpace: "nowrap" }}>{new Date(run.finished_at).toLocaleString()}</span>
-                {run.investigation && triageButton(digestRunItemId(report.id, run.run_id), run.investigation, `run #${run.run_number}`)}
+                {investigationButton(digestRunItemId(report.id, run.run_id), run.investigation, `run #${run.run_number}`)}
               </li>
             ))}
           </ul>
@@ -305,11 +283,6 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onOpenP
                 </div>
               )}
             </div>
-          )}
-          {onOpenPipelines && (
-            <button data-testid="inbox-pipelines-open" onClick={onOpenPipelines} title="Choose which pipelines notify" style={{ ...buttonStyle, marginRight: 8 }}>
-              Pipelines…
-            </button>
           )}
           <button aria-label="Close inbox" data-testid="pr-inbox-close" onClick={onClose} title="Close" style={iconButtonStyle}>
             <XMarkIcon style={{ width: 16, height: 16 }} />
@@ -634,7 +607,7 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onOpenP
               ))}
               {kind === "pipelines" && runs.length === 0 && digests.length === 0 && triages.length === 0 && (
                 <p data-testid="inbox-pipelines-empty" style={emptyStyle}>
-                  No pipeline notifications. Choose what notifies in Pipelines.
+                  No pipeline notifications. A pipeline is watched by an ADO pipeline watch thread: start one in Pipeline mode.
                 </p>
               )}
               {visibleTriages.map((entry) => {
@@ -668,15 +641,26 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onOpenP
                     )}
                     {reportDetails(entry.report, entry.id, entry.is_read, open, (
                       <>
-                        {onOpenTriage && (
+                        {onFixTriage && entry.thread_id && (
                           <button
-                            data-testid={`pipeline-triage-open-${entry.id}`}
+                            data-testid={`pipeline-triage-fix-${entry.id}`}
                             disabled={starting.has(entry.id)}
-                            title="A workstream on the triage's worktree, with a Copilot session resuming the triage, to continue it yourself"
-                            onClick={() => void start(entry.id, onOpenTriage)}
+                            title="A new workstream, branched off this pipeline's thread with the triage's answer as its brief, in a worktree of its own"
+                            onClick={() => void start(entry.id, () => onFixTriage(entry))}
+                            style={{ ...buttonStyle, padding: "1px 6px", fontSize: 10, whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", gap: 3 }}
+                          >
+                            <WrenchScrewdriverIcon aria-hidden="true" width={10} height={10} />
+                            {starting.has(entry.id) ? "Starting…" : "Fix in a new workstream"}
+                          </button>
+                        )}
+                        {onOpenWorkstream && entry.thread_id && (
+                          <button
+                            data-testid={`pipeline-triage-thread-${entry.id}`}
+                            title="Open the pipeline's thread, where the triage ran"
+                            onClick={() => onOpenWorkstream(entry.thread_id!)}
                             style={{ ...buttonStyle, padding: "1px 6px", fontSize: 10, whiteSpace: "nowrap" }}
                           >
-                            {entry.workstream_id ? "Open workstream" : "Open in new workstream"}
+                            Open thread
                           </button>
                         )}
                         <button
@@ -711,7 +695,7 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onOpenP
                     </div>
                     {reportDetails(digest, digest.id, digest.is_read, open, (
                       <>
-                        {triageButton(digest.id, digest.investigation, `${digest.pipeline_name}'s ${digest.failed} failed runs`)}
+                        {investigationButton(digest.id, digest.investigation, `${digest.pipeline_name}'s ${digest.failed} failed runs`)}
                         <button
                           disabled={busy}
                           aria-label={`${digest.is_read ? "Mark unread" : "Read"}: ${digest.pipeline_name} report`}
@@ -769,7 +753,7 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, onOpenP
                           <ArrowTopRightOnSquareIcon aria-hidden="true" width={11} height={11} style={{ display: "inline", marginLeft: 6 }} />
                         </button>
                         <span style={{ color: "#6c7086", whiteSpace: "nowrap" }}>{new Date(run.finished_at).toLocaleString()}</span>
-                        {run.result === "failed" && triageButton(run.id, run.investigation, `run #${run.run_number}`)}
+                        {investigationButton(run.id, run.investigation, `run #${run.run_number}`)}
                         <button
                           disabled={busy}
                           aria-label={`${run.is_read ? "Mark unread" : "Read"}: ${group.pipeline_name} #${run.run_number}`}

@@ -346,6 +346,7 @@ fn runtime(
             release: Arc::new(|_| {}),
             todos: Arc::new(|_| vec![]),
             busy: Arc::new(|_| false),
+            prepare: Arc::new(|_, _, _| None),
         },
     );
     (db, runtime)
@@ -532,7 +533,7 @@ mod process {
     }
 
     #[test]
-    fn a_no_issue_triage_leaves_no_trace_and_an_issue_posts_once_to_the_inbox_and_phone() {
+    fn a_no_issue_triage_leaves_no_trace_and_an_issue_posts_one_triage_entry_and_tells_the_phone() {
         let (db, runtime, run, root) = triage_run("NO_ISSUE: flaky network");
         assert_eq!(wait_until(&db, &runtime, &run, "done"), "done");
         let conn = db.lock().unwrap();
@@ -544,14 +545,15 @@ mod process {
         let (db, runtime, run, root) = triage_run("ISSUE: the build script broke");
         assert_eq!(wait_until(&db, &runtime, &run, "done"), "done");
         let conn = db.lock().unwrap();
-        let (level, body): (String, String) = conn
-            .query_row("SELECT level, body FROM agent_messages", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .unwrap();
-        assert_eq!(level, "needs-you");
-        assert!(body.ends_with("ISSUE: the build script broke"), "{body}");
-        assert_eq!(count(&conn, "SELECT COUNT(*) FROM agent_messages"), 1);
+        // An ADO pipeline watch's ISSUE is the Inbox's triage entry (Phase 4).
+        let entries = crate::pipeline_triage::entries(&conn).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].brief.status, "issue");
+        assert_eq!(
+            entries[0].brief.summary.as_deref(),
+            Some("the build script broke")
+        );
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM agent_messages"), 0);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM companion_messages"), 1);
         drop(conn);
         std::fs::remove_dir_all(&root).ok();

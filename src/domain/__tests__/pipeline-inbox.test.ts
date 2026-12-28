@@ -5,12 +5,7 @@ import {
   compareTimes,
   countUnreadInbox,
   groupPipelineItems,
-  isPipelineMode,
-  parsePipelineLink,
-  PIPELINE_MODES,
-  PIPELINE_MODE_LABELS,
-  pipelineModeWatches,
-  pipelineRepoView,
+  pipelineRepoLabel,
   remoteKey,
   repoKey,
   type AdoRepoRef,
@@ -26,26 +21,7 @@ const item = (over: Partial<PipelineItem>): PipelineItem => ({
   ...over,
 });
 
-describe("pipeline modes", () => {
-  it("watch only failed or succeeded runs, per mode", () => {
-    const table = (["off", "failures", "successes", "both"] as const).map((mode) =>
-      ["failed", "succeeded", "partiallySucceeded", "canceled"].map((r) => pipelineModeWatches(mode, r)));
-    expect(table).toEqual([
-      [false, false, false, false],
-      [true, false, false, false],
-      [false, true, false, false],
-      [true, true, false, false],
-    ]);
-    expect(isPipelineMode("both")).toBe(true);
-    expect(isPipelineMode("sometimes")).toBe(false);
-  });
-
-  it("offers Failure report, which notifies no single run", () => {
-    expect(PIPELINE_MODES.map((m) => PIPELINE_MODE_LABELS[m])).toEqual(["Off", "Failures", "Successes", "Both", "Failure report"]);
-    expect(isPipelineMode("failure_report")).toBe(true);
-    expect(["failed", "succeeded"].map((r) => pipelineModeWatches("failure_report", r))).toEqual([false, false]);
-  });
-
+describe("pipeline results", () => {
   it("names results the way the inbox shows them", () => {
     expect(["failed", "succeeded", "partiallySucceeded", "canceled", "weird"].map(resultLabel))
       .toEqual(["Failed", "Succeeded", "Partially succeeded", "Canceled", "weird"]);
@@ -62,26 +38,6 @@ describe("pipeline branch scope", () => {
     expect(branchScopeIncludes("all", "users/ana/experiment", "main")).toBe(true);
     expect(isBranchScope("all")).toBe(true);
     expect(isBranchScope("feature")).toBe(false);
-  });
-});
-
-describe("pipeline links", () => {
-  it("reads run and pipeline links in both host forms", () => {
-    expect(parsePipelineLink("https://dev.azure.com/skype/SCC/_build/results?buildId=81724709&view=logs"))
-      .toEqual({ organization: "skype", project: "SCC", target: { kind: "run", id: 81724709 } });
-    expect(parsePipelineLink(" https://skype.visualstudio.com/My%20Proj/_build?definitionId=33770 "))
-      .toEqual({ organization: "skype", project: "My Proj", target: { kind: "definition", id: 33770 } });
-  });
-
-  it("refuses anything else", () => {
-    for (const bad of [
-      "https://github.com/o/r/actions/runs/1",
-      "https://dev.azure.com/skype/SCC/_git/r/pullrequest/5",
-      "http://dev.azure.com/skype/SCC/_build?definitionId=1",
-      "https://dev.azure.com/skype/SCC/_build?definitionId=x",
-      "https://a.b.visualstudio.com/SCC/_build?definitionId=1",
-      "nope",
-    ]) expect(parsePipelineLink(bad)).toBeNull();
   });
 });
 
@@ -142,20 +98,11 @@ describe("pipeline repos", () => {
     expect(remoteKey("/Users/me/media_components")).toBeNull();
   });
 
-  it("links every matching repo, labels the rest with ADO's repo, and applies overrides", () => {
-    expect(pipelineRepoView(ado, null, repos)).toEqual({
-      repos: [{ id: "r1", name: "media_components" }, { id: "r2", name: "mc 2nd" }],
-      auto_repos: [{ id: "r1", name: "media_components" }, { id: "r2", name: "mc 2nd" }],
-      repo_source: "auto", repo_label: "media_components +1",
-    });
-    const engaine = { ...ado, name: "engaine" };
-    expect(pipelineRepoView(engaine, null, repos).repo_label).toBe("SCC/engaine");
-    expect(pipelineRepoView(ado, "acs", repos)).toMatchObject({ repos: [{ id: "acs", name: "acs_media_sdk" }], repo_source: "manual", repo_label: "acs_media_sdk" });
-    expect(pipelineRepoView(ado, "none", repos)).toMatchObject({ repos: [], repo_source: "manual", repo_label: null });
-    expect(pipelineRepoView(ado, "gone", repos).repo_source).toBe("auto");
-    expect(pipelineRepoView(null, null, repos)).toMatchObject({ repos: [], repo_label: null });
-    const archived = [...repos, { id: "old", name: "old checkout", git_remote: repos[0].git_remote, archived: true }];
-    expect(pipelineRepoView(ado, null, archived).repos.map((r) => r.id)).toEqual(["r1", "r2"]);
-    expect(pipelineRepoView(ado, "old", archived)).toMatchObject({ repos: [{ id: "old", name: "old checkout" }], repo_source: "manual" });
+  it("labels a pipeline with every matching repo, else with ADO's repo", () => {
+    expect(pipelineRepoLabel(ado, repos)).toBe("media_components +1");
+    expect(pipelineRepoLabel({ ...ado, name: "engaine" }, repos)).toBe("SCC/engaine");
+    expect(pipelineRepoLabel(null, repos)).toBeNull();
+    const archived = [...repos.slice(1), { id: "old", name: "old checkout", git_remote: repos[0].git_remote, archived: true }];
+    expect(pipelineRepoLabel(ado, archived)).toBe("mc 2nd");
   });
 });

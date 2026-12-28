@@ -106,8 +106,9 @@ test("AT-5: the Agents filter, and the long Inbox description is gone", async ({
   await page.evaluate(async () => {
     const b = (window as unknown as { __WS_BACKEND__: MemoryBackend }).__WS_BACKEND__;
     b.seedPipelineDefinition({ organization: "skype", project: "SCC", definition_id: 1, name: "CI" });
-    const w = await b.addPipelineWatch("https://dev.azure.com/skype/SCC/_build?definitionId=1", "failures");
-    b.finishPipelineRun(w.id, { id: 9, number: "9", result: "failed", finished_at: "2100-01-01T00:00:00Z" });
+    await b.startAdoPipelineWatch("https://dev.azure.com/skype/SCC/_build?definitionId=1", { triage: "off" });
+    await b.pollPipelines();
+    await b.finishPipelineRun("https://dev.azure.com/skype/SCC/_build?definitionId=1", { id: 9, number: "9", result: "failed", finished_at: "2100-01-01T00:00:00Z" });
   });
   await page.getByTestId("pr-inbox-button").click();
   await expect(page.getByTestId("inbox-section-pipelines")).toBeVisible(SNAPSHOT);

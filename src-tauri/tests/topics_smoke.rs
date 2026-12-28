@@ -140,7 +140,6 @@ impl App {
                     db: &db,
                     caller: Some(&caller),
                     provisioner: Some(&Git),
-                    pipelines: None,
                     planning: None,
                     prepared: None,
                 },

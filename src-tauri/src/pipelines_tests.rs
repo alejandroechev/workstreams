@@ -74,6 +74,7 @@ fn runtime_with(
             release: Arc::new(|_| {}),
             todos: Arc::new(|_| vec![]),
             busy: Arc::new(move |_| busy),
+            prepare: Arc::new(|_, _, _| None),
         },
     );
     (db, runtime)

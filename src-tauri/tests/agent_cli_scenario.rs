@@ -57,7 +57,6 @@ fn serve_inner(
                 db: &db,
                 caller: caller.as_ref(),
                 provisioner: None,
-                pipelines: None,
                 planning: None,
                 prepared: Some(&prepared),
             },
@@ -1631,22 +1630,30 @@ fn the_skill_is_installed_and_discoverable() {
 /// binary: the agent halves of AT-1 and AT-9 of
 /// files/features/pipeline-failure-reports-and-triage/acceptance.md, and
 /// AT-10 of the pipeline-digest-and-inbox-mute feature.
+/// ADO pipeline watch threads (monitors as pipelines, Phase 4) through the
+/// real CLI/socket/database path: a Failure-report thread configured with
+/// its schedule and triage (an invalid schedule refused), its due report
+/// handed to it as an event and listed by inbox.list, the old Pipelines
+/// dialog's commands redirecting to pipeline.*, and Mute all.
 #[test]
-fn failure_reports_triage_and_mute_all_through_the_cli() {
+fn ado_pipeline_watch_threads_reports_and_mute_all_through_the_cli() {
     let dir = scratch_dir("digest");
     let path = socket_path_in(&dir, 12);
     let db_path = dir.join("ws.db");
     let db = workstreams_lib::db::open_db(&db_path).unwrap();
-    for (id, definition, name) in [("ci", 1, "CI-Main"), ("b", 2, "B")] {
-        db.execute(
-            "INSERT INTO pipeline_watches (id,organization,project_id,project_name,definition_id,name,mode,created_at,notify_after)
-            VALUES (?1,'skype','proj','SCC',?2,?3,'failures','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
-            rusqlite::params![id, definition, name],
-        )
-        .unwrap();
-    }
+    db.execute_batch(
+        "INSERT INTO workstreams (id, name, directory, status, created_at, updated_at)
+           VALUES ('ws-1','Home','/home-ws','active','2026-01-01','2026-01-01');
+         INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at)
+           VALUES ('tile-1','ws-1','copilot_session','{}','x','x');
+         INSERT INTO workstreams (id, name, directory, status, mode, created_by_session, created_at, updated_at)
+           VALUES ('ws-2','Nightly','/nightly','active','pipeline','tile-1','2026-01-01','2026-01-01');
+         INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at)
+           VALUES ('tile-2','ws-2','pipeline','{}','x','x');",
+    )
+    .unwrap();
     let identities = std::sync::Arc::new(IdentityRegistry::new());
-    let token = identities.issue("tile", "ws");
+    let token = identities.issue("tile-1", "ws-1");
     let server =
         AgentSocketServer::start(path.clone(), serve_with_db(identities, db_path.clone())).unwrap();
     let raw = |args: &[&str]| {
@@ -1677,114 +1684,82 @@ fn failure_reports_triage_and_mute_all_through_the_cli() {
         )
     };
 
-    // AT-1: the mode and its schedule are stored; invalid schedules are refused.
-    let set = run(&[
-        "agent",
-        "call",
-        "inbox.pipeline_mode",
-        "pipeline=ci",
-        "mode=failure_report",
-        "every=2d@09:00",
-    ]);
-    assert_eq!(set["report_schedule"], "days:2@09:00");
-    let stored: (String, String) = db
-        .query_row(
-            "SELECT mode, report_schedule FROM pipeline_watches WHERE id='ci'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(stored, ("failure_report".into(), "days:2@09:00".into()));
+    // AT-9: a Failure-report thread with its own schedule; invalid ones are refused.
     let said = refused(&[
         "agent",
         "call",
-        "inbox.pipeline_mode",
-        "pipeline=ci",
-        "mode=failure_report",
-        "every=30h",
+        "pipeline.start",
+        "workstream=ws-2",
+        "template=ado-pipeline-watch",
+        r#"inputs={"pipeline":"https://dev.azure.com/skype/SCC/_build?definitionId=2","mode":"failure_report","schedule":"30h"}"#,
     ]);
     assert!(said.contains("1 to 23"), "{said}");
+    let saved = run(&[
+        "agent",
+        "call",
+        "pipeline.start",
+        "workstream=ws-2",
+        "template=ado-pipeline-watch",
+        r#"inputs={"pipeline":"https://dev.azure.com/skype/SCC/_build?definitionId=2","mode":"failure_report","schedule":"4h","triage":"off"}"#,
+    ]);
+    assert_eq!(
+        saved["config"]["trigger"]["subject"], "skype/scc/2",
+        "{saved}"
+    );
+    assert_eq!(saved["config"]["inputs"]["schedule"], "4h");
+    for gone in [
+        "inbox.pipelines",
+        "inbox.pipeline_add",
+        "inbox.pipeline_mode",
+        "inbox.pipeline_triage",
+        "inbox.triage",
+        "inbox.triage_cap",
+    ] {
+        let said = refused(&["agent", "call", gone]);
+        assert!(said.contains("UNKNOWN_COMMAND"), "{gone}: {said}");
+        assert!(said.contains("pipeline."), "{gone}: {said}");
+    }
     for gone in ["inbox.digest_time", "inbox.pipeline_auto_investigate"] {
         let said = refused(&["agent", "call", gone]);
-        assert!(
-            said.contains("UNKNOWN_COMMAND") || said.contains("nknown"),
-            "{gone}: {said}"
-        );
+        assert!(said.contains("UNKNOWN_COMMAND"), "{gone}: {said}");
     }
 
-    // AT-9: weekly schedule, triage on, triage now, and the listing.
-    run(&[
-        "agent",
-        "call",
-        "inbox.pipeline_mode",
-        "pipeline=ci",
-        "mode=failure_report",
-        "every=weekly:mon,thu@09:00",
-    ]);
-    let triage = run(&[
-        "agent",
-        "call",
-        "inbox.pipeline_triage",
-        "pipeline=ci",
-        "value=on",
-    ]);
-    assert_eq!(triage["triage"], "on");
-    let said = refused(&[
-        "agent",
-        "call",
-        "inbox.pipeline_triage",
-        "pipeline=b",
-        "value=on",
-    ]);
-    assert!(said.contains("Failure report"), "{said}");
+    // A due report goes to the thread as one event, and inbox.list keeps it.
+    workstreams_lib::ado_monitor::sync(&db).unwrap();
     db.execute_batch(
-        "INSERT INTO pipeline_digest_runs (watch_id,run_id,run_number,result,branch,trigger_label,finished_at,seen_at)
-        VALUES ('ci',7,'2026.7','failed','main','CI',strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour'),'now');",
-    )
-    .unwrap();
-    let started = run(&["agent", "call", "inbox.triage", "pipeline=ci"]);
-    assert_eq!(started["status"], "running");
-    let pipelines = run(&["agent", "call", "inbox.pipelines"]);
-    let ci = pipelines
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["id"] == "ci")
-        .unwrap()
-        .clone();
-    assert_eq!(ci["mode"], "failure_report");
-    assert_eq!(ci["report_schedule"], "weekly:mon,thu@09:00");
-    assert_eq!(ci["schedule_label"], "Mon, Thu at 09:00");
-    assert_eq!(ci["triage"], "on");
-    assert_eq!(ci["last_triage"]["status"], "running");
-    assert_eq!(ci["last_triage"]["id"], started["id"]);
-    assert!(ci["last_triage"]["started_at"].is_string());
-    let said = refused(&["agent", "call", "inbox.triage", "pipeline=ci"]);
-    assert!(said.contains("already running"), "{said}");
-
-    // A report of another pipeline shows in inbox.list, titled with its period.
-    db.execute_batch(
-        "UPDATE pipeline_watches SET mode='failure_report', report_schedule='hours:4',
-        digest_since='2026-01-01T00:00:00.000Z', covered_back_to='1970-01-01T00:00:00.000Z',
-        covered_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id='b';
+        "UPDATE ado_pipelines SET digest_since='2026-01-01T00:00:00.000Z', notify_after='2026-01-01T00:00:00.000Z',
+        covered_back_to='1970-01-01T00:00:00.000Z', covered_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');
         INSERT INTO pipeline_digest_runs (watch_id,run_id,run_number,result,branch,trigger_label,finished_at,seen_at)
-        VALUES ('b',8,'2026.8','failed','main','CI',strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour'),'now');",
+        SELECT id,8,'2026.8','failed','main','CI',strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour'),'now' FROM ado_pipelines;",
     )
     .unwrap();
     let posted = workstreams_lib::pipeline_digest::run_due(
         &db,
+        &dir,
         &workstreams_lib::pipeline_digest::Clock::system(),
+        &mut vec![],
     )
     .unwrap();
     assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].started.len(), 1);
+    assert!(posted[0].shown, "triage off: the Inbox shows the report");
     let listed = run(&["agent", "call", "inbox.list"]);
-    assert!(listed.get("digest_time").is_none());
-    assert_eq!(listed["pipeline_digests"][0]["pipeline_name"], "B");
+    assert!(listed.get("triage_cap").is_none());
+    assert_eq!(listed["pipeline_digests"][0]["pipeline_name"], "Nightly");
     assert_eq!(listed["pipeline_digests"][0]["failed"], 1);
     assert_eq!(listed["pipeline_digests"][0]["period"], "last 7 days");
-    assert_eq!(listed["triage_cap"], 10);
+    assert_eq!(listed["pipelines"][0]["threads"][0], "ws-2");
+    let got = run(&["agent", "call", "pipeline.get", "workstream=ws-2"]);
+    assert_eq!(got["runs"][0]["trigger"], "event", "{got}");
+    assert!(
+        got["events"][0]["title"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("Failure report — Nightly · last 7 days"),
+        "{got}"
+    );
 
-    // AT-10: mute until a time, unmute.
+    // AT-10 of ADR 045: mute until a time, unmute.
     let muted = run(&[
         "agent",
         "call",
@@ -1957,7 +1932,6 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
                 db: &db,
                 caller: caller.as_ref(),
                 provisioner: None,
-                pipelines: None,
                 planning: None,
                 prepared: Some(&prepared),
             },
@@ -2183,7 +2157,6 @@ fn a_session_tile_is_switched_to_pair_pilot_and_back_through_the_cli() {
                 db: &db,
                 caller: caller.as_ref(),
                 provisioner: None,
-                pipelines: None,
                 planning: None,
                 prepared: Some(&prepared),
             },

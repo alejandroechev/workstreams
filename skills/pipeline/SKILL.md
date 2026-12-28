@@ -63,7 +63,8 @@ Ask the user before choosing gates for them: they decide where it waits.
 ## Monitor threads (run on events)
 
 The templates `ado-pipeline-watch` (inputs `pipeline` = the pipeline's link,
-`branches` default|all, `mode` failures|failure_report, `triage` on|off),
+`branches` default|all, `mode` failures|failure_report, `schedule` = a
+failure report's `4h` | `2d@09:00` | `weekly:mon,thu@09:00`, `triage` on|off),
 `pr-reviews` (`repository` = a repository's project id) and `sync-server`
 (`key` = the monitor key) run **on events** from the app's native sources
 (`when=event`, their default). Starting one moves the workstream to its topic
@@ -100,12 +101,28 @@ workstreams agent call pipeline.event source=pr_event subject=<project id> title
   Notify step tells the phone only once its `config.phone` is turned on
   (the template's default is `none`, as PR events never went to the phone).
   Pausing it stops the polling.
+- An ADO pipeline watch thread (`inputs` above) is what makes the app poll
+  that pipeline (once, app-wide, whatever its threads). In `failures` mode
+  each poll's failed runs on its branches are one batch; in `failure_report`
+  mode one report of the failures since the last one (with their failing
+  steps) arrives at each slot of its `schedule`. With `triage=on` its triage
+  step reads the logs in the thread's one session and its own worktree of
+  the repository it works in (made at the first triage, brought to the
+  default branch's tip before each; with local changes it says so and works
+  on it as it is), and posts an Inbox triage entry (Fix in a new workstream,
+  Open thread) only when its answer starts with `ISSUE:` or it can't tell;
+  `NO_ISSUE:` leaves no trace. With `triage=off` the Inbox's Pipelines
+  section keeps the runs or the report, and its Notify step tells only the
+  phone. Its limits are the thread's `config.limits` (the old triage cap is
+  gone); pausing it stops the polling. The old `inbox.pipeline*` and
+  `inbox.triage*` commands are gone and say so.
 - A `secret` input (the Sync server's `key`) reads `••••••` in the output;
   passing that value back keeps the saved key.
 - `pipeline.event` sources: `sync_problem` (subject `server`), `pr_event`
   (subject: the repository's project id; a PR reviews thread's Notify step
   only tells the phone, since the Inbox lists what the PR poller records),
-  `ado_run_failed` (subject: the pipeline's link or `org/project/definitionId`).
+  `ado_run_failed` (subject: the pipeline's link or `org/project/definitionId`;
+  `payload.runId`, `runNumber`, `branch`, `url` make a triage entry's report).
 
 ## Follow it
 

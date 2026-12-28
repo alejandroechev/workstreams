@@ -580,10 +580,15 @@ fn store_effects(
                     run.config.label(step),
                     run.config.template.name
                 );
-                let phone_only = *event == "notice"
-                    && run.config.template.step(step).and_then(|d| d.inbox) == Some(false);
+                let def = run.config.template.step(step);
+                let phone_only = *event == "notice" && def.and_then(|d| d.inbox) == Some(false);
+                let triage =
+                    *event == "notice" && def.and_then(|d| d.entry.as_deref()) == Some("triage");
                 if phone_only {
                     // Its events' source keeps their Inbox entries (the PR inbox).
+                } else if let (true, Some(def)) = (triage, def) {
+                    // An ADO pipeline watch's triage: the Inbox's triage entry.
+                    crate::ado_monitor::post_triage(conn, run, def, text.as_str())?;
                 } else if *event == "notice" {
                     // A step's own notice (notify-when, a Notify step); muting silences it.
                     let level = match level.as_deref() {
@@ -1480,6 +1485,13 @@ pub type TodosFn = dyn Fn(&str) -> Vec<(String, String)> + Send + Sync;
 /// Whether a live process other than the runner holds a session open.
 pub type BusyFn = dyn Fn(&str) -> bool + Send + Sync;
 
+/// Places a turn before it spawns, without the database lock while it works
+/// (an ADO pipeline watch's triage in its thread's worktree): where it runs,
+/// what its prompt is told first, and what the run's log says.
+pub type PrepareFn = dyn Fn(&Mutex<Connection>, &PipelineRun, &engine::Spawn) -> Option<crate::ado_monitor::TurnPrep>
+    + Send
+    + Sync;
+
 pub struct RuntimeHooks {
     pub events_root: PathBuf,
     pub session_root: PathBuf,
@@ -1488,6 +1500,7 @@ pub struct RuntimeHooks {
     pub release: Arc<ReleaseFn>,
     pub todos: Arc<TodosFn>,
     pub busy: Arc<BusyFn>,
+    pub prepare: Arc<PrepareFn>,
 }
 
 pub struct Runtime {
@@ -1868,6 +1881,40 @@ impl Runtime {
         }
     }
 
+    /// The turn as its thread places it (`RuntimeHooks::prepare`): another
+    /// folder, a note opening its prompt, a line in the run's log.
+    fn prepared(
+        &self,
+        id: &str,
+        run: &PipelineRun,
+        spawn: &engine::Spawn,
+        launch: LaunchSpec,
+    ) -> LaunchSpec {
+        let Some(prep) = (self.hooks.prepare)(&self.db, run, spawn) else {
+            return launch;
+        };
+        let mut launch = launch;
+        if let Some(cwd) = prep.cwd {
+            launch.cwd = cwd;
+        }
+        if let Some(note) = &prep.note {
+            let mut noted = spawn.clone();
+            noted.prompt = format!("[Workstreams: {note}]\n\n{}", spawn.prompt);
+            if let Ok((program, args)) = turn_argv(run.command.as_deref(), &noted, &run.session_id)
+            {
+                launch.program = program;
+                launch.args = args;
+            }
+        }
+        if let Some(text) = prep.log {
+            if let Ok(db) = self.db.lock() {
+                let _ = append_log(&db, id, &spawn.step, "config", &text, &[]);
+            }
+            (self.hooks.notify)(Notice::Run(id.to_string()));
+        }
+        launch
+    }
+
     /// A run that ended lets the thread's queued events start the next one.
     fn after_run(self: &Arc<Self>, id: &str) {
         if self.quitting() {
@@ -1930,6 +1977,7 @@ impl Runtime {
                 self.after_run(id);
                 return;
             };
+            let launch = self.prepared(id, &run, &spawn, launch);
             let events = self.hooks.events_root.join(format!("{}.jsonl", run.id));
             let mut logged_messages = 0usize;
             let mut logged_tools = 0usize;

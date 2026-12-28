@@ -61,6 +61,12 @@ describe("PipelineSetupForm monitor templates", () => {
     expect(screen.getByTestId("pipeline-template-topic").textContent).toMatch(/ADO pipelines/);
     fireEvent.change(screen.getByTestId("pipeline-input-triage"), { target: { value: "off" } });
     expect(onChange.mock.lastCall![0].inputs.triage).toBe("off");
+    // A failure report's own schedule, read back as its label, or why it can't be.
+    expect(screen.getByTestId("pipeline-input-schedule-label").textContent).toBe("every day at 09:00");
+    fireEvent.change(screen.getByTestId("pipeline-input-schedule"), { target: { value: "4h" } });
+    expect(onChange.mock.lastCall![0].inputs.schedule).toBe("4h");
+    rerender(<PipelineSetupForm templates={templates} value={{ ...chosen, inputs: { ...chosen.inputs, schedule: "30h" } }} onChange={onChange} mainFromGoal />);
+    expect(screen.getByTestId("pipeline-input-schedule-label").textContent).toContain("1 to 23");
   });
 
   it("chooses a repository for a project input and hides a secret", () => {

@@ -1,6 +1,6 @@
 /**
  * Mute all (ADR 045), in the browser build: the in-memory backend plays every
- * Inbox source (PR poll, pipeline poller, report and triage, agent and app messages,
+ * Inbox source (PR poll, ADO pipeline watch threads, reports and triage, agent and app messages,
  * sync alerts) on a clock the spec drives. Covers AT-9 and the UI half of
  * AT-10 of files/features/pipeline-digest-and-inbox-mute/acceptance.md; the
  * agent CLI half is agent_cli_scenario.rs and each native writer's gate has
@@ -71,9 +71,12 @@ test("AT-9: Mute all drops every source, keeps the old entries, and nothing repl
   await call(page, "startPrReviewsThread", repo.id);
   await call(page, "seedPipelineDefinition", { organization: "skype", project: "SCC", definition_id: 1, name: "CI", default_branch: "main" });
   await call(page, "seedPipelineDefinition", { organization: "skype", project: "SCC", definition_id: 2, name: "Daily", default_branch: "main" });
-  const ci = (await call<{ id: string }>(page, "addPipelineWatch", "https://dev.azure.com/skype/SCC/_build?definitionId=1", "failures")).id;
-  const daily = (await call<{ id: string }>(page, "addPipelineWatch", "https://dev.azure.com/skype/SCC/_build?definitionId=2", "failure_report")).id;
-  await call(page, "setPipelineTriage", daily, "on");
+  // ADO pipeline watch threads (monitors as pipelines): one on failures, one reporting with triage on.
+  const ci = "https://dev.azure.com/skype/SCC/_build?definitionId=1";
+  const daily = "https://dev.azure.com/skype/SCC/_build?definitionId=2";
+  await call(page, "startAdoPipelineWatch", ci, { mode: "failures", triage: "off" });
+  await call(page, "startAdoPipelineWatch", daily, { mode: "failure_report", triage: "on" });
+  await call(page, "pollPipelines");
 
   // Mute all from the Inbox header.
   await page.getByTestId("pr-inbox-button").click();
@@ -96,8 +99,9 @@ test("AT-9: Mute all drops every source, keeps the old entries, and nothing repl
   await call(page, "companionSendForTests", tile.id, "result", "Done, sent to the phone");
 
   expect(await inboxCount(page)).toBe(3);
-  // No triage starts while muted (ADR 047).
-  expect(await call<unknown[]>(page, "triageSpawns")).toEqual([]);
+  // No thread runs on what happened while muted: no triage starts.
+  const spawned = await page.evaluate(() => (window as unknown as SpecWindow).__WS_BACKEND__.pipelines().spawnLog());
+  expect(spawned).toEqual([]);
   const phone = await call<Array<{ messages: Array<{ text: string }> }>>(page, "companionListSessions");
   expect(phone.flatMap((s) => s.messages.map((m) => m.text))).toContain("Done, sent to the phone");
   await expect(page.getByTestId("pr-inbox-summary")).toHaveText("3 unread of 3 notifications");

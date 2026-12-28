@@ -123,19 +123,12 @@ describe("WorkstreamSidebar PR inbox badge", () => {
   });
 });
 
-describe("WorkstreamSidebar Inbox and Pipelines entries", () => {
-  it("names the Inbox, and opens the Pipelines manager from its own entry", () => {
-    const onOpenPipelines = vi.fn();
-    renderSidebar({ inboxUnread: 0, onOpenPipelines });
+describe("WorkstreamSidebar Inbox entry", () => {
+  it("names the Inbox, and has no Pipelines dialog entry any more (pipelines are threads)", () => {
+    renderSidebar({ inboxUnread: 0 });
     expect(screen.getByTestId("pr-inbox-button")).toHaveTextContent("Inbox");
     expect(screen.getByTestId("pr-inbox-button")).not.toHaveTextContent("PR inbox");
-    fireEvent.click(screen.getByTestId("pipelines-button"));
-    expect(onOpenPipelines).toHaveBeenCalled();
-  });
-
-  it("flags a pipeline whose last check failed", () => {
-    renderSidebar({ onOpenPipelines: vi.fn(), pipelinesError: true });
-    expect(screen.getByLabelText("A pipeline check failed")).toBeInTheDocument();
+    expect(screen.queryByTestId("pipelines-button")).toBeNull();
   });
 });
 

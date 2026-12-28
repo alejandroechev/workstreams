@@ -16,8 +16,12 @@ async function setup() {
   const tile = await b.createTile(ws.id, "copilot_session", "S", "{}");
   b.seedPipelineDefinition({ organization: "skype", project: "SCC", definition_id: 1, name: "CI" });
   b.seedPipelineDefinition({ organization: "skype", project: "SCC", definition_id: 2, name: "Daily" });
-  const ci = await b.addPipelineWatch("https://dev.azure.com/skype/SCC/_build?definitionId=1", "failures");
-  const daily = await b.addPipelineWatch("https://dev.azure.com/skype/SCC/_build?definitionId=2", "failure_report");
+  const ci = "https://dev.azure.com/skype/SCC/_build?definitionId=1";
+  const daily = "https://dev.azure.com/skype/SCC/_build?definitionId=2";
+  await b.startAdoPipelineWatch(ci, { mode: "failures", triage: "off" });
+  await b.startAdoPipelineWatch(daily, { mode: "failure_report", triage: "off" });
+  // The poller sees the threads now: they take runs from here on.
+  await b.pollPipelines();
   await b.startPrReviewsThread(repo.id);
   await b.recordPrInboxEvent(comment("before", { project_id: repo.id }));
   return { b, repo, ws, tile, ci, daily, setNow: (d: Date) => { now = d; } };
@@ -34,22 +38,22 @@ describe("MemoryBackend Mute all", () => {
     expect(await count(b)).toBe(1);
     expect(await b.setInboxMute(true)).toEqual({ muted: true, until: null });
     await b.recordPrInboxEvent(comment("muted-comment", { project_id: repo.id, summary: "Dev commented: muted" }));
-    b.finishPipelineRun(ci.id, { id: 1, number: "1", result: "failed", branch: "main", finished_at: new Date(2100, 2, 1, 10).toISOString() });
-    b.finishPipelineRun(daily.id, { id: 2, number: "2", result: "failed", branch: "main", finished_at: new Date(2100, 2, 1, 10).toISOString() });
+    await b.finishPipelineRun(ci, { id: 1, number: "1", result: "failed", branch: "main", finished_at: new Date(2100, 2, 1, 10).toISOString() });
+    await b.finishPipelineRun(daily, { id: 2, number: "2", result: "failed", branch: "main", finished_at: new Date(2100, 2, 1, 10).toISOString() });
     expect(b.postAgentMessage(ws.id, tile.id, "done", "Finished")).toBeNull();
     await b.postAppInboxMessage(ws.id, tile.id, "error", "Schedule paused", "");
     await b.syncMonitorApply([], [{ id: "cpu-1", kind: "cpu", event: "started", at: 1, message: "m", hint: "h", is_read: false }], []);
     setNow(new Date(2100, 2, 2, 9, 0));
-    expect(b.runDigestPass()).toEqual([]);
+    expect(await b.runDigestPass()).toEqual([]);
     expect(await count(b)).toBe(1);
     expect((await b.syncMonitorState()).events).toEqual([]);
     expect((await b.getPrInbox()).mute).toEqual({ muted: true, until: null });
 
     await b.setInboxMute(false);
     await b.recordPrInboxEvent(comment("muted-comment-again", { project_id: repo.id, summary: "Dev commented: muted" }));
-    b.finishPipelineRun(ci.id, { id: 1, number: "1", result: "failed", branch: "main", finished_at: new Date(2100, 2, 1, 10).toISOString() });
+    await b.finishPipelineRun(ci, { id: 1, number: "1", result: "failed", branch: "main", finished_at: new Date(2100, 2, 1, 10).toISOString() });
     setNow(new Date(2100, 2, 3, 9, 0));
-    b.runDigestPass();
+    await b.runDigestPass();
     expect(await count(b)).toBe(1);
     await b.recordPrInboxEvent(comment("new", { project_id: repo.id, summary: "Dev commented: new", discovered_at: new Date(2100, 2, 3, 9, 30).toISOString() }));
     expect(await count(b)).toBe(2);
@@ -78,10 +82,10 @@ describe("MemoryBackend Mute all", () => {
     const { b, ci, daily, setNow } = await setup();
     await b.setInboxMute(true, new Date(2100, 2, 2, 8, 0).toISOString());
     setNow(new Date(2100, 2, 2, 10, 0));
-    b.finishPipelineRun(ci.id, { id: 5, number: "5", result: "failed", branch: "main", finished_at: new Date(2100, 2, 2, 8, 30).toISOString() });
-    b.finishPipelineRun(daily.id, { id: 6, number: "6", result: "failed", branch: "main", finished_at: new Date(2100, 2, 2, 8, 30).toISOString() });
+    await b.finishPipelineRun(ci, { id: 5, number: "5", result: "failed", branch: "main", finished_at: new Date(2100, 2, 2, 8, 30).toISOString() });
+    await b.finishPipelineRun(daily, { id: 6, number: "6", result: "failed", branch: "main", finished_at: new Date(2100, 2, 2, 8, 30).toISOString() });
     expect((await b.getPrInbox()).pipeline_items!.map((i) => i.run_id)).toEqual([5]);
-    b.runDigestPass();
+    await b.runDigestPass();
     expect((await b.getPrInbox()).pipeline_digests!.map((d) => d.runs.map((r) => r.run_id))).toEqual([[6]]);
   });
 
