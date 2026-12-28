@@ -210,4 +210,28 @@ describe("PipelineTile for a monitor thread", () => {
     fireEvent.click(screen.getByTestId("pipeline-settings"));
     expect(screen.getByTestId("pipeline-config-subject").textContent).toBe("Demo");
   });
+
+  it("keeps a trigger turned off during a run off the next time its settings open", async () => {
+    const { p, ws } = await setup();
+    p.setScript([{ outcome: "hold" }]);
+    const config = defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "ado-pipeline-watch")!, { pipeline: "o/p/1", triage: "on" });
+    const run = await p.start(ws.id, config);
+    fireEvent.click(await screen.findByTestId("pipeline-settings"));
+    fireEvent.click(screen.getByTestId("pipeline-config-trigger"));
+    fireEvent.click(screen.getByTestId("pipeline-settings-save"));
+    await waitFor(() => expect(screen.queryByTestId("pipeline-settings-panel")).toBeNull());
+    expect((await p.settings(ws.id))!.config.trigger ?? null).toBeNull();
+    expect((await p.run(run.id)).run.config.trigger?.subject).toBe("o/p/1");
+    fireEvent.click(screen.getByTestId("pipeline-settings"));
+    expect((screen.getByTestId("pipeline-config-trigger") as HTMLInputElement).checked).toBe(false);
+  });
+
+  it("says why a thread's pipeline isn't checked", async () => {
+    const { p, ws } = await setup();
+    await p.setSettings(ws.id, defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "ado-pipeline-watch")!, { pipeline: "not a link" }));
+    const saved = (await p.settings(ws.id))!;
+    vi.spyOn(p, "settings").mockResolvedValue({ ...saved, lastError: "Not checked: “not a link” isn't an Azure DevOps pipeline link." });
+    act(() => handlers.get("state-changed")?.forEach((h) => h({ payload: {} })));
+    await waitFor(() => expect(screen.getByTestId("pipeline-schedule").textContent).toContain("Not checked: “not a link”"));
+  });
 });

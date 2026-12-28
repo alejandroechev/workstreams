@@ -161,6 +161,7 @@ describe("monitor templates: triggers, notify-when, Notify steps and limits", ()
   it("derives what an event trigger watches, an ADO link as org/project/definition", () => {
     expect(normalizeSubject("ado_run_failed", link)).toBe("contoso/my project/42");
     expect(normalizeSubject("ado_run_failed", " https://contoso.visualstudio.com/Proj/_build?definitionId=7 ")).toBe("contoso/proj/7");
+    expect(normalizeSubject("ado_run_failed", " Contoso/My Project/42/ ")).toBe("contoso/my project/42");
     expect(normalizeSubject("ado_run_failed", "https://example.com/x?definitionId=7")).toBe("https://example.com/x?definitionId=7");
     expect(normalizeSubject("pr_event", " repo-1 ")).toBe("repo-1");
     expect(eventSubject(watch, { pipeline: link })).toBe("contoso/my project/42");
@@ -294,6 +295,15 @@ describe("monitor mutes and thresholds (C3)", () => {
     expect(validateConfig({ ...sync(), thresholds: { cpuPercent: -1 } })).toEqual(["A threshold must be a number of 0 or more."]);
     const plain = defaultConfig(builtinTemplate("one-task")!, { prompt: "x" });
     expect(validateConfig({ ...plain, mutes: { cpu: 5 } })).toEqual(["Mutes and thresholds are for a template that runs on events."]);
+  });
+
+  it("settings that leave no step to run say what would change that", () => {
+    const watch = (inputs: Record<string, string>, skip: Record<string, boolean>) =>
+      validateConfig({ ...defaultConfig(builtinTemplate("ado-pipeline-watch")!, { pipeline: "o/p/1", ...inputs }), skip });
+    expect(watch({ triage: "on" }, { triage: true })).toEqual(["No step would run with these settings: turn on “Triage”, or set “Triage” to “Off: just tell me”."]);
+    expect(watch({ triage: "off" }, { notify: true })).toEqual(["No step would run with these settings: turn on “Failures”, or set “Triage” to “On: an agent looks at the failures”."]);
+    expect(watch({ triage: "off" }, { triage: true })).toEqual([]);
+    expect(watch({ triage: "maybe" }, {})).toEqual([expect.stringMatching(/^Triage: choose one of/)]);
   });
 
   it("a mute's change is logged", () => {

@@ -215,12 +215,15 @@ pub fn set_schedule(
         validate_frequency(f)?;
     }
     let next = frequency.map(|f| next_run_after(f, now, now));
-    conn.execute(
-        "UPDATE pipelines SET frequency_json = ?2, next_run_at = ?3, paused = 0, failures = 0,
-           updated_at = ?4, revision = revision + 1 WHERE workstream_id = ?1",
-        params![workstream, frequency.map(Value::to_string), next, now],
-    )
-    .map_err(|e| e.to_string())?;
+    crate::db::atomic(conn, || {
+        conn.execute(
+            "UPDATE pipelines SET frequency_json = ?2, next_run_at = ?3, paused = 0, failures = 0,
+               updated_at = ?4, revision = revision + 1 WHERE workstream_id = ?1",
+            params![workstream, frequency.map(Value::to_string), next, now],
+        )
+        .map_err(|e| e.to_string())?;
+        crate::pipeline_events::watching_changed(conn, workstream, now)
+    })?;
     pipelines::pipeline(conn, workstream)?.ok_or_else(|| "The pipeline went away.".into())
 }
 
@@ -239,13 +242,13 @@ pub fn configure(
     }
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let before = pipelines::pipeline(&tx, workstream)?;
-    pipelines::set_config(&tx, workstream, config)?;
-    set_schedule(&tx, workstream, frequency, now)?;
     let paused = before.is_some_and(|p| {
         p.paused
             && (p.frequency.is_some() || p.config.trigger.is_some())
             && p.config.template.id == config.template.id
     });
+    pipelines::set_config_at(&tx, workstream, config, now)?;
+    set_schedule(&tx, workstream, frequency, now)?;
     if paused && (frequency.is_some() || config.trigger.is_some()) {
         set_paused(&tx, workstream, true, now)?;
     }
@@ -265,13 +268,15 @@ pub fn set_paused(
         (Some(f), false) => Some(next_run_after(f, now, now)),
         _ => p.next_run_at,
     };
-    conn.execute(
-        "UPDATE pipelines SET paused = ?2, next_run_at = ?3, failures = CASE WHEN ?2 THEN failures ELSE 0 END,
-           updated_at = ?4, revision = revision + 1 WHERE workstream_id = ?1",
-        params![workstream, paused, next, now],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    crate::db::atomic(conn, || {
+        conn.execute(
+            "UPDATE pipelines SET paused = ?2, next_run_at = ?3, failures = CASE WHEN ?2 THEN failures ELSE 0 END,
+               updated_at = ?4, revision = revision + 1 WHERE workstream_id = ?1",
+            params![workstream, paused, next, now],
+        )
+        .map_err(|e| e.to_string())?;
+        crate::pipeline_events::watching_changed(conn, workstream, now)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -295,7 +300,30 @@ fn record(
     Ok(())
 }
 
+/// Archives, restores or otherwise moves a workstream to `status` at `now`,
+/// what follows for its pipeline included, or changes nothing.
+pub fn set_workstream_status(
+    conn: &Connection,
+    workstream: &str,
+    status: &str,
+    now: i64,
+) -> Result<(), String> {
+    crate::db::atomic(conn, || {
+        conn.execute(
+            "UPDATE workstreams SET status = ?2, updated_at = ?3 WHERE id = ?1",
+            params![workstream, status, crate::now()],
+        )
+        .map_err(|e| e.to_string())?;
+        if status == "archived" {
+            pause_workstream(conn, workstream)?;
+        }
+        crate::pipeline_events::watching_changed(conn, workstream, now)
+    })
+}
+
 /// Archiving a workstream pauses its schedule; unarchiving leaves it paused.
+/// A monitor isn't paused: archived it watches nothing, and restored it
+/// watches from then on.
 pub fn pause_workstream(conn: &Connection, workstream: &str) -> Result<(), String> {
     conn.execute(
         "UPDATE pipelines SET paused = 1, revision = revision + 1 WHERE workstream_id = ?1 AND frequency_json IS NOT NULL",
@@ -325,7 +353,8 @@ pub fn run_now(
     )
 }
 
-/// One scheduler pass. Returns the runs it started.
+/// One scheduler pass. A pipeline that fails here never stops the others, and
+/// every run that started is returned, to be driven.
 pub fn tick(
     conn: &Connection,
     session_root: &Path,
@@ -336,111 +365,138 @@ pub fn tick(
 ) -> Result<Vec<String>, String> {
     let mut started = vec![];
     for p in pipelines::pipelines(conn)? {
-        let Some(frequency) = p.frequency.clone() else {
-            continue;
-        };
-        let (status, mode): (String, String) = conn
-            .query_row(
-                "SELECT status, mode FROM workstreams WHERE id = ?1",
-                [&p.workstream_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(|e| e.to_string())?;
-        let current = pipelines::current(conn, &p.workstream_id)?;
-        let session = pipelines::session_of(conn, &p.workstream_id).ok();
-        let busy = Busy {
-            archived: status == "archived",
-            other_mode: mode != "pipeline",
-            running: current.is_some(),
-            session_open: current.is_none() && session.as_deref().is_some_and(session_open),
-        };
-        let next = next_run_after(&frequency, p.next_run_at.unwrap_or(now), now);
-        match decide(&p, now, active_since, &busy) {
-            Decision::Wait => {}
-            Decision::Plan | Decision::Missed => record(
-                conn,
-                &p.workstream_id,
-                Some(next),
-                None,
-                p.last_error.as_deref(),
-                p.failures,
-                p.paused,
-                None,
-            )?,
-            Decision::Skip(why) => record(
-                conn,
-                &p.workstream_id,
-                Some(next),
-                Some("skipped"),
-                Some(why),
-                p.failures,
-                p.paused,
-                Some(now),
-            )?,
-            Decision::Run => match pipelines::start(
-                conn,
-                session_root,
-                &p.workstream_id,
-                p.config.clone(),
-                None,
-                "schedule",
-                notices,
-            ) {
-                Ok(run) => {
-                    record(
-                        conn,
-                        &p.workstream_id,
-                        Some(next),
-                        Some("ok"),
-                        None,
-                        0,
-                        false,
-                        Some(now),
-                    )?;
-                    started.push(run.id);
-                }
-                Err(error) => {
-                    let failures = p.failures + 1;
-                    let pause = failures >= MAX_CONSECUTIVE_FAILURES;
-                    record(
-                        conn,
-                        &p.workstream_id,
-                        Some(next),
-                        Some("failed"),
-                        Some(&error),
-                        failures,
-                        pause,
-                        Some(now),
-                    )?;
-                    if pause {
-                        let tile = pipelines::main_tile(conn, &p.workstream_id)?
-                            .map(|t| t.0)
-                            .unwrap_or_default();
-                        crate::inbox_messages::post_mandatory(
-                            conn,
-                            &p.workstream_id,
-                            &tile,
-                            "needs-you",
-                            "A scheduled pipeline paused itself",
-                            &format!("It couldn't start {MAX_CONSECUTIVE_FAILURES} times in a row. Last error: {error}"),
-                        )?;
-                        notices.push(pipelines::Notice::Inbox);
-                    }
-                }
-            },
+        let passed = pass(
+            conn,
+            session_root,
+            &p,
+            now,
+            active_since,
+            session_open,
+            &mut started,
+            notices,
+        );
+        if let Err(error) = passed {
+            eprintln!("[pipeline] {}'s schedule: {error}", p.workstream_id);
         }
     }
     // Events queued while a thread couldn't run go on once it can.
-    started.extend(crate::pipeline_events::drain_all(
-        conn,
-        session_root,
-        now,
-        notices,
-    )?);
+    match crate::pipeline_events::drain_all(conn, session_root, now, notices) {
+        Ok(runs) => started.extend(runs),
+        Err(error) => eprintln!("[pipeline] queued events wait: {error}"),
+    }
     if !started.is_empty() {
         notices.push(pipelines::Notice::Workstreams);
     }
     Ok(started)
+}
+
+/// One pipeline's part of a pass; a run it starts is in `started` even when
+/// what follows fails.
+#[allow(clippy::too_many_arguments)]
+fn pass(
+    conn: &Connection,
+    session_root: &Path,
+    p: &pipelines::Pipeline,
+    now: i64,
+    active_since: Option<i64>,
+    session_open: &dyn Fn(&str) -> bool,
+    started: &mut Vec<String>,
+    notices: &mut Vec<pipelines::Notice>,
+) -> Result<(), String> {
+    let Some(frequency) = p.frequency.clone() else {
+        return Ok(());
+    };
+    let (status, mode): (String, String) = conn
+        .query_row(
+            "SELECT status, mode FROM workstreams WHERE id = ?1",
+            [&p.workstream_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    let current = pipelines::current(conn, &p.workstream_id)?;
+    let session = pipelines::session_of(conn, &p.workstream_id).ok();
+    let busy = Busy {
+        archived: status == "archived",
+        other_mode: mode != "pipeline",
+        running: current.is_some(),
+        session_open: current.is_none() && session.as_deref().is_some_and(session_open),
+    };
+    let next = next_run_after(&frequency, p.next_run_at.unwrap_or(now), now);
+    match decide(p, now, active_since, &busy) {
+        Decision::Wait => {}
+        Decision::Plan | Decision::Missed => record(
+            conn,
+            &p.workstream_id,
+            Some(next),
+            None,
+            p.last_error.as_deref(),
+            p.failures,
+            p.paused,
+            None,
+        )?,
+        Decision::Skip(why) => record(
+            conn,
+            &p.workstream_id,
+            Some(next),
+            Some("skipped"),
+            Some(why),
+            p.failures,
+            p.paused,
+            Some(now),
+        )?,
+        Decision::Run => match pipelines::start(
+            conn,
+            session_root,
+            &p.workstream_id,
+            p.config.clone(),
+            None,
+            "schedule",
+            notices,
+        ) {
+            Ok(run) => {
+                started.push(run.id);
+                record(
+                    conn,
+                    &p.workstream_id,
+                    Some(next),
+                    Some("ok"),
+                    None,
+                    0,
+                    false,
+                    Some(now),
+                )?;
+            }
+            Err(error) => {
+                let failures = p.failures + 1;
+                let pause = failures >= MAX_CONSECUTIVE_FAILURES;
+                record(
+                    conn,
+                    &p.workstream_id,
+                    Some(next),
+                    Some("failed"),
+                    Some(&error),
+                    failures,
+                    pause,
+                    Some(now),
+                )?;
+                if pause {
+                    let tile = pipelines::main_tile(conn, &p.workstream_id)?
+                        .map(|t| t.0)
+                        .unwrap_or_default();
+                    crate::inbox_messages::post_mandatory(
+                        conn,
+                        &p.workstream_id,
+                        &tile,
+                        "needs-you",
+                        "A scheduled pipeline paused itself",
+                        &format!("It couldn't start {MAX_CONSECUTIVE_FAILURES} times in a row. Last error: {error}"),
+                    )?;
+                    notices.push(pipelines::Notice::Inbox);
+                }
+            }
+        },
+    }
+    Ok(())
 }
 
 #[cfg(test)]

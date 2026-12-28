@@ -412,9 +412,16 @@ pub fn read_todo_history(conn: &Connection, run_id: &str) -> Result<Vec<TodoTran
 fn pipeline_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Pipeline> {
     let config: String = row.get(1)?;
     let frequency: Option<String> = row.get(2)?;
+    let mut config = serde_json::from_str::<Config>(&config)
+        .map_err(bad)?
+        .mended();
+    // Saved before subjects had one form.
+    if let Some(trigger) = config.trigger.as_mut() {
+        trigger.subject = templates::normalize_subject(&trigger.source, &trigger.subject);
+    }
     Ok(Pipeline {
         workstream_id: row.get(0)?,
-        config: serde_json::from_str(&config).map_err(bad)?,
+        config,
         frequency: frequency.and_then(|f| serde_json::from_str(&f).ok()),
         paused: row.get::<_, i64>(3)? != 0,
         next_run_at: row.get(4)?,
@@ -438,6 +445,8 @@ pub fn pipeline(conn: &Connection, workstream: &str) -> Result<Option<Pipeline>,
     .map_err(|e| e.to_string())
 }
 
+/// Every workstream's pipeline; one whose settings can't be read is left out,
+/// so it never stops the others.
 pub fn pipelines(conn: &Connection) -> Result<Vec<Pipeline>, String> {
     let mut stmt = conn
         .prepare(&format!(
@@ -447,30 +456,46 @@ pub fn pipelines(conn: &Connection) -> Result<Vec<Pipeline>, String> {
     let rows = stmt
         .query_map([], pipeline_from_row)
         .map_err(|e| e.to_string())?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| e.to_string())
+    Ok(rows
+        .filter_map(|row| {
+            row.map_err(|error| eprintln!("[pipeline] a pipeline can't be read: {error}"))
+                .ok()
+        })
+        .collect())
 }
 
 /// Saves the settings a workstream's next run starts with (the trigger's
 /// subject follows the inputs; a run's events stay with the run).
 pub fn set_config(conn: &Connection, workstream: &str, config: &Config) -> Result<(), String> {
+    set_config_at(conn, workstream, config, now_ms())
+}
+
+/// `set_config` at a given time: when what the thread watches changed, it
+/// watches as it now does from then on.
+pub fn set_config_at(
+    conn: &Connection,
+    workstream: &str,
+    config: &Config,
+    now: i64,
+) -> Result<(), String> {
     let config = &config.normalized();
     let problems = templates::validate_config(config);
     if !problems.is_empty() {
         return Err(problems.join(" "));
     }
     let json = serde_json::to_string(config).map_err(|e| e.to_string())?;
-    let now = now_ms();
-    conn.execute(
-        "INSERT INTO pipelines (workstream_id, config_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
-         ON CONFLICT(workstream_id) DO UPDATE SET config_json = ?2, updated_at = ?3, revision = revision + 1",
-        params![workstream, json, now],
-    )
-    .map_err(|e| e.to_string())?;
-    if let Some(trigger) = &config.trigger {
-        crate::pipeline_events::skip_other_subjects(conn, workstream, trigger)?;
-    }
-    Ok(())
+    crate::db::atomic(conn, || {
+        conn.execute(
+            "INSERT INTO pipelines (workstream_id, config_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(workstream_id) DO UPDATE SET config_json = ?2, updated_at = ?3, revision = revision + 1",
+            params![workstream, json, now],
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(trigger) = &config.trigger {
+            crate::pipeline_events::skip_other_subjects(conn, workstream, trigger)?;
+        }
+        crate::pipeline_events::watching_changed(conn, workstream, now)
+    })
 }
 
 // ── Notifications ────────────────────────────────────────────────────
@@ -888,7 +913,7 @@ pub fn start_at_time(
     append_log(&tx, &run.id, &first, "config", &start_text, &[])?;
     store_effects(&tx, &run, &effects, notices, &mut vec![])?;
     save(&tx, &mut run)?;
-    set_config(&tx, workstream, &config)?;
+    set_config_at(&tx, workstream, &config, now)?;
     tx.commit().map_err(|e| e.to_string())?;
     notices.push(Notice::Run(run.id.clone()));
     Ok(run)
@@ -953,11 +978,19 @@ pub fn act(
         Action::Continue => engine::resume(&mut run.engine, &run.config),
         Action::UpdateConfig(config) => {
             let mut next = *config;
+            if let Some(problem) = next.no_step_runs() {
+                return Err(problem);
+            }
             // What a run is, its name and its events are fixed once it started.
             next.template = run.config.template.clone();
             next.inputs = run.config.inputs.clone();
             next.name = run.config.name.clone();
             next.batch = run.config.batch.clone();
+            next.trigger = run.config.trigger.clone();
+            // Steps left out with inputs this run doesn't have: it keeps its own.
+            if next.no_step_runs().is_some() {
+                next.skip = run.config.skip.clone();
+            }
             let problems = templates::validate_config(&next);
             if !problems.is_empty() {
                 return Err(problems.join(" "));
@@ -1511,8 +1544,14 @@ pub type BusyFn = dyn Fn(&str) -> bool + Send + Sync;
 
 /// Places a turn before it spawns, without the database lock while it works
 /// (an ADO pipeline watch's triage in its thread's worktree): where it runs,
-/// what its prompt is told first, and what the run's log says.
-pub type PrepareFn = dyn Fn(&Mutex<Connection>, &PipelineRun, &engine::Spawn) -> Option<crate::ado_monitor::TurnPrep>
+/// what its prompt is told first, and what the run's log says. It is part of
+/// the step: held to its deadline and its Stop.
+pub type PrepareFn = dyn Fn(
+        &Mutex<Connection>,
+        &PipelineRun,
+        &engine::Spawn,
+        &crate::ado_monitor::Placing,
+    ) -> Option<crate::ado_monitor::TurnPrep>
     + Send
     + Sync;
 
@@ -1875,13 +1914,21 @@ impl Runtime {
         stored
     }
 
-    fn launch_turn(&self, id: &str, turn: u64, spec: &LaunchSpec) -> std::io::Result<Child> {
-        let mut active = self.active.lock().unwrap();
-        let may_run = !self.quitting()
+    /// Whether a turn still goes on: not stopped, and the app isn't quitting.
+    fn may_run(&self, id: &str, turn: u64) -> bool {
+        self.going(&self.active.lock().unwrap(), id, turn)
+    }
+
+    fn going(&self, active: &HashMap<String, Active>, id: &str, turn: u64) -> bool {
+        !self.quitting()
             && active
                 .get(id)
-                .is_some_and(|e| e.executing == Some(turn) && e.killed != Some(turn));
-        if !may_run {
+                .is_some_and(|e| e.executing == Some(turn) && e.killed != Some(turn))
+    }
+
+    fn launch_turn(&self, id: &str, turn: u64, spec: &LaunchSpec) -> std::io::Result<Child> {
+        let mut active = self.active.lock().unwrap();
+        if !self.going(&active, id, turn) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 "the turn was stopped before it started",
@@ -1910,13 +1957,23 @@ impl Runtime {
     fn prepared(
         &self,
         id: &str,
+        turn: u64,
         run: &PipelineRun,
         spawn: &engine::Spawn,
         launch: LaunchSpec,
+        limit: std::time::Duration,
     ) -> LaunchSpec {
-        let Some(prep) = (self.hooks.prepare)(&self.db, run, spawn) else {
+        let stopped = || !self.may_run(id, turn);
+        let placing = crate::ado_monitor::Placing {
+            deadline: std::time::Instant::now() + limit.min(crate::ado_monitor::GIT_LIMIT),
+            stopped: &stopped,
+        };
+        let Some(prep) = (self.hooks.prepare)(&self.db, run, spawn, &placing) else {
             return launch;
         };
+        if stopped() {
+            return launch;
+        }
         let mut launch = launch;
         if let Some(cwd) = prep.cwd {
             launch.cwd = cwd;
@@ -2001,7 +2058,35 @@ impl Runtime {
                 self.after_run(id);
                 return;
             };
-            let launch = self.prepared(id, &run, &spawn, launch);
+            // A thread's limits stop a step that runs too long (monitors), its
+            // turn's placing included; others run to their end.
+            let timeout_minutes = run
+                .config
+                .limits_in_force()
+                .map(|l| l.timeout_minutes.max(1));
+            let timeout_ms = timeout_minutes.map_or(u64::MAX, |m| m as u64 * 60_000);
+            let began = self.clock.now_ms();
+            let launch = self.prepared(
+                id,
+                turn,
+                &run,
+                &spawn,
+                launch,
+                std::time::Duration::from_millis(timeout_ms),
+            );
+            let left = timeout_ms.saturating_sub(self.clock.now_ms().saturating_sub(began));
+            if left == 0 && self.may_run(id, turn) {
+                let outcome = Outcome::Failed {
+                    error: timed_out_text(timeout_minutes.unwrap_or(0)),
+                    no_retry: true,
+                    session_started: run.engine.session_started,
+                };
+                if !self.finish_turn(id, turn, outcome, run.engine.session_started) {
+                    self.active.lock().unwrap().remove(id);
+                    return;
+                }
+                continue;
+            }
             let events = self.hooks.events_root.join(format!("{}.jsonl", run.id));
             let mut logged_messages = 0usize;
             let mut logged_tools = 0usize;
@@ -2014,16 +2099,11 @@ impl Runtime {
                 id,
                 turn,
             };
-            // A thread's limits stop a step that runs too long (monitors); others run to their end.
-            let timeout_minutes = run
-                .config
-                .limits_in_force()
-                .map(|l| l.timeout_minutes.max(1));
             let result = periodic_runner::execute(
                 &guarded,
                 self.clock.as_ref(),
                 &launch,
-                timeout_minutes.map_or(u64::MAX, |m| m as u64 * 60_000),
+                left,
                 Some(&events),
                 &mut |progress| match progress {
                     Progress::Spawned(pid) => {

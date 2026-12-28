@@ -596,4 +596,11 @@ describe("Inbox, Mute all (ADR 045)", () => {
     fireEvent.click(screen.getByTestId("inbox-mute-all"));
     await waitFor(() => expect(onSetMute).toHaveBeenCalledWith(false));
   });
+
+  it("names the sources that aren't working above what the others found", () => {
+    const problems = [{ source: "ADO pipelines", message: "Couldn't be moved to threads." }];
+    render(<PrInboxModal snapshot={{ ...base, problems }} error={null} loading={false} onRead={vi.fn()} onClose={() => {}} />);
+    expect(screen.getByTestId("inbox-problem")).toHaveTextContent("ADO pipelines: Couldn't be moved to threads.");
+    expect(screen.getByTestId("pr-inbox-summary")).toHaveTextContent("1 unread of 1");
+  });
 });

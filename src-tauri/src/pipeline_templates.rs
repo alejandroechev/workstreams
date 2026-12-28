@@ -446,6 +446,62 @@ impl Config {
         self.inputs.get(id).map(String::as_str).unwrap_or("") == value
     }
 
+    /// Whether a run would go through this step: not skipped, and what it
+    /// depends on holds.
+    pub fn runs(&self, step: &TemplateStep) -> bool {
+        !self.is_skipped(step) && self.input_holds(step)
+    }
+
+    /// Why no step would run though one isn't skipped (every step left on is
+    /// ruled out by an input), and what would change that (`noStepRuns` in TS).
+    pub fn no_step_runs(&self) -> Option<String> {
+        let steps = &self.template.steps;
+        if steps.iter().any(|s| self.runs(s)) || steps.iter().all(|s| self.is_skipped(s)) {
+            return None;
+        }
+        let mut ways: Vec<String> = steps
+            .iter()
+            .filter(|s| self.is_skipped(s) && self.input_holds(s))
+            .map(|s| format!("turn on “{}”", s.label))
+            .collect();
+        for step in steps.iter().filter(|s| !self.is_skipped(s)) {
+            let Some((id, value)) = step.when_input.as_deref().and_then(|r| r.split_once('='))
+            else {
+                continue;
+            };
+            let input = self.template.inputs.iter().find(|i| i.id == id);
+            let label = input.map_or(id, |i| i.label.as_str());
+            let value = input
+                .and_then(|i| i.options.as_ref())
+                .and_then(|o| o.iter().find(|o| o.value == value))
+                .map_or(value, |o| o.label.as_str());
+            ways.push(format!("set “{label}” to “{value}”"));
+        }
+        Some(format!(
+            "No step would run with these settings: {}.",
+            ways.join(", or ")
+        ))
+    }
+
+    /// Settings saved before [`Config::no_step_runs`] was refused: the step
+    /// left on runs, by the input that ruled it out (never one you skipped).
+    pub fn mended(mut self) -> Config {
+        if self.no_step_runs().is_some() {
+            let rule = self
+                .template
+                .steps
+                .iter()
+                .find(|s| !self.is_skipped(s))
+                .and_then(|s| s.when_input.as_deref())
+                .and_then(|r| r.split_once('='))
+                .map(|(id, value)| (id.to_string(), value.to_string()));
+            if let Some((id, value)) = rule {
+                self.inputs.insert(id, value);
+            }
+        }
+        self
+    }
+
     pub fn step(&self, id: &str) -> Option<&TemplateStep> {
         self.template.step(id)
     }
@@ -722,8 +778,9 @@ pub fn ado_link_parts(raw: &str) -> Option<(String, String, String)> {
     }
 }
 
-/// An ADO pipeline link as `org/project/definitionId` (lowercase); anything
-/// else as it is, trimmed (`normalizeSubject` in TS).
+/// An ADO pipeline as `org/project/definitionId` (lowercase), from its link or
+/// already in that form; anything else as it is, trimmed (`normalizeSubject`
+/// in TS).
 pub fn normalize_subject(source: &str, raw: &str) -> String {
     let text = raw.trim();
     if source != "ado_run_failed" {
@@ -731,7 +788,13 @@ pub fn normalize_subject(source: &str, raw: &str) -> String {
     }
     match ado_link_parts(text) {
         Some((org, project, id)) => format!("{org}/{project}/{id}").to_lowercase(),
-        None => text.to_string(),
+        None => {
+            let short = text.trim_matches('/');
+            match crate::ado_monitor::parse_subject(short) {
+                Some((org, project, id)) => format!("{org}/{project}/{id}").to_lowercase(),
+                None => text.to_string(),
+            }
+        }
     }
 }
 
@@ -1062,6 +1125,10 @@ pub fn validate_config(config: &Config) -> Vec<String> {
     }
     if config.template.steps.iter().all(|s| config.is_skipped(s)) {
         problems.push("At least one step must run.".to_string());
+    }
+    // An invalid choice is named already, and may be all that is wrong.
+    if problems.is_empty() {
+        problems.extend(config.no_step_runs());
     }
     if let Some(trigger) = &config.trigger {
         match &config.template.trigger {

@@ -80,14 +80,22 @@ pub fn expire(db: &Connection, now: &str) -> Result<usize, String> {
     deleted += run(&format!(
         "DELETE FROM agent_messages WHERE is_read=1 AND {old}"
     ))?;
+    // A report a thread has yet to look at, or is looking at, stays: its
+    // triage entry is made from it. Other events carry all their run needs.
+    let unused = "NOT EXISTS (SELECT 1 FROM monitor_events e WHERE e.dedup_key='report:'||pipeline_digests.id
+        AND e.skipped IS NULL AND (e.run_id IS NULL OR EXISTS (SELECT 1 FROM pipeline_runs r
+          WHERE r.id=e.run_id AND r.status NOT IN ('done','stopped'))))";
     run(&format!(
         "DELETE FROM pipeline_digest_members WHERE digest_id IN
-        (SELECT id FROM pipeline_digests WHERE is_read=1 AND {old})"
+        (SELECT id FROM pipeline_digests WHERE is_read=1 AND {old} AND {unused})"
     ))?;
     deleted += run(&format!(
-        "DELETE FROM pipeline_digests WHERE is_read=1 AND {old}"
+        "DELETE FROM pipeline_digests WHERE is_read=1 AND {old} AND {unused}"
     ))?;
-    if let Some(now) = crate::pipeline_digest::parse_time(now) {
+    // The kept runs of watches still to become threads are that migration's.
+    if let Some(now) = crate::pipeline_digest::parse_time(now)
+        .filter(|_| !crate::ado_monitor::unconverted(&tx).unwrap_or(true))
+    {
         crate::pipeline_digest::expire_runs(&tx, now)?;
     }
     // A digest's investigation outlives its entry while its workstream
@@ -275,8 +283,9 @@ mod tests {
             )
             .unwrap();
             db.execute(
-                "INSERT INTO pipeline_digest_members (digest_id,watch_id,run_id,result) VALUES (?1,'w',?2,'failed')",
-                params![id, if read == 1 { 1 } else { 2 }],
+                "INSERT INTO pipeline_digest_members (digest_id,watch_id,run_id,run_number,result,branch,trigger_label,finished_at)
+                VALUES (?1,'w',?2,'1','failed','main','S',?3)",
+                params![id, if read == 1 { 1 } else { 2 }, at],
             )
             .unwrap();
         }

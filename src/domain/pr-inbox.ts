@@ -176,7 +176,15 @@ export interface PrInboxGroup {
   events: PrInboxItem[];
 }
 
+/** Why one of the Inbox's sources isn't working; the others go on. */
+export interface InboxProblem {
+  source: string;
+  message: string;
+}
+
 export interface PrInboxSnapshot {
+  /** The sources that aren't working (not moved to threads, not read). */
+  problems?: InboxProblem[];
   items: PrInboxItem[];
   /** Repos a PR reviews thread watches, and ones polled before. */
   repos: PrInboxRepo[];

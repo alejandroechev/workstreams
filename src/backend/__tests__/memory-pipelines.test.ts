@@ -505,4 +505,21 @@ describe("monitor events (mirror of pipeline_events.rs)", () => {
     expect((await p.deliverEvent(problem("cpu", "c1", t0))).queued).toEqual([ws.id]);
     expect((await p.deliverEvent(problem("doc_size:abc", "d2", t0 + 2000))).queued).toEqual([ws.id]);
   });
+
+  it("a run keeps its own trigger when its settings change, and settings with no step to run are refused", async () => {
+    const { backend, ws, p } = await setup();
+    const config = defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "ado-pipeline-watch")!, { pipeline: "o/p/1", triage: "on" });
+    p.setScript([{ outcome: "hold" }]);
+    const run = await p.start(ws.id, config);
+    const updated = await p.updateConfig(run.id, { ...config, trigger: null, phone: "none" });
+    expect(updated.config).toMatchObject({ phone: "none", trigger: { subject: "o/p/1" } });
+    const idle = { ...config, skip: { triage: true } };
+    await expect(p.updateConfig(run.id, idle)).rejects.toThrow("No step would run with these settings");
+    await expect(p.setSettings(ws.id, idle)).rejects.toThrow("No step would run with these settings");
+    // With triage off its Notify step runs; this run, triaging, keeps its own step.
+    const off = { ...idle, inputs: { ...config.inputs, triage: "off" } };
+    await p.setSettings(ws.id, off);
+    expect((await p.updateConfig(run.id, off)).config.skip).toEqual({});
+    await backend.updateWorkstream(ws.id, { status: "archived" });
+  });
 });

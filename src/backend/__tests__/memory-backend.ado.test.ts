@@ -226,4 +226,80 @@ describe("MemoryBackend ADO pipeline watch threads (monitors as pipelines, Phase
     b.expireReadEntries(local(9, 10));
     expect((await b.getPrInbox()).pipeline_items).toEqual([]);
   });
+
+  // ── Review round 2 ──
+  const failure = (id: number, at: Date, over: Partial<MemoryPipelineRun> = {}) => ({ pipeline: link(1), run: run(id, "failed", at, over) });
+
+  it("drops only what failed during a pause no poll saw, and takes nothing from before a restore", async () => {
+    const { b, setNow, settle } = await setup();
+    const x = await b.startAdoPipelineWatch(link(1), { triage: "off" });
+    setNow(local(1, 10));
+    await b.pipelines().pauseSchedule(x, true);
+    setNow(local(1, 12));
+    await b.pipelines().pauseSchedule(x, false);
+    setNow(local(1, 13));
+    await b.pollPipelines([failure(1, local(1, 11)), failure(2, local(1, 12, 5))]);
+    await settle();
+    const titles = async () => (await runsOf(b, x)).flatMap((r) => r.config.batch ?? []).map((e) => e.title);
+    expect(await titles()).toEqual(["Run 2 failed on main"]);
+    await b.updateWorkstream(x, { status: "archived" });
+    setNow(local(1, 15));
+    await b.updateWorkstream(x, { status: "active" });
+    await b.pollPipelines([failure(3, local(1, 14))]);
+    await settle();
+    expect(await titles()).toEqual(["Run 2 failed on main"]);
+  });
+
+  it("knows a pipeline by its short form in any case", async () => {
+    const { b, settle } = await setup();
+    const x = await b.startAdoPipelineWatch("Skype/SCC/1", { triage: "off" });
+    await b.startAdoPipelineWatch(link(1), { triage: "off" });
+    await b.pollPipelines([failure(1, local(1, 10))]);
+    await settle();
+    expect(b.adoRequestCount()).toBe(1);
+    expect(await runsOf(b, x)).toHaveLength(1);
+  });
+
+  it("keeps what a report said when a run is retried, and shows a later report how it is now", async () => {
+    const { b, setNow } = await setup();
+    await b.startAdoPipelineWatch(link(1), { mode: "failure_report", schedule: "4h", triage: "off" });
+    await b.startAdoPipelineWatch(link(1), { mode: "failure_report", schedule: "8h", triage: "off" });
+    await b.pollPipelines([failure(1, local(1, 10)), failure(2, local(1, 11))]);
+    setNow(local(1, 13, 30));
+    expect(await b.runDigestPass()).toHaveLength(1);
+    const [first] = (await b.getPrInbox()).pipeline_digests!;
+    await b.pollPipelines([{ pipeline: link(1), run: run(1, "succeeded", local(1, 14)) }, failure(2, local(1, 15), { step: "Another step" })]);
+    setNow(local(1, 17, 30));
+    expect(await b.runDigestPass()).toHaveLength(1);
+    const [second, again] = (await b.getPrInbox()).pipeline_digests!;
+    expect(again).toEqual(first);
+    expect(second).toMatchObject({ failed: 1, total: 2 });
+    expect(second.runs.map((r) => [r.run_id, r.step])).toEqual([[2, "Another step"]]);
+  });
+
+  it("reaches back at most 7 days for one missed weekly slot, and all the way when on time", async () => {
+    for (const [late, ids] of [[local(8, 9, 32), [2, 1]], [local(13, 9, 30), [2]]] as const) {
+      const { b, setNow } = await setup();
+      await b.startAdoPipelineWatch(link(1), { mode: "failure_report", schedule: "7d@09:30", triage: "off" });
+      await b.pollPipelines([failure(1, local(1, 10)), failure(2, local(7, 10))]);
+      setNow(late);
+      expect(await b.runDigestPass()).toHaveLength(1);
+      expect((await b.getPrInbox()).pipeline_digests![0].runs.map((r) => r.run_id)).toEqual(ids);
+    }
+  });
+
+  it("keeps a report until the run that triages it is over", async () => {
+    const { b, setNow, settle } = await setup();
+    const y = await b.startAdoPipelineWatch(link(1), { mode: "failure_report", schedule: "4h", triage: "on" });
+    b.pipelines().setScript([{ outcome: "hold", text: "ISSUE: broken" }]);
+    await b.pollPipelines([failure(1, local(1, 10))]);
+    setNow(local(1, 13, 30));
+    await b.runDigestPass();
+    b.expireReadEntries(local(20, 9));
+    await settle();
+    b.pipelines().release((await runsOf(b, y))[0].id);
+    await settle();
+    // "Done." has neither marker: an inconclusive entry, with the report it looked at.
+    expect((await b.getPrInbox()).pipeline_triages![0].report.runs.map((r) => r.run_id)).toEqual([1]);
+  });
 });

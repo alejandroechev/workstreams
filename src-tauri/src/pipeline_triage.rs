@@ -36,8 +36,18 @@ pub const PLACEMENT_LIMIT: std::time::Duration = std::time::Duration::from_secs(
 /// Runs a command to its end, or kills it (its own process group, by PID)
 /// once `limit` has passed.
 pub(crate) fn run_bounded(
-    mut command: std::process::Command,
+    command: std::process::Command,
     limit: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    run_until(command, std::time::Instant::now() + limit, &|| false)
+}
+
+/// [`run_bounded`] to a deadline, or until `stopped` says so. Only this, which
+/// has the process, kills it: its PID can't have become another's.
+pub(crate) fn run_until(
+    mut command: std::process::Command,
+    deadline: std::time::Instant,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<std::process::Output, String> {
     use std::io::Read;
     command
@@ -59,18 +69,31 @@ pub(crate) fn run_bounded(
     };
     let out = child.stdout.take().map(|p| pipe(Box::new(p)));
     let err = child.stderr.take().map(|p| pipe(Box::new(p)));
-    let deadline = std::time::Instant::now() + limit;
+    let began = std::time::Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break status;
         }
-        if std::time::Instant::now() >= deadline {
+        let halted = stopped();
+        if halted || std::time::Instant::now() >= deadline {
             runner::kill_tree(child.id());
             let _ = child.wait();
-            return Err(format!("timed out after {} s", limit.as_secs()));
+            return Err(if halted {
+                "stopped".into()
+            } else {
+                format!("timed out after {} s", began.elapsed().as_secs())
+            });
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
+    // What it left running may hold its output open: that isn't waited for
+    // past the deadline either.
+    while [&out, &err].into_iter().flatten().any(|p| !p.is_finished()) {
+        if stopped() || std::time::Instant::now() >= deadline {
+            return Err("its output never ended".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let read = |h: Option<std::thread::JoinHandle<Vec<u8>>>| {
         h.and_then(|h| h.join().ok()).unwrap_or_default()
     };

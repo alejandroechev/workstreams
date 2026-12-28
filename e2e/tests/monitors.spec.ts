@@ -265,3 +265,19 @@ test("changing a paused thread's pipeline keeps its settings and pause, and skip
   expect(await pipes(page, "restart")).toEqual([]);
   expect(await runs(page, x.id)).toHaveLength(1);
 });
+
+test("settings that leave no step to run are refused, with what would change that", async ({ page }) => {
+  await start(page);
+  const x = await watch(page, "Watch X", LINK_X);
+  await page.locator('[data-testid="pipeline-settings"]:visible').click();
+  await page.getByTestId("pipeline-config-on-triage").uncheck();
+  const why = "No step would run with these settings: turn on “Triage”, or set “Triage” to “Off: just tell me”.";
+  await expect(page.getByTestId("pipeline-config-no-step")).toHaveText(why);
+  await page.getByTestId("pipeline-settings-save").click();
+  await expect(page.getByTestId("pipeline-settings-panel")).toBeVisible();
+  expect((await pipes<{ config: { skip: Json } }>(page, "settings", x.id)).config.skip).toEqual({});
+  await page.getByTestId("pipeline-config-on-triage").check();
+  await expect(page.getByTestId("pipeline-config-no-step")).toHaveCount(0);
+  await page.getByTestId("pipeline-settings-save").click();
+  await expect(page.getByTestId("pipeline-settings-panel")).toHaveCount(0);
+});

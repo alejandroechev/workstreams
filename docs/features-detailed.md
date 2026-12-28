@@ -152,11 +152,24 @@ watches: those you review, those you opened, or both.
 
 - What the first check finds runs once, as one batch, and so do events that were
   waiting when you quit.
-- A **failure report** whose time passed is made once, covering at most the
-  larger of 7 days and its period.
+- A **failure report** whose time passed (by more than 15 minutes) is made once,
+  covering at most the larger of 7 days and its period.
 - Other schedules wait for their next time.
 - A Copilot turn that was cut off waits in its thread, and in the Inbox, for you
   to press **Retry** or **Stop**. New events wait behind it.
+
+**Pausing** a thread (or archiving it, or turning its trigger off) is different:
+nothing that happens meanwhile is reported when you resume it, however short the
+pause. Switching the workstream to Conversation or Pairing isn't a pause: what
+arrives waits, and runs as one batch when it is back in Pipeline.
+
+A monitor that isn't working says so: a source that couldn't be moved to threads
+or read is named at the top of the Inbox, next to what the others found, and a
+thread whose pipeline can't be checked says why beside its trigger. One broken
+thread never stops the others.
+
+Settings that would leave no step to run (triage on, with its Triage step turned
+off) aren't saved; the settings say what to change.
 
 Handled events are forgotten after 30 days, except those the source could still
 report again.
@@ -248,7 +261,7 @@ Pipeline workstream in the **ADO pipelines** topic, made in the Start dialog
 
 | Input | Values |
 | --- | --- |
-| Pipeline link | `…/_build?definitionId=N` (or `org/project/N`); `dev.azure.com/<org>/…` and `<org>.visualstudio.com/…` both work |
+| Pipeline link | `…/_build?definitionId=N` (or `org/project/N`, in any case); `dev.azure.com/<org>/…` and `<org>.visualstudio.com/…` both work |
 | Branches | Default branch only (default), or All branches |
 | Mode | **Each batch of failures** (default), or **A failure report on a schedule** |
 | Report schedule | Every N hours (1–23), every N days at HH:MM (1–14), or weekdays at HH:MM (local time, DST-safe); default every day at 09:00 |
@@ -258,7 +271,7 @@ The pipeline doesn't need to belong to a repo in Workstreams. Workstreams
 checks each watched pipeline once per poll (every two minutes while open,
 with your Azure CLI login), however many threads watch it. Only failed runs
 count, any trigger, and only runs that finish after the thread started (or
-changed its mode or branches): nothing older is replayed. A pipeline whose
+was resumed or restored, or changed its mode, branches or pipeline): nothing older is replayed. A pipeline whose
 check fails shows the error in the Inbox. A paused or archived thread watches
 nothing. See [ADR 038](adrs/038-pipeline-notifications.md) and
 [ADR 067](adrs/067-monitors-are-pipeline-threads.md).
@@ -275,8 +288,9 @@ runs since its previous report runs the thread once with a report titled
 with its period ("Failure report — CI-Main · last 4 h"): "5 of 12 failed",
 *Still failing* or *Passed since*, and each failed run's number, branch,
 finish time, link and **failing step** (one ADO request per failed run, at
-most 20 per pipeline per day; later runs say "step not fetched"). No failures,
-no run. If Workstreams was closed at a slot, the report comes within a poll
+most 20 per pipeline per day; later runs say "step not fetched"). A report
+keeps what it said: a run retried later shows its new result only in reports
+still to come. No failures, no run. If Workstreams was closed at a slot, the report comes within a poll
 after the next start, covering the gap (at most the larger of 7 days and the
 period). A thread resumed after a pause, or whose mode or branches changed,
 starts a new window instead: what finished before isn't in it. With triage off, the report is posted to the Inbox as it is.
@@ -290,7 +304,8 @@ thread's **own worktree** of the pipeline's repo: made at its first triage
 and brought to the default branch's tip before each triage (fetch, then a
 fast-forward, only when it has no local changes; otherwise it is used as it
 is and the triage and the run's log say so). A thread without a repo works
-from its own folder, reading ADO with `az`. The agent changes nothing and
+from its own folder, reading ADO with `az`. Preparing the worktree counts
+towards the step's timeout (at most 5 minutes of it), and **Stop** ends it too. The agent changes nothing and
 answers starting with `ISSUE:` or `NO_ISSUE:`.
 
 - **NO_ISSUE**: nothing reaches the Inbox.

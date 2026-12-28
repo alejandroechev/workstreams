@@ -1360,14 +1360,9 @@ fn update_workstream(
         .map_err(|e| format!("DB error: {e}"))?;
     }
     if let Some(s) = status {
-        db.execute(
-            "UPDATE workstreams SET status = ?1, updated_at = ?2 WHERE id = ?3",
-            (&s, &ts, &id),
-        )
-        .map_err(|e| format!("DB error: {e}"))?;
         // Archiving pauses its pipeline's schedule; unarchiving leaves it paused.
+        pipeline_schedule::set_workstream_status(&db, &id, &s, pipelines::now_ms())?;
         if s == "archived" {
-            pipeline_schedule::pause_workstream(&db, &id)?;
             pipelines::stop_for_workstream(&db, &id)?;
         }
     }

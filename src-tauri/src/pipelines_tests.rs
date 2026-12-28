@@ -74,7 +74,7 @@ fn runtime_with(
             release: Arc::new(|_| {}),
             todos: Arc::new(|_| vec![]),
             busy: Arc::new(move |_| busy),
-            prepare: Arc::new(|_, _, _| None),
+            prepare: Arc::new(|_, _, _, _| None),
         },
     );
     (db, runtime)
@@ -935,4 +935,77 @@ fn the_old_run_tables_are_backed_up_then_dropped_once_with_their_tiles() {
     assert_eq!(tiles, ["copilot_session"]);
     assert_eq!(retire_old_runs(&conn).unwrap(), None, "once");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+fn ado_watch(triage: &str) -> Config {
+    Config::new(
+        template("ado-pipeline-watch"),
+        [
+            ("pipeline".to_string(), "contoso/app/11".to_string()),
+            ("triage".to_string(), triage.to_string()),
+        ]
+        .into(),
+    )
+}
+
+const NO_STEP: &str = "No step would run with these settings";
+
+/// With triage on, only the triage step runs: skipping it leaves a run that
+/// does nothing and tells nobody, so it isn't saved.
+#[test]
+fn settings_that_leave_no_step_to_run_are_refused() {
+    let conn = db();
+    let mut config = ado_watch("on");
+    config.skip.insert("triage".into(), true);
+    // The same words as `noStepRuns` in TypeScript.
+    assert_eq!(
+        set_config(&conn, "w1", &config).unwrap_err(),
+        format!("{NO_STEP}: turn on “Triage”, or set “Triage” to “Off: just tell me”.")
+    );
+    let root = temp_root();
+    let run = start(
+        &conn,
+        &root,
+        "w1",
+        ado_watch("on"),
+        None,
+        "manual",
+        &mut vec![],
+    )
+    .unwrap();
+    let update = Action::UpdateConfig(Box::new(config.clone()));
+    let error = act(&conn, &run.id, update, None, &mut vec![]).unwrap_err();
+    assert!(error.contains(NO_STEP), "{error}");
+    // Triage off too: its Notify step runs, and the run keeps its own step.
+    config.inputs.insert("triage".into(), "off".into());
+    set_config(&conn, "w1", &config).unwrap();
+    let update = Action::UpdateConfig(Box::new(config));
+    let run = act(&conn, &run.id, update, None, &mut vec![]).unwrap();
+    assert!(run
+        .config
+        .template
+        .steps
+        .iter()
+        .any(|s| !run.config.is_skipped(s) && run.config.input_holds(s)));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Settings saved that way before it was refused: the thread works, with the
+/// step it left on.
+#[test]
+fn settings_already_saved_with_no_step_to_run_still_start() {
+    let conn = db();
+    let root = temp_root();
+    let mut config = ado_watch("on");
+    set_config(&conn, "w1", &config).unwrap();
+    config.skip.insert("triage".into(), true);
+    conn.execute(
+        "UPDATE pipelines SET config_json = ?1 WHERE workstream_id = 'w1'",
+        [serde_json::to_string(&config).unwrap()],
+    )
+    .unwrap();
+    let run = crate::pipeline_schedule::run_now(&conn, &root, "w1", &mut vec![]).unwrap();
+    assert_eq!(run.config.inputs["triage"], "off");
+    assert!(run.config.input_holds(run.config.step("notify").unwrap()));
+    std::fs::remove_dir_all(&root).ok();
 }

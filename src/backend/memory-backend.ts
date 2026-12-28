@@ -24,6 +24,7 @@ import {
   localDay,
   maxWindowMs,
   nextSlot,
+  ON_TIME_MS,
   parseSchedule,
   periodLabel,
   reportTitle,
@@ -206,6 +207,7 @@ export class MemoryBackend implements Backend {
     },
     projectName: (id) => this.projects.get(id)?.name ?? null,
     muted: () => this.isInboxMuted(),
+    watchingChanged: (id) => this.watchingChanged(id),
     sessionTodos: (sessionId) => (this.sessionTodos.get(sessionId) ?? []).map((t) => ({ id: t.id, status: t.status })),
     copilotCommand: (wsId) => {
       const projectId = this.workstreams.get(wsId)?.project_id;
@@ -321,8 +323,16 @@ export class MemoryBackend implements Backend {
       .sort((a, b) => a.repo_name.localeCompare(b.repo_name));
   }
 
+  private inboxProblems = new Map<string, string>();
+  /** Says (or, with null, clears) why a source of the Inbox isn't working (E2E seam, `pr_inbox::note_problem`). */
+  setInboxProblem(source: string, message: string | null): void {
+    if (message) this.inboxProblems.set(source, message);
+    else this.inboxProblems.delete(source);
+  }
+
   async getPrInbox(): Promise<PrInboxSnapshot> {
     return structuredClone({
+      problems: [...this.inboxProblems].map(([source, message]) => ({ source, message })),
       items: this.prInbox.items.filter((item) => this.projects.has(item.project_id))
         .map((item) => ({ ...item, repo_name: this.projects.get(item.project_id)!.name })),
       repos: this.prRepos(),
@@ -843,6 +853,10 @@ export class MemoryBackend implements Backend {
   private listedInReport(watchId: string, runId: number): boolean {
     return this.digests.some((d) => d.watch_id === watchId && d.runs.some((r) => r.run_id === runId));
   }
+  /** A run in reports made while its failing step was still being fetched. */
+  private pendingMembers(watchId: string, runId: number): KeptRun[] {
+    return this.digests.filter((d) => d.watch_id === watchId).flatMap((d) => d.runs).filter((r) => r.run_id === runId && r.step_state === "pending");
+  }
   private stepsByRun = new Map<string, string | null>();
   /** As pipeline_step_requests: `${state}|${day}` -> the distinct runs asked for that day. */
   private stepRequests = new Map<string, Set<number>>();
@@ -861,11 +875,14 @@ export class MemoryBackend implements Backend {
         if (!asked.has(run.run_id) && asked.size >= STEP_FETCHES_PER_DAY) break;
         asked.add(run.run_id);
         this.stepRequests.set(`${watchId}|${day}`, asked);
-        Object.assign(run, { step: this.stepsByRun.get(`${watchId}:${run.run_id}`) ?? null, step_state: "fetched" });
+        const step = { step: this.stepsByRun.get(`${watchId}:${run.run_id}`) ?? null, step_state: "fetched" as const };
+        Object.assign(run, step);
+        for (const member of this.pendingMembers(watchId, run.run_id)) Object.assign(member, step);
       }
     }
   }
-  private digests: Array<{ id: string; watch_id: string; runs: Array<{ run_id: number; result: string }>; window_start: string; window_end: string; total: number; failed: number;
+  /** The reports made: each keeps its runs as they were (`pipeline_digest_members`). */
+  private digests: Array<{ id: string; watch_id: string; runs: KeptRun[]; window_start: string; window_end: string; total: number; failed: number;
     newest_result: string; is_read: boolean; created_at: string; triage_id?: string | null }> = [];
 
   /** The ADO pipeline watch threads that watch now, oldest first (`ado_monitor::watchers`). */
@@ -888,36 +905,66 @@ export class MemoryBackend implements Backend {
       });
   }
 
-  /** As ado_monitor::sync: state per watched pipeline, report windows, and since when each thread takes runs. */
+  /**
+   * As ado_monitor::settle_watch: a thread that watches otherwise than before
+   * takes only what finishes from `at` on (a failure-report one opens its
+   * window then); one that stopped watching is forgotten.
+   */
+  private settleAdoWatch(workstreamId: string, w: AdoWatcher | undefined, at: string): void {
+    if (!w) {
+      this.adoSeen.delete(workstreamId);
+      return;
+    }
+    const key = `${w.mode}|${w.branches}`;
+    const seen = this.adoSeen.get(workstreamId);
+    if (!seen || seen.key !== key || seen.subject !== w.subject) {
+      this.adoSeen.set(workstreamId, { subject: w.subject, key, since: at, reportSince: w.mode === "failure_report" ? at : null, consumed: new Set() });
+    }
+    if (this.adoStates.has(w.subject)) return;
+    const [org, project, definition] = w.subject.split("/");
+    const parts = adoLinkParts(w.link);
+    const known = this.pipelineDefinitions.find((d) => d.organization.toLowerCase() === org && d.project.toLowerCase() === project && d.definition_id === Number(definition));
+    this.adoStates.set(w.subject, {
+      id: `pl-${generateId()}`, subject: w.subject, organization: parts?.organization ?? org, project: parts?.project ?? project, definition_id: Number(definition),
+      name: known?.name ?? this.workstreams.get(workstreamId)?.name ?? w.subject, notifyAfter: this.adoSeen.get(workstreamId)!.since,
+      last_result: null, last_run_number: null, last_run_id: null, last_finished_at: null, last_checked: null, error: null,
+      default_branch: known?.default_branch ?? null, adoRepo: known?.repository ?? null,
+    });
+  }
+
+  /** As ado_monitor::sync, before each poll: catches what no change recorded. */
   private syncAdo(now: Date = this.digestClock()): AdoWatcher[] {
-    const at = now.toISOString();
     const watchers = this.adoWatchers();
-    for (const subject of new Set(watchers.map((w) => w.subject))) {
-      const mine = watchers.filter((w) => w.subject === subject);
-      let state = this.adoStates.get(subject);
-      if (!state) {
-        const [org, project, definition] = subject.split("/");
-        const parts = adoLinkParts(mine[0].link);
-        const known = this.pipelineDefinitions.find((d) => d.organization.toLowerCase() === org && d.project.toLowerCase() === project && d.definition_id === Number(definition));
-        state = {
-          id: `pl-${generateId()}`, subject, organization: parts?.organization ?? org, project: parts?.project ?? project, definition_id: Number(definition),
-          name: known?.name ?? this.workstreams.get(mine[0].workstreamId)?.name ?? subject, notifyAfter: at,
-          last_result: null, last_run_number: null, last_run_id: null, last_finished_at: null, last_checked: null, error: null,
-          default_branch: known?.default_branch ?? null, adoRepo: known?.repository ?? null,
-        };
-        this.adoStates.set(subject, state);
-      }
+    for (const id of new Set([...this.adoSeen.keys(), ...watchers.map((w) => w.workstreamId)])) {
+      this.settleAdoWatch(id, watchers.find((w) => w.workstreamId === id), now.toISOString());
     }
-    for (const w of watchers) {
-      const key = `${w.mode}|${w.branches}`;
-      const seen = this.adoSeen.get(w.workstreamId);
-      if (!seen || seen.key !== key || seen.subject !== w.subject) {
-        this.adoSeen.set(w.workstreamId, { subject: w.subject, key, since: at, reportSince: w.mode === "failure_report" ? at : null, consumed: new Set() });
-      }
-    }
-    for (const id of [...this.adoSeen.keys()]) if (!watchers.some((w) => w.workstreamId === id)) this.adoSeen.delete(id);
     return watchers;
   }
+
+  /**
+   * As pipeline_events::watching_changed: a thread made, paused, resumed,
+   * archived, restored or saved begins or stops watching at this moment, not
+   * when a poll next looks.
+   */
+  private watchingChanged(workstreamId: string): void {
+    const at = this.digestClock().toISOString();
+    this.settleAdoWatch(workstreamId, this.adoWatchers().find((w) => w.workstreamId === workstreamId), at);
+    const pr = this.prThreads().find((t) => t.workstreamId === workstreamId && t.mode !== "off");
+    const before = this.prSince.get(workstreamId);
+    if (!pr) {
+      if (before) this.prSince.set(workstreamId, null);
+      return;
+    }
+    // A new thread takes every event given here: natively its first poll is a silent baseline.
+    const since = (role: "reviewer" | "author") => {
+      if (before === undefined) return null;
+      const watched = before?.projectId === pr.projectId && (before.mode === "both" || before.mode === role);
+      return watched ? before[role] : at;
+    };
+    this.prSince.set(workstreamId, { projectId: pr.projectId, mode: pr.mode, reviewer: since("reviewer"), author: since("author") });
+  }
+  /** Since when each PR reviews thread takes events of each role (`pr_watchers`); null: it stopped watching. */
+  private prSince = new Map<string, { projectId: string; mode: PrWatchMode; reviewer: string | null; author: string | null } | null>();
 
   /**
    * Starts an ADO pipeline watch thread (E2E seam, as the Start dialog makes
@@ -1039,7 +1086,7 @@ export class MemoryBackend implements Backend {
       if (!state || !seen?.reportSince) continue;
       const next = nextSlot(w.schedule, new Date(seen.reportSince));
       if (next.getTime() > now.getTime()) continue;
-      const missed = nextSlot(w.schedule, next).getTime() <= now.getTime();
+      const missed = now.getTime() - next.getTime() > ON_TIME_MS;
       const oldest = missed ? new Date(now.getTime() - maxWindowMs(w.schedule)) : new Date(0);
       const kept = (this.digestRuns.get(state.id) ?? []).filter((r) => this.wantedBy(state.id, r, [w]).length > 0)
         .sort((a, b) => compareTimes(a.finished_at, b.finished_at) || a.run_id - b.run_id);
@@ -1052,7 +1099,7 @@ export class MemoryBackend implements Backend {
       // As natively: a run seen only after the previous report widens the window shown.
       const start = new Date(Math.min(Math.max(since, oldest.getTime()), ...runs.map((r) => new Date(r.finished_at).getTime())));
       const digest = { id: `dg-${generateId()}`, watch_id: state.id, window_start: start.toISOString(), window_end: now.toISOString(),
-        runs: runs.map((r) => ({ run_id: r.run_id, result: r.result })), total: runs.length, failed,
+        runs: runs.map(({ fetch_day: _day, ...run }) => ({ ...run })), total: runs.length, failed,
         newest_result: runs[runs.length - 1].result, is_read: false, created_at: now.toISOString() };
       this.digests.push(digest);
       const report = this.digestSnapshot(true).find((d) => d.id === digest.id)!;
@@ -1079,8 +1126,7 @@ export class MemoryBackend implements Backend {
     return [...this.digests].reverse().filter((d) => withHidden || !d.triage_id).flatMap((d) => {
       const state = [...this.adoStates.values()].find((s) => s.id === d.watch_id);
       if (!state) return [];
-      const runs: DigestRun[] = (this.digestRuns.get(d.watch_id) ?? [])
-        .filter((r) => d.runs.some((m) => m.run_id === r.run_id && m.result === "failed"))
+      const runs: DigestRun[] = d.runs.filter((r) => r.result === "failed")
         .sort((a, b) => compareTimes(b.finished_at, a.finished_at) || b.run_id - a.run_id)
         .map((r) => {
           return { run_id: r.run_id, run_number: r.run_number, branch: r.branch, trigger: r.trigger, finished_at: r.finished_at, commit: r.commit,
@@ -1169,9 +1215,11 @@ export class MemoryBackend implements Backend {
       source: "pr_event", subject: item.project_id, dedupKey: key(item), title: `PR #${item.pr_id} ${item.title}`,
       payload: { kind: prMuteKey(item), event: item.kind, pr: item.pr_id, detail: item.summary, url: item.url }, at: Date.now(),
     })), (settings, event) => {
-      const roles = found.find((item) => key(item) === event.dedupKey)?.roles;
+      const item = found.find((i) => key(i) === event.dedupKey)!;
       const watch = settings.config.inputs.watch ?? "both";
-      return !roles || watch === "both" || roles.some((role) => role === watch);
+      const since = this.prSince.get(settings.workstreamId);
+      return (item.roles ?? (["reviewer", "author"] as const))
+        .some((role) => (watch === "both" || watch === role || !item.roles) && !(since?.[role] && Date.parse(item.discovered_at) <= Date.parse(since[role]!)));
     });
     for (const item of found) {
       if (!this.prRepoThreads(item.project_id).some((t) => this.memoryPipelines.hasEvent(t.workstreamId, key(item)))) continue;
@@ -1207,12 +1255,13 @@ export class MemoryBackend implements Backend {
   }
   /**
    * As inbox_retention::expire: read pipeline runs, reports and agent messages
-   * older than 5 days go (with a report's runs); what reports consumed stays.
+   * older than 5 days go (with a report's runs), but a report its thread has
+   * yet to look at; what reports consumed stays.
    */
   expireReadEntries(now: Date): void {
     const cutoff = now.getTime() - 5 * 24 * 60 * 60 * 1000;
     const old = (entry: { is_read: boolean }, at: string) => entry.is_read && Date.parse(at) < cutoff;
-    const gone = new Set(this.digests.filter((d) => old(d, d.created_at)).map((d) => d.id));
+    const gone = new Set(this.digests.filter((d) => old(d, d.created_at) && !this.memoryPipelines.awaitsEvent(`report:${d.id}`)).map((d) => d.id));
     this.digests = this.digests.filter((d) => !gone.has(d.id));
     for (const [watchId, runs] of this.digestRuns) {
       this.digestRuns.set(watchId, runs.filter((r) => this.listedInReport(watchId, r.run_id) || this.wantedBy(watchId, r).length > 0));
@@ -1226,8 +1275,10 @@ export class MemoryBackend implements Backend {
     this.digestRuns.set(watchId, runs);
     let kept = runs.find((r) => r.run_id === run.id);
     if (this.wantedBy(watchId, { run_id: run.id, branch: run.branch ?? "main", finished_at: run.finished_at }).length === 0) return;
-    if (kept && (kept.result === run.result || this.listedInReport(watchId, run.id))) return;
-    if (kept) Object.assign(kept, { result: run.result, run_number: run.number, finished_at: run.finished_at, commit: run.commit ?? "" });
+    if (kept && kept.result === run.result && kept.finished_at === run.finished_at) return;
+    // Retried: how it is now, for the reports to come; those made keep what they said.
+    for (const member of this.pendingMembers(watchId, run.id)) if (member.finished_at !== run.finished_at) member.step_state = "fetched";
+    if (kept) Object.assign(kept, { result: run.result, run_number: run.number, finished_at: run.finished_at, commit: run.commit ?? "", step: null, step_state: "none", fetch_day: null });
     else {
       kept = { run_id: run.id, run_number: run.number, result: run.result, branch: run.branch ?? "main", trigger: run.trigger ?? "Scheduled",
         finished_at: run.finished_at, commit: run.commit ?? "", step: null, step_state: "none", fetch_day: null };
@@ -1467,7 +1518,10 @@ export class MemoryBackend implements Backend {
       (window as unknown as { __WS_EMIT__?: (e: string, p?: unknown) => void }).__WS_EMIT__?.(event, payload);
     },
     pipelineFor: async (options) => pipelineStartConfig(options, await this.memoryPipelines.templates()),
-    archived: (wsId) => void this.memoryPipelines.stopForWorkstream(wsId),
+    archived: (wsId) => {
+      this.watchingChanged(wsId);
+      void this.memoryPipelines.stopForWorkstream(wsId);
+    },
     applyPipeline: async (wsId, config, options) => {
       const chosen = options.pipeline ?? { templateId: config.template.id };
       await this.memoryPipelines.configure(wsId, config, chosen.when === "schedule" && chosen.frequency ? chosen.frequency : null);
@@ -1530,6 +1584,7 @@ export class MemoryBackend implements Backend {
     Object.assign(ws, updates, { updated_at: now() });
     if (updates.name) this.memoryTopics.renamed(ws, before);
     if (updates.status) this.memoryTopics.settle(ws.topic_id);
+    if (updates.status) this.watchingChanged(id);
     if (updates.status === "archived") await this.memoryPipelines.stopForWorkstream(id);
   }
 

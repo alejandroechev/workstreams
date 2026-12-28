@@ -319,6 +319,12 @@ fn migrate_pr_in(conn: &Connection) -> Result<Vec<String>, String> {
         config.phone = "none".into();
         crate::pipelines::set_config(conn, &started.workstream_id, &config)?;
         made.push(started.workstream_id);
+        // It goes on watching what the old inbox did, from where that was.
+        conn.execute(
+            "UPDATE pr_watchers SET reviewer_since = NULL, author_since = NULL WHERE workstream_id = ?1",
+            [made.last()],
+        )
+        .map_err(|e| e.to_string())?;
         checkpoint("pr settings saved");
     }
     conn.execute_batch("DROP TABLE pr_inbox_config; DROP TABLE IF EXISTS pr_inbox_mutes;")
@@ -429,46 +435,55 @@ fn columns_of(conn: &Connection, table: &str) -> Result<Vec<String>, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Finishes a conversion to `ado_pipelines` that stopped after the rename
-/// (only a build from before it was one transaction could): the subjects, and
-/// the configuration columns. Runs before the index on `subject` is made.
-pub fn repair_ado_pipelines(conn: &Connection) -> Result<(), String> {
+/// Set while a conversion an older build left half done starts over: its
+/// threads may lack settings, so the migration sets them again.
+const ADO_RESTARTED: &str = "monitors.ado_restarted";
+
+/// Takes a conversion to `ado_pipelines` that stopped after the rename (only a
+/// build from before it was one transaction could) back to the old pipeline
+/// watches, so the migration starts it over. The configuration columns still
+/// there tell.
+pub fn undo_half_conversion(conn: &Connection) -> Result<(), String> {
     let columns = columns_of(conn, "ado_pipelines")?;
-    if columns.is_empty() {
+    let has = |c: &str| columns.iter().any(|x| x == c);
+    if table_exists(conn, "pipeline_watches")? || !ADO_CONFIG_COLUMNS.iter().any(|c| has(c)) {
         return Ok(());
     }
     crate::db::atomic(conn, || {
-        if !columns.iter().any(|c| c == "subject") {
-            conn.execute_batch("ALTER TABLE ado_pipelines ADD COLUMN subject TEXT;")
-                .map_err(|e| e.to_string())?;
+        let mut sql = String::from("DROP INDEX IF EXISTS ado_pipelines_subject_idx;");
+        if has("subject") {
+            sql.push_str("ALTER TABLE ado_pipelines DROP COLUMN subject;");
         }
-        let rows: Vec<(String, String, String, u64)> = conn
-            .prepare("SELECT id, organization, project_name, definition_id FROM ado_pipelines WHERE subject IS NULL")
-            .and_then(|mut s| {
-                s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                    .collect()
-            })
-            .map_err(|e| e.to_string())?;
-        for (id, organization, project, definition) in rows {
-            let link = crate::pipeline_inbox::pipeline_url(&organization, &project, definition);
+        sql.push_str("ALTER TABLE ado_pipelines RENAME TO pipeline_watches;");
+        conn.execute_batch(&sql).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, '1')",
+            [ADO_RESTARTED],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    })
+}
+
+/// Gives every pipeline's state its subject in the one form its threads use
+/// (they were saved as typed once). Runs before the index on it is made.
+pub fn settle_subjects(conn: &Connection) -> Result<(), String> {
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT id, subject FROM ado_pipelines WHERE subject IS NOT NULL")
+        .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+        .map_err(|e| e.to_string())?;
+    for (id, subject) in rows {
+        let settled =
+            crate::pipeline_templates::normalize_subject(crate::ado_monitor::SOURCE, &subject);
+        if settled != subject {
             conn.execute(
                 "UPDATE OR IGNORE ado_pipelines SET subject = ?2 WHERE id = ?1",
-                [
-                    id,
-                    crate::pipeline_templates::normalize_subject(crate::ado_monitor::SOURCE, &link),
-                ],
+                [id, settled],
             )
             .map_err(|e| e.to_string())?;
         }
-        for column in ADO_CONFIG_COLUMNS
-            .iter()
-            .filter(|c| columns.iter().any(|x| x == *c))
-        {
-            conn.execute_batch(&format!("ALTER TABLE ado_pipelines DROP COLUMN {column};"))
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 /// Whether report state is still kept per pipeline, not per thread.
@@ -564,8 +579,10 @@ fn adopt_report_state(conn: &Connection) -> Result<(), String> {
     }
     if kept {
         run(
-            "INSERT OR IGNORE INTO pipeline_digest_members (digest_id, watch_id, run_id, result)
-               SELECT digest_id, watch_id, run_id, result FROM pipeline_digest_runs
+            "INSERT OR IGNORE INTO pipeline_digest_members
+               (digest_id, watch_id, run_id, run_number, result, branch, trigger_label, finished_at, commit_sha, step, step_state)
+               SELECT digest_id, watch_id, run_id, run_number, result, branch, trigger_label, finished_at, commit_sha, step, step_state
+               FROM pipeline_digest_runs
                WHERE digest_id IS NOT NULL AND digest_id <> 'dropped';
              DROP TRIGGER IF EXISTS pipeline_digest_runs_consumed;
              ALTER TABLE pipeline_digest_runs DROP COLUMN digest_id;",
@@ -632,7 +649,7 @@ fn migrate_ado_in(
             .collect()
         })
         .map_err(|e| e.to_string())?;
-    let has_thread: std::collections::HashSet<String> = crate::pipelines::pipelines(conn)?
+    let threads: HashMap<String, String> = crate::pipelines::pipelines(conn)?
         .into_iter()
         .filter(|p| {
             p.config
@@ -641,8 +658,12 @@ fn migrate_ado_in(
                 .as_ref()
                 .is_some_and(|t| t.event == crate::ado_monitor::SOURCE)
         })
-        .filter_map(|p| p.config.trigger.map(|t| t.subject))
+        .filter_map(|p| {
+            let id = p.workstream_id;
+            p.config.trigger.map(|t| (t.subject, id))
+        })
         .collect();
+    let restarted = setting(conn, ADO_RESTARTED)?.is_some();
     let mut made = vec![];
     let mut subjects: Vec<(String, String)> = vec![];
     for watch in &watches {
@@ -654,7 +675,8 @@ fn migrate_ado_in(
         let subject =
             crate::pipeline_templates::normalize_subject(crate::ado_monitor::SOURCE, &link);
         subjects.push((watch.id.clone(), subject.clone()));
-        if has_thread.contains(&subject) {
+        let existing = threads.get(&subject);
+        if existing.is_some() && !restarted {
             continue;
         }
         let mode = crate::ado_monitor::Mode::parse(&watch.mode);
@@ -677,6 +699,18 @@ fn migrate_ado_in(
                 if watch.triage == "on" { "on" } else { "off" }.to_string(),
             ),
         ]);
+        // What the watch still says; the rest is in the thread already.
+        let mut said = inputs.clone();
+        for (input, column) in [
+            ("mode", "mode"),
+            ("branches", "branches"),
+            ("schedule", "report_schedule"),
+            ("triage", "triage"),
+        ] {
+            if !has(column) {
+                said.remove(input);
+            }
+        }
         let options = StartOptions {
             goal: format!("Watch the {} pipeline", watch.name),
             name: Some(watch.name.clone()),
@@ -689,21 +723,26 @@ fn migrate_ado_in(
             }),
             ..StartOptions::default()
         };
-        let started = match watch_repo(conn, watch)? {
-            Some(project) => handoff::start_in_repository(conn, &options, &project)?,
-            None => {
-                let started = handoff::start_in_own_folder(conn, &options, home)?;
-                folders.push(started.directory.clone());
-                started
-            }
+        let id = match existing {
+            Some(id) => id.clone(),
+            None => match watch_repo(conn, watch)? {
+                Some(project) => {
+                    handoff::start_in_repository(conn, &options, &project)?.workstream_id
+                }
+                None => {
+                    let started = handoff::start_in_own_folder(conn, &options, home)?;
+                    folders.push(started.directory.clone());
+                    started.workstream_id
+                }
+            },
         };
-        let id = started.workstream_id;
         let saved = crate::pipelines::pipeline(conn, &id)?
             .ok_or("The ADO pipeline watch thread has no pipeline.")?;
         let mut config = saved.config;
         checkpoint("ado thread made");
         // Pipelines never went to the phone: they don't now, until turned on.
         config.phone = "none".into();
+        config.inputs.extend(said);
         crate::pipelines::set_config(conn, &id, &config)?;
         if watch.mode == "off" {
             crate::pipeline_schedule::set_paused(conn, &id, true, crate::pipelines::now_ms())?;
@@ -719,10 +758,11 @@ fn migrate_ado_in(
             .max()
             .map(crate::pipeline_digest::stamp)
             .unwrap_or_else(|| crate::pipeline_digest::Clock::system().stamp());
-            let branches = config.inputs.get("branches").cloned().unwrap_or_default();
+            let input = |id: &str| config.inputs.get(id).map(String::as_str).unwrap_or("");
+            let mode = crate::ado_monitor::Mode::parse(input("mode"));
             conn.execute(
                 "INSERT OR REPLACE INTO ado_watchers (workstream_id, subject, config_key, since) VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![id, subject, format!("{}|{branches}", mode.as_str()), since],
+                rusqlite::params![id, subject, format!("{}|{}", mode.as_str(), input("branches")), since],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -770,7 +810,7 @@ fn migrate_ado_in(
         conn.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))
             .map_err(|e| e.to_string())?;
     }
-    for key in ADO_SETTINGS {
+    for key in ADO_SETTINGS.into_iter().chain([ADO_RESTARTED]) {
         conn.execute("DELETE FROM settings WHERE key = ?1", [key])
             .map_err(|e| e.to_string())?;
     }
@@ -778,29 +818,31 @@ fn migrate_ado_in(
 }
 
 /// Every source's migration, at start: the sync server, then PR reviews, then
-/// ADO pipelines. A failure is logged and leaves the old configuration for
-/// the next start.
+/// ADO pipelines, each on its own. A failure leaves the old configuration for
+/// the next start, and the Inbox says so until then.
 pub fn migrate_all(conn: &Connection, home: &Path) {
-    match migrate_sync(conn, home) {
-        Ok(Some(id)) => eprintln!("[monitors] the sync monitor is now the Sync server thread {id}"),
-        Ok(None) => {}
-        Err(error) => eprintln!("[monitors] couldn't migrate the sync monitor: {error}"),
-    }
-    match migrate_pr(conn) {
-        Ok(made) if !made.is_empty() => eprintln!(
-            "[monitors] the PR inbox's repos are now PR reviews threads: {}",
-            made.join(", ")
+    let done: [(&str, Result<Vec<String>, String>); 3] = [
+        (
+            "Sync server",
+            migrate_sync(conn, home).map(|id| id.into_iter().collect()),
         ),
-        Ok(_) => {}
-        Err(error) => eprintln!("[monitors] couldn't migrate the PR inbox: {error}"),
-    }
-    match migrate_ado(conn, home) {
-        Ok(made) if !made.is_empty() => eprintln!(
-            "[monitors] the pipeline watches are now ADO pipeline watch threads: {}",
-            made.join(", ")
-        ),
-        Ok(_) => {}
-        Err(error) => eprintln!("[monitors] couldn't migrate the pipeline watches: {error}"),
+        ("PR reviews", migrate_pr(conn)),
+        ("ADO pipelines", migrate_ado(conn, home)),
+    ];
+    for (source, result) in done {
+        let problem = match result {
+            Ok(made) => {
+                if !made.is_empty() {
+                    eprintln!("[monitors] {source}: now threads: {}", made.join(", "));
+                }
+                None
+            }
+            Err(error) => {
+                eprintln!("[monitors] {source}: couldn't become threads: {error}");
+                Some(format!("Couldn't be moved to threads, so nothing is checked. Your settings are kept, and Workstreams tries again when it next starts. ({error})"))
+            }
+        };
+        crate::pr_inbox::note_problem(conn, source, "migration", problem.as_deref());
     }
 }
 
@@ -955,19 +997,74 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A database a build from before the conversion was one transaction left
-    /// right after the rename: it opens, and the poller sees the pipelines.
-    #[test]
-    fn a_conversion_left_right_after_the_rename_is_finished_when_the_database_opens() {
-        let dir = temp_dir();
-        let conn = legacy_db(&dir);
-        conn.execute_batch(
-            "DROP TABLE ado_pipelines; ALTER TABLE pipeline_watches RENAME TO ado_pipelines;",
+    /// Each ADO thread: name, paused, mode, branches, schedule, triage.
+    fn ado_threads(conn: &Connection) -> Vec<[String; 6]> {
+        conn.prepare(
+            "SELECT w.name, p.paused, p.config_json FROM workstreams w JOIN pipelines p ON p.workstream_id = w.id
+             JOIN topics t ON t.id = w.topic_id WHERE t.name = 'ADO pipelines' ORDER BY 1",
         )
-        .unwrap();
-        drop(conn);
-        let conn = crate::db::open_db(&dir.join("ws.db")).unwrap();
-        migrate_all(&conn, &dir);
+        .unwrap()
+        .query_map([], |r| {
+            let config: String = r.get(2)?;
+            let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+            let input = |id: &str| config["inputs"][id].as_str().unwrap_or("").to_string();
+            Ok([
+                r.get(0)?,
+                (r.get::<_, i64>(1)? == 1).to_string(),
+                input("mode"),
+                input("branches"),
+                input("schedule"),
+                input("triage"),
+            ])
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    /// A database a build from before the conversion was one transaction left
+    /// half done, right after the rename or with some threads made and not yet
+    /// configured: when it opens, the migration starts over, and every watch
+    /// has one thread with its settings.
+    #[test]
+    fn a_conversion_left_half_done_starts_over_and_every_watch_gets_its_settings() {
+        let complete = temp_dir();
+        let conn = legacy_db(&complete);
+        migrate_all(&conn, &complete);
+        let expected = ado_threads(&conn);
+        assert_eq!(expected.len(), 4);
+        for threads_made in [false, true] {
+            let dir = temp_dir();
+            let conn = legacy_db(&dir);
+            if threads_made {
+                // The threads were made with the template's defaults only.
+                let columns = columns_of(&conn, "ado_pipelines").unwrap();
+                assert!(columns.iter().any(|c| c == "subject"));
+                conn.execute_batch("CREATE TABLE kept AS SELECT * FROM pipeline_watches; UPDATE pipeline_watches SET mode='failures', branches='default', report_schedule=NULL, triage='on';")
+                    .unwrap();
+                migrate_ado(&conn, &dir).unwrap();
+                conn.execute_batch("DROP TABLE ado_pipelines; ALTER TABLE kept RENAME TO ado_pipelines; ALTER TABLE ado_pipelines ADD COLUMN subject TEXT;")
+                    .unwrap();
+                assert_ne!(ado_threads(&conn), expected);
+            } else {
+                conn.execute_batch("DROP TABLE ado_pipelines; ALTER TABLE pipeline_watches RENAME TO ado_pipelines;")
+                    .unwrap();
+            }
+            drop(conn);
+            for start in ["next", "second"] {
+                let conn = crate::db::open_db(&dir.join("ws.db")).unwrap();
+                migrate_all(&conn, &dir);
+                assert_eq!(ado_threads(&conn), expected, "{threads_made} {start}");
+                assert_eq!(setting(&conn, ADO_RESTARTED).unwrap(), None);
+                assert_eq!(crate::ado_monitor::watchers(&conn).unwrap().len(), 3);
+            }
+            half_done_subjects(&crate::db::open_db(&dir.join("ws.db")).unwrap());
+            std::fs::remove_dir_all(&dir).ok();
+        }
+        std::fs::remove_dir_all(&complete).ok();
+    }
+
+    fn half_done_subjects(conn: &Connection) {
         let subjects: Vec<String> = conn
             .prepare("SELECT subject FROM ado_pipelines ORDER BY 1")
             .unwrap()
@@ -984,8 +1081,39 @@ mod tests {
                 "skype/scc/34000"
             ]
         );
-        let columns = columns_of(&conn, "ado_pipelines").unwrap();
+        let columns = columns_of(conn, "ado_pipelines").unwrap();
         assert!(!columns.iter().any(|c| c == "mode" || c == "digest_since"));
+    }
+
+    /// ADO's migration failing leaves the other sources working, and the
+    /// Inbox says what is wrong until a later start gets it done.
+    #[test]
+    fn a_source_that_cannot_be_migrated_never_stops_the_others_and_says_so() {
+        let dir = temp_dir();
+        let conn = legacy_db(&dir);
+        conn.execute_batch("CREATE TRIGGER boom BEFORE INSERT ON ado_watchers BEGIN SELECT RAISE(ABORT, 'no room'); END;")
+            .unwrap();
+        // As on a database that never had it.
+        conn.execute_batch("DROP TABLE ado_pipelines;").unwrap();
+        drop(conn);
+        let conn = crate::db::open_db(&dir.join("ws.db")).unwrap();
+        migrate_all(&conn, &dir);
+        assert_eq!(crate::pr_inbox::targets(&conn).unwrap().len(), 2);
+        assert_eq!(crate::pipeline_inbox::targets(&conn).unwrap().len(), 0);
+        crate::inbox_retention::expire(&conn, "2026-12-29T00:00:00Z").unwrap();
+        crate::inbox_mute::mute(&conn, None).unwrap();
+        crate::inbox_mute::unmute(&conn).unwrap();
+        let inbox = crate::pr_inbox::snapshot(&conn).unwrap();
+        assert_eq!(inbox.items.len(), 1);
+        let [problem] = inbox.problems.as_slice() else {
+            panic!("{:?}", inbox.problems);
+        };
+        assert_eq!(problem.source, "ADO pipelines");
+        assert!(problem.message.contains("no room"), "{}", problem.message);
+        conn.execute_batch("DROP TRIGGER boom").unwrap();
+        migrate_all(&conn, &dir);
+        assert_eq!(ado_threads(&conn).len(), 4);
+        assert_eq!(crate::pr_inbox::snapshot(&conn).unwrap().problems, []);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1567,6 +1695,7 @@ mod tests {
             Path::new("/nonexistent"),
             &target,
             &runs,
+            None,
             "2026-12-23",
             &mut vec![],
         )
@@ -1599,6 +1728,7 @@ mod tests {
             Path::new("/nonexistent"),
             &target,
             &listed,
+            None,
             "2026-12-23",
             &mut vec![],
         )

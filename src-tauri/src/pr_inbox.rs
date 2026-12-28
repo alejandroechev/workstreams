@@ -323,8 +323,52 @@ pub struct RepoStatus {
     pub workstream_id: Option<String>,
 }
 
+/// Why one of the Inbox's sources isn't working; the others go on.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct InboxProblem {
+    pub source: String,
+    pub message: String,
+}
+
+const PROBLEM_KEY: &str = "monitors.problem.";
+
+/// Keeps (or, with None, clears) what is wrong with a source, at one point of
+/// its work (`at`: its migration, its poll), for the Inbox to show.
+pub fn note_problem(db: &Connection, source: &str, at: &str, message: Option<&str>) {
+    let key = format!("{PROBLEM_KEY}{at}.{source}");
+    let saved = match message {
+        Some(message) => db.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value",
+            [&key, message],
+        ),
+        None => db.execute("DELETE FROM settings WHERE key=?1", [&key]),
+    };
+    if let Err(error) = saved {
+        eprintln!("[inbox] couldn't note a problem of {source}: {error}");
+    }
+}
+
+fn problems(db: &Connection) -> Result<Vec<InboxProblem>, String> {
+    db.prepare("SELECT key, value FROM settings WHERE substr(key, 1, length(?1))=?1 ORDER BY key")
+        .and_then(|mut s| {
+            s.query_map([PROBLEM_KEY], |r| {
+                let key: String = r.get(0)?;
+                Ok(InboxProblem {
+                    source: key.rsplit('.').next().unwrap_or_default().to_string(),
+                    message: r.get(1)?,
+                })
+            })?
+            .collect()
+        })
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct InboxSnapshot {
+    /// The sources that aren't working, with why.
+    #[serde(default)]
+    pub problems: Vec<InboxProblem>,
     pub items: Vec<InboxItem>,
     pub repos: Vec<RepoStatus>,
     /// Pipelines ADO pipeline watch threads watch, as the poller last saw
@@ -420,6 +464,97 @@ pub fn targets(db: &Connection) -> Result<Vec<Target>, String> {
     Ok(found)
 }
 
+/// A PR reviews thread was made, paused, resumed, archived, restored, or its
+/// trigger, repository or roles changed at `at`, in the caller's transaction:
+/// it takes only what happens from then on in the roles it didn't watch
+/// before (`pr_watchers`). Other threads on the repository keep theirs.
+pub fn watch_changed(db: &Connection, workstream: &str, at: &str) -> Result<(), String> {
+    let err = |e: rusqlite::Error| e.to_string();
+    let now = threads(db)?
+        .into_iter()
+        .find(|(ws, _, mode)| ws == workstream && *mode != WatchMode::Off);
+    let Some((_, project, mode)) = now else {
+        return db
+            .execute(
+                "DELETE FROM pr_watchers WHERE workstream_id=?1",
+                [workstream],
+            )
+            .map(|_| ())
+            .map_err(err);
+    };
+    let before: Option<(String, WatchMode, WatchedSince)> = db
+        .query_row(
+            "SELECT project_id, mode, reviewer_since, author_since FROM pr_watchers WHERE workstream_id=?1",
+            [workstream],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    WatchMode::parse(&r.get::<_, String>(1)?).unwrap_or(WatchMode::Off),
+                    WatchedSince {
+                        reviewer: r.get(2)?,
+                        author: r.get(3)?,
+                    },
+                ))
+            },
+        )
+        .optional()
+        .map_err(err)?;
+    let since = |role: PrRole| match &before {
+        Some((old, watched, since)) if *old == project && watched.watches(role) => {
+            since.of(role).map(str::to_string)
+        }
+        _ => Some(at.to_string()),
+    };
+    db.execute(
+        "INSERT OR REPLACE INTO pr_watchers (workstream_id, project_id, mode, reviewer_since, author_since)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            workstream,
+            project,
+            mode.as_str(),
+            since(PrRole::Reviewer),
+            since(PrRole::Author)
+        ],
+    )
+    .map(|_| ())
+    .map_err(err)
+}
+
+/// Since when a thread watches each role; None: from before this was kept.
+#[derive(Default)]
+struct WatchedSince {
+    reviewer: Option<String>,
+    author: Option<String>,
+}
+
+impl WatchedSince {
+    fn of(&self, role: PrRole) -> Option<&str> {
+        match role {
+            PrRole::Reviewer => self.reviewer.as_deref(),
+            PrRole::Author => self.author.as_deref(),
+        }
+    }
+}
+
+fn watched_since(
+    db: &Connection,
+) -> Result<std::collections::HashMap<String, WatchedSince>, String> {
+    db.prepare("SELECT workstream_id, reviewer_since, author_since FROM pr_watchers")
+        .and_then(|mut s| {
+            s.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    WatchedSince {
+                        reviewer: r.get(1)?,
+                        author: r.get(2)?,
+                    },
+                ))
+            })?
+            .collect()
+        })
+        .map_err(|e| e.to_string())
+}
+
 /// A poll's result is kept only while its repo is still watched as it was.
 fn still_current(db: &Connection, target: &Target) -> Result<bool, String> {
     Ok(targets(db)?.contains(target))
@@ -479,9 +614,22 @@ pub struct Found {
     pub is_read: bool,
     /// What the PR is to me: a thread takes only the roles it watches.
     pub roles: Vec<PrRole>,
+    /// It happened after this: a comment's own time, else when what changed
+    /// was last read.
+    pub after: Option<String>,
 }
 
 impl Found {
+    /// Whether it happened while a thread that watches since `since` did. What
+    /// has no time of its own, and may be from before, isn't.
+    fn while_watched(&self, since: Option<&str>) -> bool {
+        let time = |at: Option<&str>| at.and_then(crate::pipeline_digest::parse_time);
+        match (time(self.after.as_deref()), time(since)) {
+            (Some(after), Some(since)) => after > since,
+            _ => true,
+        }
+    }
+
     /// The event's retention key, which a thread dedups on.
     pub fn key(&self) -> String {
         crate::inbox_retention::pr_key(
@@ -523,9 +671,11 @@ fn record_event(
     dedupe_key: &str,
     summary: &str,
     rule: (&str, &str),
+    after: Option<&str>,
 ) -> Result<(), String> {
     record_event_read(
-        tx, found, target, source, identity, pr, url, kind, dedupe_key, summary, rule, false, false,
+        tx, found, target, source, identity, pr, url, kind, dedupe_key, summary, rule, after,
+        false, false,
     )
 }
 
@@ -543,6 +693,7 @@ fn record_event_read(
     dedupe_key: &str,
     summary: &str,
     rule: (&str, &str),
+    after: Option<&str>,
     is_read: bool,
     all_muted: bool,
 ) -> Result<(), String> {
@@ -578,6 +729,7 @@ fn record_event_read(
         outcome: outcome.to_string(),
         is_read,
         roles: pr.roles(),
+        after: after.map(str::to_string),
     });
     Ok(())
 }
@@ -585,8 +737,8 @@ fn record_event_read(
 /// Queues the events a poll found, as one batch, for their repo's PR reviews
 /// threads, each as a `pr_event` (the key a thread dedups on is the event's
 /// retention key), and records each in the Inbox's Pull requests section when
-/// a thread took it: a thread takes the roles its `watch` input names, and
-/// nothing its settings mute (`kind:subject:outcome`, see [`mute_key`]). In
+/// a thread took it: a thread takes the roles its `watch` input names, from
+/// when it began to watch them (`pr_watchers`), and nothing its settings mute (`kind:subject:outcome`, see [`mute_key`]). In
 /// the caller's transaction.
 fn record_found(
     db: &Connection,
@@ -609,15 +761,17 @@ fn record_found(
             at: crate::pipelines::now_ms(),
         })
         .collect();
-    let roles: std::collections::HashMap<String, &[PrRole]> = found
-        .iter()
-        .map(|f| (f.key(), f.roles.as_slice()))
-        .collect();
+    let by_key: std::collections::HashMap<String, &Found> =
+        found.iter().map(|f| (f.key(), f)).collect();
+    let since = watched_since(db)?;
     let delivery = crate::pipeline_events::queue_batch(db, &events, &|thread, event| {
         let watch = watch_of(thread);
-        roles
-            .get(&event.dedup_key)
-            .is_some_and(|roles| roles.iter().any(|role| watch.watches(*role)))
+        let since = since.get(&thread.workstream_id);
+        by_key.get(&event.dedup_key).is_some_and(|f| {
+            f.roles.iter().any(|role| {
+                watch.watches(*role) && f.while_watched(since.and_then(|s| s.of(*role)))
+            })
+        })
     })?;
     for f in found.iter().filter(|f| delivery.has(f.key().trim())) {
         db.execute(
@@ -796,6 +950,7 @@ pub(crate) fn apply_snapshot(
                     "",
                     "Assigned to you as reviewer",
                     (&pr.author, ""),
+                    last_checked.as_deref(),
                 )?;
             }
         } else {
@@ -823,8 +978,10 @@ pub(crate) fn apply_snapshot(
             last_seen: None,
             last_deep: None,
         });
-        let rebaseline_seen = stale(previous.last_seen.as_deref().or(last_checked.as_deref()))?;
-        let rebaseline_deep = stale(previous.last_deep.as_deref().or(last_checked.as_deref()))?;
+        let last_seen = previous.last_seen.as_deref().or(last_checked.as_deref());
+        let last_deep = previous.last_deep.as_deref().or(last_checked.as_deref());
+        let rebaseline_seen = stale(last_seen)?;
+        let rebaseline_deep = stale(last_deep)?;
         tx.execute(
             "UPDATE pr_inbox_seen SET last_seen=strftime('%Y-%m-%dT%H:%M:%fZ','now')
             WHERE project_id=?1 AND source=?2 AND identity=?3 AND pr_id=?4",
@@ -855,6 +1012,7 @@ pub(crate) fn apply_snapshot(
                 &pr.status,
                 summary,
                 (&pr.author, &outcome),
+                last_seen,
             )?;
         }
 
@@ -910,6 +1068,7 @@ pub(crate) fn apply_snapshot(
                         &format!("{}:{}", comment.thread_id, comment.id),
                         &format!("{} commented: {}", comment.author, excerpt(&comment.text)),
                         (&comment.author, ""),
+                        Some(&comment.published_at),
                         closed_quickly,
                         muted,
                     )?;
@@ -964,6 +1123,7 @@ pub(crate) fn apply_snapshot(
                     &format!("{key}:{}", vote.vote),
                     &format!("{} {}", vote.reviewer, vote_label(vote.vote)),
                     (&vote.reviewer, &vote.vote.to_string()),
+                    last_deep,
                 )?;
             }
             for policy in &detail.policies {
@@ -990,6 +1150,7 @@ pub(crate) fn apply_snapshot(
                     &format!("{}:{}", policy.id, policy.status),
                     &format!("{} {}", policy.name, policy_label(&policy.status)),
                     (&policy.name, &policy.status.to_ascii_lowercase()),
+                    last_deep,
                 )?;
             }
         }
@@ -1283,7 +1444,44 @@ pub fn repos(db: &Connection) -> Result<Vec<RepoStatus>, String> {
     Ok(repos)
 }
 
+/// The Inbox. A source that can't be read is left empty and named in
+/// `problems`; it never empties the others.
 pub fn snapshot(db: &Connection) -> Result<InboxSnapshot, String> {
+    fn or_problem<T: Default>(
+        problems: &mut Vec<InboxProblem>,
+        source: &str,
+        part: Result<T, String>,
+    ) -> T {
+        part.unwrap_or_else(|error| {
+            if !problems.iter().any(|p| p.source == source) {
+                problems.push(InboxProblem {
+                    source: source.into(),
+                    message: format!("Couldn't be read: {error}"),
+                });
+            }
+            T::default()
+        })
+    }
+    const PRS: &str = "PR reviews";
+    const ADO: &str = "ADO pipelines";
+    let mut found = problems(db).unwrap_or_default();
+    let problems = &mut found;
+    let mut snapshot = InboxSnapshot {
+        items: or_problem(problems, PRS, items(db)),
+        repos: or_problem(problems, PRS, repos(db)),
+        pipelines: or_problem(problems, ADO, crate::pipeline_inbox::list(db)),
+        pipeline_items: or_problem(problems, ADO, crate::pipeline_inbox::items(db)),
+        agent_messages: or_problem(problems, "Agent messages", crate::inbox_messages::list(db)),
+        pipeline_digests: or_problem(problems, ADO, crate::pipeline_digest::digests(db)),
+        pipeline_triages: or_problem(problems, ADO, crate::pipeline_triage::entries(db)),
+        mute: or_problem(problems, "Mute all", crate::inbox_mute::state(db)),
+        problems: vec![],
+    };
+    snapshot.problems = found;
+    Ok(snapshot)
+}
+
+fn items(db: &Connection) -> Result<Vec<InboxItem>, String> {
     let mut stmt = db
         .prepare(
             "SELECT e.id,e.project_id,p.name,e.pr_id,e.kind,e.title,e.author,e.summary,
@@ -1294,7 +1492,7 @@ pub fn snapshot(db: &Connection) -> Result<InboxSnapshot, String> {
         ORDER BY e.created_at DESC,e.pr_id DESC,e.rowid DESC",
         )
         .map_err(|e| e.to_string())?;
-    let items = stmt
+    let rows = stmt
         .query_map([], |r| {
             Ok(InboxItem {
                 id: r.get(0)?,
@@ -1312,20 +1510,9 @@ pub fn snapshot(db: &Connection) -> Result<InboxSnapshot, String> {
                 outcome: r.get(12)?,
             })
         })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    let repos = repos(db)?;
-    Ok(InboxSnapshot {
-        items,
-        repos,
-        pipelines: crate::pipeline_inbox::list(db)?,
-        pipeline_items: crate::pipeline_inbox::items(db)?,
-        agent_messages: crate::inbox_messages::list(db)?,
-        pipeline_digests: crate::pipeline_digest::digests(db)?,
-        pipeline_triages: crate::pipeline_triage::entries(db)?,
-        mute: crate::inbox_mute::state(db)?,
-    })
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) trait JsonTransport {
@@ -1935,10 +2122,26 @@ impl InboxPoller {
             let mut last = Instant::now() - poll_interval;
             let mut previous = Vec::new();
             loop {
-                let selected = db
-                    .lock()
-                    .map_err(|e| e.to_string())
-                    .and_then(|db| Ok((targets(&db)?, crate::pipeline_inbox::targets(&db)?)));
+                // Each source on its own: one that can't be read says so in the
+                // Inbox, and the other is still polled.
+                let selected = db.lock().map_err(|e| e.to_string()).map(|db| {
+                    fn read<T>(
+                        db: &Connection,
+                        source: &str,
+                        found: Result<Vec<T>, String>,
+                    ) -> Vec<T> {
+                        let problem = found
+                            .as_ref()
+                            .err()
+                            .map(|error| format!("Couldn't be checked: {error}"));
+                        note_problem(db, source, "poll", problem.as_deref());
+                        found.unwrap_or_default()
+                    }
+                    (
+                        read(&db, "PR reviews", targets(&db)),
+                        read(&db, "ADO pipelines", crate::pipeline_inbox::targets(&db)),
+                    )
+                });
                 match selected {
                     Ok((selected, pipelines)) => {
                         let fingerprint: Vec<_> = selected
@@ -2027,7 +2230,9 @@ impl InboxPoller {
                 // startup saw.
                 let mut notices = vec![];
                 let reported = db.lock().map_err(|e| e.to_string()).and_then(|db| {
-                    crate::inbox_mute::state(&db)?;
+                    if let Err(error) = crate::inbox_mute::state(&db) {
+                        eprintln!("[inbox] Could not lift a mute: {error}");
+                    }
                     crate::pipeline_digest::run_due(
                         &db,
                         &session_root,
@@ -2645,6 +2850,12 @@ mod tests {
                 .insert("watch".into(), mode.as_str().to_string());
         }
         crate::pipelines::set_config(db, &id, &config)?;
+        // As if it had always watched: these tests are set in the past.
+        db.execute(
+            "UPDATE pr_watchers SET reviewer_since=NULL, author_since=NULL",
+            [],
+        )
+        .unwrap();
         db.execute(
             "UPDATE pipelines SET paused = ?2 WHERE workstream_id = ?1",
             params![id, mode == WatchMode::Off],
@@ -3545,6 +3756,128 @@ mod tests {
             recorded,
             [("assigned".to_string(), 1), ("assigned".to_string(), 2)]
         );
+    }
+
+    /// Each thread takes what happened while it watched, whichever other
+    /// thread kept the repository polled, and a change with no time of its
+    /// own that may be from before is left out.
+    #[test]
+    fn a_thread_paused_between_polls_gets_nothing_from_the_pause() {
+        let mut db = db();
+        configure(&db, "p", WatchMode::Both).unwrap();
+        crate::ado_monitor::tests::copy_thread(&db, "thread-p", "other");
+        let target = targets(&db).unwrap().remove(0);
+        let ms = |at: &str| {
+            crate::pipeline_digest::parse_time(at)
+                .unwrap()
+                .timestamp_millis()
+        };
+        let detail = |comments: Vec<PrComment>, vote: i64| {
+            with_detail(
+                pr(1),
+                PrDetail {
+                    comments,
+                    votes: vec![PrVote {
+                        reviewer_id: "r".into(),
+                        reviewer: "Rev".into(),
+                        vote,
+                    }],
+                    ..Default::default()
+                },
+            )
+        };
+        apply(&mut db, &target, "me", &[detail(vec![], 0)]).unwrap();
+        db.execute_batch("UPDATE pr_inbox_seen SET last_deep='2026-03-02T10:00:00.000Z'")
+            .unwrap();
+        let pause = |paused: bool, at: &str| {
+            crate::pipeline_schedule::set_paused(&db, "thread-p", paused, ms(at)).unwrap()
+        };
+        pause(true, "2026-03-02T10:01:00Z");
+        pause(false, "2026-03-02T10:03:00Z");
+        let seen = [
+            comment(1, 1, "dev", "2026-03-02T10:02:00Z"),
+            comment(1, 2, "dev", "2026-03-02T10:04:00Z"),
+        ];
+        apply(&mut db, &target, "me", &[detail(seen.to_vec(), 10)]).unwrap();
+        let took = |db: &Connection, ws: &str| {
+            let mut all: Vec<String> = crate::pipeline_events::events(db, ws, 9)
+                .unwrap()
+                .iter()
+                .map(|e| e.payload["detail"].as_str().unwrap().to_string())
+                .collect();
+            all.sort();
+            all
+        };
+        assert_eq!(took(&db, "thread-p"), ["dev display commented: Comment 2"]);
+        assert_eq!(took(&db, "other").len(), 3);
+        // Its other settings leave what it takes alone; a new role starts now.
+        let since = |db: &Connection| -> (Option<String>, Option<String>) {
+            db.query_row(
+                "SELECT reviewer_since, author_since FROM pr_watchers WHERE workstream_id='thread-p'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let mut config = crate::pipelines::pipeline(&db, "thread-p")
+            .unwrap()
+            .unwrap()
+            .config;
+        for (watch, at) in [
+            ("reviewer", "2026-03-02T11:00:00Z"),
+            ("both", "2026-03-02T12:00:00Z"),
+        ] {
+            config.inputs.insert("watch".into(), watch.into());
+            crate::pipelines::set_config_at(&db, "thread-p", &config, ms(at)).unwrap();
+        }
+        assert_eq!(
+            since(&db),
+            (
+                Some("2026-03-02T10:03:00.000Z".into()),
+                Some("2026-03-02T12:00:00.000Z".into())
+            )
+        );
+    }
+
+    /// A source that can't be read says so in the Inbox, and the other is
+    /// still listed and polled.
+    #[test]
+    fn a_source_that_cannot_be_read_never_empties_or_stops_the_other() {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+        struct Quiet;
+        impl JsonTransport for Quiet {
+            fn get(&self, url: reqwest::Url) -> Result<serde_json::Value, String> {
+                if url.path().ends_with("connectionData") {
+                    Ok(json!({"authenticatedUser":{"id":"me"}}))
+                } else {
+                    Ok(json!({"value":[]}))
+                }
+            }
+        }
+        let db = db();
+        configure(&db, "p", WatchMode::Reviewer).unwrap();
+        db.execute_batch("ALTER TABLE ado_pipelines RENAME TO elsewhere;")
+            .unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let _poller = InboxPoller::start_with(
+            Arc::clone(&db),
+            std::path::PathBuf::from("/nonexistent"),
+            || Ok(Quiet),
+            Duration::from_secs(60),
+            Duration::from_millis(5),
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let inbox = snapshot(&db.lock().unwrap()).unwrap();
+            if inbox.repos[0].last_checked.is_some() {
+                assert_eq!(inbox.problems[0].source, "ADO pipelines");
+                assert!(inbox.problems[0].message.starts_with("Couldn't be checked"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "the repository wasn't polled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The app closing (or a write failing) between a poll's state and its

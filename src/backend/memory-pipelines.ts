@@ -46,6 +46,7 @@ import {
   EVENT_SOURCES,
   normalizeConfig,
   normalizeSubject,
+  noStepRuns,
   isMuted,
   render,
   stepLabel,
@@ -114,6 +115,8 @@ export interface PipelineHost {
   projectName?(id: string): string | null;
   /** Mute all (ADR 045). */
   muted?(): boolean;
+  /** What a thread watches may have changed now (`pipeline_events::watching_changed`). */
+  watchingChanged?(workstreamId: string): void;
   emit(event: string, payload: unknown): void;
   /** A prompt step's notice with `entry: "triage"`: the Inbox's triage entry (`ado_monitor::post_triage`). */
   postTriage?(run: PipelineRun, step: TemplateStep, answer: string): Promise<void>;
@@ -332,6 +335,15 @@ export class MemoryPipelines implements PipelinesPort {
     return this.monitorEvents.some((e) => e.workstreamId === workstreamId && e.dedupKey === dedupKey);
   }
 
+  /** Whether a thread has yet to run an event with this key, or a run with it isn't over. */
+  awaitsEvent(dedupKey: string): boolean {
+    return this.monitorEvents.some((e) => {
+      if (e.dedupKey !== dedupKey || e.skipped) return false;
+      const run = e.runId ? this.runsById.get(e.runId) : undefined;
+      return !e.runId || (!!run && run.status !== "done" && run.status !== "stopped");
+    });
+  }
+
   /** A thread's events, newest first. */
   async events(workstreamId: string): Promise<StoredMonitorEvent[]> {
     return structuredClone(this.monitorEvents.filter((e) => e.workstreamId === workstreamId).sort((a, b) => b.id - a.id).slice(0, 50));
@@ -451,6 +463,7 @@ export class MemoryPipelines implements PipelinesPort {
       });
     }
     this.skipOtherSubjects(workstreamId, config);
+    this.host.watchingChanged?.(workstreamId);
     // A monitor thread's mutes or thresholds are read by its source at once (`pipeline_set_settings`).
     this.host.emit("state-changed", { entity: "workstream", id: workstreamId, action: "updated" });
   }
@@ -478,6 +491,7 @@ export class MemoryPipelines implements PipelinesPort {
     }
     const now = Date.now();
     Object.assign(p, { frequency, nextRunAt: frequency ? nextRunAfter(frequency, now, now) : null, paused: false, failures: 0, revision: p.revision + 1 });
+    this.host.watchingChanged?.(workstreamId);
     this.host.emit("state-changed", { entity: "workstream", id: workstreamId, action: "updated" });
     return structuredClone(p);
   }
@@ -494,6 +508,7 @@ export class MemoryPipelines implements PipelinesPort {
     // A monitor or schedule that was paused stays paused on the same template.
     const p = this.settingsByWs.get(workstreamId)!;
     p.paused = !!before?.paused && !!(before.frequency || before.config.trigger) && !!(frequency || config.trigger) && before.config.template.id === config.template.id;
+    this.host.watchingChanged?.(workstreamId);
     return structuredClone(p);
   }
 
@@ -519,6 +534,7 @@ export class MemoryPipelines implements PipelinesPort {
     p.paused = paused;
     if (!paused) p.failures = 0;
     p.revision += 1;
+    this.host.watchingChanged?.(workstreamId);
     this.host.emit("state-changed", { entity: "workstream", id: workstreamId, action: "updated" });
   }
 
@@ -672,8 +688,14 @@ export class MemoryPipelines implements PipelinesPort {
   }
   updateConfig(id: string, next: PipelineConfig) {
     return this.act(id, (run) => {
-      const config = { ...structuredClone(next), template: run.config.template, inputs: run.config.inputs, name: run.config.name, batch: run.config.batch };
+      const idle = noStepRuns(next);
+      if (idle) throw new Error(idle);
+      const { template, inputs, name, batch, trigger, skip } = run.config;
+      const config = { ...structuredClone(next), template, inputs, name, batch, trigger };
       if (!config.batch) delete config.batch;
+      if (!config.trigger) delete config.trigger;
+      // Steps left out with inputs this run doesn't have: it keeps its own.
+      if (noStepRuns(config)) config.skip = skip;
       const problems = validateConfig(config);
       if (problems.length > 0) throw new Error(problems.join(" "));
       const step = run.engine.running?.step ?? run.engine.gate?.step ?? "";

@@ -179,11 +179,18 @@ fn lift_inside(db: &Connection, was: &MuteState, at: DateTime<Utc>) -> Result<()
         .map_err(|e| e.to_string())?;
         db.execute("DELETE FROM settings WHERE key=?1", [SINCE_KEY])
             .map_err(|e| e.to_string())?;
-        db.execute(
-            "UPDATE ado_pipelines SET notify_after=?1 WHERE julianday(notify_after) < julianday(?1)",
-            [&at],
-        )
-        .map_err(|e| e.to_string())?;
+        // The old watches too, when they are still to become threads.
+        let mut tables = vec!["ado_pipelines"];
+        if crate::ado_monitor::unconverted(db)? {
+            tables.push("pipeline_watches");
+        }
+        for table in tables {
+            db.execute(
+                &format!("UPDATE {table} SET notify_after=?1 WHERE julianday(notify_after) < julianday(?1)"),
+                [&at],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         // Each open report window restarts; the quiet period leaves out what
         // finished before.
         db.execute(

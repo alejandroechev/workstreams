@@ -396,12 +396,21 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             seen_at TEXT NOT NULL,
             PRIMARY KEY (watch_id, run_id)
         );
-        -- The runs each report lists, with the result it counted.
+        -- The runs each report lists, as they were when it was made: a retry
+        -- changes the kept run above, never a report. Only a step still being
+        -- fetched then is filled in, once.
         CREATE TABLE IF NOT EXISTS pipeline_digest_members (
             digest_id TEXT NOT NULL,
             watch_id TEXT NOT NULL,
             run_id INTEGER NOT NULL,
+            run_number TEXT NOT NULL,
             result TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            trigger_label TEXT NOT NULL,
+            finished_at TEXT NOT NULL,
+            commit_sha TEXT NOT NULL DEFAULT '',
+            step TEXT,
+            step_state TEXT NOT NULL DEFAULT 'none',
             PRIMARY KEY (digest_id, run_id)
         );
         CREATE INDEX IF NOT EXISTS pipeline_digest_members_run_idx ON pipeline_digest_members (watch_id, run_id);
@@ -723,6 +732,10 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     }
 
     migrate_pr_inbox_events(conn)?;
+    // A conversion to monitor threads an older build left half done starts over.
+    if let Err(error) = crate::monitor_migration::undo_half_conversion(conn) {
+        eprintln!("[monitors] couldn't restart converting the pipelines: {error}");
+    }
     // Daily failures becomes Failure report, once (ADR 047); only a database
     // from before monitor threads still has pipeline watches to move.
     if table_exists(conn, "pipeline_watches") {
@@ -735,48 +748,47 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             }
             Err(error) => eprintln!("[pipeline-digest] couldn't migrate Daily failures: {error}"),
         }
-    } else {
-        // The ADO poller's state per watched pipeline (monitors as pipelines):
-        // which ADO pipeline (`subject`, as its threads name it), the last run
-        // seen, the quiet period (`notify_after`: runs that finished before it
-        // never notify) and how far back its runs are known. Which
-        // pipelines are watched, and how, is the ADO pipeline watch threads'
-        // business.
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS ado_pipelines (
-                id TEXT PRIMARY KEY,
-                organization TEXT NOT NULL,
-                project_id TEXT NOT NULL,
-                project_name TEXT NOT NULL,
-                definition_id INTEGER NOT NULL,
-                name TEXT NOT NULL,
-                revision INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                notify_after TEXT NOT NULL,
-                last_run_id INTEGER,
-                last_run_number TEXT,
-                last_result TEXT,
-                last_finished_at TEXT,
-                last_checked TEXT,
-                error TEXT,
-                ado_repo TEXT,
-                repo_backfilled INTEGER NOT NULL DEFAULT 0,
-                default_branch TEXT,
-                default_branch_checked INTEGER NOT NULL DEFAULT 0,
-                default_branch_version INTEGER NOT NULL DEFAULT 0,
-                covered_back_to TEXT,
-                covered_at TEXT,
-                subject TEXT,
-                UNIQUE(organization COLLATE NOCASE, project_id COLLATE NOCASE, definition_id)
-            );",
-        )?;
-        if let Err(error) = crate::monitor_migration::repair_ado_pipelines(conn) {
-            eprintln!("[monitors] couldn't finish converting the pipelines: {error}");
-        }
-        conn.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS ado_pipelines_subject_idx ON ado_pipelines (subject);",
-        )?;
     }
+    // The ADO poller's state per watched pipeline (monitors as pipelines):
+    // which ADO pipeline (`subject`, as its threads name it), the last run
+    // seen, the quiet period (`notify_after`: runs that finished before it
+    // never notify) and how far back its runs are known. Which
+    // pipelines are watched, and how, is the ADO pipeline watch threads'
+    // business.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ado_pipelines (
+            id TEXT PRIMARY KEY,
+            organization TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            project_name TEXT NOT NULL,
+            definition_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            notify_after TEXT NOT NULL,
+            last_run_id INTEGER,
+            last_run_number TEXT,
+            last_result TEXT,
+            last_finished_at TEXT,
+            last_checked TEXT,
+            error TEXT,
+            ado_repo TEXT,
+            repo_backfilled INTEGER NOT NULL DEFAULT 0,
+            default_branch TEXT,
+            default_branch_checked INTEGER NOT NULL DEFAULT 0,
+            default_branch_version INTEGER NOT NULL DEFAULT 0,
+            covered_back_to TEXT,
+            covered_at TEXT,
+            subject TEXT,
+            UNIQUE(organization COLLATE NOCASE, project_id COLLATE NOCASE, definition_id)
+        );",
+    )?;
+    if let Err(error) = crate::monitor_migration::settle_subjects(conn) {
+        eprintln!("[monitors] couldn't settle the pipelines' subjects: {error}");
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ado_pipelines_subject_idx ON ado_pipelines (subject);",
+    )?;
     // Each ADO pipeline watch thread as the poller last saw it: its mode and
     // branches (`config_key`), since when it takes runs (`since`, reset when
     // they change or it is resumed), so it never replays older runs, and for a
@@ -788,6 +800,17 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             config_key TEXT NOT NULL,
             since TEXT NOT NULL,
             report_since TEXT
+        );",
+    )?;
+    // Each PR reviews thread that watches, and since when it takes events of
+    // each role (`pr_inbox::watch_changed`).
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pr_watchers (
+            workstream_id TEXT PRIMARY KEY REFERENCES workstreams(id) ON DELETE CASCADE,
+            project_id TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            reviewer_since TEXT,
+            author_since TEXT
         );",
     )?;
     // A table from before reports were per thread; it errors when it is there.

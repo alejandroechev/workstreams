@@ -364,6 +364,16 @@ fn runtime(
     clock: Arc<dyn Clock>,
     root: PathBuf,
 ) -> (Arc<Mutex<Connection>>, Arc<Runtime>) {
+    runtime_placing(conn, launcher, clock, root, Arc::new(|_, _, _, _| None))
+}
+
+fn runtime_placing(
+    conn: Connection,
+    launcher: Arc<dyn Launcher>,
+    clock: Arc<dyn Clock>,
+    root: PathBuf,
+    prepare: Arc<pipelines::PrepareFn>,
+) -> (Arc<Mutex<Connection>>, Arc<Runtime>) {
     let db = Arc::new(Mutex::new(conn));
     let runtime = Runtime::new(
         Arc::clone(&db),
@@ -377,7 +387,7 @@ fn runtime(
             release: Arc::new(|_| {}),
             todos: Arc::new(|_| vec![]),
             busy: Arc::new(|_| false),
-            prepare: Arc::new(|_, _, _| None),
+            prepare,
         },
     );
     (db, runtime)
@@ -602,8 +612,39 @@ mod process {
         }
     }
 
+    /// Placing the turn is on the step's clock: one that takes all of it
+    /// leaves no turn to launch.
     #[test]
-    fn a_step_that_runs_past_its_threads_timeout_is_stopped_and_the_run_fails() {
+    fn placing_a_turn_uses_up_its_steps_timeout() {
+        let (db, runtime, run, root, launcher) = {
+            let (conn, run, root) = one_minute_run();
+            let launcher = Arc::new(Counting(Default::default()));
+            let (db, runtime) = runtime_placing(
+                conn,
+                launcher.clone(),
+                Arc::new(Fast(std::time::Instant::now())),
+                root.clone(),
+                Arc::new(|_, _, _, placing| {
+                    assert!(placing.deadline > std::time::Instant::now());
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    None
+                }),
+            );
+            (db, runtime, run, root, launcher)
+        };
+        runtime.kick(&run);
+        assert_eq!(wait_until(&db, &runtime, &run, "failed"), "failed");
+        let stored = pipelines::get(&db.lock().unwrap(), &run).unwrap().unwrap();
+        assert_eq!(
+            stored.engine.gate.unwrap().text,
+            pipelines::timed_out_text(1)
+        );
+        assert_eq!(launcher.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A triage run just started, whose steps may take a minute.
+    fn one_minute_run() -> (Connection, String, PathBuf) {
         let conn = db();
         let root = temp_root();
         let mut config = thread(&conn, "x", "ado-pipeline-watch", &[("pipeline", X)]);
@@ -627,6 +668,12 @@ mod process {
         .unwrap()
         .started
         .remove(0);
+        (conn, run, root)
+    }
+
+    #[test]
+    fn a_step_that_runs_past_its_threads_timeout_is_stopped_and_the_run_fails() {
+        let (conn, run, root) = one_minute_run();
         let (db, runtime) = runtime(
             conn,
             Arc::new(Says("hang")),
@@ -1141,5 +1188,64 @@ fn a_monitors_notice_is_not_sent_to_the_phone_while_the_inbox_is_muted() {
     let conn = db.lock().unwrap();
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM agent_messages"), 0);
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM companion_messages"), 0);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// One thread that can't be read never holds back the others' events, and
+/// every run that was started is returned, so it is driven.
+#[test]
+fn a_broken_thread_never_holds_back_the_others_or_the_runs_already_started() {
+    let conn = db();
+    let root = temp_root();
+    for id in ["a", "b", "c"] {
+        thread(&conn, id, "pr-reviews", &[("repository", id)]);
+        conn.execute(
+            "UPDATE workstreams SET mode = 'conversation' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        deliver_event(&conn, &root, &pr_event(id, "c1", T0), &mut vec![]).unwrap();
+    }
+    conn.execute("UPDATE workstreams SET mode = 'pipeline'", [])
+        .unwrap();
+    conn.execute(
+        "UPDATE monitor_events SET title = x'ff' WHERE workstream_id = 'b'",
+        [],
+    )
+    .unwrap();
+    let mut notices = vec![];
+    let started =
+        crate::pipeline_schedule::tick(&conn, &root, T0 + 1, None, &|_| false, &mut notices)
+            .unwrap();
+    assert_eq!(started.len(), 2);
+    assert_eq!((runs(&conn, "a").len(), runs(&conn, "c").len()), (1, 1));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// A scheduled run that started is driven even when its schedule couldn't be
+/// saved, and the other schedules go on.
+#[test]
+fn a_schedule_that_cannot_be_saved_keeps_its_run_and_the_others() {
+    let conn = db();
+    let root = temp_root();
+    for id in ["a", "b"] {
+        thread(&conn, id, "one-task", &[("prompt", "Go")]);
+        crate::pipeline_schedule::set_schedule(
+            &conn,
+            id,
+            Some(&serde_json::json!({ "kind": "interval", "minutes": 60 })),
+            T0,
+        )
+        .unwrap();
+    }
+    conn.execute_batch(
+        "CREATE TRIGGER boom BEFORE UPDATE OF last_result ON pipelines WHEN NEW.workstream_id = 'a'
+         BEGIN SELECT RAISE(ABORT, 'no'); END;",
+    )
+    .unwrap();
+    let started =
+        crate::pipeline_schedule::tick(&conn, &root, T0 + HOUR, Some(T0), &|_| false, &mut vec![])
+            .unwrap();
+    assert_eq!(started.len(), 2);
     std::fs::remove_dir_all(&root).ok();
 }

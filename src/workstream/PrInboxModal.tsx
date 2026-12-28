@@ -344,6 +344,11 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, syncEve
           {(error || actionError) && (
             <p role="alert" style={{ ...emptyStyle, color: "#f38ba8", textAlign: "left" }}>{actionError ?? error}</p>
           )}
+          {(snapshot.problems ?? []).map((problem) => (
+            <p key={`${problem.source}: ${problem.message}`} role="alert" data-testid="inbox-problem" style={{ ...emptyStyle, color: "#f38ba8", textAlign: "left" }}>
+              {problem.source}: {problem.message}
+            </p>
+          ))}
           {!loading && !error && total === 0 && <p style={emptyStyle}>No notifications yet.</p>}
           {!loading && !error && !showRead && inKind > 0 && shownCount === 0 && (
             <p data-testid="pr-inbox-caught-up" style={emptyStyle}>

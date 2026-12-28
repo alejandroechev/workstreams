@@ -43,6 +43,11 @@ const STATE_COLORS: Record<string, string> = {
 const toolbarButton = { ...buttonStyle, padding: "3px 7px" };
 const icon = { width: 13, height: 13 };
 
+/** The settings to edit: the current run's, with what a run never changes (its inputs and trigger) as the next run will have it. */
+function draftOf(saved: PipelineConfig, current: PipelineRun | null): PipelineConfig {
+  return current ? { ...current.config, inputs: saved.inputs, trigger: saved.trigger } : saved;
+}
+
 export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }: Props) {
   const backend = useBackend();
   const port = backend.pipelines();
@@ -189,7 +194,7 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
         <span data-testid="pipeline-headline" style={{ fontSize: 11, color: run?.status === "waiting" ? "#f9e2af" : "#a6adc8" }}>{headline}</span>
         <span data-testid="pipeline-schedule" style={{ fontSize: 11, color: "#7f849c" }}>
           {settings!.config.trigger
-            ? `On ${EVENT_SOURCE_LABELS[settings!.config.trigger.source]} about ${subjectName(settings!.config.trigger.subject)}${settings!.paused ? " · paused" : ""}${settings!.lastResult === "skipped" && settings!.lastError ? ` · ${settings!.lastError}` : ""}`
+            ? `On ${EVENT_SOURCE_LABELS[settings!.config.trigger.source]} about ${subjectName(settings!.config.trigger.subject)}${settings!.paused ? " · paused" : ""}${settings!.lastError ? ` · ${settings!.lastError}` : ""}`
             : settings!.frequency
               ? `${describeFrequency(settings!.frequency)} · ${settings!.paused ? "paused" : `next ${formatNextRun(settings!.nextRunAt, now)}`}${settings!.lastResult === "skipped" && settings!.lastError ? ` · ${settings!.lastError}` : ""}`
               : "Runs when you press Run"}
@@ -216,7 +221,7 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
           </button>
         )}
         <button type="button" data-testid="pipeline-settings" title="Steps, gates, models, phone and event prompts"
-          onClick={() => setDraft(structuredClone(current?.config ?? settings!.config))} style={toolbarButton}>
+          onClick={() => setDraft(structuredClone(draftOf(settings!.config, current)))} style={toolbarButton}>
           <AdjustmentsHorizontalIcon style={icon} /> Settings
         </button>
         <button type="button" data-testid="pipeline-edit" disabled={!!current} title={current ? "Stop the current run first." : "Change the template, inputs or schedule"} onClick={startEditing} style={{ ...toolbarButton, opacity: current ? 0.5 : 1 }}>

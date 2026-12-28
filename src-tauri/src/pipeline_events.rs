@@ -148,6 +148,19 @@ pub fn queued(conn: &Connection, workstream: &str) -> Result<Vec<StoredEvent>, S
         .map_err(|e| e.to_string())
 }
 
+/// What a thread watches may have changed at `now` (it was made, paused,
+/// resumed, archived, restored, or its settings were saved), in the caller's
+/// transaction: a source that keeps where each thread began to watch records
+/// it now, not when a poll next looks. Sync problems need nothing: a check
+/// compares what is wrong now with what was.
+pub fn watching_changed(conn: &Connection, workstream: &str, now: i64) -> Result<(), String> {
+    let at = chrono::DateTime::from_timestamp_millis(now)
+        .map(crate::pipeline_digest::stamp)
+        .ok_or("Not a time")?;
+    crate::ado_monitor::watch_changed(conn, workstream, &at)?;
+    crate::pr_inbox::watch_changed(conn, workstream, &at)
+}
+
 /// The Pipeline threads an event of `source` about `subject` reaches: those
 /// whose saved settings run on it, not paused, not archived.
 pub fn subscribers(conn: &Connection, source: &str, subject: &str) -> Result<Vec<String>, String> {
@@ -307,14 +320,16 @@ pub fn start_queued(
     notices: &mut Vec<Notice>,
 ) {
     for (workstream, at) in std::mem::take(&mut delivery.waiting) {
-        let started = skipped_count(conn, &workstream).and_then(|before| {
-            let run = drain(conn, session_root, &workstream, at, notices)?;
-            Ok((run, skipped_count(conn, &workstream)? > before))
-        });
-        match started {
-            Ok((Some(run), _)) => delivery.started.push(run),
-            Ok((None, true)) => delivery.skipped.push(workstream),
-            Ok((None, false)) => {}
+        let before = skipped_count(conn, &workstream);
+        match drain(conn, session_root, &workstream, at, notices) {
+            Ok(Some(run)) => delivery.started.push(run),
+            Ok(None) => match (before, skipped_count(conn, &workstream)) {
+                (Ok(before), Ok(after)) if after > before => delivery.skipped.push(workstream),
+                (Err(error), _) | (_, Err(error)) => {
+                    eprintln!("[pipeline] {workstream}'s events can't be counted: {error}")
+                }
+                _ => {}
+            },
             Err(error) => eprintln!("[pipeline] {workstream}'s events wait: {error}"),
         }
     }
@@ -469,7 +484,8 @@ pub fn drain(
 }
 
 /// `drain` for every thread with queued events (the scheduler's pass, so
-/// nothing waits once its thread can run). Returns the runs started.
+/// nothing waits once its thread can run). A thread that can't go on never
+/// stops the others. Returns every run started: each is to be driven.
 pub fn drain_all(
     conn: &Connection,
     session_root: &Path,
@@ -484,8 +500,9 @@ pub fn drain_all(
         .map_err(|e| e.to_string())?;
     let mut started = vec![];
     for workstream in threads {
-        if let Some(run) = drain(conn, session_root, &workstream, now, notices)? {
-            started.push(run);
+        match drain(conn, session_root, &workstream, now, notices) {
+            Ok(run) => started.extend(run),
+            Err(error) => eprintln!("[pipeline] {workstream}'s events wait: {error}"),
         }
     }
     Ok(started)

@@ -585,6 +585,9 @@ impl PipelineTarget {
 /// Every pipeline an active ADO pipeline watch thread watches, its state
 /// brought up to date with the threads first (`ado_monitor::sync`).
 pub fn targets(db: &Connection) -> Result<Vec<PipelineTarget>, String> {
+    if crate::ado_monitor::unconverted(db)? {
+        return Ok(vec![]);
+    }
     let watchers = crate::ado_monitor::sync(db)?;
     let mut stmt = db
         .prepare(
@@ -821,7 +824,8 @@ fn still_current(db: &Connection, target: &PipelineTarget) -> Result<bool, Strin
 }
 
 /// Records a check, in one transaction: the newest run becomes the last
-/// result; runs a failure-report thread may report on are kept for its report;
+/// result, and `covered` how far back every run is known (a report's window is
+/// only finished from a check that reached its start); runs a failure-report thread may report on are kept for its report;
 /// and each failed run is queued for the threads watching the pipeline in
 /// Failures mode ([`crate::ado_monitor::queue_runs`]). Then those threads'
 /// runs start. Nothing is written if the
@@ -833,6 +837,7 @@ pub fn apply_runs_on(
     session_root: &std::path::Path,
     target: &PipelineTarget,
     runs: &[Run],
+    covered: Option<&str>,
     local_day: &str,
     notices: &mut Vec<crate::pipelines::Notice>,
 ) -> Result<Vec<String>, String> {
@@ -853,6 +858,15 @@ pub fn apply_runs_on(
     let muted = crate::inbox_mute::is_muted(db)?;
     let deliveries = crate::db::atomic(db, || {
         save_check(db, target, runs)?;
+        if let Some(covered) = covered {
+            db.execute(
+                &format!(
+                    "UPDATE ado_pipelines SET covered_back_to=?2, covered_at={NOW} WHERE id=?1"
+                ),
+                params![target.id, covered],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         if muted {
             return Ok(vec![]);
         }
@@ -1022,22 +1036,15 @@ pub(crate) fn check_all_on(
             .lock()
             .map_err(|e| e.to_string())
             .and_then(|db| match &result {
-                Ok((runs, covered)) => {
-                    let started =
-                        apply_runs_on(&db, session_root, target, runs, &local_day(), &mut notices)?;
-                    // How far back every run is known now: a report's window
-                    // is only finished from a check that reached its start.
-                    if let Some(covered) = covered {
-                        db.execute(
-                            &format!(
-                                "UPDATE ado_pipelines SET covered_back_to=?2, covered_at={NOW} WHERE id=?1 AND revision=?3"
-                            ),
-                            params![target.id, covered, target.revision],
-                        )
-                        .map_err(|e| e.to_string())?;
-                    }
-                    Ok(started)
-                }
+                Ok((runs, covered)) => apply_runs_on(
+                    &db,
+                    session_root,
+                    target,
+                    runs,
+                    covered.as_deref(),
+                    &local_day(),
+                    &mut notices,
+                ),
                 Err(error) => record_error(&db, target, error).map(|_| vec![]),
             });
         crate::pipelines::announce(notices);
@@ -1341,6 +1348,7 @@ mod tests {
             Path::new("/nonexistent"),
             &target,
             &[run(4, "failed", "2026-10-27T08:00:00Z")],
+            None,
             "2026-10-27",
             &mut vec![],
         )

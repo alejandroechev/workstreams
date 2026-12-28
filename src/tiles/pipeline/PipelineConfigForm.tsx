@@ -11,6 +11,7 @@ import {
   FOREVER,
   MONITOR_MUTES,
   muteFor,
+  noStepRuns,
   PHONE_LABELS,
   quickAdd,
   quickAddsFor,
@@ -60,6 +61,7 @@ export function PipelineConfigForm({ config, onChange, stepStates = {}, subjectN
   const set = (patch: Partial<PipelineConfig>) => onChange({ ...config, ...patch });
   const mutes = config.template.trigger ? MONITOR_MUTES[config.template.trigger.event] : undefined;
   const steps = config.template.steps;
+  const idle = noStepRuns(config);
   const setEvent = (index: number, patch: Partial<{ when: EventWhen; text: string }>) =>
     set({ events: config.events.map((e, i) => (i === index ? { ...e, ...patch } : e)) });
   return (
@@ -94,6 +96,7 @@ export function PipelineConfigForm({ config, onChange, stepStates = {}, subjectN
           );
         })}
       </div>
+      {idle && <div role="alert" data-testid="pipeline-config-no-step" style={{ color: "#f38ba8", marginTop: 6 }}>{idle}</div>}
       <datalist id="pipeline-models">{MODEL_SUGGESTIONS.map((m) => <option key={m} value={m} />)}</datalist>
       <label style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8 }}>
         <span style={{ width: 110, color: "#a6adc8" }}>Run's model</span>

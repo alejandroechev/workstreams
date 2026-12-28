@@ -147,3 +147,28 @@ test("AT-13: after the app was closed, two failures run once, a missed report on
   expect(await runsOf(page, y)).toHaveLength(1);
   expect(await runsOf(page, task)).toEqual([]);
 });
+
+test("a pause and resume between two polls drops only what failed during the pause", async ({ page }) => {
+  await call(page, "startAdoPipelineWatch", LINK, { triage: "off" }, { name: "Paused a while" });
+  await page.getByTestId("workstream-item").filter({ hasText: "Paused a while" }).click();
+  const pause = page.locator('[data-testid="pipeline-pause-schedule"]:visible');
+  await setNow(page, 2, 9);
+  await pause.click();
+  await expect(pause).toContainText("Resume events");
+  await setNow(page, 2, 10, 1);
+  await pause.click();
+  await expect(pause).toContainText("Pause events");
+  await fail(page, 2, [1, 2, 3]);
+  const events = page.locator('[data-testid="pipeline-events"]:visible');
+  await expect(events).toContainText("Run 2100.3 failed on main");
+  await expect(events.locator("[data-status]")).toHaveCount(1);
+});
+
+test("a source that isn't working is named in the Inbox, next to what the others found", async ({ page }) => {
+  await call(page, "startAdoPipelineWatch", LINK, { triage: "off" });
+  await fail(page, 2, [1]);
+  await call(page, "setInboxProblem", "PR reviews", "Couldn't be moved to threads, so nothing is checked.");
+  await page.getByTestId("pr-inbox-button").click();
+  await expect(page.getByTestId("inbox-problem")).toHaveText("PR reviews: Couldn't be moved to threads, so nothing is checked.", SNAPSHOT);
+  await expect(page.getByTestId("pr-inbox-panel")).toContainText("Nightly");
+});

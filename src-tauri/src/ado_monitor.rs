@@ -124,6 +124,29 @@ pub fn watchers(db: &Connection) -> Result<Vec<Watcher>, String> {
         .collect())
 }
 
+/// A thread as a watcher, when it watches now.
+fn watcher(db: &Connection, workstream: &str) -> Result<Option<Watcher>, String> {
+    let live: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM workstreams WHERE id=?1 AND status <> 'archived')",
+            [workstream],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !live {
+        return Ok(None);
+    }
+    // Settings that can't be read watch nothing, and never keep the thread
+    // from being archived.
+    Ok(crate::pipelines::pipeline(db, workstream)
+        .unwrap_or_else(|error| {
+            eprintln!("[ado-monitor] {workstream}'s settings can't be read: {error}");
+            None
+        })
+        .as_ref()
+        .and_then(watcher_of))
+}
+
 /// The threads watching one pipeline.
 pub fn watchers_of(db: &Connection, subject: &str) -> Result<Vec<Watcher>, String> {
     Ok(watchers(db)?
@@ -136,65 +159,164 @@ fn now_stamp() -> String {
     crate::pipeline_digest::Clock::system().stamp()
 }
 
+/// Whether the old pipeline watches are still to be converted (the migration
+/// failed, and the next start tries again): until then no pipeline is polled
+/// and no state is written that would be in its way.
+pub fn unconverted(db: &Connection) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='pipeline_watches')",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// A thread was made, paused, resumed, archived, restored, or its trigger,
+/// pipeline, mode or branches changed at `at`, in the caller's transaction:
+/// it takes only what finishes from then on (a failure-report one opens its
+/// window then), or it is forgotten when it stopped watching. Nothing changes
+/// for a thread that watches as it did, one in another mode included.
+pub fn watch_changed(db: &Connection, workstream: &str, at: &str) -> Result<(), String> {
+    note_problem(db, workstream, None);
+    settle_watch(db, workstream, watcher(db, workstream)?.as_ref(), at)
+}
+
+fn settle_watch(
+    db: &Connection,
+    workstream: &str,
+    now: Option<&Watcher>,
+    at: &str,
+) -> Result<(), String> {
+    let seen: Option<(String, String)> = db
+        .query_row(
+            "SELECT config_key, subject FROM ado_watchers WHERE workstream_id=?1",
+            [workstream],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(w) = now else {
+        if seen.is_some() {
+            db.execute(
+                "DELETE FROM ado_watchers WHERE workstream_id=?1",
+                [workstream],
+            )
+            .map_err(|e| e.to_string())?;
+            crate::pipeline_digest::forget_thread(db, workstream)?;
+        }
+        return Ok(());
+    };
+    let same = seen.as_ref().is_some_and(|(key, subject)| {
+        *key == w.config_key()
+            && crate::pipeline_templates::normalize_subject(SOURCE, subject) == w.subject
+    });
+    if !same {
+        let report_since = (w.mode == Mode::FailureReport).then_some(at);
+        db.execute(
+            "INSERT OR REPLACE INTO ado_watchers (workstream_id, subject, config_key, since, report_since) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![w.workstream_id, w.subject, w.config_key(), at, report_since],
+        )
+        .map_err(|e| e.to_string())?;
+        // It takes nothing that finished by now, so what it reported is moot.
+        crate::pipeline_digest::forget_thread(db, workstream)?;
+    } else if seen.is_some_and(|(_, subject)| subject != w.subject) {
+        db.execute(
+            "UPDATE ado_watchers SET subject=?2 WHERE workstream_id=?1",
+            [workstream, &w.subject],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    ensure_state(db, w)
+}
+
+/// The poller's state row of a thread's pipeline, made when it has none, its
+/// quiet period starting when the thread began to watch.
+fn ensure_state(db: &Connection, w: &Watcher) -> Result<(), String> {
+    if unconverted(db)? || state_id(db, &w.subject)?.is_some() {
+        return Ok(());
+    }
+    let Some((org, project, definition)) = parse_subject(&w.subject) else {
+        return Ok(());
+    };
+    // The organization and project as the link writes them, for links shown.
+    let (org, project) = crate::pipeline_templates::ado_link_parts(&w.link)
+        .map(|(o, p, _)| (o, p))
+        .unwrap_or((org, project));
+    db.execute(
+        "INSERT INTO ado_pipelines (id, subject, organization, project_id, project_name, definition_id, name, created_at, notify_after)
+         SELECT ?1, ?2, ?3, ?4, ?4, ?5, COALESCE((SELECT name FROM workstreams WHERE id=?6), ?2), w.since, w.since
+         FROM ado_watchers w WHERE w.workstream_id=?6
+         ON CONFLICT DO UPDATE SET subject=excluded.subject",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            w.subject,
+            org,
+            project,
+            definition,
+            w.workstream_id
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// How a thread says why its pipeline isn't checked (its last error).
+const NOT_CHECKED: &str = "Not checked: ";
+
+fn note_problem(db: &Connection, workstream: &str, problem: Option<&str>) {
+    let saved = match problem {
+        Some(problem) => {
+            let text = format!("{NOT_CHECKED}{problem}");
+            db.execute(
+                "UPDATE pipelines SET last_error=?2, revision=revision+1 WHERE workstream_id=?1 AND last_error IS NOT ?2",
+                [workstream, &text],
+            )
+        }
+        None => db.execute(
+            "UPDATE pipelines SET last_error=NULL, revision=revision+1
+             WHERE workstream_id=?1 AND substr(last_error, 1, length(?2))=?2",
+            [workstream, NOT_CHECKED],
+        ),
+    };
+    if let Err(error) = saved {
+        eprintln!("[ado-monitor] couldn't note why {workstream} isn't checked: {error}");
+    }
+}
+
 /// Brings the poller's state up to date with the threads (each poll, before
-/// the checks): a pipeline a thread watches gets its state row (its quiet
-/// period starting now); a thread new to the poller, or whose mode or
-/// branches changed, takes only runs that finish from now on, and a
-/// failure-report one opens its window now; one that stopped watching
-/// (paused, archived) is forgotten, so resuming it never replays or reports
-/// what finished meanwhile.
+/// the checks). Every change was already recorded when it was made
+/// ([`watch_changed`]); this catches what wasn't. A thread that can't be
+/// followed says why, and the others go on.
 pub fn sync(db: &Connection) -> Result<Vec<Watcher>, String> {
     sync_at(db, &now_stamp())
 }
 
 pub fn sync_at(db: &Connection, now: &str) -> Result<Vec<Watcher>, String> {
     let watchers = watchers(db)?;
-    let mut by_subject: BTreeMap<&str, Vec<&Watcher>> = BTreeMap::new();
+    let mut following = vec![];
     for w in &watchers {
-        by_subject.entry(w.subject.as_str()).or_default().push(w);
-    }
-    for (subject, mine) in &by_subject {
-        let Some((org, project, definition)) = parse_subject(subject) else {
-            continue;
-        };
-        // The organization and project as the link writes them, for links shown.
-        let (org, project) = crate::pipeline_templates::ado_link_parts(&mine[0].link)
-            .map(|(o, p, _)| (o, p))
-            .unwrap_or((org, project));
-        if state_id(db, subject)?.is_none() {
-            let name: String = db
-                .query_row(
-                    "SELECT name FROM workstreams WHERE id=?1",
-                    [&mine[0].workstream_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or_else(|_| subject.to_string());
-            db.execute(
-                    "INSERT INTO ado_pipelines (id, subject, organization, project_id, project_name, definition_id, name, created_at, notify_after)
-                     VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?7)",
-                    params![uuid::Uuid::new_v4().to_string(), subject, org, project, definition, name, now],
-                )
-                .map_err(|e| e.to_string())?;
+        let settled = crate::db::atomic(db, || settle_watch(db, &w.workstream_id, Some(w), now));
+        note_problem(
+            db,
+            &w.workstream_id,
+            settled.as_ref().err().map(String::as_str),
+        );
+        if settled.is_ok() {
+            following.push(w.clone());
         }
     }
-    for w in &watchers {
-        let seen: Option<(String, String)> = db
-            .query_row(
-                "SELECT config_key, subject FROM ado_watchers WHERE workstream_id=?1",
-                [&w.workstream_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        if seen.as_ref() != Some(&(w.config_key(), w.subject.clone())) {
-            let report_since = (w.mode == Mode::FailureReport).then_some(now);
-            db.execute(
-                "INSERT OR REPLACE INTO ado_watchers (workstream_id, subject, config_key, since, report_since) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![w.workstream_id, w.subject, w.config_key(), now, report_since],
-            )
-            .map_err(|e| e.to_string())?;
-            // It takes nothing that finished by now, so what it reported is moot.
-            crate::pipeline_digest::forget_thread(db, &w.workstream_id)?;
+    for p in crate::pipelines::pipelines(db)? {
+        let unreadable = p
+            .config
+            .trigger
+            .as_ref()
+            .filter(|t| !p.paused && t.source == SOURCE && parse_subject(&t.subject).is_none());
+        if let Some(trigger) = unreadable {
+            let problem = format!(
+                "“{}” isn't an Azure DevOps pipeline link (…/_build?definitionId=<number>).",
+                trigger.subject
+            );
+            note_problem(db, &p.workstream_id, Some(&problem));
         }
     }
     let known: Vec<String> = db
@@ -205,11 +327,11 @@ pub fn sync_at(db: &Connection, now: &str) -> Result<Vec<Watcher>, String> {
         .into_iter()
         .filter(|id| !watchers.iter().any(|w| w.workstream_id == *id))
     {
-        db.execute("DELETE FROM ado_watchers WHERE workstream_id=?1", [&id])
-            .map_err(|e| e.to_string())?;
-        crate::pipeline_digest::forget_thread(db, &id)?;
+        if let Err(error) = crate::db::atomic(db, || settle_watch(db, &id, None, now)) {
+            eprintln!("[ado-monitor] couldn't forget {id}: {error}");
+        }
     }
-    Ok(watchers)
+    Ok(following)
 }
 
 /// Moves a thread's no-replay point up to a run it took (never back): what
@@ -334,69 +456,103 @@ pub fn queue_runs(
     });
     let mut deliveries = vec![];
     for w in watchers.iter().filter(|w| w.mode == Mode::Failures) {
-        let since: Option<String> = db
-            .query_row(
-                "SELECT since FROM ado_watchers WHERE workstream_id=?1",
-                [&w.workstream_id],
-                |r| r.get(0),
+        // A thread that can't take them is offered them again at the next
+        // poll, and never keeps them from the others.
+        let queued = crate::db::atomic(db, || {
+            queue_for(
+                db,
+                target,
+                w,
+                &name,
+                &notify_after,
+                &ordered,
+                default_branch,
+                notices,
             )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        let Some(floor) = later(notify_after.clone(), since) else {
-            continue;
-        };
-        let mut found: Vec<(&Run, Event)> = vec![];
-        for run in &ordered {
-            if !w.branches.includes(&run.branch, default_branch)
-                || parse_time(&run.finished_at).is_none_or(|at| at <= floor)
-            {
-                continue;
-            }
-            let key = crate::inbox_retention::pipeline_key(&target.id, run.id, "failed");
-            if crate::inbox_retention::tombstoned(db, &key)? {
-                continue;
-            }
-            let taken: bool = db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM monitor_events WHERE workstream_id=?1 AND dedup_key=?2)",
-                    params![w.workstream_id, key],
-                    |r| r.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            if !taken {
-                found.push((run, run_event(target, &name, run)));
-            }
+        });
+        match queued {
+            Ok(delivery) => deliveries.extend(delivery),
+            Err(error) => eprintln!(
+                "[ado-monitor] {} couldn't take its runs: {error}",
+                w.workstream_id
+            ),
         }
-        if found.is_empty() {
-            continue;
-        }
-        let events: Vec<Event> = found.iter().map(|(_, e)| e.clone()).collect();
-        let delivery =
-            pipeline_events::queue_batch(db, &events, &|p, _| p.workstream_id == w.workstream_id)?;
-        let shown = !w.triage && delivery.queued.contains(&w.workstream_id);
-        deliveries.push(delivery);
-        if !shown {
-            continue;
-        }
-        for (run, _) in &found {
-            db.execute(
-                "INSERT OR IGNORE INTO pipeline_events(id,watch_id,run_id,run_number,result,branch,trigger_label,finished_at,created_at)
-                 VALUES (?1,?2,?3,?4,'failed',?5,?6,?7,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
-                params![
-                    uuid::Uuid::new_v4().to_string(),
-                    target.id,
-                    run.id,
-                    run.number,
-                    run.branch,
-                    run.trigger,
-                    run.finished_at
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        notices.push(Notice::Inbox);
     }
     Ok(deliveries)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_for(
+    db: &Connection,
+    target: &PipelineTarget,
+    w: &Watcher,
+    name: &str,
+    notify_after: &Option<String>,
+    ordered: &[&Run],
+    default_branch: Option<&str>,
+    notices: &mut Vec<Notice>,
+) -> Result<Option<pipeline_events::Delivery>, String> {
+    let since: Option<String> = db
+        .query_row(
+            "SELECT since FROM ado_watchers WHERE workstream_id=?1",
+            [&w.workstream_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(floor) = later(notify_after.clone(), since) else {
+        return Ok(None);
+    };
+    let mut found: Vec<(&Run, Event)> = vec![];
+    for run in ordered {
+        if !w.branches.includes(&run.branch, default_branch)
+            || parse_time(&run.finished_at).is_none_or(|at| at <= floor)
+        {
+            continue;
+        }
+        let key = crate::inbox_retention::pipeline_key(&target.id, run.id, "failed");
+        if crate::inbox_retention::tombstoned(db, &key)? {
+            continue;
+        }
+        let taken: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM monitor_events WHERE workstream_id=?1 AND dedup_key=?2)",
+                params![w.workstream_id, key],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !taken {
+            found.push((run, run_event(target, name, run)));
+        }
+    }
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let events: Vec<Event> = found.iter().map(|(_, e)| e.clone()).collect();
+    let delivery =
+        pipeline_events::queue_batch(db, &events, &|p, _| p.workstream_id == w.workstream_id)?;
+    let shown = !w.triage && delivery.queued.contains(&w.workstream_id);
+    if !shown {
+        return Ok(Some(delivery));
+    }
+    for (run, _) in &found {
+        db.execute(
+            "INSERT OR IGNORE INTO pipeline_events(id,watch_id,run_id,run_number,result,branch,trigger_label,finished_at,created_at)
+             VALUES (?1,?2,?3,?4,'failed',?5,?6,?7,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                target.id,
+                run.id,
+                run.number,
+                run.branch,
+                run.trigger,
+                run.finished_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    notices.push(Notice::Inbox);
+    Ok(Some(delivery))
 }
 
 /// "Failure report — CI-Main · last 4 h" (`reportTitle` in TS).
@@ -676,13 +832,47 @@ pub struct TurnPrep {
     pub log: Option<String>,
 }
 
-/// How long git may take to place a turn (fetch, worktree add, update).
-const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// How long git may take to place a turn, all of it together (within its
+/// step's own timeout).
+pub const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// How long finishing or undoing a change already begun may take on top.
+const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-fn git(dir: &str, args: &[&str]) -> Result<String, String> {
+/// What placing a turn is held to: one deadline for all its git, and the
+/// step's Stop (or the app quitting).
+pub struct Placing<'a> {
+    pub deadline: std::time::Instant,
+    pub stopped: &'a dyn Fn() -> bool,
+}
+
+impl Placing<'_> {
+    /// Whether placing goes on: not stopped, and time is left.
+    fn goes_on(&self) -> Result<(), String> {
+        if (self.stopped)() {
+            Err("stopped".into())
+        } else if std::time::Instant::now() >= self.deadline {
+            Err("out of time".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn git(&self, dir: &str, args: &[&str]) -> Result<String, String> {
+        self.goes_on()
+            .map_err(|e| format!("git {}: {e}", args[0]))?;
+        git_until(dir, args, self.deadline, self.stopped)
+    }
+}
+
+fn git_until(
+    dir: &str,
+    args: &[&str],
+    deadline: std::time::Instant,
+    stopped: &dyn Fn() -> bool,
+) -> Result<String, String> {
     let mut command = crate::git_command();
     command.args(args).current_dir(dir);
-    let out = crate::pipeline_triage::run_bounded(command, GIT_LIMIT)
+    let out = crate::pipeline_triage::run_until(command, deadline, stopped)
         .map_err(|e| format!("git {}: {e}", args[0]))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -693,6 +883,14 @@ fn git(dir: &str, args: &[&str]) -> Result<String, String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ))
     }
+}
+
+/// Git that ends or undoes what was begun: a stop doesn't cut it, so no
+/// worktree is left half changed.
+fn settle_git(dir: &str, args: &[&str]) -> Result<String, String> {
+    git_until(dir, args, std::time::Instant::now() + SETTLE_LIMIT, &|| {
+        false
+    })
 }
 
 /// What bringing a worktree to its default branch's tip did.
@@ -715,29 +913,40 @@ fn short(commit: &str) -> String {
 }
 
 /// Brings a worktree to `origin/<default>`'s tip (fetched first), only when
-/// it is clean and that is a fast-forward; otherwise it stays as it is.
-pub fn update_worktree(path: &str, default: &str) -> Update {
+/// it is clean and that is a fast-forward; otherwise it stays as it is. A
+/// fast-forward that has begun ends, whatever stops the step.
+pub fn update_worktree(path: &str, default: &str, placing: &Placing) -> Update {
     let refspec = format!("+refs/heads/{default}:refs/remotes/origin/{default}");
-    if let Err(error) = git(path, &["fetch", "origin", &refspec]) {
+    if let Err(error) = placing.git(path, &["fetch", "origin", &refspec]) {
         return Update::NoFetch(error);
     }
-    match git(path, &["status", "--porcelain"]) {
+    let tip = match placing.git(path, &["rev-parse", &format!("origin/{default}")]) {
+        Ok(tip) => tip,
+        Err(error) => return Update::NoFetch(error),
+    };
+    let head = placing
+        .git(path, &["rev-parse", "HEAD"])
+        .unwrap_or_default();
+    let behind = head == tip
+        || placing
+            .git(path, &["merge-base", "--is-ancestor", "HEAD", &tip])
+            .is_ok();
+    // Read last, so nothing changed since is written over.
+    match placing.git(path, &["status", "--porcelain"]) {
         Ok(changes) if !changes.is_empty() => return Update::Dirty,
         Err(error) => return Update::NoFetch(error),
         Ok(_) => {}
     }
-    let tip = match git(path, &["rev-parse", &format!("origin/{default}")]) {
-        Ok(tip) => tip,
-        Err(error) => return Update::NoFetch(error),
-    };
-    let head = git(path, &["rev-parse", "HEAD"]).unwrap_or_default();
     if head == tip {
         return Update::AtTip(short(&tip));
     }
-    if git(path, &["merge-base", "--is-ancestor", "HEAD", &tip]).is_err() {
+    if !behind {
         return Update::Diverged;
     }
-    match git(path, &["merge", "--ff-only", &tip]) {
+    if let Err(error) = placing.goes_on() {
+        return Update::NoFetch(error);
+    }
+    match settle_git(path, &["merge", "--ff-only", &tip]) {
         Ok(_) => Update::Moved(short(&tip)),
         Err(error) => Update::NoFetch(error),
     }
@@ -745,18 +954,44 @@ pub fn update_worktree(path: &str, default: &str) -> Update {
 
 /// The repo's default branch: origin's HEAD, else what ADO says, else main
 /// or master.
-fn default_branch(repo: &str, ado: Option<&str>) -> Option<String> {
-    crate::detect_default_remote_branch(repo)
+fn default_branch(repo: &str, ado: Option<&str>, placing: &Placing) -> Option<String> {
+    placing
+        .git(
+            repo,
+            &[
+                "symbolic-ref",
+                "--quiet",
+                "--short",
+                "refs/remotes/origin/HEAD",
+            ],
+        )
+        .ok()
+        .map(|head| head.strip_prefix("origin/").unwrap_or(&head).to_string())
         .or_else(|| ado.map(str::to_string))
-        .or_else(|| crate::detect_local_default_branch(repo))
+        .or_else(|| {
+            ["main", "master"]
+                .into_iter()
+                .find(|b| {
+                    placing
+                        .git(repo, &["rev-parse", "--verify", "--quiet", b])
+                        .is_ok()
+                })
+                .map(str::to_string)
+        })
 }
 
 /// Makes a thread's own worktree of a repo, once: a new branch
 /// `monitor/<name>` (numbered when taken) at `origin/<default>` (fetched
-/// first), where the app puts worktrees. Returns its path and branch.
-pub fn create_worktree(repo: &str, name: &str, default: &str) -> Result<(String, String), String> {
+/// first), where the app puts worktrees. Returns its path and branch. One that
+/// couldn't be finished is taken away.
+pub fn create_worktree(
+    repo: &str,
+    name: &str,
+    default: &str,
+    placing: &Placing,
+) -> Result<(String, String), String> {
     let refspec = format!("+refs/heads/{default}:refs/remotes/origin/{default}");
-    git(repo, &["fetch", "origin", &refspec])?;
+    placing.git(repo, &["fetch", "origin", &refspec])?;
     let slug = crate::pipeline_investigate::slug(&name.to_lowercase());
     let slug = if slug.is_empty() {
         "pipeline".into()
@@ -769,21 +1004,15 @@ pub fn create_worktree(repo: &str, name: &str, default: &str) -> Result<(String,
         } else {
             format!("monitor/{slug}-{attempt}")
         };
-        let taken = git(
-            repo,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{branch}"),
-            ],
-        )
-        .is_ok();
+        // Nothing listed: free. An error isn't, or a stop would look like it.
+        let taken = !placing
+            .git(repo, &["for-each-ref", &format!("refs/heads/{branch}")])?
+            .is_empty();
         let derived = crate::derive_worktree_path(repo.to_string(), branch.clone())?;
         if taken || derived.exists {
             continue;
         }
-        git(
+        let added = placing.git(
             repo,
             &[
                 "worktree",
@@ -793,10 +1022,31 @@ pub fn create_worktree(repo: &str, name: &str, default: &str) -> Result<(String,
                 &derived.path,
                 &format!("origin/{default}"),
             ],
-        )?;
+        );
+        // Cut short: what it left is this step's. Refused, git left nothing,
+        // and what is there now is someone else's.
+        if let Err(error) = placing.goes_on() {
+            discard_worktree(repo, &derived.path, &branch);
+            return Err(added.err().unwrap_or(error));
+        }
+        added?;
         return Ok((derived.path, branch));
     }
     Err(format!("Couldn't find a free branch name for {slug}"))
+}
+
+/// Takes back a worktree and branch this step just made and no thread has:
+/// neither was there before, and no turn ran in it.
+fn discard_worktree(repo: &str, path: &str, branch: &str) {
+    // Twice: git locks a worktree while it adds it.
+    let removed = settle_git(repo, &["worktree", "remove", "--force", "--force", path]);
+    if removed.is_err() && Path::new(path).exists() {
+        let _ = std::fs::remove_dir_all(path);
+        let _ = settle_git(repo, &["worktree", "remove", "--force", "--force", path]);
+    }
+    if let Err(error) = settle_git(repo, &["branch", "-D", branch]) {
+        eprintln!("[ado-monitor] couldn't take back {branch}: {error}");
+    }
 }
 
 /// What a turn needs to know about its thread, read under the lock.
@@ -860,37 +1110,41 @@ fn place_of(db: &Connection, run: &PipelineRun) -> Result<Option<Place>, String>
     }))
 }
 
-/// Moves a thread to the worktree made for it, its tiles included.
-fn record_worktree(
-    db: &Connection,
-    workstream: &str,
-    path: &str,
-    branch: &str,
-) -> Result<(), String> {
-    db.execute(
-        "UPDATE workstreams SET directory=?2, workstream_type='worktree', worktree_branch=?3 WHERE id=?1",
-        params![workstream, path, branch],
-    )
-    .map_err(|e| e.to_string())?;
-    db.execute(
-        "UPDATE tiles SET config_json=json_set(config_json, '$.cwd', ?2)
-         WHERE workstream_id=?1 AND json_valid(config_json) AND json_extract(config_json, '$.cwd') IS NOT NULL",
-        params![workstream, path],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+/// Moves a thread to the worktree made for it, its tiles included, if it is
+/// still where it was when that began.
+fn record_worktree(db: &Connection, place: &Place, path: &str, branch: &str) -> Result<(), String> {
+    crate::db::atomic(db, || {
+        let moved = db
+            .execute(
+                "UPDATE workstreams SET directory=?2, workstream_type='worktree', worktree_branch=?3
+                 WHERE id=?1 AND status <> 'archived' AND COALESCE(directory, '')=?4",
+                params![place.workstream_id, path, branch, place.directory],
+            )
+            .map_err(|e| e.to_string())?;
+        if moved == 0 {
+            return Err("the thread was moved, archived or deleted meanwhile".into());
+        }
+        db.execute(
+            "UPDATE tiles SET config_json=json_set(config_json, '$.cwd', ?2)
+             WHERE workstream_id=?1 AND json_valid(config_json) AND json_extract(config_json, '$.cwd') IS NOT NULL",
+            params![place.workstream_id, path],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    })
 }
 
 /// Places a triage turn of an ADO pipeline watch thread (the runner's hook,
 /// before each spawn, without the database lock while git runs): in the
 /// thread's own worktree of its repo, made the first time, and brought to the
-/// default branch's tip when it is clean; when it has changes of its own, or
+/// default branch's tip when it is clean, within `placing`; when it has changes of its own, or
 /// git fails, the turn works on it as it is and its prompt and log say so. A
 /// thread without a repo works in its own folder. None for other turns.
 pub fn prepare_turn(
     db: &Mutex<Connection>,
     run: &PipelineRun,
     spawn: &crate::pipeline_engine::Spawn,
+    placing: &Placing,
 ) -> Option<TurnPrep> {
     let is_triage = run
         .config
@@ -913,7 +1167,7 @@ pub fn prepare_turn(
             ..TurnPrep::default()
         });
     };
-    let Some(default) = default_branch(&repo_dir, place.ado_default.as_deref()) else {
+    let Some(default) = default_branch(&repo_dir, place.ado_default.as_deref(), placing) else {
         let note = format!("Couldn't tell {repo_name}'s default branch, so this thread's checkout at {} wasn't updated: you are working on it as it is.", place.directory);
         return Some(TurnPrep {
             cwd: None,
@@ -922,16 +1176,21 @@ pub fn prepare_turn(
         });
     };
     if !place.own {
-        return Some(match create_worktree(&repo_dir, &place.name, &default) {
-            Ok((path, branch)) => {
-                if let Ok(db) = db.lock() {
-                    if let Err(error) = record_worktree(&db, &place.workstream_id, &path, &branch) {
-                        eprintln!(
-                            "[ado-monitor] couldn't record the worktree of {}: {error}",
-                            place.workstream_id
-                        );
-                    }
+        let made = create_worktree(&repo_dir, &place.name, &default, placing).and_then(
+            |(path, branch)| {
+                let recorded = placing.goes_on().and_then(|()| {
+                    let db = db.lock().map_err(|e| e.to_string())?;
+                    record_worktree(&db, &place, &path, &branch)
+                });
+                if let Err(error) = recorded {
+                    discard_worktree(&repo_dir, &path, &branch);
+                    return Err(error);
                 }
+                Ok((path, branch))
+            },
+        );
+        return Some(match made {
+            Ok((path, branch)) => {
                 TurnPrep {
                     cwd: Some(path.clone()),
                     note: None,
@@ -955,7 +1214,7 @@ pub fn prepare_turn(
         });
     }
     let path = place.directory.clone();
-    let (note, log) = match update_worktree(&path, &default) {
+    let (note, log) = match update_worktree(&path, &default, placing) {
         Update::AtTip(tip) => (
             None,
             format!("The worktree is at origin/{default}'s tip ({tip})."),

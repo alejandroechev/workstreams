@@ -68,6 +68,14 @@ CLI. It lacked a way to start on something other than time.
 - Pointed at something else, a thread skips the events that still waited from
   before, with the reason, instead of running them as if they were about the new
   one.
+- **One failure stops one thing.** A source, a thread or a schedule that fails
+  (settings that can't be read, a report that can't be made) is passed over and
+  tried again at the next pass; the others go on, and a run already saved is
+  always driven. A source that couldn't be migrated or read is named at the top
+  of the Inbox, whose other sections still show; a thread whose pipeline can't
+  be checked says why next to its trigger.
+- An ADO pipeline is one subject however it is written: its link, or
+  `org/project/id` in any case.
 - One topic per source, one thread per watched thing. The three built-in
   templates are started like any other, from the Start dialog.
 - **The Inbox stays the one feed.** It lists notices from every monitor next to
@@ -101,6 +109,13 @@ CLI. It lacked a way to start on something other than time.
 - **Settings outlive a change of inputs.** Choosing the same template again, in
   **Change** or with `pipeline.start`, changes the inputs and when it runs and
   keeps the rest, a pause included. Another template starts from its defaults.
+- **A step must be left to run.** Settings whose only steps left on are ruled out
+  by an input (triage on, its Triage step skipped) are refused by the form, the
+  CLI and `pipeline.update_config`, saying what to change: such a run would
+  succeed and tell nobody. Settings saved that way before turn the input to
+  match the step that was left on.
+- **A run keeps its trigger**, like its inputs and events, when its settings
+  change meanwhile. The change is the next run's.
 - **Secret inputs**, such as the sync server's key. The agent CLI shows them as
   `••••••`, and that value written back keeps the saved one.
 
@@ -112,19 +127,55 @@ CLI. It lacked a way to start on something other than time.
   the kept runs and the requests for failing steps (`pipeline_digest_runs`,
   still 20 a day per pipeline). Each has its own window (`ado_watchers.report_since`),
   schedule, branches, record of what it reported (`ado_report_consumed`) and
-  no-replay point (`ado_watchers.since`). The no-replay point moves to now when
-  the thread is resumed or its mode, branches or pipeline change, so what
-  finished meanwhile is in no report. A report lists its runs in
-  `pipeline_digest_members`, so one run can be in two threads' reports.
+  no-replay point (`ado_watchers.since`, see below).
+- **A report never changes.** It keeps its own copy of each run
+  (`pipeline_digest_members`), so one run can be in two threads' reports, each
+  as it was then. A run retried later changes only the shared
+  `pipeline_digest_runs`: a thread that hasn't reported it sees the retry's
+  result and failing step. Only a step still being fetched when the report was
+  made is filled in, once. Retention keeps a report while an event about it
+  waits or its run isn't over.
 - Triage is a prompt step in the **thread's one session**, so it remembers
   earlier failures, and in the thread's **own long-lived worktree**
   (`monitor/<name>`). The worktree is fetched and fast-forwarded to the default
   branch's tip before each turn, only when it is clean. Otherwise the turn works
   on it as it is, and its prompt and log say so.
+- **Placing the turn is part of the step.** All its git shares one deadline, the
+  step's timeout and at most 5 minutes, and Stop ends the git that is running
+  (its process group, by PID). A worktree cut short is taken back with its
+  branch, and the thread is moved to one only when it is complete and the thread
+  is still where it was. A fast-forward that has begun ends, so a stop never
+  leaves a half-updated checkout.
 - `NO_ISSUE:` leaves nothing. `ISSUE:`, or an answer with neither marker, posts
   one Inbox entry with **Fix in a new workstream** (a branch-off with the answer
   as its brief) and **Open thread**. Fixing inside the monitor's session was
   rejected: it would mix the fix into every later triage.
+
+### When a thread begins and stops watching
+
+What happens while a thread doesn't watch is never replayed to it. The boundary
+is written **when the change is made, in its transaction**
+(`pipeline_events::watching_changed`), not when a poll next looks: a pause and a
+resume between two polls count too, and a failure just after a resume isn't
+missed.
+
+| Change | What the thread takes |
+| --- | --- |
+| Made; its trigger turned on | What happens from then on |
+| Paused, archived, its trigger turned off | Nothing more. Events already queued stay, and run once it watches the same thing again |
+| Resumed, restored | What happens from then on; a report thread opens a new window |
+| Pipeline or repository changed | The new one from then on. What still waited from the old one is skipped, with the reason |
+| An ADO thread's mode or branches changed | What finishes from then on, in a new window |
+| A PR thread's roles changed | A role it watched already goes on as it was; a new one starts then |
+| Switched to Conversation or Pairing, and back | Everything: it never stopped watching, and what arrives waits |
+| Any other setting (mutes, limits, triage, schedule) | As before |
+
+A run or a comment is placed by its own time. A PR change without one (a vote, a
+gate, a closure) is placed by when the PR was last read, and left out when it
+could be from before. Each PR thread keeps its boundary per role
+(`pr_watchers`), whichever other thread keeps the repository polled. Sync
+problems need none: a check compares what is wrong now with what was. The
+migration's threads go on from where the old monitors were.
 
 ### After the app was closed
 
@@ -133,8 +184,10 @@ Nothing is caught up except failure reports:
 - What the first poll finds runs once, as one batch per thread. Events already
   queued when the app closed run on the scheduler's first pass.
 - A missed failure report is made **once**, after the first check that knows
-  every run in its window. It covers at most the larger of 7 days and the
-  schedule's period; older failures are dropped. Pausing a thread is not being
+  every run in its window. More than 15 minutes after its slot it is missed, by
+  one slot or by several, and covers at most the larger of 7 days and the
+  schedule's period; older failures are dropped. On time it covers its whole
+  window, the 25th hour of a DST change included. Pausing a thread is not being
   closed: resumed, it starts a new window.
 - Ordinary schedules plan their next time and run nothing.
 - An event run that was **between turns** (a Notify step about to post) goes on.
@@ -184,6 +237,13 @@ comes back, and a server set up later gets a thread only when you start one. The
 old tables and settings are dropped only when the backup exists. Runs, PRs and
 problems already seen are not announced again, Inbox entries stay, and threads
 start with no run history.
+
+A source that fails keeps its old configuration, is not polled, says so in the
+Inbox, and is tried again at the next start; the others are migrated. An
+`ado_pipelines` that still has configuration columns was left half converted by
+an unreleased build: it becomes `pipeline_watches` again when the database opens,
+so the same migration starts over, and threads already made get their pause,
+schedule, branches and triage from it.
 
 ### The agent CLI
 

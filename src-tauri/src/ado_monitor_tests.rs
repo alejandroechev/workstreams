@@ -58,14 +58,52 @@ pub(crate) fn thread(
         given.insert(k.to_string(), v.to_string());
     }
     crate::pipelines::set_config(db, &ws, &Config::new(template, given)).unwrap();
+    unseen(db, &ws);
     ws
+}
+
+/// As if the thread had been there before the poller looked: the next sync
+/// says since when it watches (these tests are set in the past).
+fn unseen(db: &Connection, ws: &str) {
+    db.execute(
+        "DELETE FROM ado_pipelines WHERE last_checked IS NULL AND subject IN (SELECT subject FROM ado_watchers WHERE workstream_id=?1)
+         AND NOT EXISTS (SELECT 1 FROM ado_watchers w WHERE w.subject=ado_pipelines.subject AND w.workstream_id<>?1)",
+        [ws],
+    )
+    .unwrap();
+    db.execute("DELETE FROM ado_watchers WHERE workstream_id=?1", [ws])
+        .unwrap();
+}
+
+/// Another thread with the same settings as `from`.
+pub(crate) fn copy_thread(db: &Connection, from: &str, id: &str) {
+    db.execute(
+        "INSERT INTO workstreams (id, name, directory, mode, created_at, updated_at)
+         SELECT ?2, ?2, directory, mode, 'x', 'x' FROM workstreams WHERE id=?1",
+        [from, id],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at) VALUES ('tile-'||?1, ?1, 'pipeline', '{}', 'x', 'x')",
+        [id],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO pipelines (workstream_id, config_json, created_at, updated_at) SELECT ?2, config_json, 1, 1 FROM pipelines WHERE workstream_id=?1",
+        [from, id],
+    )
+    .unwrap();
 }
 
 /// Changes one input of a thread's saved settings.
 pub(crate) fn set_input(db: &Connection, ws: &str, key: &str, value: &str) {
+    set_input_at(db, ws, key, value, crate::pipelines::now_ms());
+}
+
+fn set_input_at(db: &Connection, ws: &str, key: &str, value: &str, at: i64) {
     let mut config = crate::pipelines::pipeline(db, ws).unwrap().unwrap().config;
     config.inputs.insert(key.into(), value.into());
-    crate::pipelines::set_config(db, ws, &config.normalized()).unwrap();
+    crate::pipelines::set_config_at(db, ws, &config.normalized(), at).unwrap();
 }
 
 /// A watched pipeline as the old tests knew one: a thread in `mode`, synced
@@ -107,6 +145,7 @@ pub(crate) fn apply(db: &Connection, id: &str, runs: &[Run]) -> Vec<String> {
         Path::new("/nonexistent"),
         &target(db, id),
         runs,
+        None,
         "2026-03-02",
         &mut vec![],
     )
@@ -157,6 +196,14 @@ fn spawn_of(run: &PipelineRun) -> crate::pipeline_engine::Spawn {
     let mut engine = run.engine.clone();
     crate::pipeline_engine::advance(&mut engine, &run.config);
     crate::pipeline_engine::begin_step(&mut engine, &run.config).unwrap()
+}
+
+/// A step with time to spare that nobody stops.
+fn unbounded() -> Placing<'static> {
+    Placing {
+        deadline: std::time::Instant::now() + GIT_LIMIT,
+        stopped: &|| false,
+    }
 }
 
 // ── Threads and state ──
@@ -211,8 +258,8 @@ fn sync_keeps_state_per_pipeline_and_forgets_a_thread_that_stopped_watching() {
         .unwrap();
     assert_eq!(since, None);
     // A changed branch scope takes only runs from now on.
-    set_input(&db, &a, "branches", "all");
-    sync_at(&db, "2026-02-02T00:00:00.000Z").unwrap();
+    set_input_at(&db, &a, "branches", "all", ms("2026-02-02T00:00:00Z"));
+    sync_at(&db, "2026-02-03T00:00:00.000Z").unwrap();
     let since = |ws: &str| -> String {
         db.query_row(
             "SELECT since FROM ado_watchers WHERE workstream_id=?1",
@@ -347,7 +394,9 @@ fn report(db: &Connection, state: &str, first: u64) -> PipelineDigest {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO pipeline_digest_members (digest_id, watch_id, run_id, result) VALUES (?1, ?2, ?3, 'failed')",
+            "INSERT INTO pipeline_digest_members (digest_id, watch_id, run_id, run_number, result, branch, trigger_label, finished_at, step, step_state)
+             SELECT ?1, watch_id, run_id, run_number, result, branch, trigger_label, finished_at, step, step_state
+             FROM pipeline_digest_runs WHERE watch_id=?2 AND run_id=?3",
             params![id, state, run],
         )
         .unwrap();
@@ -592,7 +641,7 @@ impl Drop for Repos {
 fn a_worktree_is_brought_to_the_tip_only_when_clean_and_behind() {
     let repos = Repos::new();
     let repo = repos.repo.to_string_lossy().to_string();
-    let (path, branch) = create_worktree(&repo, "Nightly Build!", "main").unwrap();
+    let (path, branch) = create_worktree(&repo, "Nightly Build!", "main", &unbounded()).unwrap();
     assert_eq!(branch, "monitor/nightly-build");
     assert!(Path::new(&path).is_dir());
     assert!(
@@ -601,21 +650,30 @@ fn a_worktree_is_brought_to_the_tip_only_when_clean_and_behind() {
     );
     let tip = sh(&repos.repo, &["rev-parse", "origin/main"]);
     assert_eq!(sh(Path::new(&path), &["rev-parse", "HEAD"]), tip);
-    assert_eq!(update_worktree(&path, "main"), Update::AtTip(short(&tip)));
+    assert_eq!(
+        update_worktree(&path, "main", &unbounded()),
+        Update::AtTip(short(&tip))
+    );
     // Behind: fast-forwarded to the new tip.
     let newer = repos.push("two");
-    assert_eq!(update_worktree(&path, "main"), Update::Moved(short(&newer)));
+    assert_eq!(
+        update_worktree(&path, "main", &unbounded()),
+        Update::Moved(short(&newer))
+    );
     assert_eq!(sh(Path::new(&path), &["rev-parse", "HEAD"]), newer);
     // Local changes: left as it is, even when behind.
     repos.push("three");
     std::fs::write(Path::new(&path).join("a.txt"), "mine").unwrap();
-    assert_eq!(update_worktree(&path, "main"), Update::Dirty);
+    assert_eq!(update_worktree(&path, "main", &unbounded()), Update::Dirty);
     assert_eq!(sh(Path::new(&path), &["rev-parse", "HEAD"]), newer);
     // A commit of its own: left as it is.
     sh(Path::new(&path), &["commit", "-am", "mine"]);
-    assert_eq!(update_worktree(&path, "main"), Update::Diverged);
+    assert_eq!(
+        update_worktree(&path, "main", &unbounded()),
+        Update::Diverged
+    );
     // A second worktree of the same name gets the next branch.
-    let (_, second) = create_worktree(&repo, "Nightly Build!", "main").unwrap();
+    let (_, second) = create_worktree(&repo, "Nightly Build!", "main", &unbounded()).unwrap();
     assert_eq!(second, "monitor/nightly-build-2");
 }
 
@@ -642,7 +700,7 @@ fn every_triage_of_a_thread_runs_in_its_own_worktree_on_its_one_session() {
     apply(&conn, &x, &[run(1, "failed", "2026-03-02T10:00:00Z")]);
     let first = finished_run(&conn, &ws);
     let db = Mutex::new(conn);
-    let made = prepare_turn(&db, &first, &spawn_of(&first)).unwrap();
+    let made = prepare_turn(&db, &first, &spawn_of(&first), &unbounded()).unwrap();
     let path = made.cwd.clone().unwrap();
     assert_ne!(
         path,
@@ -680,7 +738,7 @@ fn every_triage_of_a_thread_runs_in_its_own_worktree_on_its_one_session() {
         second.session_id, first.session_id,
         "the thread's one session"
     );
-    let moved = prepare_turn(&db, &second, &spawn_of(&second)).unwrap();
+    let moved = prepare_turn(&db, &second, &spawn_of(&second), &unbounded()).unwrap();
     assert_eq!(moved.cwd.as_deref(), Some(path.as_str()));
     assert_eq!(moved.note, None);
     assert_eq!(
@@ -697,7 +755,7 @@ fn every_triage_of_a_thread_runs_in_its_own_worktree_on_its_one_session() {
     // Local changes: kept, and the prompt and log say so.
     std::fs::write(Path::new(&path).join("a.txt"), "mine").unwrap();
     repos.push("three");
-    let dirty = prepare_turn(&db, &second, &spawn_of(&second)).unwrap();
+    let dirty = prepare_turn(&db, &second, &spawn_of(&second), &unbounded()).unwrap();
     assert_eq!(dirty.cwd.as_deref(), Some(path.as_str()));
     let note = dirty.note.unwrap();
     assert!(
@@ -718,12 +776,12 @@ fn a_thread_without_a_repository_is_told_so_and_other_turns_are_left_alone() {
     let run = finished_run(&conn, &ws);
     let spawn = spawn_of(&run);
     let db = Mutex::new(conn);
-    let prep = prepare_turn(&db, &run, &spawn).unwrap();
+    let prep = prepare_turn(&db, &run, &spawn, &unbounded()).unwrap();
     assert_eq!(prep.cwd, None);
     assert!(prep.note.unwrap().contains("no repository"));
     let mut other = run.clone();
     other.config.template.trigger = None;
-    assert_eq!(prepare_turn(&db, &other, &spawn), None);
+    assert_eq!(prepare_turn(&db, &other, &spawn, &unbounded()), None);
 }
 
 // ── After the app was closed (US-12, AT-13) ──
@@ -901,10 +959,9 @@ fn a_report_thread_resumed_after_a_pause_starts_a_new_window() {
     let y = watch(&db, 2, "Y", Mode::FailureReport);
     let ws = thread_of(&db, &y);
     set_input(&db, &ws, "schedule", "4h");
-    crate::pipeline_schedule::set_paused(&db, &ws, true, 0).unwrap();
-    sync_at(&db, "2026-03-02T09:00:00.000Z").unwrap();
-    crate::pipeline_schedule::set_paused(&db, &ws, false, 0).unwrap();
-    sync_at(&db, "2026-03-04T09:00:00.000Z").unwrap();
+    crate::pipeline_schedule::set_paused(&db, &ws, true, ms("2026-03-02T09:00:00Z")).unwrap();
+    crate::pipeline_schedule::set_paused(&db, &ws, false, ms("2026-03-04T09:00:00Z")).unwrap();
+    sync_at(&db, "2026-03-04T09:02:00.000Z").unwrap();
     let since: String = db
         .query_row(
             "SELECT report_since FROM ado_watchers WHERE workstream_id=?1",
@@ -1019,10 +1076,9 @@ fn a_report_leaves_out_what_finished_while_its_thread_was_paused_or_watched_othe
     let y = watch(&db, 2, "Y", Mode::FailureReport);
     let ws = thread_of(&db, &y);
     set_input(&db, &ws, "schedule", "4h");
-    crate::pipeline_schedule::set_paused(&db, &ws, true, 0).unwrap();
-    sync_at(&db, "2026-03-02T09:00:00.000Z").unwrap();
-    crate::pipeline_schedule::set_paused(&db, &ws, false, 0).unwrap();
-    sync_at(&db, "2026-03-04T09:00:00.000Z").unwrap();
+    crate::pipeline_schedule::set_paused(&db, &ws, true, ms("2026-03-02T09:00:00Z")).unwrap();
+    crate::pipeline_schedule::set_paused(&db, &ws, false, ms("2026-03-04T09:00:00Z")).unwrap();
+    sync_at(&db, "2026-03-04T09:02:00.000Z").unwrap();
     let listed = [
         run(1, "failed", "2026-03-03T10:00:00Z"),
         run(2, "failed", "2026-03-04T10:00:00Z"),
@@ -1034,8 +1090,7 @@ fn a_report_leaves_out_what_finished_while_its_thread_was_paused_or_watched_othe
     finish_all(&db, &ws);
 
     apply(&db, &y, &[run(3, "failed", "2026-03-04T14:00:00Z")]);
-    set_input(&db, &ws, "branches", "all");
-    sync_at(&db, "2026-03-04T15:00:00.000Z").unwrap();
+    set_input_at(&db, &ws, "branches", "all", ms("2026-03-04T15:00:00Z"));
     let feature = on("feature/x", run(4, "failed", "2026-03-04T14:30:00Z"));
     apply(
         &db,
@@ -1109,24 +1164,445 @@ fn a_report_that_fails_to_queue_stays_due_and_is_never_half_made() {
     assert_eq!((reports(), runs_of(&db, &ws).len()), (1, 1), "{made}");
 }
 
-/// A failed run and its Inbox entry are kept together (triage off).
+/// A failed run and its Inbox entry are kept together (triage off): neither,
+/// and the next poll offers it again.
 #[test]
 fn a_check_that_fails_to_record_its_inbox_entries_queues_none_of_its_runs() {
     let db = db();
     let x = watch(&db, 1, "X", Mode::Failures);
     let failed = [run(7, "failed", "2026-03-02T10:00:00Z")];
     db.execute_batch("CREATE TRIGGER boom BEFORE INSERT ON pipeline_events BEGIN SELECT RAISE(ABORT, 'closed'); END;").unwrap();
-    inbox::apply_runs_on(
-        &db,
-        Path::new("/nonexistent"),
-        &target(&db, &x),
-        &failed,
-        "2026-03-02",
-        &mut vec![],
-    )
-    .unwrap_err();
+    assert!(apply(&db, &x, &failed).is_empty());
+    let events = |db: &Connection| pipeline_events::events(db, &thread_of(db, &x), 9).unwrap();
+    assert_eq!(events(&db), []);
     db.execute_batch("DROP TRIGGER boom").unwrap();
     apply(&db, &x, &failed);
     assert_eq!(inbox_runs(&db), [7]);
     assert_eq!(runs_of(&db, &thread_of(&db, &x)).len(), 1);
+}
+
+// ── Boundaries, isolation and identity (review round 2) ──
+
+fn since_of(db: &Connection, ws: &str) -> Option<(String, Option<String>)> {
+    db.query_row(
+        "SELECT since, report_since FROM ado_watchers WHERE workstream_id=?1",
+        [ws],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .unwrap()
+}
+
+/// Paused and resumed between two polls: what failed during the pause never
+/// runs, and what failed after it does, though no poll saw either change.
+#[test]
+fn a_pause_and_resume_between_polls_drops_only_what_failed_during_the_pause() {
+    let db = db();
+    let x = watch(&db, 1, "X", Mode::Failures);
+    let ws = thread_of(&db, &x);
+    crate::pipeline_schedule::set_paused(&db, &ws, true, ms("2026-03-02T09:00:00Z")).unwrap();
+    crate::pipeline_schedule::set_paused(&db, &ws, false, ms("2026-03-02T11:00:00Z")).unwrap();
+    apply(
+        &db,
+        &x,
+        &[
+            run(7, "failed", "2026-03-02T10:00:00Z"),
+            run(8, "failed", "2026-03-02T11:01:00Z"),
+        ],
+    );
+    let runs = runs_of(&db, &ws);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(titles(&runs[0]), ["Run 2026.8 failed on main"]);
+}
+
+/// A thread in another mode still watches: its events wait and none is lost.
+#[test]
+fn a_thread_in_another_mode_keeps_watching_and_its_events_wait() {
+    let db = db();
+    let x = watch(&db, 1, "X", Mode::Failures);
+    let ws = thread_of(&db, &x);
+    let mode = |mode: &str| {
+        db.execute(
+            "UPDATE workstreams SET mode=?2 WHERE id=?1",
+            params![ws, mode],
+        )
+        .unwrap();
+    };
+    mode("conversation");
+    apply(&db, &x, &[run(7, "failed", "2026-03-02T10:00:00Z")]);
+    assert!(runs_of(&db, &ws).is_empty());
+    mode("pipeline");
+    apply(&db, &x, &[run(8, "failed", "2026-03-02T11:00:00Z")]);
+    assert_eq!(titles(&runs_of(&db, &ws)[0]).len(), 2);
+}
+
+/// Every way a thread stops or starts watching sets its no-replay point at
+/// that moment; what doesn't change what it watches leaves it alone.
+#[test]
+fn every_change_of_what_a_thread_watches_sets_its_boundary_at_that_moment() {
+    let db = db();
+    let at = |hour: i64| ms("2026-03-02T00:00:00Z") + hour * 3_600_000;
+    let since = |ws: &str| since_of(&db, ws).map(|(since, report)| (ms(&since), report.is_some()));
+    let ws = thread(&db, 1, "X", &[]);
+    let status = |status: &str, hour: i64| {
+        crate::pipeline_schedule::set_workstream_status(&db, &ws, status, at(hour)).unwrap()
+    };
+    let trigger = |on: bool, hour: i64| {
+        let mut config = crate::pipelines::pipeline(&db, &ws)
+            .unwrap()
+            .unwrap()
+            .config;
+        config.trigger = on.then(|| crate::pipeline_templates::EventTrigger {
+            source: SOURCE.into(),
+            subject: subject(1),
+        });
+        crate::pipelines::set_config_at(&db, &ws, &config, at(hour)).unwrap();
+    };
+    trigger(true, 1);
+    assert_eq!(since(&ws), Some((at(1), false)), "made");
+    set_input_at(&db, &ws, "triage", "on", at(2));
+    db.execute("UPDATE workstreams SET mode='conversation'", [])
+        .unwrap();
+    sync_at(&db, &stamp(parse_time("2026-03-02T03:00:00Z").unwrap())).unwrap();
+    assert_eq!(since(&ws), Some((at(1), false)), "watches as it did");
+    status("archived", 4);
+    assert_eq!(since(&ws), None);
+    status("active", 5);
+    assert_eq!(since(&ws), Some((at(5), false)), "restored");
+    trigger(false, 6);
+    assert_eq!(since(&ws), None);
+    trigger(true, 7);
+    assert_eq!(since(&ws), Some((at(7), false)), "on events again");
+    set_input_at(&db, &ws, "mode", "failure_report", at(8));
+    assert_eq!(since(&ws), Some((at(8), true)), "reports now");
+    set_input_at(&db, &ws, "branches", "all", at(9));
+    assert_eq!(since(&ws), Some((at(9), true)), "other branches");
+    set_input_at(&db, &ws, "pipeline", &link(2), at(10));
+    assert_eq!(since(&ws), Some((at(10), true)), "another pipeline");
+    // The boundary is part of the change: neither is kept without the other.
+    db.execute_batch("CREATE TRIGGER boom BEFORE DELETE ON ado_watchers BEGIN SELECT RAISE(ABORT, 'closed'); END;").unwrap();
+    crate::pipeline_schedule::set_paused(&db, &ws, true, at(11)).unwrap_err();
+    db.execute_batch("DROP TRIGGER boom").unwrap();
+    assert!(
+        !crate::pipelines::pipeline(&db, &ws)
+            .unwrap()
+            .unwrap()
+            .paused
+    );
+    // Settings that can't be read watch nothing, and can be archived.
+    db.execute("UPDATE pipelines SET config_json='{'", [])
+        .unwrap();
+    status("archived", 12);
+    assert_eq!(since(&ws), None);
+}
+
+/// The short form of a pipeline, typed in any case, is the same pipeline.
+#[test]
+fn a_short_subject_in_any_case_shares_the_pipelines_state() {
+    let db = db();
+    let link = thread(&db, 42, "Link", &[]);
+    let short = thread(&db, 42, "Short", &[("pipeline", " Skype/SCC/42/ ")]);
+    sync_at(&db, OLD).unwrap();
+    let state = state_id(&db, &subject(42)).unwrap().unwrap();
+    assert_eq!(inbox::targets(&db).unwrap().len(), 1);
+    apply(&db, &state, &[run(7, "failed", "2026-03-02T10:00:00Z")]);
+    for ws in [link, short] {
+        assert_eq!(runs_of(&db, &ws).len(), 1);
+    }
+}
+
+/// A subscription saved before subjects were canonical still works, and one
+/// that can't be kept stops only itself.
+#[test]
+fn an_old_or_broken_subscription_never_stops_the_other_threads() {
+    let db = db();
+    let old = thread(&db, 1, "Old", &[]);
+    db.execute(
+        "UPDATE pipelines SET config_json=replace(config_json, 'skype/scc/1\"', 'Skype/SCC/1\"') WHERE workstream_id=?1",
+        [&old],
+    )
+    .unwrap();
+    let bad = thread(&db, 666, "Bad", &[]);
+    let good = thread(&db, 2, "Good", &[]);
+    db.execute_batch(
+        "CREATE TRIGGER boom BEFORE INSERT ON ado_pipelines WHEN NEW.definition_id=666
+         BEGIN SELECT RAISE(ABORT, 'no such pipeline'); END;",
+    )
+    .unwrap();
+    sync_at(&db, OLD).unwrap();
+    for (definition, ws) in [(1, &old), (2, &good)] {
+        let state = state_id(&db, &subject(definition)).unwrap().unwrap();
+        apply(
+            &db,
+            &state,
+            &[run(definition, "failed", "2026-03-02T10:00:00Z")],
+        );
+        assert_eq!(runs_of(&db, ws).len(), 1);
+    }
+    let error = crate::pipelines::pipeline(&db, &bad)
+        .unwrap()
+        .unwrap()
+        .last_error
+        .unwrap();
+    assert!(error.contains("no such pipeline"), "{error}");
+}
+
+/// Settings changed during a run: its triage entry still names its pipeline.
+#[test]
+fn a_run_whose_settings_changed_still_posts_its_triage_for_its_pipeline() {
+    let db = db();
+    let x = watch(&db, 1, "X", Mode::Failures);
+    let ws = thread_of(&db, &x);
+    set_input(&db, &ws, "triage", "on");
+    apply(&db, &x, &[run(7, "failed", "2026-03-02T10:00:00Z")]);
+    let current = runs_of(&db, &ws).remove(0);
+    let mut config = current.config.clone();
+    config.trigger = None;
+    config.phone = "all".into();
+    let run = crate::pipelines::act(
+        &db,
+        &current.id,
+        crate::pipelines::Action::UpdateConfig(Box::new(config)),
+        None,
+        &mut vec![],
+    )
+    .unwrap();
+    let step = run.config.step("triage").unwrap().clone();
+    post_triage(&db, &run, &step, "ISSUE: broken").unwrap();
+    let entry = crate::pipeline_triage::entries(&db).unwrap().remove(0);
+    assert_eq!(entry.pipeline_name, "X");
+    assert_eq!(entry.report.pipeline_id, x);
+}
+
+/// A report still waiting for its triage outlives the Inbox's five days.
+#[test]
+fn a_report_waiting_for_its_thread_is_kept_until_its_run_is_over() {
+    let db = db();
+    let y = watch(&db, 3, "Nightly", Mode::FailureReport);
+    let ws = thread_of(&db, &y);
+    set_input(&db, &ws, "schedule", "4h");
+    set_input(&db, &ws, "triage", "on");
+    db.execute(
+        "UPDATE ado_watchers SET report_since='2026-03-02T08:00:00.000Z'",
+        [],
+    )
+    .unwrap();
+    db.execute("UPDATE workstreams SET mode='conversation'", [])
+        .unwrap();
+    apply(&db, &y, &[run(1, "failed", "2026-03-02T10:00:00Z")]);
+    covered(&db, &y, "2026-03-02T12:00:00.000Z");
+    assert_eq!(due(&db, "2026-03-02T12:00:00Z"), 1);
+    let reports = |db: &Connection| -> i64 {
+        db.query_row("SELECT COUNT(*) FROM pipeline_digests", [], |r| r.get(0))
+            .unwrap()
+    };
+    crate::inbox_retention::expire(&db, "2026-03-20T12:00:00Z").unwrap();
+    assert_eq!(reports(&db), 1, "still queued");
+    db.execute("UPDATE workstreams SET mode='pipeline'", [])
+        .unwrap();
+    pipeline_events::drain_all(&db, Path::new("/nonexistent"), 1, &mut vec![]).unwrap();
+    crate::inbox_retention::expire(&db, "2026-03-21T12:00:00Z").unwrap();
+    let run = runs_of(&db, &ws).remove(0);
+    let step = run.config.step("triage").unwrap().clone();
+    post_triage(&db, &run, &step, "ISSUE: broken").unwrap();
+    let entry = crate::pipeline_triage::entries(&db).unwrap().remove(0);
+    assert_eq!(entry.report.runs.len(), 1);
+    finish_all(&db, &ws);
+    crate::inbox_retention::expire(&db, "2026-03-22T12:00:00Z").unwrap();
+    assert_eq!(reports(&db), 0, "its run is over");
+}
+
+// ── Placing a turn is part of its step (review round 2) ──
+
+/// A program that writes its PID to `<name>.pid` and never ends.
+#[cfg(unix)]
+fn endless(dir: &Path, name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let (script, pid) = (dir.join(name), dir.join(format!("{name}.pid")));
+    let text = format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n", pid.display());
+    std::fs::write(&script, text).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (script, pid)
+}
+
+#[cfg(unix)]
+fn pid_in(file: &Path) -> Option<i32> {
+    std::fs::read_to_string(file).ok()?.trim().parse().ok()
+}
+
+/// Whether the process ended (it may take a moment to be reaped).
+#[cfg(unix)]
+fn ended(pid: i32) -> bool {
+    (0..100).any(|_| {
+        let gone = unsafe { libc::kill(pid, 0) } != 0;
+        if !gone {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        gone
+    })
+}
+
+/// A triaging thread in a repository, with a run ready for its first turn.
+fn triage_in(repos: &Repos) -> (Connection, String, PipelineRun) {
+    let conn = db();
+    conn.execute(
+        "INSERT INTO projects (id, name, directory, created_at, updated_at) VALUES ('p', 'App', ?1, 'x', 'x')",
+        [repos.repo.to_string_lossy()],
+    )
+    .unwrap();
+    let x = watch(&conn, 1, "Nightly", Mode::Failures);
+    let ws = thread_of(&conn, &x);
+    set_input(&conn, &ws, "triage", "on");
+    conn.execute(
+        "UPDATE workstreams SET project_id='p', directory=?2, workstream_type='base_repo' WHERE id=?1",
+        params![ws, repos.repo.to_string_lossy()],
+    )
+    .unwrap();
+    apply(&conn, &x, &[run(1, "failed", "2026-03-02T10:00:00Z")]);
+    let run = runs_of(&conn, &ws).remove(0);
+    (conn, ws, run)
+}
+
+fn directory_of(db: &Connection, ws: &str) -> String {
+    db.query_row("SELECT directory FROM workstreams WHERE id=?1", [ws], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+/// The repo has only its own checkout and no monitor branch.
+fn untouched(repos: &Repos) -> bool {
+    sh(&repos.repo, &["worktree", "list"]).lines().count() == 1
+        && sh(&repos.repo, &["for-each-ref", "refs/heads/monitor"]).is_empty()
+        && std::fs::read_dir(&repos.base)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().contains("nightly"))
+}
+
+struct NeverLaunched(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl crate::periodic_runner::Launcher for NeverLaunched {
+    fn launch(
+        &self,
+        _: &crate::periodic_runner::LaunchSpec,
+    ) -> std::io::Result<std::process::Child> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(std::io::Error::other("launched"))
+    }
+}
+
+/// Stop while the turn's worktree is still being fetched ends that git too,
+/// and neither a worktree nor a Copilot turn follows.
+#[cfg(unix)]
+#[test]
+fn stop_ends_the_git_that_places_a_turn_and_nothing_follows() {
+    use std::sync::Arc;
+    let repos = Repos::new();
+    let (ssh, pid) = endless(&repos.base, "ssh");
+    sh(
+        &repos.repo,
+        &["config", "core.sshCommand", &format!("'{}'", ssh.display())],
+    );
+    sh(
+        &repos.repo,
+        &["remote", "set-url", "origin", "ssh://nowhere/app"],
+    );
+    let (conn, ws, run) = triage_in(&repos);
+    let db = Arc::new(Mutex::new(conn));
+    let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runtime = crate::pipelines::Runtime::new(
+        Arc::clone(&db),
+        Arc::new(NeverLaunched(Arc::clone(&launches))),
+        Arc::new(crate::periodic_runner::SystemClock),
+        crate::pipelines::RuntimeHooks {
+            events_root: repos.base.clone(),
+            session_root: repos.base.clone(),
+            notify: Arc::new(|_| {}),
+            env: Arc::new(|_, _| vec![]),
+            release: Arc::new(|_| {}),
+            todos: Arc::new(|_| vec![]),
+            busy: Arc::new(|_| false),
+            prepare: Arc::new(prepare_turn),
+        },
+    );
+    runtime.kick(&run.id);
+    let wait = |done: &dyn Fn() -> bool| {
+        (0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            done()
+        })
+    };
+    assert!(wait(&|| pid_in(&pid).is_some()), "git is fetching");
+    crate::pipelines::act(
+        &db.lock().unwrap(),
+        &run.id,
+        crate::pipelines::Action::Stop,
+        None,
+        &mut vec![],
+    )
+    .unwrap();
+    assert!(runtime.kill_process(&run.id, None));
+    assert!(wait(&|| !runtime.is_driving(&run.id)));
+    assert!(ended(pid_in(&pid).unwrap()), "its whole process group");
+    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let db = db.lock().unwrap();
+    assert_eq!(runs_of(&db, &ws)[0].status, "stopped");
+    assert_eq!(directory_of(&db, &ws), repos.repo.to_string_lossy());
+    assert!(untouched(&repos));
+}
+
+/// A worktree whose making is cut short is taken back, never recorded.
+#[cfg(unix)]
+#[test]
+fn a_half_made_worktree_is_taken_back_and_never_recorded() {
+    let repos = Repos::new();
+    let (hook, pid) = endless(&repos.repo.join(".git/hooks"), "post-checkout");
+    let (conn, ws, run) = triage_in(&repos);
+    let db = Mutex::new(conn);
+    let stopped = || pid_in(&pid).is_some();
+    let placing = Placing {
+        deadline: std::time::Instant::now() + GIT_LIMIT,
+        stopped: &stopped,
+    };
+    let prep = prepare_turn(&db, &run, &spawn_of(&run), &placing).unwrap();
+    assert_eq!(prep.cwd, None);
+    assert!(ended(pid_in(&pid).unwrap()));
+    assert!(untouched(&repos));
+    assert_eq!(
+        directory_of(&db.lock().unwrap(), &ws),
+        repos.repo.to_string_lossy()
+    );
+    // The next turn makes it.
+    std::fs::remove_file(hook).unwrap();
+    let made = prepare_turn(&db, &run, &spawn_of(&run), &unbounded()).unwrap();
+    assert_eq!(
+        made.cwd,
+        Some(directory_of(&db.lock().unwrap(), &ws)),
+        "{:?}",
+        made.note
+    );
+}
+
+/// All the git of one turn shares one deadline: past it nothing more runs,
+/// and the worktree is left as it was.
+#[test]
+fn past_its_deadline_a_turns_git_changes_nothing() {
+    let repos = Repos::new();
+    let repo = repos.repo.to_string_lossy().to_string();
+    let (path, _) = create_worktree(&repo, "Kept", "main", &unbounded()).unwrap();
+    let before = sh(Path::new(&path), &["rev-parse", "HEAD"]);
+    repos.push("two");
+    let late = Placing {
+        deadline: std::time::Instant::now(),
+        stopped: &|| false,
+    };
+    assert_eq!(
+        update_worktree(&path, "main", &late),
+        Update::NoFetch("git fetch: out of time".into())
+    );
+    assert_eq!(sh(Path::new(&path), &["rev-parse", "HEAD"]), before);
+    let error = create_worktree(&repo, "Nightly", "main", &late).unwrap_err();
+    assert_eq!(error, "git fetch: out of time");
+    assert_eq!(sh(&repos.repo, &["worktree", "list"]).lines().count(), 2);
 }

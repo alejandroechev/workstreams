@@ -11,6 +11,8 @@ export const DEFAULT_SCHEDULE = "days:1@09:00";
 export const STEP_FETCHES_PER_DAY = 20;
 /** The longest gap one digest covers. */
 export const MAX_WINDOW_DAYS = 7;
+/** How late a report may be and still be on time; later, its slot was missed (`pipeline_digest::ON_TIME_MINUTES`). */
+export const ON_TIME_MS = 15 * 60_000;
 
 /** Whether the failing step of a failed run is known, coming, or won't be fetched. */
 export type StepState = "none" | "pending" | "fetched" | "not_fetched";

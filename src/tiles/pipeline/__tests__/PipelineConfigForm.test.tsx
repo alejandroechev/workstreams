@@ -122,4 +122,12 @@ describe("PipelineConfigForm for a thread that runs on events", () => {
     expect(current.mutes).toEqual({ vote: FOREVER });
     expect(screen.getByTestId("pipeline-config-mute-comment")).toHaveTextContent(/^Mute$/);
   });
+
+  it("says at once when no step would run, and what would change that", () => {
+    const config = defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "ado-pipeline-watch")!, { pipeline: "o/p/1", triage: "on" });
+    show(config);
+    expect(screen.queryByTestId("pipeline-config-no-step")).toBeNull();
+    show({ ...config, skip: { triage: true } });
+    expect(screen.getByRole("alert")).toHaveTextContent("No step would run with these settings: turn on “Triage”, or set “Triage” to “Off: just tell me”.");
+  });
 });

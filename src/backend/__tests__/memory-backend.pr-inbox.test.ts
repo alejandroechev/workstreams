@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { MemoryBackend } from "../memory-backend";
 import type { PrInboxItem } from "../../domain/pr-inbox";
 
-const EMPTY = { items: [], repos: [], pipelines: [], pipeline_items: [], agent_messages: [], pipeline_digests: [], pipeline_triages: [], mute: { muted: false, until: null } };
+const EMPTY = { problems: [], items: [], repos: [], pipelines: [], pipeline_items: [], agent_messages: [], pipeline_digests: [], pipeline_triages: [], mute: { muted: false, until: null } };
 
 const event = (id: string, projectId: string, over: Partial<PrInboxItem> = {}): PrInboxItem => ({
   id, project_id: projectId, repo_name: "Repo", pr_id: 3, kind: "comment", title: "Review this", summary: "Ana commented: nit",
@@ -70,6 +70,31 @@ describe("PR inbox offline backend, through PR reviews threads", () => {
     const runs = await backend.pipelines().runs(thread);
     expect(runs.map((x) => x.config.batch?.length)).toEqual([2]);
     expect((await backend.getPrInbox()).items.map((i) => i.id).sort()).toEqual(["a", "b"]);
+  });
+
+  it("gives a thread nothing that happened while it was paused, whoever kept the repo polled", async () => {
+    const backend = new MemoryBackend();
+    let now = Date.parse("2026-03-02T10:00:00Z");
+    backend.setDigestClock(() => new Date(now));
+    const r = await repo(backend, "repo");
+    const [a, b] = [await backend.startPrReviewsThread(r.id), await backend.startPrReviewsThread(r.id)];
+    await backend.pipelines().pauseSchedule(a, true);
+    now += 3_600_000;
+    await backend.pipelines().pauseSchedule(a, false);
+    await backend.recordPrInboxEvents([
+      event("during", r.id, { discovered_at: "2026-03-02T10:30:00Z" }),
+      event("after", r.id, { discovered_at: "2026-03-02T11:30:00Z", summary: "Ana commented: later" }),
+    ]);
+    const took = async (ws: string) => (await backend.pipelines().events(ws)).length;
+    expect([await took(a), await took(b)]).toEqual([1, 2]);
+  });
+
+  it("says which source isn't working, next to what the others found", async () => {
+    const backend = new MemoryBackend();
+    backend.setInboxProblem("ADO pipelines", "Couldn't be moved to threads.");
+    expect((await backend.getPrInbox()).problems).toEqual([{ source: "ADO pipelines", message: "Couldn't be moved to threads." }]);
+    backend.setInboxProblem("ADO pipelines", null);
+    expect((await backend.getPrInbox()).problems).toEqual([]);
   });
 
   it("gives each of a repo's threads only the PRs of the role it watches", async () => {

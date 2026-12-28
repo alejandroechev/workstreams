@@ -1841,6 +1841,20 @@ fn ado_pipeline_watch_threads_reports_and_mute_all_through_the_cli() {
         "{saved}"
     );
     assert_eq!(saved["config"]["inputs"]["schedule"], "4h");
+    // Triage off with its Notify step skipped would run nothing and tell nobody.
+    let said = refused(&[
+        "agent",
+        "call",
+        "pipeline.update_config",
+        "workstream=ws-2",
+        r#"config={"skip":{"notify":true}}"#,
+    ]);
+    assert!(
+        said.contains("No step would run with these settings"),
+        "{said}"
+    );
+    let got = run(&["agent", "call", "pipeline.get", "workstream=ws-2"]);
+    assert_eq!(got["pipeline"]["config"]["skip"], serde_json::json!({}));
     for gone in [
         "inbox.pipelines",
         "inbox.pipeline_add",

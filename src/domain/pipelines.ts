@@ -270,12 +270,14 @@ export function defaultConfig(template: PipelineTemplate, given: Record<string, 
   };
 }
 
-/** An ADO pipeline link as `org/project/definitionId` (lowercase); anything else as it is, trimmed. */
+/** An ADO pipeline as `org/project/definitionId` (lowercase), from its link or already in that form; anything else as it is, trimmed. */
 export function normalizeSubject(source: EventSource, raw: string): string {
   const text = raw.trim();
   if (source !== "ado_run_failed") return text;
   const parts = adoLinkParts(text);
-  return parts ? `${parts.organization}/${parts.project}/${parts.definitionId}`.toLowerCase() : text;
+  if (parts) return `${parts.organization}/${parts.project}/${parts.definitionId}`.toLowerCase();
+  const short = text.replace(/^\/+|\/+$/g, "");
+  return /^[^/]+\/[^/]+\/\d+$/.test(short) ? short.toLowerCase() : text;
 }
 
 /** An ADO pipeline link's organization, project and definition id, as the link writes them (`ado_link_parts`). */
@@ -458,6 +460,27 @@ export function validateTemplate(template: PipelineTemplate): string[] {
   return [...problems, ...validateEventPrompts(template.events ?? [], template.steps ?? [])];
 }
 
+/**
+ * Why no step would run though one isn't skipped (every step left on is ruled
+ * out by an input), and what would change that; null when one runs
+ * (`Config::no_step_runs`).
+ */
+export function noStepRuns(config: PipelineConfig): string | null {
+  const steps = config.template.steps;
+  const skipped = (step: TemplateStep) => isSkipped(config, step);
+  if (steps.some((s) => !skipped(s) && inputHolds(config, s)) || steps.every(skipped)) return null;
+  const ways = steps.filter((s) => skipped(s) && inputHolds(config, s)).map((s) => `turn on “${s.label}”`);
+  for (const step of steps.filter((s) => !skipped(s))) {
+    const at = step.when_input?.indexOf("=") ?? -1;
+    if (at < 0) continue;
+    const id = step.when_input!.slice(0, at);
+    const value = step.when_input!.slice(at + 1);
+    const input = config.template.inputs.find((i) => i.id === id);
+    ways.push(`set “${input?.label ?? id}” to “${input?.options?.find((o) => o.value === value)?.label ?? value}”`);
+  }
+  return `No step would run with these settings: ${ways.join(", or ")}.`;
+}
+
 const whole = (n: unknown, min: number, max: number) => typeof n === "number" && Number.isInteger(n) && n >= min && n <= max;
 
 /** Why a run's settings can't be saved; empty when they can. */
@@ -478,6 +501,9 @@ export function validateConfig(config: PipelineConfig): string[] {
     if (config.skip[step.id] && step.optional === false) problems.push(`${step.label} can't be skipped.`);
   }
   if (config.template.steps.every((s) => isSkipped(config, s))) problems.push("At least one step must run.");
+  // An invalid choice is named already, and may be all that is wrong.
+  const idle = problems.length === 0 ? noStepRuns(config) : null;
+  if (idle) problems.push(idle);
   if (config.trigger) {
     if (!config.template.trigger) problems.push("This template doesn't run on events.");
     else if (config.trigger.source !== config.template.trigger.event) problems.push(`This template runs on ${EVENT_SOURCE_LABELS[config.template.trigger.event]}, not ${config.trigger.source}.`);

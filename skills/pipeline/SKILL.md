@@ -90,6 +90,15 @@ workstreams agent call pipeline.event source=pr_event subject=<project id> title
   another template starts from its own defaults.
 - Pointed at another pipeline or repository, a thread skips the events that
   still waited from the old one; `pipeline.get` lists them with the reason.
+- What happens while a thread is paused, archived or has its trigger off is not
+  delivered when it watches again, from the moment you resume it. In another
+  mode it keeps watching, and its events wait.
+- Settings that leave no step to run (`triage=on` with `"skip":{"triage":true}`)
+  are refused with what to change. A change made during a run leaves that run
+  its template, inputs, trigger and events.
+- `pipeline.get`'s `lastError` starting with `Not checked:` says why a thread's
+  pipeline isn't polled; `inbox.list`'s `problems` names a source that isn't
+  working.
 - After the app was closed nothing is caught up, except a failure report whose
   time passed (once, at most the larger of 7 days and its period).
 - `config.limits`: `cap24h` (event-triggered runs in 24 hours; an event over
