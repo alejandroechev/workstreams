@@ -70,7 +70,7 @@ import { useAgentAsks, useTopics } from "./topics/useTopics";
 import { StartDialog } from "./topics/StartDialog";
 import { FinishDialog } from "./topics/FinishDialog";
 import { TopicPage } from "./topics/TopicPage";
-import { AsksList, MoveDialog, OneBox, TagsDialog } from "./topics/SidebarExtras";
+import { AsksList, MoveDialog, TagsDialog } from "./topics/SidebarExtras";
 import { useWorkstreamActivity } from "./workstream/useWorkstreamActivity";
 import { forgetDraft, hasDraft, whileHoldingInput } from "./tiles/draft-input";
 import type { Project, Workstream, Tile, TileType, WorkstreamMode } from "./domain/types";
@@ -2368,7 +2368,6 @@ export default function App() {
         onEditTags={() => setEditingTags(true)}
         startArea={
           <>
-            <OneBox onStart={async (goal) => { openStarted(await topicsPort.start({ goal }), true); }} />
             <AsksList
               asks={agentAsks.asks}
               nameOf={(id) => workstreams.find((w) => w.id === id)?.name ?? "a workstream"}

@@ -63,6 +63,8 @@ function renderSidebar(
   );
 }
 
+const openFilters = () => fireEvent.click(screen.getByTestId("ws-filter-toggle"));
+
 afterEach(() => {
   cleanup();
   localStorage.clear();
@@ -81,6 +83,7 @@ describe("WorkstreamSidebar unified list", () => {
   it("the Loaded chip shows loaded workstreams only, and remembers it", () => {
     renderSidebar([mkWs("a"), mkWs("b")], new Set(["a"]));
     expect(screen.queryByTestId("ws-list-filter")).not.toBeInTheDocument();
+    openFilters();
     const chip = screen.getByTestId("ws-filter-loaded");
     expect(chip).toHaveAttribute("aria-pressed", "false");
 
@@ -97,6 +100,7 @@ describe("WorkstreamSidebar unified list", () => {
   it("carries the old Loaded stop over to the chip", () => {
     localStorage.setItem("ws-sidebar-list-filter", "loaded");
     renderSidebar([mkWs("a"), mkWs("b")], new Set(["a"]));
+    openFilters();
     expect(screen.getByTestId("ws-filter-loaded")).toHaveAttribute("aria-pressed", "true");
     localStorage.clear();
   });
@@ -104,6 +108,7 @@ describe("WorkstreamSidebar unified list", () => {
   it("never shows an archived workstream", () => {
     renderSidebar([mkWs("a"), mkWs("b", { status: "archived" })], new Set());
     expect(screen.queryByText("b")).not.toBeInTheDocument();
+    openFilters();
     fireEvent.click(screen.getByTestId("ws-filter-loaded"));
     expect(screen.queryByText("b")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("ws-filter-loaded"));
@@ -116,9 +121,60 @@ describe("WorkstreamSidebar unified list", () => {
   it("never hides a failed creation, even under the narrowest filter", () => {
     renderSidebar([mkWs("a"), mkWs("broken", { status: "create_failed" })], new Set());
 
+    openFilters();
     fireEvent.click(screen.getByTestId("ws-filter-loaded"));
     expect(screen.getByText("broken")).toBeInTheDocument();
     expect(screen.queryByText("a")).not.toBeInTheDocument();
+  });
+
+  it("collapses the filter section by default, remembers opening it, and flags a hidden filter", () => {
+    const { unmount } = renderSidebar([mkWs("a"), mkWs("b")], new Set(["a"]));
+    const toggle = screen.getByTestId("ws-filter-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("ws-search-input")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("ws-filter-loaded")).not.toBeInTheDocument();
+    expect(toggle).toHaveAttribute("data-filtering", "false");
+
+    openFilters();
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(screen.getByTestId("ws-filter-loaded"));
+    expect(localStorage.getItem("ws-sidebar-filter-open")).toBe("1");
+    unmount();
+
+    renderSidebar([mkWs("a"), mkWs("b")], new Set(["a"]));
+    expect(screen.getByTestId("ws-search-input")).toBeInTheDocument();
+    openFilters();
+    // Still filtering with the section closed: the rows stay narrowed and the toggle says so.
+    expect(screen.queryByText("b")).not.toBeInTheDocument();
+    expect(screen.getByTestId("ws-filter-toggle")).toHaveAttribute("data-filtering", "true");
+  });
+
+  it("expands the list by default and remembers collapsing it", () => {
+    const { unmount } = renderSidebar([mkWs("a")], new Set(["a"]));
+    const toggle = screen.getByTestId("workstreams-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(toggle);
+    expect(screen.queryByTestId("workstream-item")).not.toBeInTheDocument();
+    unmount();
+    renderSidebar([mkWs("a")], new Set(["a"]));
+    expect(screen.getByTestId("workstreams-toggle")).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("workstream-item")).not.toBeInTheDocument();
+  });
+
+  it("Alt+K opens a collapsed list and filter section and focuses the box", () => {
+    localStorage.setItem("ws-sidebar-list-collapsed", "1");
+    const { rerender } = renderSidebar([mkWs("a")], new Set(["a"]), { searchFocusToken: 0 });
+    expect(screen.queryByTestId("ws-search-input")).not.toBeInTheDocument();
+    rerender(
+      <WorkstreamSidebar
+        projects={[mkProject("p1", "App")]} workstreams={[mkWs("a")]} loadedWsIds={new Set(["a"])} activeWsId={null}
+        onSelectWorkstream={vi.fn()} onCreateProject={vi.fn()} onImportProject={vi.fn()} onCreateWorkstream={vi.fn()}
+        onArchiveWorkstream={vi.fn()} onRenameWorkstream={vi.fn()} onUpdateProject={vi.fn()} onChangeStatus={vi.fn()}
+        searchFocusToken={1}
+      />,
+    );
+    expect(screen.getByTestId("ws-search-input")).toHaveFocus();
+    expect(screen.getByTestId("workstreams-toggle")).toHaveAttribute("aria-expanded", "true");
   });
 
   it("keeps a workstream whose worktree is being created visible", () => {

@@ -731,9 +731,12 @@ describe("Pair Pilot settings are global (user-requested)", () => {
     fireEvent.click(within("a").querySelector('[data-testid="pp-rail-settings"]')!);
     fireEvent.click(within("a").querySelector('[data-testid="pp-mute"]')!);
     expect(getPairDefaults()).toMatchObject({ muted: true });
+    fireEvent.change(within("a").querySelector('[data-testid="pp-caption-size"]')!, { target: { value: "21" } });
+    expect(getPairDefaults()).toMatchObject({ captionSize: 21 });
     // Tile b follows at once (its Settings pane opened by hand: the pane is each tile's own).
     fireEvent.click(within("b").querySelector('[data-testid="pp-rail-settings"]')!);
     await waitFor(() => expect(within("b").querySelector('[data-testid="pp-mute"]')?.getAttribute("aria-pressed")).toBe("true"));
+    expect(within("b").querySelector('[data-testid="pp-caption-size-value"]')?.textContent).toBe("21");
     // A new tile starts with them.
     rerender(
       <BackendProvider backend={backend}>
@@ -758,7 +761,7 @@ describe("Pair Pilot settings are global (user-requested)", () => {
     const q = (id: string, testId: string) => within(id).querySelector(`[data-testid="${testId}"]`)!;
     await waitFor(() => expect(within("b").querySelector('[data-testid="pp-tile"]')).not.toBeNull());
     // The global record already holds the Settings tab's values (as after any change there).
-    setPairDefaults({ model: "claude-opus-5.5", voice: "Samantha", rate: 1, muted: false, speed: 18, pauseMs: 1200, changePauseMs: 800, commandTimeoutMs: 120_000, narrateFirst: true });
+    setPairDefaults({ model: "claude-opus-5.5", voice: "Samantha", rate: 1, muted: false, speed: 18, pauseMs: 1200, changePauseMs: 800, commandTimeoutMs: 120_000, narrateFirst: true, captionSize: 15 });
     await new Promise((r) => setTimeout(r, 20));
     const stored = () => JSON.stringify(getPairDefaults());
     const before = stored();

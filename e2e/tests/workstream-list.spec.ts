@@ -52,6 +52,8 @@ test.describe("workstream list", () => {
   test("the filter selection sticks and keeps open work visible", async ({ page }) => {
     await createWorkstream(page, "Open one");
 
+    // The filter section starts collapsed; opening it is remembered too.
+    await page.locator('[data-testid="ws-filter-toggle"]').click();
     await page.locator('[data-testid="ws-filter-loaded"]').click();
     await expect(page.locator('[data-testid="ws-filter-loaded"]')).toHaveAttribute(
       "aria-pressed",
@@ -87,6 +89,7 @@ test.describe("workstream list", () => {
 
     // No filter brings them back: there is no "All" any more.
     await expect(page.locator('[data-testid^="ws-list-filter"]')).toHaveCount(0);
+    await page.locator('[data-testid="ws-filter-toggle"]').click();
     await page.locator('[data-testid="ws-search-input"]').fill("old work");
     await expect(page.locator('[data-testid="workstream-item"]', { hasText: "Old work" })).toHaveCount(0);
   });

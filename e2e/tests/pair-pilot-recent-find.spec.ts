@@ -12,17 +12,32 @@ test("recent files first, find in the file, and the agent's words and mine in th
   await start(page, { tiles: [pairTile({ speed: 30 })], files: { "notes.md": "notes\n", "zeta.js": "z\n" } });
   await startPairing(page);
 
-  // The agent's sentence: a centred card with a speaker icon.
+  // The agent's sentence: a card with a speaker icon, in the strip above the player.
   const speech = page.getByTestId("pp-speech-card");
   await expect(speech).toBeVisible({ timeout: 20_000 });
   await expect(speech).toHaveAttribute("data-role", "agent");
   await expect(speech.getByTestId("pp-speech-icon")).toHaveAttribute("data-icon", "speaking");
+  // In the agent strip: full width, between the editor and the player, about the ask box's height.
+  const strip = (await page.getByTestId("pp-agent-strip").boundingBox())!;
   const editor = (await page.getByTestId("pp-editor-area").boundingBox())!;
+  const player = (await page.getByTestId("pp-player").boundingBox())!;
+  const tileBox = (await page.getByTestId("pp-tile").boundingBox())!;
+  const ask = (await page.getByTestId("pp-ask").boundingBox())!;
+  expect(strip.y).toBeGreaterThanOrEqual(editor.y + editor.height - 1);
+  expect(strip.y + strip.height).toBeLessThanOrEqual(player.y + 1);
+  expect(Math.abs(strip.width - tileBox.width)).toBeLessThan(2);
+  expect(Math.abs(strip.height - ask.height)).toBeLessThan(20);
   const box = (await speech.boundingBox())!;
-  expect(Math.abs(box.x + box.width / 2 - (editor.x + editor.width / 2))).toBeLessThan(4);
-  expect(Math.abs(box.y + box.height / 2 - (editor.y + editor.height / 2))).toBeLessThan(4);
+  expect(box.y).toBeGreaterThanOrEqual(strip.y - 1);
+  expect(box.y + box.height).toBeLessThanOrEqual(strip.y + strip.height + 1);
+  // Its text size is a setting, applied live.
+  await page.getByTestId("pp-rail-settings").click();
+  await page.getByTestId("pp-caption-size").fill("22");
+  await expect(page.getByTestId("pp-caption-size-value")).toHaveText("22");
+  await page.getByTestId("pp-rail-settings").click();
 
   await expect(question(page)).toBeVisible({ timeout: 60_000 });
+  expect(await question(page).evaluate((e) => getComputedStyle(e).fontSize)).toBe("22px");
   // Recent: the file the agent wrote, then the one I opened on top.
   await openFile(page, "notes.md");
   await page.getByTestId("pp-open-files").click();

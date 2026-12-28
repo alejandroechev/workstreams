@@ -122,25 +122,34 @@ describe("topics in the sidebar", () => {
   const names = () => screen.queryAllByTestId("workstream-item").map((e) => e.getAttribute("data-workstream-id"));
   afterEach(() => localStorage.clear());
 
-  it("shows a topic with one workstream as one row that opens it, and expands one with several", () => {
+  it("shows every topic's header, a topic with one workstream too, and each expands and collapses", () => {
     const { onSelectWorkstream } = show();
     fireEvent.click(within(screen.getByTestId("ws-topic-c")).getByTestId("workstream-item"));
     expect(onSelectWorkstream).toHaveBeenCalledWith("Clock");
-    expect(screen.queryByTestId("ws-topic-toggle-c")).toBeNull();
+    expect(screen.getByTestId("ws-topic-toggle-c")).toHaveAttribute("aria-expanded", "true");
     expect(names()).toEqual(["Clock", "Airbnb", "Flights"]);
     fireEvent.click(screen.getByTestId("ws-topic-toggle-m"));
     expect(names()).toEqual(["Clock"]);
+    fireEvent.click(screen.getByTestId("ws-topic-toggle-c"));
+    expect(names()).toEqual([]);
     expect(localStorage.getItem("ws-sidebar-collapsed-sections")).toContain('"m":true');
   });
 
-  it("names the topic and its lone workstream when they differ", () => {
+  it("shows a one-off's topic name as its header and the workstream's own name under it", () => {
     show({ topics: [topic("c", "Time tools")], workstreams: [list[2]] });
-    expect(screen.getByText("Time tools")).toBeInTheDocument();
-    expect(screen.getByTestId("ws-name-Clock")).toHaveTextContent("Clock");
+    expect(within(screen.getByTestId("ws-topic-toggle-c")).getByText("Time tools")).toBeInTheDocument();
+    expect(within(screen.getByTestId("workstream-item")).getByText("Clock")).toBeInTheDocument();
+  });
+
+  it("shows a workstream whose topic isn't loaded as a bare row, with no header", () => {
+    show({ topics: [], workstreams: [list[2]] });
+    expect(names()).toEqual(["Clock"]);
+    expect(screen.queryAllByTestId("topic-item")).toHaveLength(0);
   });
 
   it("filters by tag, listing a topic with two tags once, and never says lane", () => {
     show();
+    fireEvent.click(screen.getByTestId("ws-filter-toggle"));
     fireEvent.click(screen.getByTestId("ws-tag-filter-g1"));
     expect(names()).toEqual(["Clock"]);
     expect(screen.getByTestId("ws-tag-filter-g1")).toHaveAttribute("aria-pressed", "true");
@@ -182,7 +191,7 @@ describe("topics in the sidebar", () => {
     expect(handlers.onFinishWorkstream).toHaveBeenCalledWith("Clock");
     pick("action-open-topic");
     expect(handlers.onOpenTopic).toHaveBeenLastCalledWith("c");
-    pick("action-topic-archived");
+    fireEvent.click(screen.getByTestId("ws-topic-archived-c"));
     expect(handlers.onOpenTopic).toHaveBeenLastCalledWith("c", true);
   });
 

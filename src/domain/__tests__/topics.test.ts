@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   compareNames,
   decideUnarchive,
-  isSingle,
+  isPlaceholderTopic,
   matchesFilter,
   tagColor,
   topicRows,
@@ -52,7 +52,6 @@ describe("topicRows", () => {
     const workstreams = [member("Flights", "madrid"), member("airbnb", "madrid"), member("Kaksin", "Kaksin")];
     expect(list({ topics, workstreams })).toEqual([["Kaksin", "Kaksin"], ["madrid", "airbnb,Flights"]]);
     expect(list({ topics, workstreams, tagId: "b" })).toEqual([["madrid", "airbnb,Flights"]]);
-    expect(topicRows({ topics, workstreams }).map(isSingle)).toEqual([true, false]);
   });
 
   it("never shows an archived topic or an archived workstream; keeps an active topic with no workstreams left", () => {
@@ -93,7 +92,8 @@ describe("topicRows", () => {
 
   it("shows a workstream whose topic isn't loaded, on its own", () => {
     const rows = topicRows({ topics: [], workstreams: [member("a", "gone"), member("b", "gone")] });
-    expect(rows.map((r) => [r.topic.name, isSingle(r)])).toEqual([["a", true], ["b", true]]);
+    expect(rows.map((r) => [r.topic.name, r.workstreams.length, isPlaceholderTopic(r.topic)])).toEqual([["a", 1, true], ["b", 1, true]]);
+    expect(isPlaceholderTopic(topic("gone"))).toBe(false);
   });
 
   it("never hides a failed creation", () => {

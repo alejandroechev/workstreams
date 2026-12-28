@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { AsksList, MoveDialog, OneBox, TagsDialog } from "../SidebarExtras";
+import { AsksList, MoveDialog, TagsDialog } from "../SidebarExtras";
 import type { AgentAsk } from "../../domain/start-workstream";
 import type { Topic } from "../../domain/topics";
 
@@ -9,23 +9,6 @@ afterEach(cleanup);
 
 const topic = (id: string, name: string, over: Partial<Topic> = {}): Topic => ({ id, name, status: "active", default_project_id: null, tag_ids: [], project_ids: [], links: [], log_count: 0, ...over });
 const type = (id: string, value: string) => fireEvent.change(screen.getByTestId(id), { target: { value } });
-
-describe("OneBox", () => {
-  it("starts on Enter, keeps a new line on Shift+Enter, and keeps the text when it fails", async () => {
-    const onStart = vi.fn().mockRejectedValueOnce(new Error("no space")).mockResolvedValue(undefined);
-    render(<OneBox onStart={onStart} />);
-    const box = screen.getByTestId("one-box");
-    type("one-box", " compare ");
-    fireEvent.keyDown(box, { key: "Enter", shiftKey: true });
-    expect(onStart).not.toHaveBeenCalled();
-    fireEvent.keyDown(box, { key: "Enter" });
-    expect(await screen.findByTestId("one-box-error")).toHaveTextContent("no space");
-    expect(box).toHaveValue(" compare ");
-    fireEvent.keyDown(box, { key: "Enter" });
-    await waitFor(() => expect(box).toHaveValue(""));
-    expect(onStart).toHaveBeenLastCalledWith("compare");
-  });
-});
 
 it("AsksList offers the way on that each ask has", () => {
   const ask = (id: string, over: Partial<AgentAsk>): AgentAsk => ({ id, kind: "brief", workstreamId: "w", tileId: "t", status: "asked", data: { name: id }, error: null, ...over });

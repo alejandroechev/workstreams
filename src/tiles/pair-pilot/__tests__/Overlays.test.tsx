@@ -66,8 +66,10 @@ describe("ThinkingCard (ADR 054)", () => {
 
 describe("ThinkingCard: my message on it (user-requested)", () => {
   it("shows my last message as a quoted You line above its label", () => {
-    render(<ThinkingCard thinking={{ elapsedMs: 2_000, lastAction: null, reasoning: null }} you="why fifteen first?" />);
+    render(<ThinkingCard thinking={{ elapsedMs: 2_000, lastAction: null, reasoning: "Checking", }} you="why fifteen first?" fontSize={20} />);
     expect(screen.getByTestId("pp-thinking-you").textContent).toBe("You: why fifteen first?");
+    // My message and the reasoning use the strip's font size from Settings.
+    expect(screen.getByTestId("pp-thinking-you").parentElement!.style.fontSize).toBe("20px");
   });
 });
 

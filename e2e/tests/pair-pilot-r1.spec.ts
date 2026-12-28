@@ -251,7 +251,7 @@ test("5: Play/Pause, the −/+ stepper, ↺ twice for the previous edit, next ed
   for (const gone of ["pp-rewind", "pp-forward", "pp-step-back", "pp-step-forward"]) await expect(page.getByTestId(gone)).toHaveCount(0);
 });
 
-test("6: while the agent thinks, a centred card shows the time, the last action and its reasoning", async ({ page }) => {
+test("6: while the agent thinks, the agent strip shows the time, the last action and its reasoning", async ({ page }) => {
   await start(page, { tiles: [pairTile({ speed: 0 })], thinkMs: 3000 });
   await startPairing(page);
   const thinking = page.getByTestId("pp-thinking");

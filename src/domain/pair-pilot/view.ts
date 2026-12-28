@@ -191,6 +191,17 @@ export function baseSpeed(stored: number | undefined): number {
   return Math.min(MAX_SPEED, Math.max(MIN_SPEED, stored));
 }
 
+/** The agent strip's font size (px): its range and default. */
+export const MIN_CAPTION_SIZE = 11;
+export const MAX_CAPTION_SIZE = 28;
+export const DEFAULT_CAPTION_SIZE = 15;
+
+/** A stored font size for the agent strip, whole and in range; the default when unset or invalid. */
+export function captionSize(stored: number | undefined): number {
+  if (stored === undefined || !Number.isFinite(stored)) return DEFAULT_CAPTION_SIZE;
+  return Math.min(MAX_CAPTION_SIZE, Math.max(MIN_CAPTION_SIZE, Math.round(stored)));
+}
+
 /** What a built-in tool is doing, from its tool note ("view a.js"), for the thinking card. */
 export function waitLabel(note: string): { label: string; detail?: string } {
   const [tool = "", ...rest] = note.trim().split(/\s+/);

@@ -27,7 +27,9 @@ There was also no good way to branch off. "Fork to new worktree" opened the
 ### A topic holds workstreams and what they learned
 
 - Every workstream is in exactly one topic. A one-off is a topic with one
-  workstream, shown as a single row.
+  workstream. *(Amended: the sidebar used to show a one-off as a single row;
+  it now always shows the topic's header with its workstream under it, so every
+  topic looks and behaves the same.)*
 - **The database guarantees it.** Around ten places insert workstreams, and one
   that forgot would make a row vanish. Triggers in `topics.rs` give each new
   workstream its topic, archive a topic with an empty log along with its last
@@ -57,7 +59,8 @@ reads the log, so its quality matters more than its size.
 
 ### One way to start a workstream
 
-`handoff.rs` serves the dialog, the one box and `ws.branch_off` in three steps:
+`handoff.rs` serves the dialog, the one box *(since removed from the sidebar:
+the `+` and its Start dialog are enough)* and `ws.branch_off` in three steps:
 *plan* (database locked), *make* the folder, worktree or copy (unlocked, since it
 takes seconds), *record* (locked). A failure undoes what was made, except a
 worktree something was changed in meanwhile: it is kept, and you are told.

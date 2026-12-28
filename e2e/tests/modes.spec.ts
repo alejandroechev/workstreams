@@ -63,7 +63,7 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
-test("AT-1: starting offers three modes, Conversation first every time; the one box makes a conversation; no pairing button", async ({ page }) => {
+test("AT-1: starting offers three modes, Conversation first every time; Conversation makes a session; no pairing button", async ({ page }) => {
   await start(page, { tiles: [sessionTile] });
   await expect(page.getByTestId("new-pairing-workstream-button")).toHaveCount(0);
   await expect(page.getByText("New pairing workstream")).toHaveCount(0);
@@ -76,8 +76,7 @@ test("AT-1: starting offers three modes, Conversation first every time; the one 
   await expect(page.getByTestId("start-work-mode-conversation")).toHaveAttribute("aria-pressed", "true");
   await page.getByTestId("start-cancel").click();
 
-  await page.getByTestId("one-box").fill("compare three e-readers");
-  await page.getByTestId("one-box").press("Enter");
+  await startIn(page, "conversation", "compare three e-readers");
   await expect(item(page, "Compare three e-readers")).toHaveAttribute("data-active", "true");
   const ws = await wsNamed(page, "Compare three e-readers");
   expect(ws.mode).toBe("conversation");

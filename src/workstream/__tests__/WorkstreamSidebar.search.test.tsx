@@ -59,6 +59,8 @@ function renderSidebar(
       {...over}
     />,
   );
+  // The filter section starts collapsed.
+  fireEvent.click(screen.getByTestId("ws-filter-toggle"));
 }
 
 function type(text: string) {
@@ -71,7 +73,10 @@ function visibleNames(): string[] {
     .map((node) => node.getAttribute("data-workstream-id") ?? "");
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+});
 
 describe("workstream list search", () => {
   it("shows everything when the box is empty", () => {

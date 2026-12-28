@@ -80,6 +80,8 @@ describe("Rail and panes", () => {
     onMute: vi.fn(),
     onVoice: vi.fn(),
     onRate: vi.fn(),
+    captionSize: 15,
+    onCaptionSize: vi.fn(),
     onModel: vi.fn(),
     onPauseMs: vi.fn(),
     onChangePauseMs: vi.fn(),
@@ -89,6 +91,16 @@ describe("Rail and panes", () => {
     onLabStop: vi.fn(),
     labPlaying: null,
     ...over,
+  });
+
+  it("Settings sets the agent strip's text size, 11 to 28 px", () => {
+    const p = settingsProps();
+    render(<SettingsPane {...p} />);
+    const size = screen.getByTestId("pp-caption-size") as HTMLInputElement;
+    expect([size.min, size.max, size.value]).toEqual(["11", "28", "15"]);
+    expect(screen.getByTestId("pp-caption-size-value").textContent).toBe("15");
+    fireEvent.change(size, { target: { value: "20" } });
+    expect(p.onCaptionSize).toHaveBeenCalledWith(20);
   });
 
   it("Settings has voice, speech rate, mute, base typing speed and model", () => {
