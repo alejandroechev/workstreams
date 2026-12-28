@@ -54,6 +54,25 @@ it("shows active workstreams with their status and archived ones with their outc
   expect(screen.queryByTestId("topic-archive")).toBeNull();
 });
 
+it("renames the topic from its pencil: Enter saves, Escape and an empty name undo", async () => {
+  await show();
+  const field = screen.getByTestId("topic-name");
+  const saved = async () => (await backend.topics().list()).find((t) => t.id === topicId)!.name;
+  fireEvent.click(screen.getByTestId("topic-rename"));
+  expect(field).toHaveFocus();
+  type("topic-name", " Madrid trip ");
+  fireEvent.keyDown(field, { key: "Enter" });
+  await waitFor(async () => expect(await saved()).toBe("Madrid trip"));
+  await waitFor(() => expect(field).toHaveValue("Madrid trip"));
+  type("topic-name", "Oops");
+  fireEvent.keyDown(field, { key: "Escape" });
+  expect(field).toHaveValue("Madrid trip");
+  type("topic-name", "  ");
+  fireEvent.blur(field);
+  expect(field).toHaveValue("Madrid trip");
+  expect(await saved()).toBe("Madrid trip");
+});
+
 it("adds to the log, marks what is replaced, and erases only after asking", async () => {
   await show();
   type("log-text", "Travel in February");

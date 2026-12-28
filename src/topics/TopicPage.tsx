@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArchiveBoxIcon, LinkIcon, PlusIcon, XMarkIcon } from "@heroicons/react/20/solid";
+import { ArchiveBoxIcon, LinkIcon, PencilSquareIcon, PlusIcon, XMarkIcon } from "@heroicons/react/20/solid";
 import type { TopicsPort } from "../backend/topics-port";
 import { compareNames, isArchived, relatives, type LogEntry, type Tag, type Topic } from "../domain/topics";
 import { selectableRepositories } from "../domain/repository-visibility";
@@ -43,6 +43,8 @@ export function TopicPage({ topic, tags, projects, workstreams, allWorkstreams, 
   const [replaces, setReplaces] = useState("");
   const [erasing, setErasing] = useState<number | null>(null);
   const [name, setName] = useState(topic.name);
+  const [naming, setNaming] = useState(false);
+  const nameRef = useRef<HTMLInputElement>(null);
   const [link, setLink] = useState({ title: "", url: "" });
   /** The name being typed for a new tag; `null` when not adding one. */
   const [newTag, setNewTag] = useState<string | null>(null);
@@ -90,12 +92,20 @@ export function TopicPage({ topic, tags, projects, workstreams, allWorkstreams, 
     <div data-testid="topic-page" style={{ position: "absolute", inset: 0, zIndex: 40, background: colors.base, color: colors.text, overflowY: "auto" }}>
       <div style={{ maxWidth: 820, margin: "0 auto", padding: "20px 28px 48px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <div style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", background: colors.mantle, border: `1px solid ${naming ? colors.blue : colors.edge}`, borderRadius: 5, paddingRight: 6 }}>
           <input
+            ref={nameRef} title="Rename the topic: Enter saves, Escape undoes" onFocus={() => setNaming(true)}
             data-testid="topic-name" aria-label="Topic name" value={name} onChange={(e) => setName(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") { setName(topic.name); } }}
-            onBlur={() => { if (name.trim() && name.trim() !== topic.name) void run(() => port.rename(topic.id, name)); else setName(topic.name); }}
-            style={{ flex: 1, minWidth: 0, background: "transparent", border: "1px solid transparent", color: "inherit", font: "inherit", fontSize: 20, fontWeight: 600, padding: "2px 4px" }}
+            onBlur={() => { setNaming(false); if (name.trim() && name.trim() !== topic.name) void run(() => port.rename(topic.id, name)); else setName(topic.name); }}
+            style={{ flex: 1, minWidth: 0, background: "transparent", border: "none", outline: "none", color: "inherit", font: "inherit", fontSize: 20, fontWeight: 600, padding: "3px 8px" }}
           />
+          {!naming && (
+            <button type="button" data-testid="topic-rename" aria-label="Rename topic" title="Rename topic" onClick={() => { nameRef.current?.focus(); nameRef.current?.select(); }} style={{ background: "none", border: "none", color: colors.dim, cursor: "pointer", display: "flex", padding: 2 }}>
+              <PencilSquareIcon style={{ width: 15, height: 15 }} />
+            </button>
+          )}
+          </div>
           <Button primary data-testid="topic-new-workstream" onClick={onNewWorkstream}>New workstream</Button>
           {active.length === 0 && (
             <Button data-testid="topic-archive" onClick={() => void run(() => port.setArchived(topic.id, topic.status === "active"))}>

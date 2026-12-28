@@ -108,6 +108,17 @@ test("AT-4: tags narrow the list, and nothing says lane", async ({ page }) => {
   await expect(page.getByTestId("start-topic")).not.toContainText(lane);
 });
 
+test("a topic is renamed on its page, and the sidebar follows", async ({ page }) => {
+  await menu(page, "Editor", "action-open-topic");
+  await page.getByTestId("topic-rename").click();
+  await page.keyboard.type("Writing tools");
+  await page.screenshot({ path: "/tmp/ws-topic-edit.png" });
+  await page.keyboard.press("Enter");
+  await expect(topicRow(page, "Writing tools")).toBeVisible();
+  await expect(page.getByTestId("topic-name")).toHaveValue("Writing tools");
+  await page.screenshot({ path: "/tmp/ws-topic.png" });
+});
+
 test("AT-5: the topic page shows where things stand, and its default repo is used", async ({ page }) => {
   await item(page, "Madrid 2027").click();
   await item(page, "Flights").dragTo(topicRow(page, "Madrid 2027"));
