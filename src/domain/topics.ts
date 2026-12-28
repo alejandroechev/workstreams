@@ -132,7 +132,7 @@ export function topicRows(input: TopicListInput): TopicRow[] {
   // name: losing a row is far worse than a moment without its topic.
   const known = new Set(topics.map((t) => t.id));
   const unknown = [...byTopic].filter(([id]) => !known.has(id)).flatMap(([, members]) => members);
-  for (const ws of unknown) byTopic.set(`ws:${ws.id}`, [ws]);
+  for (const ws of unknown) byTopic.set(`${PLACEHOLDER_PREFIX}${ws.id}`, [ws]);
   for (const topic of [...topics, ...unknown.map(placeholderTopic)]) {
     const members = byTopic.get(topic.id) ?? [];
     if (topic.status === "archived" && !members.some(needsYou)) continue;
@@ -150,20 +150,19 @@ export function topicRows(input: TopicListInput): TopicRow[] {
   return rows.sort((a, b) => compareNames(a.topic.name, b.topic.name));
 }
 
+const PLACEHOLDER_PREFIX = "ws:";
+
+/** Whether a row's topic stands in for one that isn't loaded: it has no header or page to show. */
+export function isPlaceholderTopic(topic: Pick<Topic, "id">): boolean {
+  return topic.id.startsWith(PLACEHOLDER_PREFIX);
+}
+
 function placeholderTopic(ws: Workstream): Topic {
-  return { id: `ws:${ws.id}`, name: ws.name, status: isArchived(ws) ? "archived" : "active", default_project_id: null, tag_ids: [], project_ids: [], links: [], log_count: 0 };
+  return { id: `${PLACEHOLDER_PREFIX}${ws.id}`, name: ws.name, status: isArchived(ws) ? "archived" : "active", default_project_id: null, tag_ids: [], project_ids: [], links: [], log_count: 0 };
 }
 
 export function isArchived(workstream: Pick<Workstream, "status">): boolean {
   return ARCHIVED_STATUSES.has(workstream.status);
-}
-
-/**
- * Whether a row stands for its one workstream: clicking it opens that, with
- * nothing to expand.
- */
-export function isSingle(row: TopicRow): boolean {
-  return row.workstreams.length === 1;
 }
 
 /** What clicking an archived workstream should do. */

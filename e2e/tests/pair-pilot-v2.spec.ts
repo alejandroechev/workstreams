@@ -105,7 +105,7 @@ test("AT-1: the default view shows only the present", async ({ page }) => {
   await startPairing(page);
   await waitTyping(page);
   for (const id of ["pp-file-header", "pp-editor", "pp-player", "pp-ask", "pp-rail-changes", "pp-rail-chat", "pp-rail-tools", "pp-rail-settings"]) await expect(page.getByTestId(id)).toBeVisible();
-  // The subtitle area is over the editor, empty between sentences.
+  // The agent strip sits between the editor and the player, its chips' area empty between commands.
   await expect(page.getByTestId("pp-subtitles")).toBeAttached();
   // ADR 054: one prominent file header instead of tabs.
   await expect(page.getByTestId("pp-file-path")).toHaveText("fizzbuzz.js");
@@ -197,13 +197,14 @@ test("AT-5: subtitles — the agent's sentence, my message, the agent's question
   await page.setViewportSize({ width: 1280, height: 480 });
   await start(page, { tiles: [pairTile({ speed: 25, muted: true })] });
   await startPairing(page);
-  // The agent's sentence, while muted, in the middle card (one or two lines here).
+  // The agent's sentence, while muted, in the agent strip below the editor.
   await expect(subtitle(page)).toHaveAttribute("data-role", "agent", { timeout: 20_000 });
   const said = (await subtitle(page).textContent()) ?? "";
   // Any sentence of the greeting or the first edit.
   expect(said).toMatch(/^Hi! I'll drive\.|^You asked|^Let's start|^I'm writing the fizzbuzz function\.|^It loops/);
   const box = (await subtitle(page).boundingBox())!;
-  expect(box.height).toBeLessThanOrEqual(2 * 20 + 10);
+  const strip = (await page.getByTestId("pp-agent-strip").boundingBox())!;
+  expect(box.y + box.height).toBeLessThanOrEqual(strip.y + strip.height + 1);
   expect(await spoken(page)).toEqual([]);
   // The caret stays clear of the subtitles while the agent types.
   await waitTyping(page, "fizzbuzz.js", 10);
@@ -220,7 +221,7 @@ test("AT-5: subtitles — the agent's sentence, my message, the agent's question
     100,
   );
   expect(overlaps.filter(Boolean)).toEqual([]);
-  // My message, in blue, in the middle until the agent answers — on the Thinking card while it thinks.
+  // My message, in blue, in the strip until the agent answers — on the Thinking card while it thinks.
   await page.getByTestId("pp-ask").fill("why fifteen first?");
   await page.getByTestId("pp-ask").press("Enter");
   const mine = page.locator('[data-testid="pp-subtitle"][data-role="navigator"], [data-testid="pp-thinking-you"]').first();

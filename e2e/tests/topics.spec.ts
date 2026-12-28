@@ -48,12 +48,15 @@ async function branchOff(page: Page, from: string, goal: string) {
   await page.getByTestId("start-goal").fill(goal);
 }
 
-test("AT-2: a one-off starts from the box, as one row, already on its text", async ({ page }) => {
-  await page.getByTestId("one-box").fill("compare three e-readers");
-  await page.getByTestId("one-box").press("Enter");
+test("AT-2: a one-off starts from +, under its own topic's header, already on its text", async ({ page }) => {
+  await expect(page.getByTestId("one-box")).toHaveCount(0);
+  await page.getByTestId("new-workstream-button").click();
+  await page.getByTestId("start-goal").fill("compare three e-readers");
+  await page.getByTestId("start-place").selectOption("folder");
+  await page.getByTestId("start-submit").click();
   await expect(item(page, "Compare three e-readers")).toHaveAttribute("data-active", "true");
-  await expect(page.getByTestId("one-box")).toHaveValue("");
   await expect(topicRow(page, "Compare three e-readers").getByTestId("workstream-item")).toHaveCount(1);
+  await expect(topicRow(page, "Compare three e-readers").getByTestId("topic-item")).toHaveCount(1);
   expect(await prompts(page)).toEqual(["compare three e-readers"]);
 });
 
@@ -89,6 +92,7 @@ test("AT-4: tags narrow the list, and nothing says lane", async ({ page }) => {
   await page.getByTestId("topic-add-tag").selectOption({ label: "Personal" });
   await page.getByTestId("topic-close").click();
 
+  await page.getByTestId("ws-filter-toggle").click();
   const filter = (name: string) => page.getByTestId("ws-tag-filter").getByRole("button", { name, exact: true });
   await filter("Tools").click();
   await expect(page.getByTestId("workstream-item")).toHaveText([/Editor/]);
@@ -309,7 +313,7 @@ test("AT-19: archived topics leave every list, log or not; an archived workstrea
   await expect(item(page, "Flights")).toHaveCount(0);
   await expect(topicRow(page, "Madrid 2027")).toBeVisible();
   page.on("dialog", (dialog) => void dialog.accept());
-  await menu(page, "Madrid 2027", "action-topic-archived");
+  await topicRow(page, "Madrid 2027").locator('[data-testid^="ws-topic-archived-"]').click();
   await page.getByTestId("topic-archived").getByText("Reopen").click();
   await expect(item(page, "Flights")).toHaveAttribute("data-active", "true");
   // Archiving both: the topic is archived, log and all, and leaves every list.
@@ -319,6 +323,7 @@ test("AT-19: archived topics leave every list, log or not; an archived workstrea
     await expect(item(page, name)).toHaveCount(0);
   }
   await expect(topicRow(page, "Madrid 2027")).toHaveCount(0);
+  await page.getByTestId("ws-filter-toggle").click();
   await page.getByTestId("ws-search-input").fill("madrid");
   await expect(page.getByTestId("workstream-item")).toHaveCount(0);
   await page.getByTestId("ws-search-input").fill("");

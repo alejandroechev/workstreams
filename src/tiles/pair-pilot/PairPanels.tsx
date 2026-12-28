@@ -25,7 +25,7 @@ import {
   Squares2X2Icon,
 } from "@heroicons/react/24/outline";
 import type { LiveDoc, PairSnapshot, TermRun, ToolCallEntry } from "../../domain/pair-pilot/controller";
-import { baseSpeed, type PaneId } from "../../domain/pair-pilot/view";
+import { MAX_CAPTION_SIZE, MIN_CAPTION_SIZE, baseSpeed, type PaneId } from "../../domain/pair-pilot/view";
 import { formatClock } from "../../domain/pair-pilot/timeline";
 import { MAX_RATE, MIN_RATE, voiceQuality } from "../../domain/pair-pilot/speech";
 import { MAX_PAUSE_MS } from "../../domain/pair-pilot/controller";
@@ -187,6 +187,9 @@ export interface SettingsPaneProps {
   onMute(muted: boolean): void;
   onVoice(voiceId: string): void;
   onRate(rate: number): void;
+  /** The font size (px) of the agent's words in the strip above the player. */
+  captionSize: number;
+  onCaptionSize(px: number): void;
   onModel(model: string): void;
   onPauseMs(ms: number): void;
   onChangePauseMs(ms: number): void;
@@ -247,7 +250,7 @@ export function VoiceLab(p: { voices: VoiceOption[]; playing: string | null; onP
   );
 }
 
-/** Voice (Premium first), speech rate, mute, the edit transitions, base typing speed (what 1× means), model and the voice lab. */
+/** Voice (Premium first), speech rate, mute, the edit transitions, the agent text size, base typing speed (what 1× means), model and the voice lab. */
 export function SettingsPane(p: SettingsPaneProps) {
   const s = p.snapshot;
   const row: React.CSSProperties = { display: "flex", flexDirection: "column", gap: 3, fontSize: 11, color: "#a6adc8" };
@@ -301,6 +304,12 @@ export function SettingsPane(p: SettingsPaneProps) {
       <label style={{ ...row, flexDirection: "row", alignItems: "center", gap: 6 }}>
         <input data-testid="pp-narrate-first" type="checkbox" checked={s.settings.narrateFirst !== false} onChange={(e) => p.onNarrateFirst(e.target.checked)} />
         Narrate before typing
+      </label>
+      <label style={row}>
+        <span>
+          Agent text size: <span data-testid="pp-caption-size-value">{p.captionSize}</span> px
+        </span>
+        <input data-testid="pp-caption-size" aria-label="Agent text size" title="The size of what the agent says, thinks and asks, in the strip above the player" type="range" min={MIN_CAPTION_SIZE} max={MAX_CAPTION_SIZE} step={1} value={p.captionSize} onChange={(e) => p.onCaptionSize(Number(e.target.value))} />
       </label>
       <label style={row}>
         <span>

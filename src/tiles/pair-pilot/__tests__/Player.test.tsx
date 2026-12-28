@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PlayerBar, Subtitles, commandChipText } from "../Player";
+import { AGENT_STRIP_HEIGHT, AgentStrip, PlayerBar, Subtitles, commandChipText } from "../Player";
 import type { PairPlayback } from "../../../domain/pair-pilot/controller";
 import type { Chapter } from "../../../domain/pair-pilot/timeline";
 
@@ -9,18 +9,28 @@ afterEach(cleanup);
 const cmd = { id: "t1", command: "node f.js", output: "", code: 0, done: true, timedOut: false, killed: false };
 
 describe("Subtitles", () => {
-  it("shows the agent's sentence in a centred card like the Thinking one, with a speaker icon (user-requested)", () => {
-    render(<Subtitles subtitle={{ role: "agent", text: "I'm writing it." }} command={null} onCommand={vi.fn()} />);
+  it("shows the agent's sentence in the strip, with a speaker icon, in full with its own scroll (user-requested)", () => {
+    render(<AgentStrip><Subtitles subtitle={{ role: "agent", text: "I'm writing it." }} command={null} onCommand={vi.fn()} /></AgentStrip>);
+    const strip = screen.getByTestId("pp-agent-strip");
+    expect(strip.style.height).toBe(`${AGENT_STRIP_HEIGHT}px`);
     const card = screen.getByTestId("pp-speech-card");
+    expect(card.parentElement).toBe(strip);
     expect(card.getAttribute("data-role")).toBe("agent");
-    expect(card.parentElement!.style.alignItems).toBe("center");
-    expect(card.parentElement!.style.justifyContent).toBe("center");
     expect(card.querySelector('[data-testid="pp-speech-icon"]')!.getAttribute("data-icon")).toBe("speaking");
     const sub = screen.getByTestId("pp-subtitle");
     expect([sub.getAttribute("data-role"), sub.textContent]).toEqual(["agent", "I'm writing it."]);
     expect(sub.style.color).toBe("rgb(245, 245, 245)");
-    expect(sub.style.webkitLineClamp).toBe("3");
+    expect(sub.style.webkitLineClamp).toBe("");
+    expect(sub.style.overflowY).toBe("auto");
+    expect(sub.style.fontSize).toBe("15px");
     expect(screen.queryByTestId("pp-chip-command")).toBeNull();
+  });
+
+  it("uses the font size from Settings for what is said and asked", () => {
+    const { rerender } = render(<Subtitles subtitle={{ role: "agent", text: "Hi." }} fontSize={22} command={null} onCommand={vi.fn()} />);
+    expect(screen.getByTestId("pp-subtitle").style.fontSize).toBe("22px");
+    rerender(<Subtitles subtitle={{ role: "question", text: "Ok?" }} fontSize={12} command={null} onCommand={vi.fn()} />);
+    expect(screen.getByTestId("pp-subtitle").style.fontSize).toBe("12px");
   });
 
   it("my message shows there too, as You, in blue", () => {
@@ -36,14 +46,6 @@ describe("Subtitles", () => {
     render(<Subtitles subtitle={{ role: "navigator", text: "why?" }} hideCenter command={cmd} onCommand={vi.fn()} />);
     expect(screen.queryByTestId("pp-speech-card")).toBeNull();
     expect(screen.getByTestId("pp-chip-command")).toBeTruthy();
-  });
-
-  it("reports where the card sits, so the editor keeps the typed line clear of it", () => {
-    const onCenter = vi.fn();
-    const { rerender } = render(<Subtitles subtitle={{ role: "agent", text: "Hi." }} command={null} onCommand={vi.fn()} onCenter={onCenter} />);
-    expect(onCenter).toHaveBeenLastCalledWith(expect.objectContaining({ top: expect.any(Number), bottom: expect.any(Number) }));
-    rerender(<Subtitles subtitle={null} command={null} onCommand={vi.fn()} onCenter={onCenter} />);
-    expect(onCenter).toHaveBeenLastCalledWith(null);
   });
 
   it("highlights the agent's question and colours my message blue", () => {
@@ -294,14 +296,13 @@ describe("PlayerBar while the navigator drives (ADR 055)", () => {
   });
 });
 
-describe("the agent's question: a centred Needs-your-input card (user-reported)", () => {
+describe("the agent's question: a Needs-your-input card in the strip (user-reported)", () => {
   const long = "Should I add a runner that prints the first fifteen values? Run `node fizzbuzz.js` and tell me what it prints. Or would you rather keep the module pure and add a separate script?";
 
-  it("is centred like the Thinking card: white text, a yellow border, an icon, wrapping in full with its own scroll", () => {
-    render(<Subtitles subtitle={{ role: "question", text: long }} command={null} onCommand={vi.fn()} />);
+  it("sits in the strip: white text, a yellow border, an icon, wrapping in full with its own scroll", () => {
+    render(<AgentStrip><Subtitles subtitle={{ role: "question", text: long }} command={null} onCommand={vi.fn()} /></AgentStrip>);
     const card = screen.getByTestId("pp-question-card");
-    expect(card.parentElement!.style.alignItems).toBe("center");
-    expect(card.parentElement!.style.justifyContent).toBe("center");
+    expect(card.parentElement).toBe(screen.getByTestId("pp-agent-strip"));
     expect(card.style.border).toBe("1px solid rgb(249, 226, 175)");
     expect(card.querySelector('[data-testid="pp-question-icon"]')).not.toBeNull();
     const q = screen.getByTestId("pp-subtitle");
@@ -321,11 +322,11 @@ describe("the agent's question: a centred Needs-your-input card (user-reported)"
     await screen.findByText("Copied");
   });
 
-  it("the agent's sentences use the speech card, up to three lines", () => {
+  it("the agent's sentences use the speech card, in full", () => {
     render(<Subtitles subtitle={{ role: "agent", text: long }} command={null} onCommand={vi.fn()} />);
     expect(screen.queryByTestId("pp-question-card")).toBeNull();
     expect(screen.getByTestId("pp-speech-card")).toBeTruthy();
-    expect(screen.getByTestId("pp-subtitle").style.webkitLineClamp).toBe("3");
+    expect(screen.getByTestId("pp-subtitle").textContent).toBe(long);
   });
 });
 
@@ -336,7 +337,7 @@ describe("reasoning subtitles (user-reported)", () => {
     expect(sub.getAttribute("data-role")).toBe("reasoning");
     expect(sub.textContent).toBe("Thinking: Deciding how to test it.");
     expect(sub.style.fontStyle).toBe("italic");
-    expect(sub.style.webkitLineClamp).toBe("3");
+    expect(sub.style.overflowY).toBe("auto");
   });
 });
 

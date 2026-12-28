@@ -85,7 +85,10 @@ instead of buried behind tabs.
   [ADR 054](docs/adrs/054-pair-pilot-feedback-round-1.md)).
   - **Human pace, explained aloud.** The agent types into a shared editor
     character by character and explains each step out loud (macOS Premium
-    voices natively, else the WebView's), with the sentence on screen.
+    voices natively, else the WebView's), with the sentence on screen in the
+    **agent strip** — a full-width band between the editor and the player
+    that also shows its thinking, its questions and the command it runs, so
+    nothing covers the code ([ADR 068](docs/adrs/068-pair-pilot-agent-strip.md)).
   - **Interrupt by typing or dictating.** Typing in the ask box (or an
     external dictation tool) pauses it; Enter interrupts — it keeps what it
     typed, answers you, then finishes from where it stopped. No Stop button.
@@ -130,7 +133,7 @@ instead of buried behind tabs.
     ([ADR 053](docs/adrs/053-pair-pilot-session-switch.md),
     [ADR 064](docs/adrs/064-modes-and-pipelines.md)).
   - **Settings** — voice and a voice lab, rate, mute, pause between edits,
-    narrate first, typing speed, model — are global and shared live by every
+    narrate first, typing speed, the agent strip's text size, model — are global and shared live by every
     Pair Pilot tile ([ADR 056](docs/adrs/056-pair-pilot-global-settings.md)).
   - **Agents drive it** with the `pair.*` CLI (`pair.start`, `pair.say`,
     `pair.seek`, `pair.wheel`, `pair.switch`, `pair.board.*`, …). A pairing
@@ -168,13 +171,13 @@ instead of buried behind tabs.
 - **New workstream from here** — branch off any session with a short brief its
   agent writes, or a full, independent copy of the conversation. Works from the
   app, or by asking in chat.
-- **One box for one-offs** — type a task, press Enter, and an agent is on it in
-  its own folder.
 - **One Start dialog** — `+` in the sidebar opens it: a mode, a goal, a topic,
   and where it works: a new worktree, an **existing worktree** of the
   repository, the repository itself, or its own folder.
-- **A list that stays short** — only work that isn't archived; filter by tag,
-  by the **Loaded** chip, or by typing (`Alt+K`). A topic whose workstreams are
+- **A list that stays short** — only work that isn't archived, every workstream
+  under its topic's header; filter by tag, by the **Loaded** chip, or by typing
+  (`Alt+K`) in the filter section, which is collapsed until you open it (the
+  funnel lights up while a filter is on). The list itself collapses too. A topic whose workstreams are
   all archived leaves the list; an archived workstream of an active topic is on
   its topic page. The set you had open comes back open on the next launch,
   without respawning everything in it.

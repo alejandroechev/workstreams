@@ -253,6 +253,8 @@ export interface PairDefaults {
   /** run_command's time limit, in ms. */
   commandTimeoutMs?: number;
   narrateFirst?: boolean;
+  /** The font size (px) of the agent's words in the strip above the player. */
+  captionSize?: number;
   /** The Shortcuts pane's overrides of the default keys (only what differs). */
   shortcuts?: import("./shortcuts").ShortcutOverrides;
 }
@@ -267,6 +269,8 @@ export interface PairTileConfig {
   muted?: boolean;
   voice?: string | null;
   rate?: number;
+  /** The font size (px) of the agent's words in the strip above the player. */
+  captionSize?: number;
   /** The right rail's open pane (ADR 052); unset: Changes, open by default (ADR 054). */
   pane?: "changes" | "files" | "boards" | "chat" | "tools" | "settings" | "shortcuts" | null;
   /** The pause on each edit's chapter card, in ms (ADR 054). */

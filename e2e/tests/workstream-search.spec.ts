@@ -45,6 +45,8 @@ test.beforeEach(async ({ page }) => {
   await seed(page);
   await page.goto("/");
   await expect(page.locator('[data-testid="new-workstream-button"]')).toBeVisible();
+  // The filter section starts collapsed.
+  await page.locator('[data-testid="ws-filter-toggle"]').click();
 });
 
 test("the filter box is reachable and typable at a real sidebar width", async ({ page }) => {
@@ -94,6 +96,9 @@ test("the clear button clears the filter", async ({ page }) => {
 test("Alt+K focuses the filter box from anywhere", async ({ page }) => {
   // Not Alt+F -- that is toggleFullscreen, and the first attempt at this
   // binding silently stole it.
+  // Even with the filter section collapsed: Alt+K opens it.
+  await page.locator('[data-testid="ws-filter-toggle"]').click();
+  await expect(search(page)).toHaveCount(0);
   await page.locator("body").click();
   await page.keyboard.press("Alt+k");
   await expect(search(page)).toBeFocused();

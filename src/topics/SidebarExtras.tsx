@@ -4,42 +4,6 @@ import { askLabel, type AgentAsk } from "../domain/start-workstream";
 import { compareNames, type Tag, type Topic } from "../domain/topics";
 import { Button, colors, Dialog, errorText, fieldStyle, labelStyle } from "./ui";
 
-/** Type what you want and press Enter: a topic with one workstream, already working on it (ADR 063). */
-export function OneBox({ onStart }: { onStart: (goal: string) => Promise<void> }) {
-  const [text, setText] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const start = async () => {
-    if (!text.trim() || busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await onStart(text.trim());
-      setText("");
-    } catch (e) {
-      // What you typed stays, so you can try again.
-      setError(errorText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <div style={{ padding: "2px 8px 6px" }}>
-      <textarea
-        data-testid="one-box" aria-label="Start something" placeholder="Start something, press Enter" rows={text.length > 32 || text.includes("\n") ? 3 : 1} value={text} readOnly={busy}
-        onChange={(e) => setText(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
-          e.preventDefault();
-          void start();
-        }}
-        style={{ ...fieldStyle, fontSize: 12, resize: "none", opacity: busy ? 0.6 : 1 }}
-      />
-      {error && <div role="alert" data-testid="one-box-error" style={{ fontSize: 10, color: colors.red, marginTop: 2 }}>{error}</div>}
-    </div>
-  );
-}
-
 interface AsksProps {
   asks: AgentAsk[];
   nameOf: (workstreamId: string) => string;

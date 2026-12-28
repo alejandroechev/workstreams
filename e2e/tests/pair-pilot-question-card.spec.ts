@@ -1,5 +1,5 @@
 /**
- * The agent's question as a centred "Needs your input" card with Copy, and the
+ * The agent's question as a "Needs your input" card in the agent strip with Copy, and the
  * two pause settings (0–10 s), against the dev server with the fake pair agent.
  */
 import { test, expect } from "@playwright/test";
@@ -7,7 +7,7 @@ import { openPane, pairTile, question, start, startPairing, trackPageErrors } fr
 
 trackPageErrors();
 
-test("the question is a centred Needs-your-input card; Copy copies it; Settings has both pauses up to 10 s", async ({ page, context }) => {
+test("the question is a Needs-your-input card in the agent strip; Copy copies it; Settings has both pauses up to 10 s", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await start(page, { tiles: [pairTile({ speed: 0 })] });
   await startPairing(page);
@@ -16,11 +16,19 @@ test("the question is a centred Needs-your-input card; Copy copies it; Settings 
   await expect(card).toBeVisible();
   await expect(card).toContainText("Needs your input");
   await expect(page.getByTestId("pp-question-icon")).toBeVisible();
-  // Centred over the editor, like the Thinking card.
+  // In the agent strip: full width, between the editor and the player, about the ask box's height.
+  const strip = (await page.getByTestId("pp-agent-strip").boundingBox())!;
   const editor = (await page.getByTestId("pp-editor-area").boundingBox())!;
+  const player = (await page.getByTestId("pp-player").boundingBox())!;
+  const tileBox = (await page.getByTestId("pp-tile").boundingBox())!;
+  const ask = (await page.getByTestId("pp-ask").boundingBox())!;
+  expect(strip.y).toBeGreaterThanOrEqual(editor.y + editor.height - 1);
+  expect(strip.y + strip.height).toBeLessThanOrEqual(player.y + 1);
+  expect(Math.abs(strip.width - tileBox.width)).toBeLessThan(2);
+  expect(Math.abs(strip.height - ask.height)).toBeLessThan(20);
   const box = (await card.boundingBox())!;
-  expect(Math.abs(box.x + box.width / 2 - (editor.x + editor.width / 2))).toBeLessThan(4);
-  expect(Math.abs(box.y + box.height / 2 - (editor.y + editor.height / 2))).toBeLessThan(4);
+  expect(box.y).toBeGreaterThanOrEqual(strip.y - 1);
+  expect(box.y + box.height).toBeLessThanOrEqual(strip.y + strip.height + 1);
   const text = (await question(page).textContent())!;
   await page.getByTestId("pp-question-copy").click();
   await expect(page.getByTestId("pp-question-copy")).toHaveText("Copied");

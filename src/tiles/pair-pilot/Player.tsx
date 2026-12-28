@@ -1,14 +1,15 @@
 /**
- * Pair Pilot's view of the present (ADR 052, ADR 054): subtitles over the
- * editor and the player bar with its chapter timeline. Presentational only;
- * the tile passes the playhead's view in.
+ * Pair Pilot's view of the present (ADR 052, ADR 054): the agent strip above
+ * the player (what is said, the question, the command) and the player bar
+ * with its chapter timeline. Presentational only; the tile passes the
+ * playhead's view in.
  */
-import { forwardRef, useLayoutEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { PlayIcon } from "@heroicons/react/24/solid";
 import { ArrowUturnLeftIcon, ArrowUturnRightIcon, CheckIcon, ClipboardDocumentIcon, ForwardIcon, GlobeAltIcon, HandRaisedIcon, ChatBubbleLeftEllipsisIcon, MinusIcon, PauseIcon, PlayIcon as PlayOutlineIcon, PlusIcon, SpeakerWaveIcon, SpeakerXMarkIcon } from "@heroicons/react/24/outline";
 import type { PairPlayback } from "../../domain/pair-pilot/controller";
 import { PLAY_SPEEDS, formatClock, type Chapter, type CommandState, type MarkerKind, type Subtitle, type ToolStep } from "../../domain/pair-pilot/timeline";
-import { chapterPreview, chapterSegments, speedLabel } from "../../domain/pair-pilot/view";
+import { DEFAULT_CAPTION_SIZE, chapterPreview, chapterSegments, speedLabel } from "../../domain/pair-pilot/view";
 
 const SUBTITLE_COLORS: Record<Subtitle["role"], string> = { agent: "#f5f5f5", navigator: "#89b4fa", question: "#f9e2af", reasoning: "#bac2de" };
 
@@ -18,49 +19,75 @@ export function commandChipText(c: CommandState): string {
   return `${c.command} → ${c.timedOut ? "timed out" : `exit ${c.code ?? "?"}`}${c.killed && !c.timedOut ? " (killed)" : ""}`;
 }
 
+/** The agent strip's height: about the ask box's, so the two read as a pair. */
+export const AGENT_STRIP_HEIGHT = 76;
+
 /**
- * What is said, in the middle of the editor (user-requested): the agent's
- * sentence (a speaker icon) or my last message (You, blue) in a card like the
- * Thinking one, or the agent's open question (Needs your input). Tool and
- * command chips stay at the bottom. Clicks pass through, except on chips.
+ * The agent strip (user-requested): a full-width band between the editor and
+ * the player, the height of the ask box, with its own scroll. What the agent
+ * says, thinks or waits on, its question, and the command it runs show here
+ * instead of over the code, so the code is never covered.
  */
-export const Subtitles = forwardRef<
-  HTMLDivElement,
-  {
-    subtitle: Subtitle | null;
-    command: CommandState | null;
-    /** One of the agent's other tools at the playhead (ADR 057), and whether to show what it was asked and returned. */
-    tool?: ToolStep | null;
-    toolDetail?: boolean;
-    /** My message is on the Thinking card instead: nothing in the middle. */
-    hideCenter?: boolean;
-    /** Where the middle card sits (px from the top of the editor), or null: the editor keeps the typed line clear of it. */
-    onCenter?(band: { top: number; bottom: number } | null): void;
-    onCommand(): void;
-  }
->(function Subtitles(p, ref) {
+export function AgentStrip({ children }: { children: React.ReactNode }) {
+  return (
+    <div
+      data-testid="pp-agent-strip"
+      style={{ height: AGENT_STRIP_HEIGHT, flexShrink: 0, boxSizing: "border-box", display: "flex", alignItems: "stretch", gap: 10, padding: "6px 10px", borderTop: "1px solid #313244", background: "#181825", position: "relative", overflow: "hidden" }}
+    >
+      {children}
+    </div>
+  );
+}
+
+/** A strip card's label column: an icon and a word, small and uppercase. */
+export function StripLabel({ icon, color, children }: { icon: React.ReactNode; color: string; children: React.ReactNode }) {
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 6, alignSelf: "flex-start", color, fontSize: 11, letterSpacing: "0.06em", textTransform: "uppercase", whiteSpace: "nowrap", flexShrink: 0, paddingTop: 2 }}>
+      {icon}
+      {children}
+    </div>
+  );
+}
+
+/**
+ * What is said, in the agent strip: the agent's sentence (a speaker icon) or my
+ * last message (You, blue), or the agent's open question (Needs your input),
+ * at `fontSize`; tool and command chips on the right.
+ */
+export function Subtitles(p: {
+  subtitle: Subtitle | null;
+  command: CommandState | null;
+  /** One of the agent's other tools at the playhead (ADR 057), and whether to show what it was asked and returned. */
+  tool?: ToolStep | null;
+  toolDetail?: boolean;
+  /** My message is on the Thinking card instead: no speech card. */
+  hideCenter?: boolean;
+  /** The agent's words' font size (px), from Settings. */
+  fontSize?: number;
+  onCommand(): void;
+}) {
   const question = p.subtitle?.role === "question" ? p.subtitle.text : null;
   const spoken = p.subtitle && question === null && !p.hideCenter ? p.subtitle : null;
+  const fontSize = p.fontSize ?? DEFAULT_CAPTION_SIZE;
   return (
     <>
-    {question !== null && <QuestionCard text={question} />}
-    {spoken && <SpeechCard subtitle={spoken} onCenter={p.onCenter} />}
-    {!spoken && <CenterGone onCenter={p.onCenter} />}
-    <div ref={ref} data-testid="pp-subtitles" style={{ position: "absolute", left: "8%", right: "8%", bottom: 10, textAlign: "center", pointerEvents: "none", zIndex: 3 }}>
+    {question !== null && <QuestionCard text={question} fontSize={fontSize} />}
+    {spoken && <SpeechCard subtitle={spoken} fontSize={fontSize} />}
+    <div data-testid="pp-subtitles" style={{ marginLeft: "auto", maxWidth: "40%", flexShrink: 0, display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4, overflowY: "auto" }}>
       {p.tool && !p.command && (
-        <div style={{ marginTop: 4 }}>
+        <>
           <button
             data-testid="pp-chip-tool"
             onClick={p.onCommand}
             title="Show in Tools"
-            style={{ pointerEvents: "auto", display: "inline-flex", alignItems: "center", gap: 4, background: "#313244", border: "none", borderRadius: 9, padding: "1px 8px", color: p.tool.success === false ? "#f38ba8" : "#89dceb", font: "11px ui-monospace, monospace", cursor: "pointer" }}
+            style={{ display: "inline-flex", alignItems: "center", gap: 4, maxWidth: "100%", background: "#313244", border: "none", borderRadius: 9, padding: "1px 8px", color: p.tool.success === false ? "#f38ba8" : "#89dceb", font: "11px ui-monospace, monospace", cursor: "pointer", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", flexShrink: 0 }}
           >
-            <GlobeAltIcon style={{ width: 10, height: 10 }} />
+            <GlobeAltIcon style={{ width: 10, height: 10, flexShrink: 0 }} />
             {p.tool.text}
             {!p.tool.done ? " …" : p.tool.success === false ? " → failed" : " → done"}
           </button>
           {p.toolDetail && (
-            <div data-testid="pp-tool-step" style={{ pointerEvents: "auto", margin: "4px auto 0", maxWidth: "100%", maxHeight: "30cqh", overflowY: "auto", textAlign: "left", background: "rgba(17,17,27,0.92)", border: "1px solid #45475a", borderRadius: 6, padding: "4px 8px", font: "11px ui-monospace, monospace", color: "#bac2de", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+            <div data-testid="pp-tool-step" style={{ maxWidth: "100%", textAlign: "left", background: "rgba(17,17,27,0.92)", border: "1px solid #45475a", borderRadius: 6, padding: "4px 8px", font: "11px ui-monospace, monospace", color: "#bac2de", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
               <div data-testid="pp-tool-step-args">{p.tool.args}</div>
               {p.tool.result !== null && (
                 <div data-testid="pp-tool-step-result" style={{ marginTop: 4, color: "#a6adc8" }}>
@@ -69,105 +96,78 @@ export const Subtitles = forwardRef<
               )}
             </div>
           )}
-        </div>
+        </>
       )}
       {p.command && (
-        <div style={{ marginTop: 4 }}>
-          <button
-            data-testid="pp-chip-command"
-            onClick={p.onCommand}
-            title="Show in Tools"
-            style={{
-              pointerEvents: "auto",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 4,
-              background: "#313244",
-              border: "none",
-              borderRadius: 9,
-              padding: "1px 8px",
-              color: p.command.done && p.command.code !== 0 ? "#f38ba8" : "#a6adc8",
-              font: "11px ui-monospace, monospace",
-              cursor: "pointer",
-            }}
-          >
-            <PlayIcon style={{ width: 10, height: 10 }} />
-            {commandChipText(p.command)}
-          </button>
-        </div>
+        <button
+          data-testid="pp-chip-command"
+          onClick={p.onCommand}
+          title="Show in Tools"
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 4,
+            maxWidth: "100%",
+            background: "#313244",
+            border: "none",
+            borderRadius: 9,
+            padding: "1px 8px",
+            color: p.command.done && p.command.code !== 0 ? "#f38ba8" : "#a6adc8",
+            font: "11px ui-monospace, monospace",
+            cursor: "pointer",
+            whiteSpace: "nowrap",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            flexShrink: 0,
+          }}
+        >
+          <PlayIcon style={{ width: 10, height: 10, flexShrink: 0 }} />
+          {commandChipText(p.command)}
+        </button>
       )}
     </div>
     </>
   );
-});
-
-/** Nothing in the middle: tells the editor once. */
-function CenterGone({ onCenter }: { onCenter?(band: null): void }) {
-  useLayoutEffect(() => onCenter?.(null), [onCenter]);
-  return null;
 }
 
-/**
- * The agent's sentence or my message, centred like the Thinking card (its font,
- * a little translucent so the code shows through): a speaker icon for the
- * agent, You in blue for me.
- */
-function SpeechCard({ subtitle, onCenter }: { subtitle: Subtitle; onCenter?(band: { top: number; bottom: number } | null): void }) {
-  const card = useRef<HTMLDivElement | null>(null);
-  useLayoutEffect(() => {
-    const el = card.current;
-    if (!el || !onCenter) return;
-    const report = () => onCenter({ top: el.offsetTop, bottom: el.offsetTop + el.offsetHeight });
-    report();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(report);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [onCenter, subtitle.text]);
+/** The agent's sentence or my message, in the strip: a speaker icon for the agent, You in blue for me. */
+function SpeechCard({ subtitle, fontSize }: { subtitle: Subtitle; fontSize: number }) {
   const you = subtitle.role === "navigator";
   const Icon = you ? ChatBubbleLeftEllipsisIcon : SpeakerWaveIcon;
   return (
-    <div style={{ position: "absolute", inset: 0, zIndex: 4, display: "flex", alignItems: "center", justifyContent: "center", pointerEvents: "none" }}>
+    <div data-testid="pp-speech-card" data-role={subtitle.role} style={{ flex: 1, minWidth: 0, display: "flex", gap: 10 }}>
+      <StripLabel color={you ? "#89b4fa" : "#a6adc8"} icon={<Icon data-testid="pp-speech-icon" data-icon={you ? "you" : "speaking"} aria-hidden style={{ width: 15, height: 15 }} />}>
+        <span>{you ? "You" : subtitle.role === "reasoning" ? "Thinking" : "Speaking"}</span>
+      </StripLabel>
       <div
-        ref={card}
-        data-testid="pp-speech-card"
+        data-testid="pp-subtitle"
         data-role={subtitle.role}
-        style={{ background: "rgba(30,30,46,0.88)", border: "1px solid #45475a", borderRadius: 10, padding: "10px 18px 12px", boxShadow: "0 8px 24px #0008", maxWidth: "70%", display: "flex", flexDirection: "column", gap: 4 }}
+        style={{
+          flex: 1,
+          minWidth: 0,
+          overflowY: "auto",
+          color: SUBTITLE_COLORS[subtitle.role],
+          fontSize,
+          fontWeight: 600,
+          lineHeight: 1.35,
+          fontStyle: subtitle.role === "reasoning" ? "italic" : "normal",
+          whiteSpace: "pre-wrap",
+          wordBreak: "break-word",
+          textAlign: "left",
+        }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 6, color: you ? "#89b4fa" : "#a6adc8", fontSize: 11, letterSpacing: "0.06em", textTransform: "uppercase" }}>
-          <Icon data-testid="pp-speech-icon" data-icon={you ? "you" : "speaking"} aria-hidden style={{ width: 15, height: 15 }} />
-          <span>{you ? "You" : subtitle.role === "reasoning" ? "Thinking" : "Speaking"}</span>
-        </div>
-        <div
-          data-testid="pp-subtitle"
-          data-role={subtitle.role}
-          style={{
-            display: "-webkit-box",
-            WebkitLineClamp: 3,
-            WebkitBoxOrient: "vertical" as const,
-            overflow: "hidden",
-            color: SUBTITLE_COLORS[subtitle.role],
-            fontSize: 16,
-            fontWeight: 600,
-            lineHeight: 1.35,
-            fontStyle: subtitle.role === "reasoning" ? "italic" : "normal",
-            textAlign: "left",
-          }}
-        >
-          {subtitle.role === "reasoning" ? `Thinking: ${subtitle.text}` : subtitle.text}
-        </div>
+        {subtitle.role === "reasoning" ? `Thinking: ${subtitle.text}` : subtitle.text}
       </div>
     </div>
   );
 }
 
 /**
- * The agent's open question (ask_navigator): centred like the Thinking card, in
- * its font, white with a yellow border and a raised hand. The whole message
- * shows (its own scroll when long), and Copy puts it on the clipboard — a
- * command it asks you to run included.
+ * The agent's open question (ask_navigator), in the strip: white with a yellow
+ * border and a raised hand. The whole message shows (scrolling when long), and
+ * Copy puts it on the clipboard — a command it asks you to run included.
  */
-function QuestionCard({ text }: { text: string }) {
+function QuestionCard({ text, fontSize }: { text: string; fontSize: number }) {
   const [copied, setCopied] = useState(false);
   const copy = () => {
     void navigator.clipboard?.writeText(text).then(() => {
@@ -176,31 +176,30 @@ function QuestionCard({ text }: { text: string }) {
     });
   };
   return (
-    <div style={{ position: "absolute", inset: 0, zIndex: 4, display: "flex", alignItems: "center", justifyContent: "center", pointerEvents: "none" }}>
-      <div
-        data-testid="pp-question-card"
-        style={{ pointerEvents: "auto", background: "rgba(30,30,46,0.96)", border: "1px solid #f9e2af", borderRadius: 10, padding: "10px 16px 12px", boxShadow: "0 8px 24px #000a", maxWidth: "70%", display: "flex", flexDirection: "column", gap: 6 }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 6, color: "#f9e2af", fontSize: 11, letterSpacing: "0.06em", textTransform: "uppercase" }}>
-          <HandRaisedIcon data-testid="pp-question-icon" aria-hidden style={{ width: 15, height: 15 }} />
+    <div
+      data-testid="pp-question-card"
+      style={{ flex: 1, minWidth: 0, display: "flex", gap: 10, border: "1px solid #f9e2af", borderRadius: 6, padding: "2px 8px", boxSizing: "border-box" }}
+    >
+      <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 4, flexShrink: 0 }}>
+        <StripLabel color="#f9e2af" icon={<HandRaisedIcon data-testid="pp-question-icon" aria-hidden style={{ width: 15, height: 15 }} />}>
           <span>Needs your input</span>
-          <button
-            data-testid="pp-question-copy"
-            onClick={copy}
-            title="Copy the agent's message"
-            style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 4, background: "transparent", border: "1px solid #45475a", borderRadius: 4, color: "#cdd6f4", fontSize: 11, padding: "1px 6px", cursor: "pointer", textTransform: "none", letterSpacing: 0 }}
-          >
-            {copied ? <CheckIcon style={{ width: 12, height: 12 }} /> : <ClipboardDocumentIcon style={{ width: 12, height: 12 }} />}
-            {copied ? "Copied" : "Copy"}
-          </button>
-        </div>
-        <div
-          data-testid="pp-subtitle"
-          data-role="question"
-          style={{ color: "#f5f5f5", fontSize: 16, fontWeight: 600, lineHeight: 1.4, maxHeight: "50cqh", overflowY: "auto", whiteSpace: "pre-wrap", wordBreak: "break-word", textAlign: "left" }}
+        </StripLabel>
+        <button
+          data-testid="pp-question-copy"
+          onClick={copy}
+          title="Copy the agent's message"
+          style={{ display: "inline-flex", alignItems: "center", gap: 4, background: "transparent", border: "1px solid #45475a", borderRadius: 4, color: "#cdd6f4", fontSize: 11, padding: "1px 6px", cursor: "pointer" }}
         >
-          {text}
-        </div>
+          {copied ? <CheckIcon style={{ width: 12, height: 12 }} /> : <ClipboardDocumentIcon style={{ width: 12, height: 12 }} />}
+          {copied ? "Copied" : "Copy"}
+        </button>
+      </div>
+      <div
+        data-testid="pp-subtitle"
+        data-role="question"
+        style={{ flex: 1, minWidth: 0, color: "#f5f5f5", fontSize, fontWeight: 600, lineHeight: 1.4, overflowY: "auto", whiteSpace: "pre-wrap", wordBreak: "break-word", textAlign: "left" }}
+      >
+        {text}
       </div>
     </div>
   );

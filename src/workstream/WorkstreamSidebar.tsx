@@ -8,7 +8,7 @@ import type { Project, Workstream } from "../domain/types";
 import type { PrInboxRepo } from "../domain/pr-inbox";
 import {
   isArchived,
-  isSingle,
+  isPlaceholderTopic,
   matchesFilter,
   tagColor,
   topicRows,
@@ -29,6 +29,7 @@ import {
   UserGroupIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  FunnelIcon,
   FolderIcon,
   ExclamationTriangleIcon,
   MagnifyingGlassIcon,
@@ -77,7 +78,7 @@ interface Props {
    * set render a "stopped" indicator (gray hollow square). */
   loadedWsIds?: Set<string>;
   /**
-   * Bumped by the app when Alt+F is pressed, to focus the filter box.
+   * Bumped by the app when Alt+K is pressed, to show and focus the filter box.
    *
    * A token rather than a ref so the sidebar keeps ownership of its own input
    * and the app needs no handle on it.
@@ -256,7 +257,11 @@ export default function WorkstreamSidebar({
   const [actionMenuAnchor, setActionMenuAnchor] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [hoveredWsId, setHoveredWsId] = useState<string | null>(null);
   const [draggedWsId, setDraggedWsId] = useState<string | null>(null);
-  const [workstreamsCollapsed, setWorkstreamsCollapsed] = useState(false);
+  // The list starts expanded and the filter collapsed; either choice is remembered.
+  const [workstreamsCollapsed, setWorkstreamsCollapsed] = useState(() => readFlag(LIST_COLLAPSED_KEY));
+  const toggleWorkstreams = () => setWorkstreamsCollapsed((v) => writeFlag(LIST_COLLAPSED_KEY, !v));
+  const [filterOpen, setFilterOpen] = useState(() => readFlag(FILTER_OPEN_KEY));
+  const toggleFilter = () => setFilterOpen((v) => writeFlag(FILTER_OPEN_KEY, !v));
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean | undefined>>(
     () => {
       try {
@@ -317,15 +322,24 @@ export default function WorkstreamSidebar({
    */
   const [search, setSearch] = useState("");
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  // Alt+F. Skips the first render so the box is not focused at startup, which
+  // Alt+K. Skips the first render so the box is not focused at startup, which
   // would swallow keystrokes meant for the terminal you just opened.
+  // The box may be hidden (list or filter collapsed): it is shown first, then focused once rendered.
   const searchFocusHandled = useRef(searchFocusToken);
+  const searchFocusPending = useRef(false);
   useEffect(() => {
     if (searchFocusToken === searchFocusHandled.current) return;
     searchFocusHandled.current = searchFocusToken;
-    searchInputRef.current?.focus();
-    searchInputRef.current?.select();
+    searchFocusPending.current = true;
+    setWorkstreamsCollapsed((v) => (v ? writeFlag(LIST_COLLAPSED_KEY, false) : v));
+    setFilterOpen((v) => (v ? v : writeFlag(FILTER_OPEN_KEY, true)));
   }, [searchFocusToken]);
+  useEffect(() => {
+    if (!searchFocusPending.current || !searchInputRef.current) return;
+    searchFocusPending.current = false;
+    searchInputRef.current.focus();
+    searchInputRef.current.select();
+  });
   /** The topic a drag is hovering, so the drop target is visible. */
   const [dragOverTopicId, setDragOverTopicId] = useState<string | null>(null);
   const [showRepoManager, setShowRepoManager] = useState(false);
@@ -363,6 +377,7 @@ export default function WorkstreamSidebar({
     projectId ? projects.find((p) => p.id === projectId) : undefined;
   const repoName = (projectId: string | null) => getProject(projectId)?.name;
   const searching = isSearching(search);
+  const filtering = searching || loadedOnly || tagId !== null;
   const byId = new Map(workstreams.map((w) => [w.id, w]));
   const removalFailed = new Set([...(provisioning ?? [])].filter(([, state]) => !!state.warning).map(([id]) => id));
   const rows = topicRows({ topics, workstreams, loadedOnly, alwaysShow: removalFailed, tagId, search, loadedWsIds, repoName });
@@ -384,8 +399,7 @@ export default function WorkstreamSidebar({
   const archivedIn = new Map<string, number>();
   for (const ws of workstreams) if (isArchived(ws)) archivedIn.set(ws.topic_id, (archivedIn.get(ws.topic_id) ?? 0) + 1);
 
-  /** `topic` when this row stands for its whole topic. */
-  const renderWorkstreamRow = (ws: Workstream, topic?: Topic) => {
+  const renderWorkstreamRow = (ws: Workstream) => {
           const isActive = ws.id === activeWsId;
           const project = getProject(ws.project_id);
           const isBeingDragged = draggedWsId === ws.id;
@@ -485,7 +499,7 @@ export default function WorkstreamSidebar({
                     />
                   ) : (
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {topic?.name ?? ws.name}
+                      {ws.name}
                     </span>
                   )}
                   {pipelineHeadlines?.get(ws.id) && (
@@ -498,7 +512,6 @@ export default function WorkstreamSidebar({
                     </span>
                   )}
                 </div>
-                {topic && tagLabels(topic)}
                 {renamingWsId !== ws.id && (
                   <button
                     type="button"
@@ -527,12 +540,6 @@ export default function WorkstreamSidebar({
                   </button>
                 )}
               </div>
-
-              {topic && topic.name !== ws.name && renamingWsId !== ws.id && (
-                <div data-testid={`ws-name-${ws.id}`} style={{ fontSize: 11, color: "#7f849c", marginTop: 1, marginLeft: 20, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {ws.name}
-                </div>
-              )}
 
               {/* Archive cleanup, and its failure.
                   Archived rows used to have their own renderer carrying this;
@@ -622,8 +629,6 @@ export default function WorkstreamSidebar({
                   onOpenRelated={onSelectWorkstream}
                   onMoveToTopic={onMoveToTopic ? () => onMoveToTopic(ws.id) : undefined}
                   onOpenTopic={onOpenTopic ? () => onOpenTopic(ws.topic_id) : undefined}
-                  archivedCount={topic && !archived ? archivedIn.get(topic.id) : undefined}
-                  onShowArchived={onOpenTopic ? () => onOpenTopic(ws.topic_id, true) : undefined}
                   onFinish={onFinishWorkstream && !archived ? () => onFinishWorkstream(ws.id) : undefined}
                   onArchive={() => onArchiveWorkstream(ws.id)}
                   onCloseWorkstream={onCloseWorkstream ? () => onCloseWorkstream(ws.id) : undefined}
@@ -707,6 +712,8 @@ export default function WorkstreamSidebar({
     const collapsed = collapsedSections[topic.id] === true;
     const target = dragOverTopicId === topic.id;
     const archivedCount = archivedIn.get(topic.id) ?? 0;
+    // A workstream whose topic isn't loaded has no header to show: just its row.
+    if (isPlaceholderTopic(topic)) return <div key={topic.id} style={{ marginBottom: 2 }}>{members.map((ws) => renderWorkstreamRow(ws))}</div>;
     return (
       <div
         key={topic.id}
@@ -726,8 +733,7 @@ export default function WorkstreamSidebar({
         }}
         style={{ borderRadius: 4, background: target ? "#1e1e2e" : "transparent", outline: target ? "1px dashed #89b4fa" : "none", marginBottom: 2 }}
       >
-        {isSingle({ topic, workstreams: members }) ? renderWorkstreamRow(members[0], topic) : (
-          <>
+        <>
             <div
               data-testid="topic-item"
               onContextMenu={(e) => { if (onOpenTopic) { e.preventDefault(); onOpenTopic(topic.id); } }}
@@ -762,8 +768,7 @@ export default function WorkstreamSidebar({
               )}
             </div>
             {!collapsed && <div style={{ marginLeft: 12 }}>{members.map((ws) => renderWorkstreamRow(ws))}</div>}
-          </>
-        )}
+        </>
       </div>
     );
   };
@@ -793,7 +798,8 @@ export default function WorkstreamSidebar({
       }}>
         <button
           data-testid="workstreams-toggle"
-          onClick={() => setWorkstreamsCollapsed((v) => !v)}
+          onClick={toggleWorkstreams}
+          aria-expanded={!workstreamsCollapsed}
           style={{
             display: "flex",
             alignItems: "center",
@@ -816,6 +822,22 @@ export default function WorkstreamSidebar({
             : <ChevronDownIcon style={{ width: 12, height: 12 }} />}
           Workstreams
         </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
+        <button
+          type="button"
+          data-testid="ws-filter-toggle"
+          aria-expanded={filterOpen}
+          aria-label={filterOpen ? "Hide filters" : "Show filters"}
+          data-filtering={filtering ? "true" : "false"}
+          onClick={toggleFilter}
+          style={{ ...addButtonStyle, color: filtering ? "#89b4fa" : addButtonStyle.color, position: "relative" }}
+          title={filtering ? (filterOpen ? "Hide filters (a filter is on)" : "Show filters (a filter is on)") : filterOpen ? "Hide filters" : "Show filters"}
+        >
+          <FunnelIcon style={{ width: 14, height: 14 }} />
+          {filtering && !filterOpen && (
+            <span aria-hidden style={{ position: "absolute", top: 2, right: 2, width: 5, height: 5, borderRadius: "50%", background: "#89b4fa" }} />
+          )}
+        </button>
         <button
           data-testid="new-workstream-button"
           onClick={() => onCreateWorkstream()}
@@ -826,6 +848,7 @@ export default function WorkstreamSidebar({
         >
           <PlusIcon style={{ width: 16, height: 16 }} />
         </button>
+        </div>
       </div>
 
       {startArea}
@@ -839,6 +862,8 @@ export default function WorkstreamSidebar({
         )}
         {/* Search sits above the stops because it is the narrower question:
             you pick a stop occasionally and type a name constantly. */}
+        {filterOpen && (
+        <div data-testid="ws-filter-section">
         <div style={{ padding: "4px 4px 0" }}>
           <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
             <MagnifyingGlassIcon
@@ -953,6 +978,8 @@ export default function WorkstreamSidebar({
               </button>
             )}
           </div>
+        )}
+        </div>
         )}
         {rows.map(renderTopic)}
       </div>
@@ -1116,3 +1143,22 @@ const footerButtonStyle: React.CSSProperties = {
   fontSize: 10,
   fontFamily: "inherit",
 };
+
+const LIST_COLLAPSED_KEY = "ws-sidebar-list-collapsed";
+const FILTER_OPEN_KEY = "ws-sidebar-filter-open";
+
+function readFlag(key: string): boolean {
+  try {
+    return localStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** Remembers `on` (best-effort) and returns it, so it can be a state updater's result. */
+function writeFlag(key: string, on: boolean): boolean {
+  try {
+    localStorage.setItem(key, on ? "1" : "0");
+  } catch { /* persistence is best-effort */ }
+  return on;
+}

@@ -8,7 +8,8 @@ date: 2026-12-14
 
 ## Status
 
-Accepted (2026-12-14). Implements the eight items of the round-1 feedback
+Accepted (2026-12-14); its centred speech, thinking and question cards are
+amended by [ADR 068](068-pair-pilot-agent-strip.md) (the agent strip). Implements the eight items of the round-1 feedback
 mocks (`2026-12-14-pair-pilot-feedback-mocks`). It **amends ADR 052's
 player** (reverse playback and the 2×/4×/8× fast speeds are gone; the speed
 now paces the live agent too; file tabs are replaced by a file header) and

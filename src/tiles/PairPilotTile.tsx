@@ -16,7 +16,7 @@ import { PauseGate, realClock } from "../domain/pair-pilot/pacing";
 import { WebSpeaker, browserSpeechDeps, clampRate, DEFAULT_RATE } from "../domain/pair-pilot/speech";
 import { nativeSpeechDeps } from "../domain/pair-pilot/native-speech";
 import { DEFAULT_PAIR_MODEL, type PairTileConfig } from "../domain/pair-pilot/types";
-import { baseSpeed, fileListEntries, isNarrow, playerStatus, readPane, togglePane, touchRecent, type PaneId } from "../domain/pair-pilot/view";
+import { baseSpeed, captionSize, fileListEntries, isNarrow, playerStatus, readPane, togglePane, touchRecent, type PaneId } from "../domain/pair-pilot/view";
 import { comboLabel, matchShortcut, overridesOf, resolveKeymap, shortcutDef, shortcutHint, type Keymap, type ShortcutId } from "../domain/pair-pilot/shortcuts";
 import { ShortcutsPane } from "./pair-pilot/ShortcutsPane";
 import { statOf } from "../domain/pair-pilot/diff";
@@ -29,7 +29,7 @@ import { getAppSettings, getPairDefaults, sanitizePairDefaults, setPairDefaults,
 import { pairActivity } from "../domain/session-switch";
 import { pairRunning } from "../domain/pair-pilot/running";
 import { AskBox, type EditorSelection, Pane, PairEditor, Rail, SettingsPane, StartScreen, ToolsPane, Transcript, type VoiceOption } from "./pair-pilot/PairPanels";
-import { PlayerBar, Subtitles } from "./pair-pilot/Player";
+import { AgentStrip, PlayerBar, Subtitles } from "./pair-pilot/Player";
 import { BASELINES, FileHeader, MARK_MODES, NAVIGATOR_COLOR, readBaseline, readMarkMode, type MarkMode } from "./pair-pilot/FileHeader";
 import { ChangesPane } from "./pair-pilot/ChangesPane";
 import { FilesPane } from "./pair-pilot/FilesPane";
@@ -111,14 +111,15 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const [marks, setMarks] = useState<MarkMode>(readMarkMode(initial.current.marks));
   const [baseline, setBaseline] = useState<ChangeBaseline>(readBaseline(initial.current.baseline));
   const [pane, setPane] = useState<PaneId | null>(readPane(initial.current.pane));
-  const extras = useRef<{ voice: string | null; rate: number; pane: PaneId | null; marks: MarkMode; baseline: ChangeBaseline }>({ voice, rate, pane: readPane(initial.current.pane), marks, baseline });
+  const [fontSize, setFontSize] = useState<number>(captionSize(initial.current.captionSize));
+  const extras = useRef<{ voice: string | null; rate: number; captionSize: number; pane: PaneId | null; marks: MarkMode; baseline: ChangeBaseline }>({ voice, rate, captionSize: fontSize, pane: readPane(initial.current.pane), marks, baseline });
 
   /** Saves this tile's settings as everyone's (a no-op when nothing changed). */
   const publish = useCallback((cfg: PairTileConfig) => setPairDefaults(sanitizePairDefaults({ ...cfg, ...extras.current })), []);
   const persister = useMemo(
     () =>
       new ConfigPersister((cfg) => {
-        const next = writePairConfig(latestConfig.current, { ...cfg, voice: extras.current.voice, rate: extras.current.rate, pane: extras.current.pane, marks: extras.current.marks, baseline: extras.current.baseline });
+        const next = writePairConfig(latestConfig.current, { ...cfg, voice: extras.current.voice, rate: extras.current.rate, captionSize: extras.current.captionSize, pane: extras.current.pane, marks: extras.current.marks, baseline: extras.current.baseline });
         latestConfig.current = next;
         onConfigChangeRef.current?.(next);
       }, PERSIST_MS),
@@ -193,6 +194,10 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         setRate(next.rate);
         speaker.setRate(next.rate);
         replaySpeaker.setRate(next.rate);
+      }
+      if (d.captionSize !== undefined && captionSize(d.captionSize) !== next.captionSize) {
+        next.captionSize = captionSize(d.captionSize);
+        setFontSize(next.captionSize);
       }
       extras.current = next;
       controller.applySettings(d);
@@ -454,20 +459,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     return () => ro.disconnect();
   }, [snapshot?.started]);
   const narrow = isNarrow(width);
-  extras.current = { voice, rate, pane, marks, baseline };
+  extras.current = { voice, rate, captionSize: fontSize, pane, marks, baseline };
   const [explorerPath, setExplorerPath] = useState<string | null>(null);
-  // The subtitles' height: the editor keeps the agent's caret above it.
-  const subtitlesRef = useRef<HTMLDivElement | null>(null);
-  const [subtitleHeight, setSubtitleHeight] = useState(0);
-  // Where the card in the middle sits: the editor keeps the agent's caret clear of it.
-  const [centerBand, setCenterBand] = useState<{ top: number; bottom: number } | null>(null);
-  useEffect(() => {
-    const el = subtitlesRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver((entries) => setSubtitleHeight(Math.ceil((entries[0]?.contentRect.height ?? 0) + 14)));
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [snapshot?.started]);
 
   // ---- the agent's change marks (ADR 054) ----
   // At the exact playhead, cached by the event it resolves to (review #7).
@@ -675,7 +668,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const shownMarker = fileEntries.find((f) => f.path === shownPath)?.marker ?? null;
   const chapter = snapshot.playback.chapter;
   const stage = snapshot.view.stage;
-  // One card in the middle (user-requested): the question, the agent's sentence, my message, then Thinking —
+  // One card in the agent strip (user-requested): the question, the agent's sentence, my message, then Thinking —
   // my message rides on the Thinking card when both would show.
   const subtitle = snapshot.view.subtitle;
   const thinkingShown = !!snapshot.thinking && !stage && !(subtitle && subtitle.role !== "navigator");
@@ -761,6 +754,13 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
           extras.current = { ...extras.current, rate: c };
           savePrefs();
         }}
+        captionSize={fontSize}
+        onCaptionSize={(px) => {
+          const c = captionSize(px);
+          setFontSize(c);
+          extras.current = { ...extras.current, captionSize: c };
+          savePrefs();
+        }}
         onModel={(m) => controller.setModel(m)}
         onPauseMs={(ms) => controller.setPauseMs(ms)}
         onChangePauseMs={(ms) => controller.setChangePauseMs(ms)}
@@ -804,8 +804,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         <div
           data-testid="pp-editor-area"
           data-driving={driving ? "true" : "false"}
-          // A size container, so the agent's question can be capped at a share of the editor's height.
-          style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, position: "relative", containerType: "size", boxShadow: driving ? `inset 0 0 0 2px ${NAVIGATOR_COLOR}` : undefined }}
+          style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, position: "relative", boxShadow: driving ? `inset 0 0 0 2px ${NAVIGATOR_COLOR}` : undefined }}
         >
           {driving && (
             <div data-testid="pp-driving-banner" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, padding: "4px 10px", background: "#1f3532", color: NAVIGATOR_COLOR, fontSize: 12, flexShrink: 0 }}>
@@ -876,8 +875,6 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
               }}
               live={viewPath === null ? agentDoc : null}
               scope={`pair-pilot/${tileId}`}
-              obscuredBottom={subtitleHeight}
-              obscuredBand={driving ? null : centerBand}
               visibleLinesRef={visibleLines}
               selectionContext={() =>
                 // Read as the selection is made: this file, and how far behind live (today's version: "now").
@@ -916,19 +913,6 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
             </div>
           )}
           {stage && !driving && <EditCard stage={stage} position={snapshot.playback.position} total={snapshot.playback.chapters.length} />}
-          {thinkingShown && <ThinkingCard thinking={snapshot.thinking!} you={youOnThinking ? subtitle!.text : null} />}
-          {!driving && (
-            <Subtitles
-              ref={subtitlesRef}
-              subtitle={subtitle}
-              hideCenter={youOnThinking}
-              onCenter={setCenterBand}
-              command={snapshot.view.command}
-              tool={snapshot.view.tool}
-              toolDetail={snapshot.playback.behind}
-              onCommand={() => openPane("tools")}
-            />
-          )}
         </div>
         {pane && paneBody && (
           <Pane id={pane} overlay={narrow}>
@@ -937,6 +921,20 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         )}
         <Rail open={pane} onToggle={(id) => openPane(togglePane(pane, id))} hint={(id, label) => hint(PANE_SHORTCUT[id], label)} />
       </div>
+      {!driving && (
+        <AgentStrip>
+          {thinkingShown && <ThinkingCard thinking={snapshot.thinking!} you={youOnThinking ? subtitle!.text : null} fontSize={fontSize} />}
+          <Subtitles
+            subtitle={subtitle}
+            hideCenter={youOnThinking}
+            fontSize={fontSize}
+            command={snapshot.view.command}
+            tool={snapshot.view.tool}
+            toolDetail={snapshot.playback.behind}
+            onCommand={() => openPane("tools")}
+          />
+        </AgentStrip>
+      )}
       <PlayerBar
         playback={snapshot.playback}
         paused={snapshot.paused}

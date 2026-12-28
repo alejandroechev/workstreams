@@ -44,6 +44,13 @@ Older databases also had topics left active from before the triggers.
   shows them (sidebar, Start dialog, Move to topic). An archived workstream of
   an *active* topic is reached from that topic's page, which lists it with
   **Reopen**.
+- **Amended (sidebar layout):** every topic shows its header, a one-off too,
+  so the list reads the same for every topic. The filter section (search box,
+  Loaded and tag chips) is collapsed by default behind a funnel button in the
+  Workstreams header, which lights up while a filter is on; `Alt+K` opens it.
+  The list collapses from the same header. Both choices are remembered
+  (`ws-sidebar-filter-open`, `ws-sidebar-list-collapsed` in localStorage). The
+  "Start something" box is gone: the `+` opens the Start dialog.
 
 ## Consequences
 

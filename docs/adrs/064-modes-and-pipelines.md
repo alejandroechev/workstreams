@@ -57,8 +57,8 @@ in use, no feature runs, and a handful of loop runs.
   start asks for a template, the inputs it declares (the goal, and a brief
   when branching off, fill the main one) and **when it runs**: now, when I
   press Run, or on a schedule. "New workstream from here" offers the same
-  modes, independent of Brief / Full conversation. The one box and the phone
-  still start Conversations. The "New pairing workstream" button is gone, and
+  modes, independent of Brief / Full conversation. The phone still starts
+  Conversations (the sidebar's one box has since been removed). The "New pairing workstream" button is gone, and
   so is the old new-workstream form: the sidebar's `+` opens the Start dialog
   (one place to start anything). Its **Works in** gained **An existing
   worktree** (one of the repository's worktrees from `git worktree list`,

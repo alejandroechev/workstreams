@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fileListEntries, recentFirst, touchRecent, isNarrow, statusLabel, NARROW_WIDTH, togglePane, readPane, playerStatus, baseSpeed, speedLabel, lastActionLabel, reasoningText, chapterSegments, ringProgress, chapterPreview, miniDiff, waitLabel, explorerRows, matchPath, createCandidate, explorerTreeText } from "../view";
+import { fileListEntries, recentFirst, touchRecent, isNarrow, statusLabel, NARROW_WIDTH, togglePane, readPane, playerStatus, baseSpeed, captionSize, DEFAULT_CAPTION_SIZE, MAX_CAPTION_SIZE, MIN_CAPTION_SIZE, speedLabel, lastActionLabel, reasoningText, chapterSegments, ringProgress, chapterPreview, miniDiff, waitLabel, explorerRows, matchPath, createCandidate, explorerTreeText } from "../view";
 import { DEFAULT_SPEED, MAX_SPEED, MIN_SPEED } from "../pacing";
 
 describe("fileListEntries", () => {
@@ -78,6 +78,16 @@ describe("v2 view helpers (ADR 052)", () => {
     expect(baseSpeed(1)).toBe(MIN_SPEED);
     expect(baseSpeed(500)).toBe(MAX_SPEED);
     expect(baseSpeed(30)).toBe(30);
+  });
+});
+
+describe("captionSize", () => {
+  it("keeps the agent strip's font size whole and in range; the default when unset", () => {
+    expect(captionSize(undefined)).toBe(DEFAULT_CAPTION_SIZE);
+    expect(captionSize(Number.NaN)).toBe(DEFAULT_CAPTION_SIZE);
+    expect(captionSize(1)).toBe(MIN_CAPTION_SIZE);
+    expect(captionSize(99)).toBe(MAX_CAPTION_SIZE);
+    expect(captionSize(18.4)).toBe(18);
   });
 });
 
