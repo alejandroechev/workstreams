@@ -370,12 +370,18 @@ export class MemoryPipelines implements PipelinesPort {
     }
   }
 
+  /** The events waiting for a run, oldest first (`pipeline_events::queued`). */
+  queuedEvents(workstreamId: string): StoredMonitorEvent[] {
+    return this.monitorEvents.filter((e) => e.workstreamId === workstreamId && !e.runId && !e.skipped).sort((a, b) => a.id - b.id);
+  }
+
   /** Starts a run with every queued event when the thread can (`pipeline_events::drain`). */
   async drain(workstreamId: string, now: number = Date.now()): Promise<string | null> {
-    const waiting = this.monitorEvents.filter((e) => e.workstreamId === workstreamId && !e.runId && !e.skipped).sort((a, b) => a.id - b.id);
+    const waiting = this.queuedEvents(workstreamId);
     if (waiting.length === 0) return null;
     const p = this.settingsByWs.get(workstreamId);
     if (!p?.config.trigger) return null;
+    this.host.watchingChanged?.(workstreamId);
     const limits = effectiveLimits(p.config) ?? DEFAULT_LIMITS;
     if (this.runsInWindow(workstreamId, now) >= limits.cap24h) {
       this.skipQueued(workstreamId, capReason(limits.cap24h), now);

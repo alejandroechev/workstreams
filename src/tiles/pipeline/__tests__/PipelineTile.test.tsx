@@ -234,4 +234,13 @@ describe("PipelineTile for a monitor thread", () => {
     act(() => handlers.get("state-changed")?.forEach((h) => h({ payload: {} })));
     await waitFor(() => expect(screen.getByTestId("pipeline-schedule").textContent).toContain("Not checked: “not a link”"));
   });
+
+  it("offers to choose the pipeline again when its settings can't be read, and says why", async () => {
+    const { ws, backend, tile, view } = await setup();
+    view.unmount();
+    vi.spyOn(backend.pipelines(), "settings").mockRejectedValue(new Error("expected value at line 1"));
+    render(<BackendProvider backend={backend}><PipelineTile tileId={tile.id} workstreamId={ws.id} /></BackendProvider>);
+    await screen.findByText("Choose a pipeline");
+    expect((await screen.findByRole("alert")).textContent).toContain("expected value at line 1");
+  });
 });

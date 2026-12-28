@@ -241,7 +241,8 @@ pub fn configure(
         validate_frequency(f)?;
     }
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    let before = pipelines::pipeline(&tx, workstream)?;
+    // Settings that can't be read are replaced: choosing again mends them.
+    let before = pipelines::pipeline(&tx, workstream).unwrap_or_default();
     let paused = before.is_some_and(|p| {
         p.paused
             && (p.frequency.is_some() || p.config.trigger.is_some())

@@ -641,7 +641,8 @@ impl Drop for Repos {
 fn a_worktree_is_brought_to_the_tip_only_when_clean_and_behind() {
     let repos = Repos::new();
     let repo = repos.repo.to_string_lossy().to_string();
-    let (path, branch) = create_worktree(&repo, "Nightly Build!", "main", &unbounded()).unwrap();
+    let Made { path, branch, .. } =
+        create_worktree(&repo, "Nightly Build!", "main", &unbounded()).unwrap();
     assert_eq!(branch, "monitor/nightly-build");
     assert!(Path::new(&path).is_dir());
     assert!(
@@ -673,7 +674,9 @@ fn a_worktree_is_brought_to_the_tip_only_when_clean_and_behind() {
         Update::Diverged
     );
     // A second worktree of the same name gets the next branch.
-    let (_, second) = create_worktree(&repo, "Nightly Build!", "main", &unbounded()).unwrap();
+    let second = create_worktree(&repo, "Nightly Build!", "main", &unbounded())
+        .unwrap()
+        .branch;
     assert_eq!(second, "monitor/nightly-build-2");
 }
 
@@ -1492,23 +1495,17 @@ impl crate::periodic_runner::Launcher for NeverLaunched {
     }
 }
 
-/// Stop while the turn's worktree is still being fetched ends that git too,
-/// and neither a worktree nor a Copilot turn follows.
+/// Starts a triage run whose git waits on something [`endless`], stops it
+/// once that has begun, and returns the database, once the run was let go,
+/// and how many turns were launched.
 #[cfg(unix)]
-#[test]
-fn stop_ends_the_git_that_places_a_turn_and_nothing_follows() {
+fn stopped_while_placing(
+    repos: &Repos,
+    conn: Connection,
+    run: &PipelineRun,
+    pid: &Path,
+) -> (std::sync::Arc<Mutex<Connection>>, usize) {
     use std::sync::Arc;
-    let repos = Repos::new();
-    let (ssh, pid) = endless(&repos.base, "ssh");
-    sh(
-        &repos.repo,
-        &["config", "core.sshCommand", &format!("'{}'", ssh.display())],
-    );
-    sh(
-        &repos.repo,
-        &["remote", "set-url", "origin", "ssh://nowhere/app"],
-    );
-    let (conn, ws, run) = triage_in(&repos);
     let db = Arc::new(Mutex::new(conn));
     let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let runtime = crate::pipelines::Runtime::new(
@@ -1533,7 +1530,7 @@ fn stop_ends_the_git_that_places_a_turn_and_nothing_follows() {
             done()
         })
     };
-    assert!(wait(&|| pid_in(&pid).is_some()), "git is fetching");
+    assert!(wait(&|| pid_in(pid).is_some()), "git waits");
     crate::pipelines::act(
         &db.lock().unwrap(),
         &run.id,
@@ -1544,8 +1541,29 @@ fn stop_ends_the_git_that_places_a_turn_and_nothing_follows() {
     .unwrap();
     assert!(runtime.kill_process(&run.id, None));
     assert!(wait(&|| !runtime.is_driving(&run.id)));
-    assert!(ended(pid_in(&pid).unwrap()), "its whole process group");
-    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(ended(pid_in(pid).unwrap()), "its whole process group");
+    let launched = launches.load(std::sync::atomic::Ordering::SeqCst);
+    (db, launched)
+}
+
+/// Stop while the turn's worktree is still being fetched ends that git too,
+/// and neither a worktree nor a Copilot turn follows.
+#[cfg(unix)]
+#[test]
+fn stop_ends_the_git_that_places_a_turn_and_nothing_follows() {
+    let repos = Repos::new();
+    let (ssh, pid) = endless(&repos.base, "ssh");
+    sh(
+        &repos.repo,
+        &["config", "core.sshCommand", &format!("'{}'", ssh.display())],
+    );
+    sh(
+        &repos.repo,
+        &["remote", "set-url", "origin", "ssh://nowhere/app"],
+    );
+    let (conn, ws, run) = triage_in(&repos);
+    let (db, launched) = stopped_while_placing(&repos, conn, &run, &pid);
+    assert_eq!(launched, 0);
     let db = db.lock().unwrap();
     assert_eq!(runs_of(&db, &ws)[0].status, "stopped");
     assert_eq!(directory_of(&db, &ws), repos.repo.to_string_lossy());
@@ -1590,7 +1608,9 @@ fn a_half_made_worktree_is_taken_back_and_never_recorded() {
 fn past_its_deadline_a_turns_git_changes_nothing() {
     let repos = Repos::new();
     let repo = repos.repo.to_string_lossy().to_string();
-    let (path, _) = create_worktree(&repo, "Kept", "main", &unbounded()).unwrap();
+    let path = create_worktree(&repo, "Kept", "main", &unbounded())
+        .unwrap()
+        .path;
     let before = sh(Path::new(&path), &["rev-parse", "HEAD"]);
     repos.push("two");
     let late = Placing {
@@ -1603,6 +1623,378 @@ fn past_its_deadline_a_turns_git_changes_nothing() {
     );
     assert_eq!(sh(Path::new(&path), &["rev-parse", "HEAD"]), before);
     let error = create_worktree(&repo, "Nightly", "main", &late).unwrap_err();
-    assert_eq!(error, "git fetch: out of time");
+    assert_eq!(error.why, "git fetch: out of time");
     assert_eq!(sh(&repos.repo, &["worktree", "list"]).lines().count(), 2);
+}
+
+fn git_commands() -> usize {
+    crate::GIT_COMMANDS.with(|n| n.get())
+}
+
+/// Every git command that places a turn answers to its Stop: once it is
+/// stopped, wherever that is, no other one begins.
+#[test]
+fn no_git_command_begins_once_a_turn_is_stopped() {
+    let repos = Repos::new();
+    let repo = repos.repo.to_string_lossy().to_string();
+    for allowed in 1..=4 {
+        let before = git_commands();
+        let placing = Placing {
+            deadline: std::time::Instant::now() + GIT_LIMIT,
+            stopped: &|| git_commands() - before >= allowed,
+        };
+        assert!(create_worktree(&repo, "Nightly", "main", &placing).is_err());
+        assert_eq!(git_commands() - before, allowed);
+        assert!(untouched(&repos));
+    }
+}
+
+/// Another worktree made at the same place while this one was being made is
+/// never taken for this step's, whenever it appears.
+#[test]
+fn a_cancelled_turn_never_removes_someone_elses_worktree() {
+    // Before this step made anything, and once its folder is there, empty.
+    for moment in 4..=6 {
+        let repos = Repos::new();
+        let repo = repos.repo.to_string_lossy().to_string();
+        let path = repos.base.join("repo-nightly");
+        let before = git_commands();
+        let theirs = std::cell::Cell::new(false);
+        let stopped = || {
+            if git_commands() - before < moment {
+                return false;
+            }
+            if !theirs.replace(true) && !path.join(".git").exists() {
+                let at = path.to_string_lossy();
+                sh(
+                    &repos.repo,
+                    &["worktree", "add", "-b", "mine/nightly", &at, "main"],
+                );
+                std::fs::write(path.join("a.txt"), "my work").unwrap();
+            }
+            true
+        };
+        let placing = Placing {
+            deadline: std::time::Instant::now() + GIT_LIMIT,
+            stopped: &stopped,
+        };
+        let made = create_worktree(&repo, "Nightly", "main", &placing);
+        assert!(made.is_err());
+        assert!(theirs.get());
+        assert_eq!(
+            std::fs::read_to_string(path.join("a.txt")).unwrap(),
+            "my work",
+            "after {moment} commands"
+        );
+        let ours = sh(&repos.repo, &["for-each-ref", "refs/heads/monitor"]);
+        assert_eq!(ours, "", "its own branch goes");
+    }
+}
+
+/// What a half-made worktree holds beyond its checkout may be someone's: it
+/// is left, and the run's log says where.
+#[cfg(unix)]
+#[test]
+fn a_half_made_worktree_with_files_of_its_own_is_left_and_the_log_says_so() {
+    let repos = Repos::new();
+    let (hook, pid) = endless(&repos.repo.join(".git/hooks"), "post-checkout");
+    let text = std::fs::read_to_string(&hook).unwrap();
+    std::fs::write(
+        &hook,
+        text.replace("#!/bin/sh\n", "#!/bin/sh\necho keep > notes.txt\n"),
+    )
+    .unwrap();
+    let (conn, ws, run) = triage_in(&repos);
+    let (db, launched) = stopped_while_placing(&repos, conn, &run, &pid);
+    assert_eq!(launched, 0);
+    let path = repos.base.join("repo-nightly");
+    assert!(path.join("notes.txt").is_file());
+    let db = db.lock().unwrap();
+    assert_eq!(directory_of(&db, &ws), repos.repo.to_string_lossy());
+    let log = crate::pipelines::detail(&db, &run.id).unwrap().log;
+    let said = log.iter().find(|l| l.text.contains("Left "));
+    let said = &said.unwrap_or_else(|| panic!("{log:?}")).text;
+    assert!(said.contains(&*path.to_string_lossy()), "{said}");
+}
+
+/// Stopped halfway through writing the checkout: files not written yet are
+/// nothing of anyone's, so it goes.
+#[cfg(unix)]
+#[test]
+fn a_checkout_stopped_halfway_is_taken_back() {
+    let repos = Repos::new();
+    let (smudge, pid) = endless(&repos.base, "smudge");
+    for (key, value) in [
+        ("filter.slow.smudge", format!("'{}'", smudge.display())),
+        ("filter.slow.clean", "cat".to_string()),
+    ] {
+        sh(&repos.repo, &["config", key, &value]);
+    }
+    std::fs::write(repos.upstream.join(".gitattributes"), "*.slow filter=slow").unwrap();
+    std::fs::write(repos.upstream.join("b.slow"), "b").unwrap();
+    sh(&repos.upstream, &["add", "."]);
+    repos.push("two");
+    let repo = repos.repo.to_string_lossy().to_string();
+    let placing = Placing {
+        deadline: std::time::Instant::now() + GIT_LIMIT,
+        stopped: &|| pid_in(&pid).is_some(),
+    };
+    assert!(create_worktree(&repo, "Nightly", "main", &placing).is_err());
+    assert!(untouched(&repos));
+}
+
+// ── Triage switched while events wait (review round 3) ──
+
+fn reports_shown(db: &Connection) -> Vec<bool> {
+    crate::pipeline_digest::digests(db)
+        .unwrap()
+        .iter()
+        .map(|d| d.is_read)
+        .collect()
+}
+
+fn mode_of(db: &Connection, ws: &str, mode: &str) {
+    db.execute(
+        "UPDATE workstreams SET mode=?2 WHERE id=?1",
+        params![ws, mode],
+    )
+    .unwrap();
+}
+
+fn drained(db: &Connection) -> usize {
+    pipeline_events::drain_all(db, Path::new("/nonexistent"), 1, &mut vec![])
+        .unwrap()
+        .len()
+}
+
+/// Queued to be triaged, then triage is turned off: the Inbox gets the entry
+/// it was going without, once, whatever the thread was waiting for.
+#[test]
+fn a_failure_waiting_for_triage_reaches_the_inbox_when_triage_is_turned_off() {
+    for waiting in ["conversation", "running", "waiting", "paused"] {
+        let db = db();
+        let x = watch(&db, 1, "X", Mode::Failures);
+        let ws = thread_of(&db, &x);
+        set_input(&db, &ws, "triage", "on");
+        let busy = matches!(waiting, "running" | "waiting");
+        if busy {
+            apply(&db, &x, &[run(1, "failed", "2026-03-02T09:00:00Z")]);
+            db.execute("UPDATE pipeline_runs SET status=?1", [waiting])
+                .unwrap();
+        } else {
+            mode_of(&db, &ws, "conversation");
+        }
+        apply(&db, &x, &[run(2, "failed", "2026-03-02T10:00:00Z")]);
+        if waiting == "paused" {
+            crate::pipeline_schedule::set_paused(&db, &ws, true, 5).unwrap();
+        }
+        assert!(inbox_runs(&db).is_empty(), "{waiting}: to be triaged");
+        set_input(&db, &ws, "triage", "off");
+        // The one being triaged goes on being triaged.
+        assert_eq!(inbox_runs(&db), [2], "{waiting}");
+        for triage in ["on", "off"] {
+            set_input(&db, &ws, "triage", triage);
+            assert_eq!(inbox_runs(&db), [2], "{waiting}: once");
+        }
+        if waiting == "paused" {
+            continue;
+        }
+        db.execute("UPDATE pipeline_runs SET status='done'", [])
+            .unwrap();
+        mode_of(&db, &ws, "pipeline");
+        assert_eq!(drained(&db), 1);
+        assert_eq!(inbox_runs(&db), [2], "{waiting}: once it ran");
+    }
+}
+
+#[test]
+fn a_report_waiting_for_triage_reaches_the_inbox_when_triage_is_turned_off() {
+    let db = db();
+    let y = watch(&db, 3, "Nightly", Mode::FailureReport);
+    let ws = thread_of(&db, &y);
+    set_input(&db, &ws, "schedule", "4h");
+    set_input(&db, &ws, "triage", "on");
+    db.execute(
+        "UPDATE ado_watchers SET report_since='2026-03-02T08:00:00.000Z'",
+        [],
+    )
+    .unwrap();
+    mode_of(&db, &ws, "conversation");
+    apply(&db, &y, &[run(1, "failed", "2026-03-02T10:00:00Z")]);
+    covered(&db, &y, "2026-03-02T12:00:00.000Z");
+    assert_eq!(due(&db, "2026-03-02T12:00:00Z"), 1);
+    assert!(reports_shown(&db).is_empty());
+    set_input(&db, &ws, "triage", "off");
+    assert_eq!(reports_shown(&db), [false], "unread");
+    db.execute("UPDATE pipeline_digests SET is_read=1", [])
+        .unwrap();
+    mode_of(&db, &ws, "pipeline");
+    assert_eq!(drained(&db), 1);
+    assert_eq!(reports_shown(&db), [true], "read stays read");
+}
+
+/// The entry and the change of settings are kept together.
+#[test]
+fn triage_is_not_turned_off_without_the_entries_that_takes() {
+    let db = db();
+    let x = watch(&db, 1, "X", Mode::Failures);
+    let ws = thread_of(&db, &x);
+    set_input(&db, &ws, "triage", "on");
+    mode_of(&db, &ws, "conversation");
+    apply(&db, &x, &[run(1, "failed", "2026-03-02T10:00:00Z")]);
+    db.execute_batch("CREATE TRIGGER boom BEFORE INSERT ON pipeline_events BEGIN SELECT RAISE(ABORT, 'closed'); END;").unwrap();
+    let mut config = crate::pipelines::pipeline(&db, &ws)
+        .unwrap()
+        .unwrap()
+        .config;
+    config.inputs.insert("triage".into(), "off".into());
+    crate::pipelines::set_config(&db, &ws, &config).unwrap_err();
+    db.execute_batch("DROP TRIGGER boom").unwrap();
+    let saved = crate::pipelines::pipeline(&db, &ws)
+        .unwrap()
+        .unwrap()
+        .config;
+    assert_eq!(saved.inputs["triage"], "on");
+}
+
+/// Turned on instead: what the Inbox already shows stays, once, and the
+/// triage adds only its own answer.
+#[test]
+fn a_failure_already_in_the_inbox_stays_there_once_when_triage_is_turned_on() {
+    let db = db();
+    let x = watch(&db, 1, "X", Mode::Failures);
+    let ws = thread_of(&db, &x);
+    mode_of(&db, &ws, "conversation");
+    apply(&db, &x, &[run(1, "failed", "2026-03-02T10:00:00Z")]);
+    assert_eq!(inbox_runs(&db), [1]);
+    set_input(&db, &ws, "triage", "on");
+    mode_of(&db, &ws, "pipeline");
+    assert_eq!(drained(&db), 1);
+    let run = runs_of(&db, &ws).remove(0);
+    let step = run.config.step("triage").unwrap().clone();
+    post_triage(&db, &run, &step, "ISSUE: broken").unwrap();
+    assert_eq!(inbox_runs(&db), [1]);
+    assert_eq!(crate::pipeline_triage::entries(&db).unwrap().len(), 1);
+}
+
+/// Mute all keeps it out while it lasts; an entry read long ago and expired
+/// never comes back.
+#[test]
+fn turning_triage_off_respects_mute_all_and_expired_entries() {
+    let db = db();
+    let x = watch(&db, 1, "X", Mode::Failures);
+    let ws = thread_of(&db, &x);
+    set_input(&db, &ws, "triage", "on");
+    mode_of(&db, &ws, "conversation");
+    apply(&db, &x, &[run(1, "failed", "2026-03-02T10:00:00Z")]);
+    crate::inbox_mute::mute(&db, None).unwrap();
+    set_input(&db, &ws, "triage", "off");
+    assert_eq!(drained(&db), 0);
+    assert!(inbox_runs(&db).is_empty(), "muted");
+    crate::inbox_mute::unmute(&db).unwrap();
+    assert_eq!(drained(&db), 0, "still in Conversation");
+    assert_eq!(inbox_runs(&db), [1], "from before the mute");
+    db.execute_batch("UPDATE pipeline_events SET is_read=1, created_at='2020-01-01T00:00:00Z'")
+        .unwrap();
+    crate::inbox_retention::expire(&db, "2026-12-28T00:00:00Z").unwrap();
+    set_input(&db, &ws, "branches", "all");
+    drained(&db);
+    assert!(inbox_runs(&db).is_empty(), "expired");
+}
+
+// ── Settings that can't be read (review round 3) ──
+
+/// Settings that can't be read aren't settings that changed: what the thread
+/// had seen, reported and has yet to report stays, and the Inbox names it,
+/// until they can be read again or it is archived.
+#[test]
+fn a_thread_whose_settings_cannot_be_read_keeps_its_place_and_says_so() {
+    let db = db();
+    let y = watch(&db, 1, "Reports", Mode::FailureReport);
+    let ws = thread_of(&db, &y);
+    set_input(&db, &ws, "schedule", "4h");
+    let other = thread(&db, 1, "Other", &[]);
+    sync_at(&db, OLD).unwrap();
+    db.execute(
+        "UPDATE ado_watchers SET report_since='2026-03-02T08:00:00.000Z' WHERE workstream_id=?1",
+        [&ws],
+    )
+    .unwrap();
+    apply(&db, &y, &[run(1, "failed", "2026-03-02T10:00:00Z")]);
+    covered(&db, &y, "2026-03-02T12:00:00.000Z");
+    assert_eq!(due(&db, "2026-03-02T12:00:00Z"), 1);
+    apply(&db, &y, &[run(2, "failed", "2026-03-02T13:00:00Z")]);
+    let state = |db: &Connection| {
+        let reported: Vec<u64> = db
+            .prepare("SELECT run_id FROM ado_report_consumed WHERE workstream_id=?1")
+            .unwrap()
+            .query_map([&ws], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        (since_of(db, &ws), reported)
+    };
+    let before = state(&db);
+    assert_eq!(before.1, [1]);
+    let problems = |db: &Connection| crate::pr_inbox::snapshot(db).unwrap().problems;
+    assert_eq!(problems(&db), []);
+    let config: String = db
+        .query_row(
+            "SELECT config_json FROM pipelines WHERE workstream_id=?1",
+            [&ws],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let save = |text: &str| {
+        db.execute(
+            "UPDATE pipelines SET config_json=?2 WHERE workstream_id=?1",
+            params![ws, text],
+        )
+        .unwrap()
+    };
+    save("{ not json");
+    sync_at(&db, "2026-03-02T14:00:00.000Z").unwrap();
+    crate::pipeline_schedule::set_workstream_status(&db, &ws, "active", 5).unwrap();
+    // The other thread keeps the pipeline polled meanwhile.
+    apply(
+        &db,
+        &y,
+        &[
+            run(3, "failed", "2026-03-02T15:00:00Z"),
+            on("feature/x", run(4, "failed", "2026-03-02T15:30:00Z")),
+        ],
+    );
+    crate::inbox_retention::expire(&db, "2026-03-02T15:40:00Z").unwrap();
+    assert_eq!(runs_of(&db, &other).len(), 1);
+    assert_eq!(state(&db), before);
+    let [problem] = &problems(&db)[..] else {
+        panic!("{:?}", problems(&db));
+    };
+    assert_eq!(problem.source, "Reports");
+    assert!(
+        problem.message.contains("can't be read"),
+        "{}",
+        problem.message
+    );
+
+    save(&config);
+    sync_at(&db, "2026-03-02T15:50:00.000Z").unwrap();
+    assert_eq!(problems(&db), []);
+    covered(&db, &y, "2026-03-02T16:00:00.000Z");
+    db.execute("UPDATE pipeline_runs SET status='done'", [])
+        .unwrap();
+    assert_eq!(due(&db, "2026-03-02T16:00:00Z"), 1);
+    let detail = &details(&db, &ws)[1];
+    assert!(detail.starts_with("2 of 2 runs failed"), "{detail}");
+
+    // Choosing its pipeline again mends it.
+    save("{ not json");
+    let config = serde_json::from_str(&config).unwrap();
+    crate::pipeline_schedule::configure(&db, &ws, &config, None, 5).unwrap();
+    assert_eq!(problems(&db), []);
+
+    save("{ not json");
+    crate::pipeline_schedule::set_workstream_status(&db, &ws, "archived", 5).unwrap();
+    assert_eq!(problems(&db), []);
+    assert_eq!(state(&db), (None, vec![]));
 }

@@ -1759,6 +1759,43 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// ADO's times have seven decimals: the newest run a watch had seen, and
+    /// any before it, never run after the migration; the next one does.
+    #[test]
+    fn the_first_poll_after_the_migration_starts_nothing_the_watch_had_seen() {
+        let dir = temp_dir();
+        let conn = file_db(&dir);
+        legacy_pipeline_watches(&conn);
+        conn.execute(
+            "UPDATE pipeline_watches SET last_finished_at='2026-12-23T08:10:44.2179804Z' WHERE id='w-fail'",
+            [],
+        )
+        .unwrap();
+        migrate_ado(&conn, &dir).unwrap();
+        let poll = |id: u64, at: &str| {
+            let target = crate::pipeline_inbox::targets(&conn)
+                .unwrap()
+                .into_iter()
+                .find(|t| t.id == "w-fail")
+                .unwrap();
+            crate::pipeline_inbox::apply_runs_on(
+                &conn,
+                Path::new("/nonexistent"),
+                &target,
+                &[crate::ado_monitor::tests::run(id, "failed", at)],
+                None,
+                "2026-12-23",
+                &mut vec![],
+            )
+            .unwrap()
+            .len()
+        };
+        assert_eq!(poll(1, "2026-12-23T08:10:44.2179803Z"), 0, "just before");
+        assert_eq!(poll(2, "2026-12-23T08:10:44.2179804Z"), 0, "the same");
+        assert_eq!(poll(3, "2026-12-23T08:10:44.2179805Z"), 1, "just after");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// AT-11 on a copy of a real database (never the real one):
     /// `WS_MIGRATION_DB=<copy> cargo test --lib real_database_copy -- --ignored --nocapture`.
     /// Folders of their own go next to the copy.
@@ -1839,7 +1876,46 @@ mod tests {
         let made = count_threads(&conn);
         migrate_all(&conn, &home);
         assert_eq!(count_threads(&conn), made, "a second run changes nothing");
-        // The first poll after it: the state the poller would use.
+        // The first poll after it lists what each watch had seen: nothing starts.
+        for t in crate::pipeline_inbox::targets(&conn).unwrap() {
+            let seen: Vec<crate::pipeline_inbox::Run> = conn
+                .prepare(
+                    "SELECT last_run_id, last_finished_at FROM ado_pipelines WHERE id=?1 AND last_run_id IS NOT NULL
+                     UNION SELECT run_id, finished_at FROM pipeline_digest_members WHERE watch_id=?1
+                     UNION SELECT c.run_id, c.finished_at FROM ado_report_consumed c JOIN ado_watchers w ON w.workstream_id=c.workstream_id
+                       JOIN ado_pipelines p ON p.subject=w.subject WHERE p.id=?1",
+                )
+                .unwrap()
+                .query_map([&t.id], |r| {
+                    Ok(crate::ado_monitor::tests::run(
+                        r.get(0)?,
+                        "failed",
+                        &r.get::<_, String>(1)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let started = crate::pipeline_inbox::apply_runs_on(
+                &conn,
+                Path::new("/nonexistent"),
+                &t,
+                &seen,
+                None,
+                "2026-12-28",
+                &mut vec![],
+            )
+            .unwrap();
+            println!(
+                "{}: {} runs seen before, {} started",
+                t.subject,
+                seen.len(),
+                started.len()
+            );
+            assert_eq!(started.len(), 0, "{}", t.subject);
+        }
+        assert_eq!(entries, inbox(&conn), "nothing is announced again");
+        // The state the poller would use.
         let watched = crate::ado_monitor::sync(&conn).unwrap();
         println!("ADO threads watching: {}", watched.len());
         for t in crate::pipeline_inbox::targets(&conn).unwrap() {

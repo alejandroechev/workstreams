@@ -947,6 +947,7 @@ export class MemoryBackend implements Backend {
    * when a poll next looks.
    */
   private watchingChanged(workstreamId: string): void {
+    this.showUntriaged(workstreamId);
     const at = this.digestClock().toISOString();
     this.settleAdoWatch(workstreamId, this.adoWatchers().find((w) => w.workstreamId === workstreamId), at);
     const pr = this.prThreads().find((t) => t.workstreamId === workstreamId && t.mode !== "off");
@@ -1043,16 +1044,35 @@ export class MemoryBackend implements Backend {
       const delivery = await this.memoryPipelines.deliverBatch(fresh.map((r) => this.adoRunEvent(state, r)), (s) => s.workstreamId === w.workstreamId);
       started.push(...delivery.started);
       if (w.triage || !delivery.queued.includes(w.workstreamId)) continue;
-      for (const run of fresh) {
-        if (this.pipelineItems.some((i) => i.pipeline_id === state.id && i.run_id === run.id)) continue;
-        this.pipelineItems.push({
-          id: `pl-${state.id}-${run.id}-failed`, pipeline_id: state.id, pipeline_name: state.name, project: state.project, run_id: run.id, run_number: run.number,
-          result: "failed", branch: run.branch ?? "main", trigger: run.trigger ?? "Scheduled", finished_at: run.finished_at, url: adoRunUrl(state, run.id),
-          is_read: false, discovered_at: now.toISOString(),
-        });
-      }
+      for (const run of fresh) this.showRun(state, run.id, run.number, run.branch ?? "main", run.trigger ?? "Scheduled", run.finished_at, now);
     }
     return started;
+  }
+
+  /** Keeps a failed run in the Inbox's Pipelines section, once (`ado_monitor::show_run`). */
+  private showRun(state: AdoState, id: number, number: string, branch: string, trigger: string, finishedAt: string, now: Date): void {
+    if (this.pipelineItems.some((i) => i.pipeline_id === state.id && i.run_id === id)) return;
+    this.pipelineItems.push({
+      id: `pl-${state.id}-${id}-failed`, pipeline_id: state.id, pipeline_name: state.name, project: state.project, run_id: id, run_number: number,
+      result: "failed", branch, trigger, finished_at: finishedAt, url: adoRunUrl(state, id), is_read: false, discovered_at: now.toISOString(),
+    });
+  }
+
+  /** As ado_monitor::show_untriaged: what waited to be triaged is in the Inbox once triage is off (not while it is muted). */
+  private showUntriaged(workstreamId: string): void {
+    const config = this.memoryPipelines.allSettings().find((p) => p.workstreamId === workstreamId)?.config;
+    if (config?.template.trigger?.event !== "ado_run_failed" || config.inputs.triage === "on") return;
+    const waiting = this.memoryPipelines.queuedEvents(workstreamId);
+    if (waiting.length === 0 || this.isInboxMuted()) return;
+    for (const event of waiting) {
+      const payload = event.payload as Record<string, unknown>;
+      const digest = this.digests.find((d) => d.id === payload.report && d.triage_id === "thread");
+      if (digest) Object.assign(digest, { triage_id: null, is_read: false });
+      const state = this.adoStates.get(event.subject);
+      if (!state || typeof payload.runId !== "number" || event.dedupKey !== adoRunKey(state.id, payload.runId)) continue;
+      const text = (k: string) => String(payload[k] ?? "");
+      this.showRun(state, payload.runId, text("runNumber"), text("branch"), text("trigger"), text("finishedAt"), this.digestClock());
+    }
   }
 
   /** As ado_monitor::run_event. */

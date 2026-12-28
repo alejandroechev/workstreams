@@ -154,6 +154,14 @@ pub fn queued(conn: &Connection, workstream: &str) -> Result<Vec<StoredEvent>, S
 /// it now, not when a poll next looks. Sync problems need nothing: a check
 /// compares what is wrong now with what was.
 pub fn watching_changed(conn: &Connection, workstream: &str, now: i64) -> Result<(), String> {
+    // Settings that can't be read say nothing of what it watches: it keeps its
+    // place until they can.
+    if pipelines::unreadable(conn)?
+        .iter()
+        .any(|(id, _, _)| id == workstream)
+    {
+        return Ok(());
+    }
     let at = chrono::DateTime::from_timestamp_millis(now)
         .map(crate::pipeline_digest::stamp)
         .ok_or("Not a time")?;
@@ -421,6 +429,12 @@ pub fn drain(
         if waiting.is_empty() {
             return Ok(None);
         }
+    }
+    // Triage turned off while the Inbox was muted: now it can say so.
+    if crate::db::atomic(conn, || {
+        crate::ado_monitor::show_untriaged(conn, workstream, &p.config)
+    })? {
+        notices.push(Notice::Inbox);
     }
     let limits = p.config.limits_in_force().unwrap_or_default();
     if runs_in_window(conn, workstream, now)? >= limits.cap_24h {

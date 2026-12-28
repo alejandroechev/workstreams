@@ -561,7 +561,9 @@ pub struct PipelineTarget {
     report_since: Option<String>,
     /// How far back every run is known as of the last check, and when that was.
     covered_back_to: Option<String>,
-    last_checked: Option<String>,
+    covered_at: Option<String>,
+    /// The newest run a check that worked has seen.
+    last_finished_at: Option<String>,
     /// Its threads' modes and branches, so a change is polled at once.
     watching: String,
 }
@@ -595,7 +597,7 @@ pub fn targets(db: &Connection) -> Result<Vec<PipelineTarget>, String> {
             ado_repo IS NULL AND repo_backfilled = 0,
             (default_branch IS NULL AND default_branch_checked = 0) OR default_branch_version < ?1,
             (SELECT MIN(w.report_since) FROM ado_watchers w WHERE w.subject = ado_pipelines.subject),
-            covered_back_to, last_checked, subject
+            covered_back_to, covered_at, last_finished_at, subject
             FROM ado_pipelines WHERE subject IS NOT NULL ORDER BY id",
         )
         .map_err(|e| e.to_string())?;
@@ -612,8 +614,9 @@ pub fn targets(db: &Connection) -> Result<Vec<PipelineTarget>, String> {
                 needs_default_branch: r.get(7)?,
                 report_since: r.get(8)?,
                 covered_back_to: r.get(9)?,
-                last_checked: r.get(10)?,
-                subject: r.get(11)?,
+                covered_at: r.get(10)?,
+                last_finished_at: r.get(11)?,
+                subject: r.get(12)?,
                 watching: String::new(),
             })
         })
@@ -674,7 +677,7 @@ fn trigger_label(reason: &str, requester: Option<&str>) -> String {
 pub(crate) const PAGE: usize = 50;
 /// Pages a check asks beyond the first, back towards a report's window.
 pub(crate) const MAX_EXTRA_PAGES: usize = 10;
-const EPOCH: &str = "1970-01-01T00:00:00.000Z";
+pub(crate) const EPOCH: &str = "1970-01-01T00:00:00.000Z";
 
 /// One page of completed runs, newest first.
 pub(crate) struct Page {
@@ -695,7 +698,8 @@ pub(crate) fn fetch_runs(
 
 /// The newest page of runs; for a Failure-report pipeline, then earlier pages
 /// (up to [`MAX_EXTRA_PAGES`]) until every run back to its open window's start
-/// is known, carrying on from where an earlier check stopped. Returns the
+/// is known, or they join what an earlier check that worked knew; the next
+/// check carries on from where this one stopped. Returns the
 /// runs and, for such a pipeline, how far back every run is now known.
 pub(crate) fn fetch_covering(
     http: &dyn JsonTransport,
@@ -713,15 +717,22 @@ pub(crate) fn fetch_covering(
     } else {
         time(&first.oldest).unwrap_or(epoch)
     };
-    // Contiguous with what an earlier check covered: the newest page reaches
-    // back to it, so carry on from where it stopped.
-    if let (Some(previous), Some(checked)) =
-        (time(&target.covered_back_to), time(&target.last_checked))
-    {
-        if covered <= checked {
-            covered = covered.min(previous);
-        }
-    }
+    // What the last check that worked knew: every run from `previous` to the
+    // newest it saw. A page reaching back to that leaves no gap. (Neither a
+    // check that failed, nor one while no thread reported, extends it.)
+    let known = match (
+        time(&target.covered_back_to),
+        time(&target.covered_at),
+        time(&target.last_finished_at),
+    ) {
+        (Some(previous), Some(at), Some(newest)) => Some((previous, at.min(newest))),
+        _ => None,
+    };
+    let joined = |covered: chrono::DateTime<chrono::Utc>| match known {
+        Some((previous, until)) if covered <= until => covered.min(previous),
+        _ => covered,
+    };
+    covered = joined(covered);
     let mut runs = first.runs;
     let mut pages = 0;
     while covered > since && covered > epoch && pages < MAX_EXTRA_PAGES {
@@ -735,7 +746,7 @@ pub(crate) fn fetch_covering(
             break;
         }
         match time(&page.oldest) {
-            Some(oldest) if oldest < covered => covered = oldest,
+            Some(oldest) if oldest < covered => covered = joined(oldest),
             _ => break,
         }
     }

@@ -11,7 +11,9 @@
 //! Everything clock-dependent takes a [`Clock`], so tests drive time (DST
 //! days included) without waiting for it.
 
-use chrono::{DateTime, Datelike, Duration, NaiveDateTime, NaiveTime, TimeZone, Utc, Weekday};
+use chrono::{
+    DateTime, Datelike, Duration, NaiveDateTime, NaiveTime, SubsecRound, TimeZone, Utc, Weekday,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -80,14 +82,21 @@ impl Clock<'_> {
             .to_string()
     }
 
-    /// `now` as the database stores times.
+    /// `now` as the database stores times, in milliseconds.
     pub fn stamp(&self) -> String {
-        stamp(self.now)
+        stamp(self.now.trunc_subsecs(3))
     }
 }
 
+/// A time as text, in milliseconds, or exactly when it has more: ADO's have
+/// seven decimals, and one cut short would be from before the run it is of.
 pub fn stamp(at: DateTime<Utc>) -> String {
-    at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+    let format = if at.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
+        "%Y-%m-%dT%H:%M:%S%.3fZ"
+    } else {
+        "%Y-%m-%dT%H:%M:%S%.9fZ"
+    };
+    at.format(format).to_string()
 }
 
 /// Reads a stored or ADO time (any number of fractional digits).
@@ -119,7 +128,8 @@ impl Reporter {
     }
 }
 
-/// The failure-report threads watching a pipeline now.
+/// The failure-report threads watching a pipeline, and those that would if
+/// their settings could be read: what they have yet to report is kept.
 fn reporters(db: &Connection, watch_id: &str) -> Result<Vec<Reporter>, String> {
     let row: Option<(Option<String>, Option<String>, Option<String>)> = db
         .query_row(
@@ -133,14 +143,17 @@ fn reporters(db: &Connection, watch_id: &str) -> Result<Vec<Reporter>, String> {
         return Ok(vec![]);
     };
     let mut found = vec![];
-    for w in crate::ado_monitor::watchers_of(db, &subject)? {
-        if w.mode != crate::ado_monitor::Mode::FailureReport {
-            continue;
-        }
+    let mut reporting: Vec<_> = crate::ado_monitor::watchers_of(db, &subject)?
+        .into_iter()
+        .filter(|w| w.mode == crate::ado_monitor::Mode::FailureReport)
+        .map(|w| (w.workstream_id, w.branches))
+        .collect();
+    reporting.extend(crate::ado_monitor::unreadable_reporters(db, &subject)?);
+    for (workstream, branches) in reporting {
         let since: Option<String> = db
             .query_row(
                 "SELECT since FROM ado_watchers WHERE workstream_id=?1 AND subject=?2 AND report_since IS NOT NULL",
-                params![w.workstream_id, subject],
+                params![workstream, subject],
                 |r| r.get(0),
             )
             .optional()
@@ -154,11 +167,11 @@ fn reporters(db: &Connection, watch_id: &str) -> Result<Vec<Reporter>, String> {
         };
         let consumed = db
             .prepare("SELECT run_id FROM ado_report_consumed WHERE workstream_id=?1")
-            .and_then(|mut s| s.query_map([&w.workstream_id], |r| r.get(0))?.collect())
+            .and_then(|mut s| s.query_map([&workstream], |r| r.get(0))?.collect())
             .map_err(|e| e.to_string())?;
         found.push(Reporter {
-            workstream: w.workstream_id,
-            branches: w.branches,
+            workstream,
+            branches,
             default_branch: default_branch.clone(),
             floor,
             consumed,
@@ -181,20 +194,24 @@ pub(crate) fn store_runs(
 ) -> Result<(), String> {
     let reporters = reporters(db, watch_id)?;
     for run in runs {
+        // What still waits for the step of the attempt before won't get it:
+        // ADO's timeline is the new one's. Whoever may still report the run.
+        for table in ["pipeline_digest_runs", "pipeline_digest_members"] {
+            db.execute(
+                &format!(
+                    "UPDATE {table} SET step_state='fetched'
+                    WHERE watch_id=?1 AND run_id=?2 AND step_state='pending' AND finished_at<>?3"
+                ),
+                params![watch_id, run.id, run.finished_at],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         if !reporters
             .iter()
             .any(|r| r.wants(run.id, &run.branch, &run.finished_at))
         {
             continue;
         }
-        // A report still waiting for the step of the attempt before won't get
-        // it: ADO's timeline is the new one's.
-        db.execute(
-            "UPDATE pipeline_digest_members SET step_state='fetched'
-            WHERE watch_id=?1 AND run_id=?2 AND step_state='pending' AND finished_at<>?3",
-            params![watch_id, run.id, run.finished_at],
-        )
-        .map_err(|e| e.to_string())?;
         db.execute(
             "INSERT INTO pipeline_digest_runs
             (watch_id,run_id,run_number,result,branch,trigger_label,finished_at,commit_sha,seen_at)
@@ -963,7 +980,7 @@ pub(crate) fn fetch_steps(
     target: &crate::pipeline_inbox::PipelineTarget,
     local_day: &dyn Fn() -> String,
 ) {
-    let waiting: Result<Vec<u64>, String> = db.lock().map_err(|e| e.to_string()).and_then(|db| {
+    let waiting: Result<Vec<(u64, String)>, String> = db.lock().map_err(|e| e.to_string()).and_then(|db| {
         db.execute(
             "DELETE FROM pipeline_step_requests WHERE day < date(?1, '-7 days')",
             [local_day()],
@@ -972,12 +989,12 @@ pub(crate) fn fetch_steps(
         drop_unwanted(&db, &target.id)?;
         let mut stmt = db
             .prepare(
-                "SELECT run_id FROM pipeline_digest_runs WHERE watch_id=?1 AND step_state='pending'
+                "SELECT run_id, finished_at FROM pipeline_digest_runs WHERE watch_id=?1 AND step_state='pending'
                 AND result='failed' ORDER BY run_id",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([&target.id], |r| r.get(0))
+            .query_map([&target.id], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
@@ -989,7 +1006,7 @@ pub(crate) fn fetch_steps(
             return;
         }
     };
-    for run_id in waiting {
+    for (run_id, finished_at) in waiting {
         match db
             .lock()
             .map_err(|e| e.to_string())
@@ -1017,9 +1034,9 @@ pub(crate) fn fetch_steps(
                     db.execute(
                         &format!(
                             "UPDATE {table} SET step=?3, step_state='fetched'
-                            WHERE watch_id=?1 AND run_id=?2 AND step_state='pending'"
+                            WHERE watch_id=?1 AND run_id=?2 AND step_state='pending' AND finished_at=?4"
                         ),
-                        params![target.id, run_id, step],
+                        params![target.id, run_id, step, finished_at],
                     )
                     .map_err(|e| e.to_string())?;
                 }
@@ -1721,6 +1738,165 @@ pub(crate) mod tests {
         let all = inbox::targets(&shared.lock().unwrap()).unwrap();
         check_on(&shared, Ok(&ado), &all, &|| "2026-03-03".to_string());
         assert_eq!(*ado.asked.lock().unwrap(), 1);
+    }
+
+    /// A report thread on pipeline 1, every 4 hours, its window open since `from`.
+    fn reporting_since(from: &str) -> (std::sync::Mutex<Connection>, String) {
+        let conn = db();
+        let h = watch(&conn, 1, "H", PipelineMode::FailureReport);
+        set_schedule(&conn, &h, &Schedule::parse("4h").unwrap()).unwrap();
+        conn.execute("UPDATE ado_watchers SET report_since=?1", [from])
+            .unwrap();
+        (std::sync::Mutex::new(conn), h)
+    }
+
+    fn poll_once(db: &std::sync::Mutex<Connection>, ado: Result<&PagedAdo, &str>) -> usize {
+        let all = inbox::targets(&db.lock().unwrap()).unwrap();
+        let http = ado.map(|a| a as &dyn crate::pr_inbox::JsonTransport);
+        if let Ok(ado) = ado {
+            *ado.asked.lock().unwrap() = 0;
+        }
+        check_on(db, http, &all, &|| "2026-03-03".to_string());
+        ado.map_or(0, |a| *a.asked.lock().unwrap())
+    }
+
+    fn covered_back_to(db: &std::sync::Mutex<Connection>) -> DateTime<Utc> {
+        let text: String = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT covered_back_to FROM ado_pipelines", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        parse_time(&text).unwrap()
+    }
+
+    /// Checks that failed don't extend what is known: after an outage with
+    /// more than a page of runs, the gap is read before the report is made.
+    #[test]
+    fn an_outage_with_more_than_a_page_of_runs_leaves_no_gap_in_the_report() {
+        const START: &str = "2026-03-02T11:00:00Z";
+        let zone = TestZone::fixed(-3);
+        for runs in [130, 700] {
+            let (db, _) = reporting_since(START);
+            let ado = |n: u64| PagedAdo {
+                finished: (1..=n).map(|n| (n, minutes_after(START, n))).collect(),
+                asked: Default::default(),
+            };
+            assert_eq!(poll_once(&db, Ok(&ado(10))), 1);
+            for _ in 0..3 {
+                poll_once(&db, Err("offline"));
+            }
+            let back = ado(runs);
+            let clock = Clock {
+                now: at("2026-03-03T11:00:00Z"),
+                zone: &zone,
+            };
+            let mut checks = 0;
+            let report = loop {
+                checks += 1;
+                assert!(poll_once(&db, Ok(&back)) <= 1 + inbox::MAX_EXTRA_PAGES);
+                let db = db.lock().unwrap();
+                if !run_due(&db, &clock).unwrap().is_empty() {
+                    break digests(&db).unwrap().remove(0);
+                }
+                assert!(checks < 3, "it ends");
+            };
+            assert_eq!(report.total as u64, runs);
+            assert_eq!(checks, if runs > 600 { 2 } else { 1 });
+        }
+    }
+
+    /// Joining what was known before ends the paging: only the gap is read.
+    #[test]
+    fn only_the_gap_after_an_outage_is_read_again() {
+        const START: &str = "2026-03-02T11:00:00Z";
+        let (db, _) = reporting_since(START);
+        let ado = |n: u64| PagedAdo {
+            finished: (1..=n).map(|n| (n, minutes_after(START, n))).collect(),
+            asked: Default::default(),
+        };
+        assert_eq!(poll_once(&db, Ok(&ado(400))), 9);
+        poll_once(&db, Err("offline"));
+        assert_eq!(poll_once(&db, Ok(&ado(480))), 2);
+        assert_eq!(covered_back_to(&db), parse_time(inbox::EPOCH).unwrap());
+        assert_eq!(poll_once(&db, Ok(&ado(480))), 1);
+    }
+
+    /// The first check ever of a new thread asks once, however many runs
+    /// there were before it.
+    #[test]
+    fn the_first_check_ever_asks_for_one_page() {
+        let (db, _) = reporting_since("2026-03-03T11:00:00Z");
+        let ado = PagedAdo {
+            finished: (1..=700)
+                .map(|n| (n, minutes_after("2026-03-02T11:00:00Z", n)))
+                .collect(),
+            asked: Default::default(),
+        };
+        assert_eq!(poll_once(&db, Ok(&ado)), 1);
+        assert_eq!(poll_once(&db, Ok(&ado)), 1);
+    }
+
+    /// Two runs in one millisecond, one on each side of a page's end.
+    #[test]
+    fn a_page_ends_at_its_oldest_runs_exact_time() {
+        const START: &str = "2026-03-02T11:00:00.0000000Z";
+        let (db, h) = reporting_since(START);
+        let mut finished: Vec<(u64, String)> = (3..=51)
+            .map(|n| (n, minutes_after(START, n).replace(".000Z", ".0000000Z")))
+            .collect();
+        finished.push((2, "2026-03-02T11:02:00.2179804Z".into()));
+        finished.push((1, "2026-03-02T11:02:00.2175000Z".into()));
+        let ado = PagedAdo {
+            finished,
+            asked: Default::default(),
+        };
+        assert_eq!(poll_once(&db, Ok(&ado)), 2);
+        assert_eq!(undigested(&db.lock().unwrap(), &h).unwrap().len(), 51);
+    }
+
+    /// A run its only thread reported, retried before its failing step was
+    /// read: the report never gets the retry's step.
+    #[test]
+    fn a_retry_never_writes_its_step_into_a_report_already_made() {
+        struct Retrying<'a>(&'a std::sync::Mutex<Connection>, Option<String>);
+        impl crate::pr_inbox::JsonTransport for Retrying<'_> {
+            fn get(&self, _: reqwest::Url) -> Result<serde_json::Value, String> {
+                // The retry is seen while its timeline is being read.
+                if let Some(id) = &self.1 {
+                    let db = self.0.lock().unwrap();
+                    finish(&db, id, &[run(1, "failed", "2026-03-02T13:00:00Z")]);
+                }
+                Ok(serde_json::json!({"records": [
+                    {"type": "Task", "name": "The retry's step", "result": "failed"}
+                ]}))
+            }
+        }
+        for seen_meanwhile in [false, true] {
+            let (db, y) = reporting_since("2026-03-02T08:00:00.000Z");
+            let zone = TestZone::fixed(-3);
+            let wanted = {
+                let db = db.lock().unwrap();
+                since(&db, &y, "2026-03-02T08:00:00.000Z");
+                finish(&db, &y, &[run(1, "failed", "2026-03-02T09:00:00Z")]);
+                let clock = Clock {
+                    now: at("2026-03-02T12:00:00Z"),
+                    zone: &zone,
+                };
+                assert_eq!(run_due(&db, &clock).unwrap().len(), 1);
+                if !seen_meanwhile {
+                    finish(&db, &y, &[run(1, "failed", "2026-03-02T13:00:00Z")]);
+                }
+                target(&db, &y)
+            };
+            let ado = Retrying(&db, seen_meanwhile.then(|| y.clone()));
+            fetch_steps(&db, &ado, &wanted, &|| "2026-03-02".to_string());
+            let db = db.lock().unwrap();
+            let listed = &digests(&db).unwrap()[0].runs[0];
+            assert_eq!(listed.finished_at, "2026-03-02T09:00:00Z");
+            assert_eq!(listed.step, None, "seen meanwhile: {seen_meanwhile}");
+        }
     }
 
     /// r1-f2: the catch-up cap is for missed slots only. A normal weekly

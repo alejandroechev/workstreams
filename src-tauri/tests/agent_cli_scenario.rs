@@ -1882,6 +1882,23 @@ fn ado_pipeline_watch_threads_reports_and_mute_all_through_the_cli() {
         SELECT id,8,'2026.8','failed','main','CI',strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour'),'now' FROM ado_pipelines;",
     )
     .unwrap();
+    // Queued to be triaged while the thread is in another mode, then triage is
+    // turned off: the Inbox lists it at once.
+    let triage = |value: &str| {
+        run(&[
+            "agent",
+            "call",
+            "pipeline.update_config",
+            "workstream=ws-2",
+            &format!(r#"config={{"inputs":{{"triage":"{value}"}}}}"#),
+        ])
+    };
+    triage("on");
+    db.execute(
+        "UPDATE workstreams SET mode='conversation' WHERE id='ws-2'",
+        [],
+    )
+    .unwrap();
     let posted = workstreams_lib::pipeline_digest::run_due(
         &db,
         &dir,
@@ -1890,8 +1907,14 @@ fn ado_pipeline_watch_threads_reports_and_mute_all_through_the_cli() {
     )
     .unwrap();
     assert_eq!(posted.len(), 1);
-    assert_eq!(posted[0].started.len(), 1);
-    assert!(posted[0].shown, "triage off: the Inbox shows the report");
+    assert!(posted[0].started.is_empty() && !posted[0].shown);
+    let listed = run(&["agent", "call", "inbox.list"]);
+    assert_eq!(listed["pipeline_digests"], serde_json::json!([]));
+    triage("off");
+    db.execute("UPDATE workstreams SET mode='pipeline' WHERE id='ws-2'", [])
+        .unwrap();
+    let started = workstreams_lib::pipeline_events::drain_all(&db, &dir, 1, &mut vec![]).unwrap();
+    assert_eq!(started.len(), 1);
     let listed = run(&["agent", "call", "inbox.list"]);
     assert!(listed.get("triage_cap").is_none());
     assert_eq!(listed["pipeline_digests"][0]["pipeline_name"], "Nightly");

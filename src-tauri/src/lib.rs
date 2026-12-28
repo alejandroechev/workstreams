@@ -308,7 +308,15 @@ fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> std::process::Comman
 
 /// Create a git Command that doesn't show a console window on Windows.
 fn git_cmd() -> std::process::Command {
+    #[cfg(test)]
+    GIT_COMMANDS.with(|n| n.set(n.get() + 1));
     hidden_command("git")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many git commands this thread made, for tests of what a stop allows.
+    pub(crate) static GIT_COMMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Console-window-free `git`, exposed for sibling modules.
@@ -3392,10 +3400,6 @@ fn derive_worktree_path(
     project_directory: String,
     branch_name: String,
 ) -> Result<DerivedWorktreePath, String> {
-    let project_dir = std::path::Path::new(&project_directory);
-    let parent = project_dir
-        .parent()
-        .ok_or("Cannot determine parent directory")?;
     let git_root_output = git_cmd()
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(&project_directory)
@@ -3408,13 +3412,34 @@ fn derive_worktree_path(
     } else {
         project_directory.clone()
     };
-    let base_repo_name = canonical_repo_name(&git_root, project_dir);
-    let folder_name = derive_worktree_folder_name(base_repo_name.as_deref(), &branch_name);
-    let worktree_path = parent.join(&folder_name);
+    let common = git_common_dir(&git_root);
+    let path = worktree_path(
+        &project_directory,
+        &git_root,
+        common.as_deref(),
+        &branch_name,
+    )?;
     Ok(DerivedWorktreePath {
-        exists: worktree_path.exists(),
-        path: worktree_path.to_string_lossy().to_string(),
+        exists: std::path::Path::new(&path).exists(),
+        path,
     })
+}
+
+/// Where a repository's worktree for `branch` goes, from what git said of it:
+/// its root and its common `.git` folder.
+pub(crate) fn worktree_path(
+    project_directory: &str,
+    git_root: &str,
+    common_dir: Option<&str>,
+    branch: &str,
+) -> Result<String, String> {
+    let project_dir = std::path::Path::new(project_directory);
+    let parent = project_dir
+        .parent()
+        .ok_or("Cannot determine parent directory")?;
+    let name = repo_name_from(common_dir, git_root, project_dir);
+    let folder = derive_worktree_folder_name(name.as_deref(), branch);
+    Ok(parent.join(folder).to_string_lossy().to_string())
 }
 
 /// Synchronous worktree-creation work (optional base fast-forward, then
@@ -3736,16 +3761,27 @@ fn remove_worktree(app: AppHandle, workstream_id: String, directory: String) -> 
 /// then takes that repo directory's folder name. Falls back to the
 /// git_root's own folder name, then `project_dir`'s.
 fn canonical_repo_name(git_root: &str, project_dir: &std::path::Path) -> Option<String> {
-    let common = git_cmd()
+    repo_name_from(git_common_dir(git_root).as_deref(), git_root, project_dir)
+}
+
+fn git_common_dir(git_root: &str) -> Option<String> {
+    git_cmd()
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .current_dir(git_root)
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    if let Some(common_dir) = common {
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+fn repo_name_from(
+    common_dir: Option<&str>,
+    git_root: &str,
+    project_dir: &std::path::Path,
+) -> Option<String> {
+    if let Some(common_dir) = common_dir {
         // common_dir is `<main-repo>/.git`; its parent is the repo dir.
-        if let Some(repo_dir) = std::path::Path::new(&common_dir).parent() {
+        if let Some(repo_dir) = std::path::Path::new(common_dir).parent() {
             if let Some(name) = repo_dir.file_name().and_then(|n| n.to_str()) {
                 if !name.is_empty() && name != ".git" {
                     return Some(name.to_string());

@@ -96,6 +96,7 @@ workstreams agent call pipeline.event source=pr_event subject=<project id> title
 - Settings that leave no step to run (`triage=on` with `"skip":{"triage":true}`)
   are refused with what to change. A change made during a run leaves that run
   its template, inputs, trigger and events.
+- Turning `triage` off puts what still waits for it in the Inbox, once.
 - `pipeline.get`'s `lastError` starting with `Not checked:` says why a thread's
   pipeline isn't polled; `inbox.list`'s `problems` names a source that isn't
   working.

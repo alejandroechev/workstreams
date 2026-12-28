@@ -302,4 +302,41 @@ describe("MemoryBackend ADO pipeline watch threads (monitors as pipelines, Phase
     // "Done." has neither marker: an inconclusive entry, with the report it looked at.
     expect((await b.getPrInbox()).pipeline_triages![0].report.runs.map((r) => r.run_id)).toEqual([1]);
   });
+
+  // ── Review round 3 ──
+  it("puts what waited for triage in the Inbox, once, when triage is turned off", async () => {
+    const { b, setNow, settle } = await setup();
+    const x = await b.startAdoPipelineWatch(link(1), { triage: "on" });
+    const y = await b.startAdoPipelineWatch(link(1), { mode: "failure_report", schedule: "4h", triage: "on" });
+    const workstreams = await b.listWorkstreams();
+    for (const ws of workstreams) ws.mode = "conversation";
+    await b.pollPipelines([failure(1, local(1, 10))]);
+    setNow(local(1, 13, 30));
+    await b.runDigestPass();
+    const shown = async () => {
+      const inbox = await b.getPrInbox();
+      return [inbox.pipeline_items!.map((i) => i.run_id), inbox.pipeline_digests!.map((d) => d.is_read)];
+    };
+    expect(await shown()).toEqual([[], []]);
+    const triage = async (value: string) => {
+      for (const ws of [x, y]) {
+        const { config } = (await b.pipelines().settings(ws))!;
+        await b.pipelines().setSettings(ws, { ...config, inputs: { ...config.inputs, triage: value } });
+      }
+    };
+    await b.setInboxMute(true);
+    await triage("off");
+    expect(await shown(), "muted").toEqual([[], []]);
+    await b.setInboxMute(false);
+    await triage("on");
+    await triage("off");
+    expect(await shown()).toEqual([[1], [false]]);
+    await triage("on");
+    await triage("off");
+    for (const ws of workstreams) ws.mode = "pipeline";
+    await b.pipelines().tick(Date.now());
+    await settle();
+    expect(await shown()).toEqual([[1], [false]]);
+    expect(b.pipelines().spawnLog()).toEqual([]);
+  });
 });

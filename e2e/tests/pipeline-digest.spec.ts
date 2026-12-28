@@ -172,3 +172,30 @@ test("a source that isn't working is named in the Inbox, next to what the others
   await expect(page.getByTestId("inbox-problem")).toHaveText("PR reviews: Couldn't be moved to threads, so nothing is checked.", SNAPSHOT);
   await expect(page.getByTestId("pr-inbox-panel")).toContainText("Nightly");
 });
+
+test("a failure waiting for triage reaches the Inbox once when triage is turned off", async ({ page }) => {
+  const ws = await call<string>(page, "startAdoPipelineWatch", LINK, { triage: "on" }, { name: "Triaged" });
+  await page.evaluate(() => (window as unknown as SpecWindow).__WS_BACKEND__.pipelines().setScript([{ outcome: "hold", times: 1 }]));
+  await page.getByTestId("workstream-item").filter({ hasText: "Triaged" }).click();
+  await fail(page, 2, [1]);
+  await expect(page.locator('[data-testid="pipeline-stop-run"]:visible')).toBeVisible();
+  await fail(page, 3, [2]);
+  const pause = page.locator('[data-testid="pipeline-pause-schedule"]:visible');
+  await pause.click();
+  await expect(pause).toContainText("Resume events");
+  await page.evaluate(async (id) => {
+    const p = (window as unknown as SpecWindow).__WS_BACKEND__.pipelines();
+    p.release((await p.runs(id))[0].id);
+  }, ws);
+  const shown = async () => (await call<{ pipeline_items: Array<{ run_id: number }> }>(page, "getPrInbox")).pipeline_items.map((i) => i.run_id);
+  expect(await shown()).toEqual([]);
+  await page.locator('[data-testid="pipeline-edit"]:visible').click();
+  await page.locator('[data-testid="pipeline-input-triage"]:visible').selectOption("off");
+  await page.locator('[data-testid="pipeline-setup-save"]:visible').click();
+  await expect.poll(shown).toEqual([2]);
+  await pause.click();
+  await expect.poll(async () => { await page.evaluate(() => (window as unknown as SpecWindow).__WS_BACKEND__.pipelines().tick(Date.now())); return (await runsOf(page, ws)).length; }).toBe(2);
+  expect(await shown()).toEqual([2]);
+  await page.getByTestId("pr-inbox-button").click();
+  await expect(page.getByTestId("pr-inbox-panel")).toContainText("2100.2", SNAPSHOT);
+});

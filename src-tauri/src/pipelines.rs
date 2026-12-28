@@ -464,6 +464,26 @@ pub fn pipelines(conn: &Connection) -> Result<Vec<Pipeline>, String> {
         .collect())
 }
 
+/// The workstreams, not archived, whose pipeline's settings can't be read, by
+/// name and with why. They are not without a pipeline: nothing about them is
+/// forgotten.
+pub fn unreadable(conn: &Connection) -> Result<Vec<(String, String, String)>, String> {
+    let all: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT w.id, w.name FROM pipelines p JOIN workstreams w ON w.id = p.workstream_id
+             WHERE w.status <> 'archived' ORDER BY w.name",
+        )
+        .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+        .map_err(|e| e.to_string())?;
+    Ok(all
+        .into_iter()
+        .filter_map(|(id, name)| {
+            let error = pipeline(conn, &id).err()?;
+            Some((id, name, error))
+        })
+        .collect())
+}
+
 /// Saves the settings a workstream's next run starts with (the trigger's
 /// subject follows the inputs; a run's events stay with the run).
 pub fn set_config(conn: &Connection, workstream: &str, config: &Config) -> Result<(), String> {
@@ -494,6 +514,7 @@ pub fn set_config_at(
         if let Some(trigger) = &config.trigger {
             crate::pipeline_events::skip_other_subjects(conn, workstream, trigger)?;
         }
+        crate::ado_monitor::show_untriaged(conn, workstream, config)?;
         crate::pipeline_events::watching_changed(conn, workstream, now)
     })
 }
@@ -1971,6 +1992,11 @@ impl Runtime {
         let Some(prep) = (self.hooks.prepare)(&self.db, run, spawn, &placing) else {
             return launch;
         };
+        if let Some(left) = &prep.left {
+            if let Ok(db) = self.db.lock() {
+                let _ = append_log(&db, id, &spawn.step, "error", left, &[]);
+            }
+        }
         if stopped() {
             return launch;
         }

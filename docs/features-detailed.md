@@ -316,6 +316,10 @@ answers starting with `ISSUE:` or `NO_ISSUE:`.
     worktree, whose first message is the triage's answer as its brief;
   - **Open thread** opens the thread where the triage ran.
 
+Turning triage off while failures or reports wait puts them in the Inbox at once,
+since nobody will triage them. If **Stop** comes while the worktree is being
+made, what may hold someone's files is left, and the run's log says where.
+
 The thread's limits replace the old triage cap: at most 10 runs in 24 hours,
 a 60-minute step timeout, the last 10 runs kept (all in its Settings). Hidden
 worktrees of the old headless triages are still removed after 7 days.

@@ -63,6 +63,8 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
   const [existing, setExisting] = useState<Record<string, string[]>>({});
   const [todos, setTodos] = useState<{ todos: SessionTodo[]; deps: SessionTodoDep[] }>({ todos: [], deps: [] });
   const [error, setError] = useState<string | null>(null);
+  /** Why the saved settings can't be read; null when they can. */
+  const [unreadable, setUnreadable] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   /** Bumped by every run event: log lines and todo changes don't move a run's updatedAt. */
@@ -76,10 +78,17 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
   const subjectName = (subject: string) => projects.find((p) => p.id === subject)?.name ?? subject;
 
   const load = useCallback(async () => {
-    const [list, s, r, e] = await Promise.all([port.templates(), port.settings(workstreamId), port.runs(workstreamId), port.events(workstreamId)]);
+    // Settings that can't be read: say why, and offer to choose again.
+    let why: string | null = null;
+    const saved = port.settings(workstreamId).catch((e: unknown) => {
+      why = `This pipeline's settings can't be read: ${e instanceof Error ? e.message : String(e)}`;
+      return null;
+    });
+    const [list, s, r, e] = await Promise.all([port.templates(), saved, port.runs(workstreamId), port.events(workstreamId)]);
     setNow(Date.now());
     setTemplates(list);
     setSettings(s);
+    setUnreadable(why);
     setRuns(r);
     setEvents(e);
   }, [port, workstreamId]);
@@ -170,7 +179,7 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
       <div data-testid={`pipeline-tile-${tileId}`} style={{ height: "100%", overflow: "auto", padding: 14, color: "#cdd6f4", boxSizing: "border-box" }}>
         <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 10 }}>{settings ? "Change the pipeline" : "Choose a pipeline"}</div>
         <PipelineSetupForm templates={templates} value={setup} onChange={setSetup} startFrom existing={existing} onOpenFile={onOpenFile} projects={projects} />
-        {error && <div role="alert" style={{ color: "#f38ba8", fontSize: 12, marginTop: 8 }}>{error}</div>}
+        {(error ?? unreadable) && <div role="alert" style={{ color: "#f38ba8", fontSize: 12, marginTop: 8 }}>{error ?? unreadable}</div>}
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
           {settings && <button type="button" onClick={() => setEditing(false)} style={buttonStyle}>Cancel</button>}
           <button type="button" data-testid="pipeline-setup-save" disabled={!!problem || !!current} title={current ? "Stop the current run first." : problem ?? ""}

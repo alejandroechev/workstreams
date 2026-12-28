@@ -74,6 +74,13 @@ CLI. It lacked a way to start on something other than time.
   always driven. A source that couldn't be migrated or read is named at the top
   of the Inbox, whose other sections still show; a thread whose pipeline can't
   be checked says why next to its trigger.
+- **Settings that can't be read are not a thread that stopped watching.** Its
+  boundary, what it reported and what it has yet to report are kept, the Inbox
+  names it with why, and its Pipeline view offers to choose the pipeline again,
+  until they can be read or it is archived or deleted. Meanwhile its pipeline is
+  polled only for other threads, and a report thread goes on from its open
+  window. A PR that changes while another thread keeps its repository polled is
+  not kept for it.
 - An ADO pipeline is one subject however it is written: its link, or
   `org/project/id` in any case.
 - One topic per source, one thread per watched thing. The three built-in
@@ -134,7 +141,15 @@ CLI. It lacked a way to start on something other than time.
   `pipeline_digest_runs`: a thread that hasn't reported it sees the retry's
   result and failing step. Only a step still being fetched when the report was
   made is filled in, once. Retention keeps a report while an event about it
-  waits or its run isn't over.
+  waits or its run isn't over. A step belongs to the attempt it was asked for,
+  by its finish time: a retry's is never written into an older report.
+- **A window is complete, or not reported yet.** A check reads the newest page of
+  50 runs, then up to 10 more, until it reaches the oldest open window or joins
+  what the last check **that worked** knew: from `covered_back_to` to the newest
+  run it saw. So a first check is one request, no check is more than 11, and a
+  very long outage takes one check for each 550 runs or so, every one going on
+  from the last; the report waits for it. ADO's times are kept exactly (seven
+  decimals): one cut short would be from before the run it is of.
 - Triage is a prompt step in the **thread's one session**, so it remembers
   earlier failures, and in the thread's **own long-lived worktree**
   (`monitor/<name>`). The worktree is fetched and fast-forwarded to the default
@@ -143,13 +158,24 @@ CLI. It lacked a way to start on something other than time.
 - **Placing the turn is part of the step.** All its git shares one deadline, the
   step's timeout and at most 5 minutes, and Stop ends the git that is running
   (its process group, by PID). A worktree cut short is taken back with its
-  branch, and the thread is moved to one only when it is complete and the thread
+  branch, only when both are surely this turn's: each is made by a call that
+  fails when it is already there, the branch hasn't moved, and the folder holds
+  nothing but its checkout, whole or half written. Anything else is left, and the
+  run's log says where. The thread is moved to one only when it is complete and the thread
   is still where it was. A fast-forward that has begun ends, so a stop never
   leaves a half-updated checkout.
 - `NO_ISSUE:` leaves nothing. `ISSUE:`, or an answer with neither marker, posts
   one Inbox entry with **Fix in a new workstream** (a branch-off with the answer
   as its brief) and **Open thread**. Fixing inside the monitor's session was
   rejected: it would mix the fix into every later triage.
+
+- **Triage on or off is decided when the event is found, and again when it is
+  switched off.** With triage off, a failure or report is in the Inbox as soon as
+  it is found. Turning triage off puts there, in the same transaction, what was
+  waiting to be triaged, once; the thread may be busy, at a gate, paused or in
+  another mode. While the Inbox is muted it waits for the unmute. A run already
+  triaging goes on. Turned on, the entries already there stay, and the triage
+  adds only its own.
 
 ### When a thread begins and stops watching
 

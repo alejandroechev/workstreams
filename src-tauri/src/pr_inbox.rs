@@ -1023,12 +1023,14 @@ pub(crate) fn apply_snapshot(
         // The watermark advances past filtered entries too. Otherwise a system
         // note or the user's own reply sitting at the head of the thread would
         // be re-examined on every poll forever.
+        let time = crate::pipeline_digest::parse_time;
+        let watermark_time = time(&previous.comment_watermark);
         let watermark = detail
             .comments
             .iter()
             .map(|c| c.published_at.clone())
-            .max()
-            .filter(|latest| latest > &previous.comment_watermark)
+            .max_by_key(|at| time(at))
+            .filter(|latest| time(latest) > watermark_time)
             .unwrap_or_else(|| previous.comment_watermark.clone());
         let votes: std::collections::BTreeMap<String, i64> = detail
             .votes
@@ -1044,7 +1046,7 @@ pub(crate) fn apply_snapshot(
         if previous.deep_synced {
             for comment in &detail.comments {
                 // A comment posted while muted is dropped, whenever it is seen.
-                if comment.published_at > previous.comment_watermark
+                if time(&comment.published_at) > watermark_time
                     && !comment.is_system
                     && !comment.author_id.eq_ignore_ascii_case(&identity)
                     && !muted
@@ -1466,6 +1468,12 @@ pub fn snapshot(db: &Connection) -> Result<InboxSnapshot, String> {
     const ADO: &str = "ADO pipelines";
     let mut found = problems(db).unwrap_or_default();
     let problems = &mut found;
+    for (_, name, error) in or_problem(problems, "Pipelines", crate::pipelines::unreadable(db)) {
+        problems.push(InboxProblem {
+            source: name,
+            message: format!("Its settings can't be read, so nothing runs in it. Where it was is kept: choose its pipeline again, or archive it. ({error})"),
+        });
+    }
     let mut snapshot = InboxSnapshot {
         items: or_problem(problems, PRS, items(db)),
         repos: or_problem(problems, PRS, repos(db)),
@@ -3756,6 +3764,24 @@ mod tests {
             recorded,
             [("assigned".to_string(), 1), ("assigned".to_string(), 2)]
         );
+    }
+
+    /// ADO drops a time's trailing zeros, so as text ".5Z" is after ".53Z".
+    #[test]
+    fn a_comment_a_moment_after_the_last_one_seen_is_still_newer() {
+        let mut db = db();
+        configure(&db, "p", WatchMode::Reviewer).unwrap();
+        let target = targets(&db).unwrap().remove(0);
+        let mut comments = vec![comment(1, 1, "dev", "2026-01-01T00:00:10.5Z")];
+        for count in [0, 1] {
+            let detail = PrDetail {
+                comments: comments.clone(),
+                ..Default::default()
+            };
+            apply(&mut db, &target, "me", &[with_detail(pr(1), detail)]).unwrap();
+            assert_eq!(comment_items(&db).len(), count);
+            comments.push(comment(1, 2, "dev", "2026-01-01T00:00:10.53Z"));
+        }
     }
 
     /// Each thread takes what happened while it watched, whichever other

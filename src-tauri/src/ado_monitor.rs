@@ -136,15 +136,36 @@ fn watcher(db: &Connection, workstream: &str) -> Result<Option<Watcher>, String>
     if !live {
         return Ok(None);
     }
-    // Settings that can't be read watch nothing, and never keep the thread
-    // from being archived.
-    Ok(crate::pipelines::pipeline(db, workstream)
-        .unwrap_or_else(|error| {
-            eprintln!("[ado-monitor] {workstream}'s settings can't be read: {error}");
-            None
-        })
+    Ok(crate::pipelines::pipeline(db, workstream)?
         .as_ref()
         .and_then(watcher_of))
+}
+
+/// The failure-report threads on a pipeline whose settings can't be read now,
+/// with the branches they had: what they have yet to report is kept.
+pub(crate) fn unreadable_reporters(
+    db: &Connection,
+    subject: &str,
+) -> Result<Vec<(String, BranchScope)>, String> {
+    let mut found = vec![];
+    for (id, _, _) in crate::pipelines::unreadable(db)? {
+        let key: Option<String> = db
+            .query_row(
+                "SELECT config_key FROM ado_watchers WHERE workstream_id=?1 AND subject=?2",
+                [id.as_str(), subject],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((mode, branches)) = key.as_deref().and_then(|k| k.split_once('|')) else {
+            continue;
+        };
+        if Mode::parse(mode) == Mode::FailureReport {
+            let branches = BranchScope::parse(branches).unwrap_or(BranchScope::Default);
+            found.push((id, branches));
+        }
+    }
+    Ok(found)
 }
 
 /// The threads watching one pipeline.
@@ -323,10 +344,11 @@ pub fn sync_at(db: &Connection, now: &str) -> Result<Vec<Watcher>, String> {
         .prepare("SELECT workstream_id FROM ado_watchers")
         .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
         .map_err(|e| e.to_string())?;
-    for id in known
-        .into_iter()
-        .filter(|id| !watchers.iter().any(|w| w.workstream_id == *id))
-    {
+    let unreadable = crate::pipelines::unreadable(db)?;
+    for id in known.into_iter().filter(|id| {
+        !watchers.iter().any(|w| w.workstream_id == *id)
+            && !unreadable.iter().any(|(other, _, _)| other == id)
+    }) {
         if let Err(error) = crate::db::atomic(db, || settle_watch(db, &id, None, now)) {
             eprintln!("[ado-monitor] couldn't forget {id}: {error}");
         }
@@ -536,23 +558,81 @@ fn queue_for(
         return Ok(Some(delivery));
     }
     for (run, _) in &found {
-        db.execute(
-            "INSERT OR IGNORE INTO pipeline_events(id,watch_id,run_id,run_number,result,branch,trigger_label,finished_at,created_at)
-             VALUES (?1,?2,?3,?4,'failed',?5,?6,?7,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
-            params![
-                uuid::Uuid::new_v4().to_string(),
-                target.id,
-                run.id,
-                run.number,
-                run.branch,
-                run.trigger,
-                run.finished_at
-            ],
-        )
-        .map_err(|e| e.to_string())?;
+        show_run(
+            db,
+            &target.id,
+            run.id,
+            [&run.number, &run.branch, &run.trigger, &run.finished_at],
+        )?;
     }
     notices.push(Notice::Inbox);
     Ok(Some(delivery))
+}
+
+/// Keeps a failed run in the Inbox's Pipelines section, once. `about` is its
+/// number, branch, trigger and finish time.
+fn show_run(db: &Connection, state: &str, run: u64, about: [&str; 4]) -> Result<bool, String> {
+    let [number, branch, trigger, finished_at] = about;
+    db.execute(
+        "INSERT OR IGNORE INTO pipeline_events(id,watch_id,run_id,run_number,result,branch,trigger_label,finished_at,created_at)
+         VALUES (?1,?2,?3,?4,'failed',?5,?6,?7,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+        params![uuid::Uuid::new_v4().to_string(), state, run, number, branch, trigger, finished_at],
+    )
+    .map(|added| added > 0)
+    .map_err(|e| e.to_string())
+}
+
+/// With triage off, a thread's waiting failures and reports are in the Inbox.
+/// Those queued to be triaged aren't yet, so turning triage off puts them
+/// there, in the transaction that saves it (`config`): once, and not one that
+/// was read and expired. While the Inbox is muted it waits; the thread's next
+/// pass does it (`pipeline_events::drain`). Returns whether it added any.
+pub fn show_untriaged(
+    db: &Connection,
+    workstream: &str,
+    config: &crate::pipeline_templates::Config,
+) -> Result<bool, String> {
+    let ours = config
+        .template
+        .trigger
+        .as_ref()
+        .is_some_and(|t| t.event == SOURCE);
+    if !ours || config.inputs.get("triage").map(String::as_str) == Some("on") {
+        return Ok(false);
+    }
+    let waiting = pipeline_events::queued(db, workstream)?;
+    if waiting.is_empty() || crate::inbox_mute::is_muted(db)? {
+        return Ok(false);
+    }
+    let mut added = false;
+    for event in waiting.iter().filter(|e| e.source == SOURCE) {
+        let text = |key: &str| event.payload.get(key).and_then(|v| v.as_str());
+        if let Some(report) = text("report") {
+            added |= db
+                .execute(
+                    "UPDATE pipeline_digests SET triage_id=NULL, is_read=0 WHERE id=?1 AND triage_id='thread'",
+                    [report],
+                )
+                .map_err(|e| e.to_string())?
+                > 0;
+            continue;
+        }
+        let Some(run) = event.payload.get("runId").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let Some(state) = state_id(db, &event.subject)? else {
+            continue;
+        };
+        // Only what the poller queued, not an event sent by hand.
+        let key = crate::inbox_retention::pipeline_key(&state, run, "failed");
+        if event.dedup_key != key || crate::inbox_retention::tombstoned(db, &key)? {
+            continue;
+        }
+        let about =
+            ["runNumber", "branch", "trigger", "finishedAt"].map(|k| text(k).unwrap_or_default());
+        added |= show_run(db, &state, run, about)?;
+    }
+    Ok(added)
 }
 
 /// "Failure report — CI-Main · last 4 h" (`reportTitle` in TS).
@@ -830,6 +910,9 @@ pub struct TurnPrep {
     pub cwd: Option<String>,
     pub note: Option<String>,
     pub log: Option<String>,
+    /// What a worktree that wasn't finished left behind, logged even when the
+    /// turn was stopped.
+    pub left: Option<String>,
 }
 
 /// How long git may take to place a turn, all of it together (within its
@@ -872,6 +955,15 @@ fn git_until(
 ) -> Result<String, String> {
     let mut command = crate::git_command();
     command.args(args).current_dir(dir);
+    run_git(command, args, deadline, stopped)
+}
+
+fn run_git(
+    command: std::process::Command,
+    args: &[&str],
+    deadline: std::time::Instant,
+    stopped: &dyn Fn() -> bool,
+) -> Result<String, String> {
     let out = crate::pipeline_triage::run_until(command, deadline, stopped)
         .map_err(|e| format!("git {}: {e}", args[0]))?;
     if out.status.success() {
@@ -980,16 +1072,47 @@ fn default_branch(repo: &str, ado: Option<&str>, placing: &Placing) -> Option<St
         })
 }
 
+/// A worktree and branch this step made, and the commit both were made at.
+#[derive(Debug, PartialEq)]
+pub struct Made {
+    pub path: String,
+    pub branch: String,
+    start: String,
+}
+
+/// Why a worktree wasn't made, and what is left of it, when anything is.
+#[derive(Debug, PartialEq)]
+pub struct NotMade {
+    pub why: String,
+    pub left: Option<String>,
+}
+
+impl From<String> for NotMade {
+    fn from(why: String) -> NotMade {
+        NotMade { why, left: None }
+    }
+}
+
 /// Makes a thread's own worktree of a repo, once: a new branch
 /// `monitor/<name>` (numbered when taken) at `origin/<default>` (fetched
-/// first), where the app puts worktrees. Returns its path and branch. One that
-/// couldn't be finished is taken away.
+/// first), where the app puts worktrees. One that couldn't be finished is
+/// taken away, as far as it is surely this step's: the folder and the branch
+/// are each made by a call that fails when they are there already.
 pub fn create_worktree(
     repo: &str,
     name: &str,
     default: &str,
     placing: &Placing,
-) -> Result<(String, String), String> {
+) -> Result<Made, NotMade> {
+    let root = placing
+        .git(repo, &["rev-parse", "--show-toplevel"])
+        .unwrap_or_else(|_| repo.to_string());
+    let common = placing
+        .git(
+            &root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .ok();
     let refspec = format!("+refs/heads/{default}:refs/remotes/origin/{default}");
     placing.git(repo, &["fetch", "origin", &refspec])?;
     let slug = crate::pipeline_investigate::slug(&name.to_lowercase());
@@ -1004,49 +1127,120 @@ pub fn create_worktree(
         } else {
             format!("monitor/{slug}-{attempt}")
         };
+        let reference = format!("refs/heads/{branch}");
         // Nothing listed: free. An error isn't, or a stop would look like it.
-        let taken = !placing
-            .git(repo, &["for-each-ref", &format!("refs/heads/{branch}")])?
-            .is_empty();
-        let derived = crate::derive_worktree_path(repo.to_string(), branch.clone())?;
-        if taken || derived.exists {
+        let taken = !placing.git(repo, &["for-each-ref", &reference])?.is_empty();
+        if taken {
             continue;
         }
-        let added = placing.git(
-            repo,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                &branch,
-                &derived.path,
-                &format!("origin/{default}"),
-            ],
-        );
-        // Cut short: what it left is this step's. Refused, git left nothing,
-        // and what is there now is someone else's.
-        if let Err(error) = placing.goes_on() {
-            discard_worktree(repo, &derived.path, &branch);
-            return Err(added.err().unwrap_or(error));
+        let path = crate::worktree_path(repo, &root, common.as_deref(), &branch)?;
+        match std::fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("couldn't make {path}: {e}").into()),
         }
-        added?;
-        return Ok((derived.path, branch));
+        // Not cut by a stop: a moment, and then it is known whose branch it is.
+        let start = settle_git(repo, &["branch", &branch, &format!("origin/{default}")])
+            .and_then(|_| settle_git(repo, &["rev-parse", &reference]));
+        let start = match start {
+            Ok(start) => start,
+            Err(error) => {
+                let _ = std::fs::remove_dir(&path);
+                return Err(error.into());
+            }
+        };
+        let made = Made {
+            path,
+            branch,
+            start,
+        };
+        let added = placing
+            .git(repo, &["worktree", "add", &made.path, &made.branch])
+            .and_then(|_| placing.goes_on());
+        return match added {
+            Ok(()) => Ok(made),
+            Err(why) => Err(NotMade {
+                why,
+                left: take_back(repo, &made),
+            }),
+        };
     }
-    Err(format!("Couldn't find a free branch name for {slug}"))
+    Err(format!("Couldn't find a free branch name for {slug}").into())
 }
 
-/// Takes back a worktree and branch this step just made and no thread has:
-/// neither was there before, and no turn ran in it.
-fn discard_worktree(repo: &str, path: &str, branch: &str) {
-    // Twice: git locks a worktree while it adds it.
-    let removed = settle_git(repo, &["worktree", "remove", "--force", "--force", path]);
-    if removed.is_err() && Path::new(path).exists() {
-        let _ = std::fs::remove_dir_all(path);
-        let _ = settle_git(repo, &["worktree", "remove", "--force", "--force", path]);
+/// Whether what is at `made.path` is the worktree this step made there, with
+/// nothing in it but its checkout, whole or half written; else why not.
+fn only_ours(made: &Made) -> Result<(), String> {
+    let settle = |args: &[&str]| settle_git(&made.path, args);
+    let real = |p: &str| std::fs::canonicalize(p).map_err(|e| e.to_string());
+    if real(&settle(&["rev-parse", "--show-toplevel"])?)? != real(&made.path)?
+        || settle(&["symbolic-ref", "--short", "HEAD"])? != made.branch
+        || settle(&["rev-parse", "HEAD"])? != made.start
+    {
+        return Err("it isn't what this step made".into());
     }
-    if let Err(error) = settle_git(repo, &["branch", "-D", branch]) {
-        eprintln!("[ado-monitor] couldn't take back {branch}: {error}");
+    // An index of its own: git cut short leaves the worktree's locked or empty.
+    let index = Path::new(&settle(&["rev-parse", "--absolute-git-dir"])?).join("index.unfinished");
+    let with_index = |args: &[&str]| {
+        let mut command = crate::git_command();
+        command
+            .args(args)
+            .current_dir(&made.path)
+            .env("GIT_INDEX_FILE", &index);
+        let deadline = std::time::Instant::now() + SETTLE_LIMIT;
+        run_git(command, args, deadline, &|| false)
+    };
+    let state = with_index(&["read-tree", "HEAD"]).and_then(|_| {
+        with_index(&[
+            "status",
+            "--porcelain",
+            "--ignored",
+            "--untracked-files=all",
+        ])
+    });
+    let _ = std::fs::remove_file(&index);
+    // The output is trimmed, so is each line: a file not written yet is a "D".
+    if state?.lines().any(|l| !l.trim_start().starts_with("D ")) {
+        return Err("it has files that may be someone's".into());
     }
+    Ok(())
+}
+
+/// Takes back the worktree and branch this step made and no thread has. What
+/// may not be only its own stays; returns what does, for the run's log.
+fn take_back(repo: &str, made: &Made) -> Option<String> {
+    let Made {
+        path,
+        branch,
+        start,
+    } = made;
+    // Never begun: the folder is still empty.
+    let empty = std::fs::remove_dir(path).is_ok() || !Path::new(path).exists();
+    // Forced twice: git locks a worktree while it adds it, and files not
+    // written yet count as changes.
+    let tree = if empty {
+        Ok(())
+    } else {
+        only_ours(made).and_then(|()| {
+            settle_git(repo, &["worktree", "remove", "--force", "--force", path]).map(|_| ())
+        })
+    };
+    // Git refuses to delete a branch some worktree is on.
+    let at = settle_git(repo, &["rev-parse", &format!("refs/heads/{branch}")]);
+    let deleted = match at {
+        Ok(at) if at == *start => settle_git(repo, &["branch", "-D", branch]).map(|_| ()),
+        Ok(_) => Err("it has moved since".into()),
+        Err(why) => Err(why),
+    };
+    let (what, why) = match (tree, deleted) {
+        (Err(why), _) => (format!("what is at {path} (branch {branch})"), why),
+        (_, Err(why)) => (format!("the branch {branch}"), why),
+        _ => return None,
+    };
+    Some(format!(
+        "Left {what} after its worktree wasn't finished: {}. Remove it when you don't need it.",
+        untrusted_capped(&why, 300)
+    ))
 }
 
 /// What a turn needs to know about its thread, read under the lock.
@@ -1173,33 +1367,35 @@ pub fn prepare_turn(
             cwd: None,
             log: Some(note.clone()),
             note: Some(note),
+            left: None,
         });
     };
     if !place.own {
-        let made = create_worktree(&repo_dir, &place.name, &default, placing).and_then(
-            |(path, branch)| {
-                let recorded = placing.goes_on().and_then(|()| {
-                    let db = db.lock().map_err(|e| e.to_string())?;
-                    record_worktree(&db, &place, &path, &branch)
-                });
-                if let Err(error) = recorded {
-                    discard_worktree(&repo_dir, &path, &branch);
-                    return Err(error);
-                }
-                Ok((path, branch))
-            },
-        );
+        let made = create_worktree(&repo_dir, &place.name, &default, placing).and_then(|made| {
+            let recorded = placing.goes_on().and_then(|()| {
+                let db = db.lock().map_err(|e| e.to_string())?;
+                record_worktree(&db, &place, &made.path, &made.branch)
+            });
+            match recorded {
+                Ok(()) => Ok(made),
+                Err(why) => Err(NotMade {
+                    why,
+                    left: take_back(&repo_dir, &made),
+                }),
+            }
+        });
         return Some(match made {
-            Ok((path, branch)) => {
+            Ok(Made { path, branch, .. }) => {
                 TurnPrep {
                     cwd: Some(path.clone()),
                     note: None,
+                    left: None,
                     log: Some(format!(
                         "Made this thread's worktree of {repo_name} at {path}, on {branch} from origin/{default}."
                     )),
                 }
             }
-            Err(error) => {
+            Err(NotMade { why: error, left }) => {
                 let note = format!(
                     "Couldn't make this thread's worktree of {repo_name} ({}), so you are in {} as it is.",
                     untrusted_capped(&error, 300),
@@ -1209,6 +1405,7 @@ pub fn prepare_turn(
                     cwd: None,
                     log: Some(note.clone()),
                     note: Some(note),
+                    left,
                 }
             }
         });
@@ -1243,6 +1440,7 @@ pub fn prepare_turn(
         cwd: Some(path),
         note,
         log: Some(log),
+        left: None,
     })
 }
 
