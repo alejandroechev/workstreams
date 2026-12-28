@@ -551,3 +551,65 @@ fn list_shows_monitor_threads_that_never_ran() {
     );
     assert_eq!(thread["trigger"]["subject"], "repo-1");
 }
+
+/// Starting the same template again changes what is given and keeps the rest,
+/// a pause included; another template starts from its own defaults.
+#[test]
+fn starting_the_same_template_again_keeps_the_threads_settings_and_its_pause() {
+    let db = db();
+    let start = |params: Value| call(&db, "pipeline.start", params).unwrap();
+    start(
+        json!({ "workstream": "w2", "template": "pr-reviews", "inputs": { "repository": "repo-1", "watch": "author" },
+        "config": { "limits": { "cap24h": 3 }, "phone": "every", "mutes": { "vote": 99 } } }),
+    );
+    call(
+        &db,
+        "pipeline.schedule",
+        json!({ "workstream": "w2", "paused": "true" }),
+    )
+    .unwrap();
+    start(
+        json!({ "workstream": "w2", "template": "pr-reviews", "inputs": { "repository": "repo-2" } }),
+    );
+    let saved = crate::pipelines::pipeline(&db, "w2").unwrap().unwrap();
+    assert!(saved.paused);
+    let config = saved.config;
+    assert_eq!(
+        (
+            config.inputs["repository"].as_str(),
+            config.inputs["watch"].as_str()
+        ),
+        ("repo-2", "author")
+    );
+    assert_eq!(config.trigger.unwrap().subject, "repo-2");
+    assert_eq!(
+        (
+            config.limits.unwrap().cap_24h,
+            config.phone.as_str(),
+            config.mutes["vote"]
+        ),
+        (3, "every", 99)
+    );
+
+    call(
+        &db,
+        "pipeline.update_config",
+        json!({ "workstream": "w2", "config": { "inputs": { "watch": "both" } } }),
+    )
+    .unwrap();
+    assert!(
+        crate::pipelines::pipeline(&db, "w2")
+            .unwrap()
+            .unwrap()
+            .paused
+    );
+
+    start(json!({ "workstream": "w2", "template": "sync-server" }));
+    let other = crate::pipelines::pipeline(&db, "w2").unwrap().unwrap();
+    assert!(!other.paused);
+    assert_eq!(
+        (other.config.limits, other.config.phone.as_str()),
+        (None, "every")
+    );
+    assert!(other.config.mutes.is_empty());
+}

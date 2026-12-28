@@ -330,6 +330,35 @@ impl Config {
         }
     }
 
+    /// These settings with some inputs changed, for the same template chosen
+    /// again; for another template, that one's defaults. The name follows a
+    /// new main input (a new idea is a new feature folder).
+    pub fn restarted(&self, template: PipelineTemplate, given: BTreeMap<String, String>) -> Config {
+        if self.template.id != template.id {
+            return Config::new(template, given);
+        }
+        let mut inputs = self.inputs.clone();
+        inputs.extend(given);
+        let fresh = Config::new(template, inputs);
+        let main = |c: &Config| {
+            c.template
+                .main_input()
+                .and_then(|i| c.inputs.get(&i.id).cloned())
+        };
+        Config {
+            name: if main(self) == main(&fresh) {
+                self.name.clone()
+            } else {
+                fresh.name
+            },
+            template: fresh.template,
+            inputs: fresh.inputs,
+            trigger: fresh.trigger,
+            batch: vec![],
+            ..self.clone()
+        }
+    }
+
     /// Whether events of `kind` are muted at `at`. A mute covers its kind and
     /// every kind under it, part by part, whatever the case: `doc_size` covers
     /// `doc_size:abc`, `vote` every vote, `vote:Ana` Ana's votes.

@@ -181,8 +181,21 @@ pub struct WatchedPr {
     pub title: String,
     pub author: String,
     pub role: PrRole,
+    /// One of mine that also names me as a reviewer: threads watching either
+    /// role get its events.
+    pub also_reviewer: bool,
     pub status: String,
     pub deep: Option<PrDetail>,
+}
+
+impl WatchedPr {
+    fn roles(&self) -> Vec<PrRole> {
+        let mut roles = vec![self.role];
+        if self.also_reviewer && self.role != PrRole::Reviewer {
+            roles.push(PrRole::Reviewer);
+        }
+        roles
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -335,6 +348,15 @@ pub struct InboxSnapshot {
     pub mute: crate::inbox_mute::MuteState,
 }
 
+/// Which pull requests a thread watches: its `watch` input, else both roles.
+fn watch_of(p: &crate::pipelines::Pipeline) -> WatchMode {
+    p.config
+        .inputs
+        .get("watch")
+        .map(|m| WatchMode::parse(m).unwrap_or(WatchMode::Both))
+        .unwrap_or(WatchMode::Both)
+}
+
 /// The PR reviews threads that watch now (On an event of `pr_event`, not
 /// paused, not archived): (thread, repository, watch mode).
 pub fn threads(db: &Connection) -> Result<Vec<(String, String, WatchMode)>, String> {
@@ -358,12 +380,7 @@ pub fn threads(db: &Connection) -> Result<Vec<(String, String, WatchMode)>, Stri
         if archived {
             continue;
         }
-        let mode = p
-            .config
-            .inputs
-            .get("watch")
-            .map(|m| WatchMode::parse(m).unwrap_or(WatchMode::Both))
-            .unwrap_or(WatchMode::Both);
+        let mode = watch_of(&p);
         found.push((p.workstream_id, trigger.subject.clone(), mode));
     }
     Ok(found)
@@ -460,6 +477,8 @@ pub struct Found {
     pub subject: String,
     pub outcome: String,
     pub is_read: bool,
+    /// What the PR is to me: a thread takes only the roles it watches.
+    pub roles: Vec<PrRole>,
 }
 
 impl Found {
@@ -493,7 +512,7 @@ pub fn mute_key(kind: &str, subject: &str, outcome: &str) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn record_event(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     found: &mut Vec<Found>,
     target: &Target,
     source: &str,
@@ -513,7 +532,7 @@ fn record_event(
 /// As [`record_event`], recording the event already read when `is_read`.
 #[allow(clippy::too_many_arguments)]
 fn record_event_read(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     found: &mut Vec<Found>,
     target: &Target,
     source: &str,
@@ -558,22 +577,21 @@ fn record_event_read(
         subject: subject.to_string(),
         outcome: outcome.to_string(),
         is_read,
+        roles: pr.roles(),
     });
     Ok(())
 }
 
-/// Hands the events a poll found, as one batch, to their repo's PR reviews
-/// threads, each as a `pr_event` (the key a thread dedups on is the event's retention key), and
-/// records it in the Inbox's Pull requests section when a thread took it: a
-/// thread whose settings mute it (`kind:subject:outcome`, see [`mute_key`])
-/// takes nothing, and nothing is recorded. The thread's Notify step tells
-/// the phone. Returns the runs started (the caller kicks them).
-pub fn publish(
+/// Queues the events a poll found, as one batch, for their repo's PR reviews
+/// threads, each as a `pr_event` (the key a thread dedups on is the event's
+/// retention key), and records each in the Inbox's Pull requests section when
+/// a thread took it: a thread takes the roles its `watch` input names, and
+/// nothing its settings mute (`kind:subject:outcome`, see [`mute_key`]). In
+/// the caller's transaction.
+fn record_found(
     db: &Connection,
-    session_root: &std::path::Path,
     found: &[Found],
-    notices: &mut Vec<crate::pipelines::Notice>,
-) -> Result<Vec<String>, String> {
+) -> Result<crate::pipeline_events::Delivery, String> {
     let events: Vec<crate::pipeline_events::Event> = found
         .iter()
         .map(|f| crate::pipeline_events::Event {
@@ -591,8 +609,16 @@ pub fn publish(
             at: crate::pipelines::now_ms(),
         })
         .collect();
-    let delivery =
-        crate::pipeline_events::deliver_batch_to(db, session_root, &events, &|_| true, notices)?;
+    let roles: std::collections::HashMap<String, &[PrRole]> = found
+        .iter()
+        .map(|f| (f.key(), f.roles.as_slice()))
+        .collect();
+    let delivery = crate::pipeline_events::queue_batch(db, &events, &|thread, event| {
+        let watch = watch_of(thread);
+        roles
+            .get(&event.dedup_key)
+            .is_some_and(|roles| roles.iter().any(|role| watch.watches(*role)))
+    })?;
     for f in found.iter().filter(|f| delivery.has(f.key().trim())) {
         db.execute(
             "INSERT INTO pr_inbox_events
@@ -617,23 +643,42 @@ pub fn publish(
             ],
         )
         .map_err(|e| e.to_string())?;
-        notices.push(crate::pipelines::Notice::Inbox);
     }
-    Ok(delivery.started)
+    Ok(delivery)
 }
 
-/// A poll's result, end to end: the state it moves ([`apply_snapshot`]), then
-/// the events it found, through the repo's threads ([`publish`]).
+/// Starts what [`record_found`] queued, once it is committed. Returns the
+/// runs started (the caller kicks them); each thread's Notify step tells the
+/// phone.
+fn start_found(
+    db: &Connection,
+    session_root: &std::path::Path,
+    mut delivery: crate::pipeline_events::Delivery,
+    notices: &mut Vec<crate::pipelines::Notice>,
+) -> Vec<String> {
+    if !delivery.stored.is_empty() || !delivery.seen.is_empty() {
+        notices.push(crate::pipelines::Notice::Inbox);
+    }
+    crate::pipeline_events::start_queued(db, session_root, &mut delivery, notices);
+    delivery.started
+}
+
+/// A poll's result, end to end: the state it moves ([`apply_snapshot`]) and
+/// the events it found ([`record_found`]), together or not at all, so the app
+/// closing in between never loses one; then the threads' runs.
 pub fn apply_and_publish(
-    db: &mut Connection,
+    db: &Connection,
     session_root: &std::path::Path,
     target: &Target,
     identity: &str,
     prs: &[WatchedPr],
     notices: &mut Vec<crate::pipelines::Notice>,
 ) -> Result<Vec<String>, String> {
-    let found = apply_snapshot(db, target, identity, prs)?;
-    publish(db, session_root, &found, notices)
+    let delivery = crate::db::atomic(db, || {
+        let found = apply_snapshot(db, target, identity, prs)?;
+        record_found(db, &found)
+    })?;
+    Ok(start_found(db, session_root, delivery, notices))
 }
 
 /// Turns one poll's observations into notifications.
@@ -644,9 +689,9 @@ pub fn apply_and_publish(
 /// switching a repo from reviewer to both does not announce the user's entire
 /// back catalogue of authored PRs. A per-PR `deep_synced` flag then does the
 /// same for the inside of a PR: the first time its comments, votes and gates
-/// are read, they are recorded rather than reported.
-pub fn apply_snapshot(
-    db: &mut Connection,
+/// are read, they are recorded rather than reported. In the caller's transaction.
+pub(crate) fn apply_snapshot(
+    tx: &Connection,
     target: &Target,
     identity: &str,
     prs: &[WatchedPr],
@@ -658,13 +703,12 @@ pub fn apply_snapshot(
     let source = repo.web_url(0).to_lowercase();
     let identity = identity.to_lowercase();
     let mut found = vec![];
-    let tx = db.transaction().map_err(|e| e.to_string())?;
-    if !still_current(&tx, target)? {
+    if !still_current(tx, target)? {
         return Ok(found);
     }
     // Mute all (ADR 045), resolved once (a mute past its end lifts here, as
     // of its end) and fixed for the whole snapshot.
-    let muted = crate::inbox_mute::is_muted(&tx)?;
+    let muted = crate::inbox_mute::is_muted(tx)?;
     // When a PR was last seen (or its detail last read) before the end of a
     // mute, its transitions with no time of their own (assignments, closures,
     // votes, gates) can't be told from what happened while muted, so they are
@@ -681,7 +725,7 @@ pub fn apply_snapshot(
         .flatten();
     let stale = |at: Option<&str>| -> Result<bool, String> {
         match at {
-            Some(at) => crate::inbox_mute::unmuted_since(&tx, at),
+            Some(at) => crate::inbox_mute::unmuted_since(tx, at),
             None => Ok(false),
         }
     };
@@ -741,7 +785,7 @@ pub fn apply_snapshot(
             // opening their own PR is not news to them.
             if baseline && pr.role == PrRole::Reviewer && !rebaseline_new && !muted {
                 record_event(
-                    &tx,
+                    tx,
                     &mut found,
                     target,
                     &source,
@@ -800,7 +844,7 @@ pub fn apply_snapshot(
             };
             let outcome = pr.status.to_ascii_lowercase();
             record_event(
-                &tx,
+                tx,
                 &mut found,
                 target,
                 &source,
@@ -846,7 +890,7 @@ pub fn apply_snapshot(
                     && !comment.is_system
                     && !comment.author_id.eq_ignore_ascii_case(&identity)
                     && !muted
-                    && !crate::inbox_mute::was_muted_at(&tx, &comment.published_at)?
+                    && !crate::inbox_mute::was_muted_at(tx, &comment.published_at)?
                 {
                     // Closed straight after posting ("no feedback" from an AI
                     // reviewer): kept, but already read, so nothing rings.
@@ -855,7 +899,7 @@ pub fn apply_snapshot(
                         comment.thread_resolved_at.as_deref(),
                     );
                     record_event_read(
-                        &tx,
+                        tx,
                         &mut found,
                         target,
                         &source,
@@ -909,7 +953,7 @@ pub fn apply_snapshot(
                     continue;
                 }
                 record_event(
-                    &tx,
+                    tx,
                     &mut found,
                     target,
                     &source,
@@ -935,7 +979,7 @@ pub fn apply_snapshot(
                     continue;
                 }
                 record_event(
-                    &tx,
+                    tx,
                     &mut found,
                     target,
                     &source,
@@ -985,7 +1029,6 @@ pub fn apply_snapshot(
         params![target.project_id, identity, source],
     )
     .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
     Ok(found)
 }
 
@@ -1762,6 +1805,13 @@ fn to_votes(reviewers: &[WireReviewer]) -> Vec<PrVote> {
 
 /// Reads one repository's watched pull requests.
 ///
+/// Whether a PR names me as a reviewer myself, not through a group.
+fn is_direct_reviewer(reviewers: &[WireReviewer], identity: &str) -> bool {
+    reviewers
+        .iter()
+        .any(|r| !r.is_container && r.id.eq_ignore_ascii_case(identity))
+}
+
 /// `watching` is the set this repo was already following. PRs in that set which
 /// no longer appear in the active search are fetched individually, because the
 /// only way to learn that a PR was completed or abandoned is to look at the PR
@@ -1785,11 +1835,7 @@ fn fetch_watched(
         for pr in search_prs(http, repo, "searchCriteria.reviewerId", &identity)? {
             // A group's membership is not a direct assignment, and a draft is
             // not yet a request -- both stay silent until they become real.
-            let direct = pr
-                .reviewers
-                .iter()
-                .any(|r| !r.is_container && r.id.eq_ignore_ascii_case(&identity));
-            if direct && !pr.is_draft {
+            if is_direct_reviewer(&pr.reviewers, &identity) && !pr.is_draft {
                 candidates.push((PrRole::Reviewer, pr));
             }
         }
@@ -1827,6 +1873,9 @@ fn fetch_watched(
             title: pr.title,
             author: pr.created_by.display_name,
             role,
+            also_reviewer: role == PrRole::Author
+                && !pr.is_draft
+                && is_direct_reviewer(&pr.reviewers, &identity),
             status: pr.status,
             deep,
         });
@@ -1834,11 +1883,17 @@ fn fetch_watched(
 
     for id in watching.iter().filter(|id| !active.contains(id)) {
         let pr = fetch_pr(http, repo, *id)?;
+        let mine = pr.created_by.id.eq_ignore_ascii_case(&identity);
         watched.push(WatchedPr {
             id: pr.pull_request_id,
             title: pr.title,
             author: pr.created_by.display_name,
-            role: PrRole::Reviewer,
+            role: if mine {
+                PrRole::Author
+            } else {
+                PrRole::Reviewer
+            },
+            also_reviewer: mine && is_direct_reviewer(&pr.reviewers, &identity),
             status: pr.status,
             deep: None,
         });
@@ -1920,10 +1975,10 @@ impl InboxPoller {
                                 // (monitors as pipelines), whose Notify step runs now.
                                 let mut notices = vec![];
                                 let saved =
-                                    db.lock().map_err(|e| e.to_string()).and_then(|mut db| {
-                                        match result {
+                                    db.lock().map_err(|e| e.to_string()).and_then(
+                                        |db| match result {
                                             Ok((identity, prs)) => apply_and_publish(
-                                                &mut db,
+                                                &db,
                                                 &session_root,
                                                 target,
                                                 &identity,
@@ -1933,8 +1988,8 @@ impl InboxPoller {
                                             Err(error) => {
                                                 record_error(&db, target, &error).map(|_| vec![])
                                             }
-                                        }
-                                    });
+                                        },
+                                    );
                                 crate::pipelines::announce(notices);
                                 match saved {
                                     Ok(started) => {
@@ -2305,6 +2360,44 @@ mod tests {
         );
     }
 
+    /// What a PR is to me, for the threads that watch one role: mine stays
+    /// mine once it leaves the active search, and one of mine that names me as
+    /// a reviewer is both.
+    #[test]
+    fn inbox_provider_tells_my_prs_from_the_ones_i_review_open_or_closed() {
+        let closed = |id: u64, author: &str| {
+            json!({"pullRequestId":id,"title":"T","createdBy":{"id":author,"displayName":"A"},
+                "status":"completed","repository":{"project":{"id":"guid"}},"reviewers":[]})
+        };
+        let mut both = wire_pr(3, "me", false, false);
+        both["createdBy"]["id"] = json!("me");
+        let mut pages = vec![
+            Ok(json!({"authenticatedUser":{"id":"me"}})),
+            Ok(json!({"value":[both]})),
+            Ok(json!({"value":[]})),
+            Ok(json!({"value":[both]})),
+            Ok(json!({"value":[]})),
+        ];
+        pages.extend(wire_detail());
+        pages.extend([Ok(closed(7, "ME")), Ok(closed(8, "ana"))]);
+        let (_, prs) = fetch_watched(
+            &transport(pages),
+            &AdoRepo::parse("https://dev.azure.com/org/proj/_git/repo").unwrap(),
+            WatchMode::Both,
+            &[7, 8],
+        )
+        .unwrap();
+        let roles: Vec<_> = prs.iter().map(|p| (p.id, p.roles())).collect();
+        assert_eq!(
+            roles,
+            [
+                (3, vec![PrRole::Author, PrRole::Reviewer]),
+                (7, vec![PrRole::Author]),
+                (8, vec![PrRole::Reviewer])
+            ]
+        );
+    }
+
     #[test]
     fn inbox_provider_caps_how_many_pull_requests_are_read_in_depth() {
         let listed: Vec<_> = (1..=DEEP_POLL_CAP as u64 + 3)
@@ -2586,6 +2679,7 @@ mod tests {
             title: format!("PR {id}"),
             author: "Author".into(),
             role: PrRole::Reviewer,
+            also_reviewer: false,
             status: "active".into(),
             deep: None,
         }
@@ -3453,6 +3547,72 @@ mod tests {
         );
     }
 
+    /// The app closing (or a write failing) between a poll's state and its
+    /// events loses nothing: both are kept or neither, and the next poll
+    /// finds the events again.
+    #[test]
+    fn a_poll_that_fails_to_queue_its_events_keeps_none_of_its_state() {
+        let mut db = db();
+        configure(&db, "p", WatchMode::Reviewer).unwrap();
+        let target = targets(&db).unwrap().remove(0);
+        apply(&mut db, &target, "me", &[]).unwrap();
+        for table in ["monitor_events", "pr_inbox_events"] {
+            db.execute_batch(&format!(
+                "CREATE TRIGGER boom BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'closed'); END;"
+            ))
+            .unwrap();
+            apply(&mut db, &target, "me", &[pr(1)]).unwrap_err();
+            db.execute_batch("DROP TRIGGER boom").unwrap();
+            assert_eq!(
+                crate::pipeline_events::events(&db, "thread-p", 9).unwrap(),
+                []
+            );
+        }
+        apply(&mut db, &target, "me", &[pr(1)]).unwrap();
+        assert_eq!(kinds(&db), [("assigned".to_string(), 1)]);
+        assert_eq!(
+            crate::pipelines::list(&db, Some("thread-p")).unwrap().len(),
+            1
+        );
+    }
+
+    /// Two threads on one repo, one for the PRs I review and one for mine:
+    /// the poll reads both roles once, and each thread gets its own.
+    #[test]
+    fn each_thread_of_a_repo_gets_only_the_prs_of_the_role_it_watches() {
+        let mut db = db();
+        configure(&db, "p", WatchMode::Reviewer).unwrap();
+        db.execute_batch(
+            "INSERT INTO workstreams (id, name, directory, mode, created_at, updated_at) VALUES ('mine', 'mine', '/repo', 'pipeline', 'x', 'x');
+             INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at) VALUES ('tile-mine', 'mine', 'pipeline', '{}', 'x', 'x');",
+        )
+        .unwrap();
+        let mut config = crate::pipelines::pipeline(&db, "thread-p")
+            .unwrap()
+            .unwrap()
+            .config;
+        config.inputs.insert("watch".into(), "author".into());
+        crate::pipelines::set_config(&db, "mine", &config).unwrap();
+        let all = targets(&db).unwrap();
+        assert_eq!((all.len(), all[0].mode), (1, WatchMode::Both), "one poll");
+        apply(&mut db, &all[0], "me", &[pr(1), mine(2)]).unwrap();
+        let closed = |pr: WatchedPr| WatchedPr {
+            status: "completed".into(),
+            ..pr
+        };
+        apply(&mut db, &all[0], "me", &[closed(pr(1)), closed(mine(2))]).unwrap();
+        let titles = |ws: &str| -> Vec<String> {
+            crate::pipeline_events::events(&db, ws, 9)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.title)
+                .collect()
+        };
+        assert_eq!(titles("thread-p"), ["PR #1 PR 1"]);
+        assert_eq!(titles("mine"), ["PR #2 PR 2"]);
+        assert_eq!(kinds(&db).len(), 2, "the Inbox lists both");
+    }
+
     /// AT-8: each repo's thread mutes its own kinds; Mute all silences
     /// every repo; a Notify step runs, never a Copilot turn.
     #[test]
@@ -3486,16 +3646,13 @@ mod tests {
             apply(&mut db, t, "me", &[]).unwrap();
             apply(&mut db, t, "me", &[with_detail(pr(1), PrDetail::default())]).unwrap();
         }
-        let found = apply_snapshot(
+        apply(
             &mut db,
             a,
             "me",
             &[with_detail(pr(1), voted("2026-01-02T00:00:00Z"))],
         )
         .unwrap();
-        assert_eq!(found.len(), 2, "a vote and a comment");
-        let root = std::path::Path::new("/nonexistent");
-        publish(&db, root, &found, &mut vec![]).unwrap();
         let mut detail = voted("2026-01-02T00:00:00Z");
         detail.comments.clear();
         apply(&mut db, b, "me", &[with_detail(pr(1), detail)]).unwrap();
@@ -3568,7 +3725,7 @@ mod tests {
         assert_eq!(mute(&db, &id).unwrap_err(), NO_THREAD);
         // In-flight results of a poll no thread wants any more are dropped.
         assert_eq!(
-            apply_snapshot(&mut db, &target, "me", &[pr(2)]).unwrap(),
+            apply_snapshot(&db, &target, "me", &[pr(2)]).unwrap(),
             Vec::<Found>::new()
         );
     }

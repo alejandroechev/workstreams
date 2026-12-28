@@ -82,6 +82,7 @@ fn review(id: u64, title: &str) -> workstreams_lib::pr_inbox::WatchedPr {
         title: title.into(),
         author: "Author".into(),
         role: workstreams_lib::pr_inbox::PrRole::Reviewer,
+        also_reviewer: false,
         status: "active".into(),
         deep: None,
     }
@@ -1860,7 +1861,8 @@ fn ado_pipeline_watch_threads_reports_and_mute_all_through_the_cli() {
     // A due report goes to the thread as one event, and inbox.list keeps it.
     workstreams_lib::ado_monitor::sync(&db).unwrap();
     db.execute_batch(
-        "UPDATE ado_pipelines SET digest_since='2026-01-01T00:00:00.000Z', notify_after='2026-01-01T00:00:00.000Z',
+        "UPDATE ado_watchers SET report_since='2026-01-01T00:00:00.000Z', since='2026-01-01T00:00:00.000Z';
+        UPDATE ado_pipelines SET notify_after='2026-01-01T00:00:00.000Z',
         covered_back_to='1970-01-01T00:00:00.000Z', covered_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');
         INSERT INTO pipeline_digest_runs (watch_id,run_id,run_number,result,branch,trigger_label,finished_at,seen_at)
         SELECT id,8,'2026.8','failed','main','CI',strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour'),'now' FROM ado_pipelines;",

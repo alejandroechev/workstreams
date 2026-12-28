@@ -556,8 +556,8 @@ pub struct PipelineTarget {
     needs_backfill: bool,
     /// No default branch stored and its definition not yet asked for one.
     needs_default_branch: bool,
-    /// The open failure-report window's start (`digest_since`), while a
-    /// thread reports on it: the check pages back to it (ADR 047).
+    /// The start of the oldest failure-report window a thread has open on it:
+    /// the check pages back to it (ADR 047).
     report_since: Option<String>,
     /// How far back every run is known as of the last check, and when that was.
     covered_back_to: Option<String>,
@@ -591,7 +591,8 @@ pub fn targets(db: &Connection) -> Result<Vec<PipelineTarget>, String> {
             "SELECT id,organization,project_id,definition_id,revision,project_name,
             ado_repo IS NULL AND repo_backfilled = 0,
             (default_branch IS NULL AND default_branch_checked = 0) OR default_branch_version < ?1,
-            digest_since, covered_back_to, last_checked, subject
+            (SELECT MIN(w.report_since) FROM ado_watchers w WHERE w.subject = ado_pipelines.subject),
+            covered_back_to, last_checked, subject
             FROM ado_pipelines WHERE subject IS NOT NULL ORDER BY id",
         )
         .map_err(|e| e.to_string())?;
@@ -819,10 +820,11 @@ fn still_current(db: &Connection, target: &PipelineTarget) -> Result<bool, Strin
     .map_err(|e| e.to_string())
 }
 
-/// Records a check: the newest run becomes the last result; runs a
-/// failure-report thread may report on are kept for its report; and each
-/// failed run goes to the threads watching the pipeline in Failures mode
-/// ([`crate::ado_monitor::deliver_runs`]). Nothing is written if the
+/// Records a check, in one transaction: the newest run becomes the last
+/// result; runs a failure-report thread may report on are kept for its report;
+/// and each failed run is queued for the threads watching the pipeline in
+/// Failures mode ([`crate::ado_monitor::queue_runs`]). Then those threads'
+/// runs start. Nothing is written if the
 /// pipeline's state changed meanwhile, and nothing is kept or delivered while
 /// the Inbox is muted (ADR 045). Returns the runs it started (the caller kicks
 /// them).
@@ -845,7 +847,36 @@ pub fn apply_runs_on(
         )
         .map_err(|e| e.to_string())?;
     let watchers = crate::ado_monitor::watchers_of(db, &target.subject)?;
-    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    // Mute all (ADR 045): nothing is delivered or kept for a report; the
+    // last result still shows. Unmuting restarts the quiet period, so these
+    // runs never replay.
+    let muted = crate::inbox_mute::is_muted(db)?;
+    let deliveries = crate::db::atomic(db, || {
+        save_check(db, target, runs)?;
+        if muted {
+            return Ok(vec![]);
+        }
+        crate::pipeline_digest::store_runs(db, &target.id, runs, local_day)?;
+        crate::ado_monitor::queue_runs(
+            db,
+            target,
+            &watchers,
+            runs,
+            default_branch.as_deref(),
+            notices,
+        )
+    })?;
+    let mut started = vec![];
+    for mut delivery in deliveries {
+        crate::pipeline_events::start_queued(db, session_root, &mut delivery, notices);
+        started.extend(delivery.started);
+    }
+    Ok(started)
+}
+
+/// What a check says about the pipeline itself: its newest run's result and
+/// repo, and when it was checked.
+fn save_check(db: &Connection, target: &PipelineTarget, runs: &[Run]) -> Result<(), String> {
     let newest = runs.iter().max_by(|a, b| {
         time_key(&a.finished_at)
             .cmp(&time_key(&b.finished_at))
@@ -854,52 +885,21 @@ pub fn apply_runs_on(
     // The newest run's repo is what the pipeline builds now; a run that
     // doesn't say keeps what is stored.
     if let Some(repo) = newest.and_then(|run| run.repository.as_ref()) {
-        save_detected(&tx, target, repo)?;
+        save_detected(db, target, repo)?;
     }
     if let Some(run) = newest {
-        tx.execute(
+        db.execute(
             "UPDATE ado_pipelines SET last_run_id=?2,last_run_number=?3,last_result=?4,last_finished_at=?5 WHERE id=?1",
             params![target.id, run.id, run.number, run.result, run.finished_at],
         )
         .map_err(|e| e.to_string())?;
     }
-    tx.execute(
+    db.execute(
         &format!("UPDATE ado_pipelines SET last_checked={NOW}, error=NULL WHERE id=?1"),
         [&target.id],
     )
     .map_err(|e| e.to_string())?;
-    // Mute all (ADR 045): nothing is delivered or kept for a report; the
-    // last result still shows. Unmuting restarts the quiet period, so these
-    // runs never replay.
-    let muted = crate::inbox_mute::is_muted(&tx)?;
-    let reporting: Vec<_> = watchers
-        .iter()
-        .filter(|w| w.mode == crate::ado_monitor::Mode::FailureReport)
-        .collect();
-    if !reporting.is_empty() && !muted {
-        let kept: Vec<&Run> = runs
-            .iter()
-            .filter(|run| {
-                reporting
-                    .iter()
-                    .any(|w| w.branches.includes(&run.branch, default_branch.as_deref()))
-            })
-            .collect();
-        crate::pipeline_digest::store_runs(&tx, &target.id, &kept, local_day)?;
-    }
-    tx.commit().map_err(|e| e.to_string())?;
-    if muted {
-        return Ok(vec![]);
-    }
-    crate::ado_monitor::deliver_runs(
-        db,
-        session_root,
-        target,
-        &watchers,
-        runs,
-        default_branch.as_deref(),
-        notices,
-    )
+    Ok(())
 }
 
 /// Shows why a check failed, on that pipeline only.

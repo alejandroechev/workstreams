@@ -56,6 +56,18 @@ CLI. It lacked a way to start on something other than time.
 | `pr_event` | the repository's project id | `pr_inbox.rs` | PR reviews |
 | `ado_run_failed` | `org/project/definitionId` | `pipeline_inbox.rs`, `pipeline_digest.rs`, `ado_monitor.rs` | ADO pipeline watch, in *ADO pipelines* |
 
+- A thread takes only what it watches. Two threads on one repository, one for
+  the PRs I review and one for mine, share the poll and each get their own: an
+  event carries what its PR is to me, and a PR of mine that names me as a
+  reviewer is both.
+- **What a poll saw and what came of it are saved together.** The source's state,
+  the events queued for the threads and what the Inbox shows of them are one
+  transaction, and runs start after it. The app closing in between loses nothing:
+  either the next poll finds it again, or it is queued and the scheduler's next
+  pass starts it.
+- Pointed at something else, a thread skips the events that still waited from
+  before, with the reason, instead of running them as if they were about the new
+  one.
 - One topic per source, one thread per watched thing. The three built-in
   templates are started like any other, from the Start dialog.
 - **The Inbox stays the one feed.** It lists notices from every monitor next to
@@ -80,6 +92,15 @@ CLI. It lacked a way to start on something other than time.
   older runs were already trimmed.
 - **Mutes** (event kind → until when, matched part by part: `vote` covers
   `vote:Ana:10`) and **thresholds**, read by the source.
+- **Mute all** also silences a monitor's notices on the phone, decided when the
+  notice is sent, so an event queued before the mute says nothing either. A
+  monitor's gates, questions and failures still get through, as they do in the
+  Inbox. Pipelines that aren't monitors keep their phone messages while the Inbox
+  is muted: ADR 045 leaves the phone companion out of Mute all, and One task's
+  result is an answer you asked for.
+- **Settings outlive a change of inputs.** Choosing the same template again, in
+  **Change** or with `pipeline.start`, changes the inputs and when it runs and
+  keeps the rest, a pause included. Another template starts from its defaults.
 - **Secret inputs**, such as the sync server's key. The agent CLI shows them as
   `••••••`, and that value written back keeps the saved one.
 
@@ -87,6 +108,14 @@ CLI. It lacked a way to start on something other than time.
 
 - A thread takes **each batch of failures**, or **a failure report** on its own
   schedule (its `schedule` input, as ADR 047's).
+- **A report is one thread's own.** Threads on the same pipeline share the poll,
+  the kept runs and the requests for failing steps (`pipeline_digest_runs`,
+  still 20 a day per pipeline). Each has its own window (`ado_watchers.report_since`),
+  schedule, branches, record of what it reported (`ado_report_consumed`) and
+  no-replay point (`ado_watchers.since`). The no-replay point moves to now when
+  the thread is resumed or its mode, branches or pipeline change, so what
+  finished meanwhile is in no report. A report lists its runs in
+  `pipeline_digest_members`, so one run can be in two threads' reports.
 - Triage is a prompt step in the **thread's one session**, so it remembers
   earlier failures, and in the thread's **own long-lived worktree**
   (`monitor/<name>`). The worktree is fetched and fast-forwarded to the default
@@ -121,13 +150,15 @@ may only go when its source can never deliver that key again.
 `pipeline_events::prune` runs at start and hourly, with the Inbox's retention.
 It considers only events that were handled (skipped, or taken by a run that is
 over) and received more than **30 days** ago. Queued events, and those of a run
-under way or waiting at a gate, are never pruned.
+under way or waiting at a gate, are never pruned, nor those of a run started in
+the last 24 hours, which the cap still counts.
 
 | Events | When the source can deliver the key again | Pruned |
 | --- | --- | --- |
 | Sync problems (`<kind>-<check time>-<started or resolved>`) | Never after its check: the key holds the time of the check | After 30 days |
 | Failure reports (`report:<id>`) | Never: the id is made for one delivery | After 30 days |
 | Failed ADO runs (`pipeline\|<pipeline>\|<run>\|failed`) | On **every** poll while the run is among the pipeline's newest 50, which for a weekly pipeline is about a year | Once the run also finished more than 30 days ago. In the same transaction the thread's no-replay point (`ado_watchers.since`) moves up to that finish time, and the poller never delivers a run that finished at or before it |
+| Runs a report covered (`ado_report_consumed`) | The same: on every poll while ADO lists the run | The same way: 30 days after it finished, once `since` has moved up to it. A window is at most 14 days, so nothing unreported is passed over |
 | PR events (`pr\|…\|<PR>\|<kind>\|…`) of a **completed** PR | Never: ADO can't reactivate it, and the poller reads only active PRs and the ones it still follows | After 30 days |
 | PR events of an active or abandoned PR | At any time: a gate that fails and passes again, or a vote changed and changed back, makes the same key, and an abandoned PR can be reactivated | **Never** |
 | Any other key (sent with `pipeline.event`) | Unknown: the caller chooses it | **Never** |
@@ -139,11 +170,20 @@ agents send by hand.
 
 On first start each source's old configuration becomes threads
 (`monitor_migration.rs`), after one shared backup
-(`<db>.before-monitors.bak`). An Off pipeline becomes a paused thread, PR
-threads get the old global mutes, and the sync thread gets
-the key, thresholds and mutes. The old tables and settings are dropped only when
-the backup exists. Runs, PRs and problems already seen are not announced again,
-Inbox entries stay, and threads start with no run history.
+(`<db>.before-monitors.bak`). Each source is **one transaction**, threads
+included: the app closed partway starts that source over at the next start, and
+nothing is ever half configured. A thread reporting on a pipeline goes on with
+the window the old watch had open and what it had already reported.
+
+An Off pipeline becomes a paused thread, PR threads get the old global mutes, and
+the sync thread gets the key, thresholds and mutes. PR and ADO threads start with
+phone notices off, as before. A sync server that was watched with no key, by its
+`/health` only, gets a thread too; that step is done once per database
+(`monitors.sync_migrated`), so a Sync server thread you delete or archive never
+comes back, and a server set up later gets a thread only when you start one. The
+old tables and settings are dropped only when the backup exists. Runs, PRs and
+problems already seen are not announced again, Inbox entries stay, and threads
+start with no run history.
 
 ### The agent CLI
 
@@ -159,7 +199,7 @@ The removed screens' commands answer with a hint.
 
 - One place to configure, pause and read back each monitor, next to its history,
   and one runtime for all of them. A new source needs a poller that calls
-  `deliver_batch_to` and a template.
+  `queue_batch` with its own state, then `start_queued`, and a template.
 - Triage remembers, at the cost of a session that grows for months. It relies on
   the Copilot CLI's compaction.
 - Copilot turns happen only on events, and each thread's cap bounds them.
@@ -170,3 +210,5 @@ The removed screens' commands answer with a hint.
 - A monitor whose turn was cut off by closing the app waits for the user. Its
   Inbox entry says so.
 - `monitor_events` grows slowly for PRs that stay open for ever.
+- Two failure-report threads on one pipeline make two reports, each in the Inbox
+  when its triage is off.

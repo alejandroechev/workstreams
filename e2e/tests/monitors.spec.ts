@@ -236,3 +236,32 @@ test("AT-5: a thread's 24-hour cap skips the third event with the reason, and a 
   await page.getByTestId("workstream-item").filter({ hasText: "Watch Y" }).click();
   await expect(page.locator('[data-testid="pipeline-gate"]:visible')).toContainText(/its thread's timeout/);
 });
+
+test("changing a paused thread's pipeline keeps its settings and pause, and skips what waited from the old one", async ({ page }) => {
+  await start(page);
+  const x = await watch(page, "Watch X", LINK_X);
+  await page.locator('[data-testid="pipeline-settings"]:visible').click();
+  await page.getByTestId("pipeline-config-cap").fill("3");
+  await page.getByTestId("pipeline-settings-save").click();
+  await expect(page.getByTestId("pipeline-settings-panel")).toHaveCount(0);
+  await pipes(page, "setScript", [{ outcome: "hold", times: 1 }]);
+  const first = (await pipes<{ started: string[] }>(page, "deliverEvent", failed(LINK_X, 1))).started[0];
+  await expect.poll(async () => (await spawnLog(page, first)).length).toBe(1);
+  await pipes(page, "deliverEvent", failed(LINK_X, 2));
+  await page.locator('[data-testid="pipeline-pause-schedule"]:visible').click();
+  await expect(page.locator('[data-testid="pipeline-pause-schedule"]:visible')).toContainText("Resume events");
+  await pipes(page, "release", first);
+  await expect(page.locator('[data-testid="pipeline-edit"]:visible')).toBeEnabled();
+  await page.locator('[data-testid="pipeline-edit"]:visible').click();
+  await page.locator('[data-testid="pipeline-input-pipeline"]:visible').fill(LINK_Y);
+  await page.locator('[data-testid="pipeline-setup-save"]:visible').click();
+  await expect(page.locator('[data-testid="pipeline-schedule"]:visible')).toContainText("about contoso/app/22 · paused");
+  const skipped = page.locator('[data-testid="pipeline-events"]:visible [data-status="skipped"]');
+  await expect(skipped).toHaveCount(1);
+  await expect(skipped).toContainText("this thread now watches contoso/app/22, and this was about contoso/app/11");
+  await page.locator('[data-testid="pipeline-settings"]:visible').click();
+  await expect(page.getByTestId("pipeline-config-cap")).toHaveValue("3");
+  await page.locator('[data-testid="pipeline-pause-schedule"]:visible').click();
+  expect(await pipes(page, "restart")).toEqual([]);
+  expect(await runs(page, x.id)).toHaveLength(1);
+});

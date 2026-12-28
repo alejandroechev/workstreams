@@ -138,7 +138,15 @@ events, when a step notifies, phone notices, mutes, thresholds (Sync server) and
 its **limits**: event-triggered runs in 24 hours (10; events over it are listed
 as skipped, with the reason), minutes a step may run (60) and past runs kept
 (10). **Pause events** stops it, **Change** edits its inputs, and its recent
-events are listed under its runs.
+events are listed under its runs. **Change** keeps every other setting, and a
+paused thread stays paused; choosing another template starts from that one's
+defaults. When a thread is pointed at another pipeline or repository, events still
+waiting from the old one are listed as skipped.
+
+Several threads can watch the same pipeline or repository, and it is still checked
+once. Each failure-report thread reports on its own schedule, for its own branches,
+what it hasn't reported before. A PR reviews thread takes only the pull requests it
+watches: those you review, those you opened, or both.
 
 **After Workstreams was closed**, nothing is caught up, with one exception:
 
@@ -192,8 +200,8 @@ shows one desktop notification. The thread's **Settings** hold:
 - **Thresholds**: every rule's threshold (empty means the default);
 - its limits and phone notifications, like any monitor thread.
 
-A monitor configured before threads (its key, mutes and thresholds in
-settings) becomes the Sync server thread on first start, after a backup of the
+A monitor from before threads (with its key, mutes and thresholds, or with
+none: just the server) becomes the Sync server thread on first start, after a backup of the
 database (`<db>.before-monitors.bak`); alerts already in the Inbox stay.
 
 ```sh
@@ -270,7 +278,8 @@ finish time, link and **failing step** (one ADO request per failed run, at
 most 20 per pipeline per day; later runs say "step not fetched"). No failures,
 no run. If Workstreams was closed at a slot, the report comes within a poll
 after the next start, covering the gap (at most the larger of 7 days and the
-period). A thread resumed after a pause starts a new window instead. With triage off, the report is posted to the Inbox as it is.
+period). A thread resumed after a pause, or whose mode or branches changed,
+starts a new window instead: what finished before isn't in it. With triage off, the report is posted to the Inbox as it is.
 
 #### Triage
 
@@ -320,7 +329,9 @@ sync alerts) until you turn it off, or until a date and time you pick. Muted
 events are dropped, not saved for later, and nothing from the muted time shows
 up after you unmute. While muted, the Inbox shows a *Muted* banner and the
 sidebar shows a muted bell instead of the count. Entries already in the Inbox
-stay, and the phone companion keeps working.
+stay, and the phone companion keeps working. A monitor thread's notices don't
+reach the phone either while the Inbox is muted; its failures and questions, and
+other pipelines' results, still do.
 
 ```sh
 workstreams agent call inbox.mute_all_on until=2026-12-01T08:00:00Z

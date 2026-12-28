@@ -816,7 +816,7 @@ fn a_turn_cut_off_by_closing_waits_for_the_user_and_later_events_queue_behind_it
         .iter()
         .map(|n| failed_run("contoso/app/11", *n, "main", T0 + HOUR))
         .collect();
-    let held = deliver_batch_to(&conn, &root, &found, &|_| true, &mut vec![]).unwrap();
+    let held = deliver_batch_to(&conn, &root, &found, &|_, _| true, &mut vec![]).unwrap();
     assert!(held.started.is_empty());
     finish(&conn, &first);
     assert_eq!(
@@ -874,7 +874,7 @@ fn keys(conn: &Connection, workstream: &str) -> Vec<String> {
 
 /// Stores events for a thread, each handled by a run that is over.
 fn handled(conn: &Connection, root: &Path, events: &[Event]) {
-    let started = deliver_batch_to(conn, root, events, &|_| true, &mut vec![])
+    let started = deliver_batch_to(conn, root, events, &|_, _| true, &mut vec![])
         .unwrap()
         .started;
     for run in started {
@@ -903,7 +903,8 @@ fn only_old_handled_events_are_pruned_never_queued_ones_or_those_of_a_run_under_
         event.payload = serde_json::json!({ "kind": kind, "event": "started" });
         event
     };
-    handled(&conn, &root, &[alert("cpu", OLD), alert("cpu", T0)]);
+    handled(&conn, &root, &[alert("cpu", OLD)]);
+    handled(&conn, &root, &[alert("cpu", T0)]);
     let going = deliver_event(&conn, &root, &alert("disk", OLD), &mut vec![]).unwrap();
     assert_eq!(going.started.len(), 1);
     deliver_event(&conn, &root, &alert("memory", OLD), &mut vec![]).unwrap();
@@ -945,7 +946,7 @@ fn a_pruned_ado_run_still_listed_by_ado_never_runs_again() {
         .unwrap()
         .timestamp_millis();
     conn.execute(
-        "UPDATE monitor_events SET received_at = ?1",
+        "UPDATE monitor_events SET received_at = ?1, run_started_at = ?1",
         [now - KEEP_EVENTS_MS - 1],
     )
     .unwrap();
@@ -1015,5 +1016,130 @@ fn pr_events_are_pruned_only_once_their_pr_is_completed_and_unknown_keys_never()
     );
     let again = deliver_event(&conn, &root, &pr_event("repo", &vote(2), T0), &mut vec![]).unwrap();
     assert_eq!(again.duplicates, ["prs"]);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+// ── Review round 1 ──
+
+/// Pointed at another pipeline, a thread doesn't triage the old one's waiting
+/// failures as the new one's: they are listed as skipped, with why.
+#[test]
+fn events_waiting_for_a_thread_pointed_elsewhere_are_skipped_with_the_reason() {
+    let conn = db();
+    let root = temp_root();
+    let mut config = thread(&conn, "x", "ado-pipeline-watch", &[("pipeline", X)]);
+    let first = deliver_event(
+        &conn,
+        &root,
+        &failed_run("contoso/app/11", 1, "main", T0),
+        &mut vec![],
+    )
+    .unwrap()
+    .started
+    .remove(0);
+    deliver_event(
+        &conn,
+        &root,
+        &failed_run("contoso/app/11", 2, "main", T0),
+        &mut vec![],
+    )
+    .unwrap();
+    // Saved with the same pipeline: it still waits.
+    pipelines::set_config(&conn, "x", &config).unwrap();
+    assert_eq!(queued(&conn, "x").unwrap().len(), 1);
+    config.inputs.insert("pipeline".into(), Y.into());
+    pipelines::set_config(&conn, "x", &config).unwrap();
+    assert!(queued(&conn, "x").unwrap().is_empty());
+    let skipped = events(&conn, "x", 1).unwrap().remove(0);
+    let why = skipped.skipped.unwrap();
+    assert!(
+        why.contains("contoso/app/11") && why.contains("contoso/app/22"),
+        "{why}"
+    );
+    finish(&conn, &first);
+    assert_eq!(
+        drain_all(&conn, &root, T0 + HOUR, &mut vec![]).unwrap(),
+        Vec::<String>::new()
+    );
+    let next = deliver_event(
+        &conn,
+        &root,
+        &failed_run("contoso/app/22", 5, "main", T0 + HOUR),
+        &mut vec![],
+    )
+    .unwrap();
+    assert_eq!(next.started.len(), 1);
+    assert_eq!(runs(&conn, "x")[0].config.batch.len(), 1);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// An event that waited a month and ran just now still counts in the cap.
+#[test]
+fn a_run_of_the_last_24_hours_stays_in_the_cap_however_old_its_events_are() {
+    let conn = db();
+    let root = temp_root();
+    let mut config = thread(&conn, "sync", "sync-server", &[]);
+    config.limits = Some(Limits {
+        cap_24h: 1,
+        ..Limits::default()
+    });
+    pipelines::set_config(&conn, "sync", &config).unwrap();
+    let alert = |kind: &str, at: i64| Event {
+        payload: serde_json::json!({ "kind": kind, "event": "started" }),
+        ..sync_problem(kind, &format!("{kind}-{at}-started"), at)
+    };
+    conn.execute("UPDATE workstreams SET mode = 'conversation'", [])
+        .unwrap();
+    deliver_event(&conn, &root, &alert("cpu", OLD), &mut vec![]).unwrap();
+    conn.execute("UPDATE workstreams SET mode = 'pipeline'", [])
+        .unwrap();
+    let run = drain(&conn, &root, "sync", T0, &mut vec![])
+        .unwrap()
+        .unwrap();
+    finish(&conn, &run);
+    assert_eq!(prune(&conn, T0 + HOUR).unwrap(), 0);
+    assert_eq!(runs_in_window(&conn, "sync", T0 + HOUR).unwrap(), 1);
+    let over = deliver_event(&conn, &root, &alert("disk", T0 + HOUR), &mut vec![]).unwrap();
+    assert_eq!(over.skipped, ["sync"]);
+    assert_eq!(
+        prune(&conn, T0 + DAY_MS + HOUR).unwrap(),
+        1,
+        "past the window"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Mute all, turned on after an event was queued, silences the notice of a
+/// monitor thread on the phone as in the Inbox.
+#[test]
+fn a_monitors_notice_is_not_sent_to_the_phone_while_the_inbox_is_muted() {
+    let conn = db();
+    let root = temp_root();
+    for (id, template, inputs) in [
+        ("sync", "sync-server", vec![]),
+        ("prs", "pr-reviews", vec![("repository", "repo")]),
+    ] {
+        let mut config = thread(&conn, id, template, &inputs);
+        config.phone = "every".into();
+        pipelines::set_config(&conn, id, &config).unwrap();
+    }
+    let started: Vec<String> = [sync_problem("cpu", "c1", T0), pr_event("repo", "p1", T0)]
+        .iter()
+        .flat_map(|e| deliver_event(&conn, &root, e, &mut vec![]).unwrap().started)
+        .collect();
+    crate::inbox_mute::mute(&conn, None).unwrap();
+    let (db, runtime) = runtime(
+        conn,
+        Arc::new(Counting(Default::default())),
+        Arc::new(periodic_runner::SystemClock),
+        root.clone(),
+    );
+    for run in &started {
+        runtime.kick(run);
+        assert_eq!(wait_until(&db, &runtime, run, "done"), "done");
+    }
+    let conn = db.lock().unwrap();
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM agent_messages"), 0);
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM companion_messages"), 0);
     std::fs::remove_dir_all(&root).ok();
 }

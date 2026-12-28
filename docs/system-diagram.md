@@ -36,7 +36,7 @@ graph TB
             PipelinesRS["pipelines.rs + pipeline_engine.rs + pipeline_templates.rs (ADR 064)<br/>workstreams.mode; set_mode pauses / continues a run<br/>one run per workstream on its own session; busy session → pause<br/>templates: built-ins JSON + ~/.workstreams/pipelines/*.yaml<br/>gates, NEEDS INPUT, retries, event prompts, start at a step<br/>Inbox + phone thread pipeline:&lt;ws&gt;; retires old run tables after a backup"]
             ImageRS["diagram_image.rs (ADR 048)<br/>Prompt image: headless copilot -p via periodic_runner<br/>temp folder, 3-min timeout, ≤3 per tile, cancel by PID<br/>ok / not_available / blocked / timed_out / error<br/>PNG ≤ 1024 (image crate)"]
             ScheduleRS["pipeline_schedule.rs (ADR 064)<br/>20 s tick: presets ≥ 5 min, local time<br/>missed → planned afresh, busy → skipped<br/>3 failed starts → pause + Inbox<br/>then drains queued monitor events"]
-            EventsRS["pipeline_events.rs (monitors, ADR 067)<br/>deliver_batch_to: route by (source, subject) to subscribed threads<br/>monitor_events queue, dedup per thread<br/>one poll = one batch = one run ({{events}}); 24 h cap → skipped with reason<br/>keepRuns trim; drained when a run ends or the thread is back in Pipeline<br/>prune: handled events past their source's redelivery (hourly)"]
+            EventsRS["pipeline_events.rs (monitors, ADR 067)<br/>queue_batch (in the source's transaction) → start_queued:<br/>route by (source, subject) to subscribed threads<br/>monitor_events queue, dedup per thread<br/>one poll = one batch = one run ({{events}}); 24 h cap → skipped with reason<br/>keepRuns trim; drained when a run ends or the thread is back in Pipeline<br/>prune: handled events past their source's redelivery (hourly)"]
             PairPilotRS["pair_pilot.rs (ADR 051)<br/>copilot-sdk 2.0.11, installed Copilot CLI over stdio<br/>one session per tile, each with its own CLI client; explicit model, resume by id<br/>view/glob/grep + 15 custom tools relayed to the tile (incl. delete_file ADR 059, show_file ADR 060, board tools ADR 062;<br/>read_board's PNG as a binary tool result); web, MCP, sub-agents,<br/>bash and built-in edits (ADR 057) behind the tile's gate (writes typed by the tile),<br/>serialized per tile (FIFO); run_command by process group + PID kill<br/>pair.* CLI relay to the tile after the DB lock<br/>release (ADR 053): returns once the session's CLI has stopped"]
             NativeSpeechRS["native_speech.rs (ADR 054, macOS)<br/>AVSpeechSynthesizer via objc2-avf-audio, on the main thread<br/>voices (Premium / Enhanced / default), speak / stop / pause / resume<br/>delegate → pair-speech events (start / finish / cancel)"]
             RunnerRS["periodic_runner.rs (ADR 046)<br/>headless copilot -p child process, JSONL parser<br/>ok / failed / needs_input; kill process group<br/>runs pipeline steps and prompt images"]
@@ -52,7 +52,7 @@ graph TB
 
     subgraph Storage["Persistence"]
         AppDB["workstreams.db<br/>(SQLite — workstreams, tiles, layouts, scrollback<br/>+ command_log audit/telemetry<br/>+ topics / tags / topic_log (ADR 063)<br/>+ start_prompts / agent_asks<br/>+ diff_orders<br/>+ diagram_boards / diagram_additions<br/>+ pair_boards (ADR 062)<br/>+ pipelines / pipeline_runs / pipeline_run_log<br/>+ pipeline_run_todo_history (ADR 064, 050)<br/>+ monitor_events (ADR 067))"]
-        PrInboxDB["workstreams.db inbox state<br/>pr_inbox_state / baselines / seen / events<br/>ado_pipelines / ado_watchers / pipeline_events<br/>pipeline_digests / pipeline_digest_runs (ADR 045)<br/>pipeline_triages (ADR 047)<br/>agent_messages / inbox_tombstones (ADR 041)<br/>read entries expire after 5 days, startup + hourly<br/>role-scoped baselines + per-PR sub-state<br/>account-scoped dedup + durable read state"]
+        PrInboxDB["workstreams.db inbox state<br/>pr_inbox_state / baselines / seen / events<br/>ado_pipelines / ado_watchers / pipeline_events<br/>pipeline_digests / _runs / _members (ADR 045)<br/>ado_report_consumed (per thread, ADR 067)<br/>pipeline_triages (ADR 047)<br/>agent_messages / inbox_tombstones (ADR 041)<br/>read entries expire after 5 days, startup + hourly<br/>role-scoped baselines + per-PR sub-state<br/>account-scoped dedup + durable read state"]
         CopilotDB["~/.copilot/session-store.db<br/>(read-only enrichment)"]
         CopilotSessionDB["~/.copilot/session-state/&lt;id&gt;/session.db<br/>(bound session — file_comments, RW)"]
     end
@@ -94,7 +94,7 @@ graph TB
     Sidebar --> PrInboxUI
     PrInboxUI -- "Tauri: snapshot / read state / Stop tracking" --> PrInboxRS
     AgentRegistryRS -- "inbox.list / read / mute / message / mute_all_*" --> PrInboxRS
-    PrInboxRS -- "deliver_batch_to (pr_event, repo · ado_run_failed, pipeline)<br/>Stop tracking → the repo's thread" --> EventsRS
+    PrInboxRS -- "queue_batch (pr_event, repo · ado_run_failed, pipeline)<br/>Stop tracking → the repo's thread" --> EventsRS
     App --> PlanningUI["Planning view (ADR 039)<br/>Sprint · Features · Plan sprint · Plan feature<br/>draft → Publish to ADO"]
     PlanningUI -- "Tauri: planning_*" --> PlanningRS["ado_planning.rs<br/>team link, WIQL + batch reads<br/>draft in settings; publish with test /rev"]
     AgentRegistryRS -- "planning.*" --> PlanningRS
@@ -102,7 +102,7 @@ graph TB
     PlanningRS -- "bounded HTTPS (GET / POST / PATCH)" --> AdoAPI
     App --> SyncMonUI["Sync server dot (ADR 040, 067) → opens the Sync server thread<br/>rules in TS: once per problem, the thread's mutes + thresholds<br/>desktop notifications"]
     SyncMonUI -- "Tauri: sync_monitor_*" --> SyncMonRS["sync_monitor.rs<br/>check every 2 min while a Sync server thread watches · 24 h of checks<br/>problems in SQLite; alerts → sync_problem events"]
-    SyncMonRS -- "deliver_batch_to (sync_problem, server)" --> EventsRS
+    SyncMonRS -- "queue_batch (sync_problem, server)" --> EventsRS
     AgentRegistryRS -- "sync.*" --> SyncMonRS
     SyncMonRS -- "/health + /health/vitals (MONITOR_KEY)" --> SyncCloud
     AgentRegistryRS -- "diff.order.set / get" --> DiffOrderRS

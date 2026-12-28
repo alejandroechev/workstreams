@@ -205,6 +205,28 @@ describe("memory pipelines (mirror of pipelines.rs)", () => {
     expect(all.map((r) => r.config.batch?.length).sort()).toEqual([1, 1, 2]);
   });
 
+  it("pointed elsewhere, a thread skips what waited from before, with the reason; a pause outlives a change of inputs", async () => {
+    const { ws, p } = await setup();
+    const watch = (id: number) => defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "ado-pipeline-watch")!, { pipeline: `https://dev.azure.com/o/p/_build?definitionId=${id}` });
+    await p.configure(ws.id, watch(1), null);
+    p.setScript([{ outcome: "hold", times: 1 }]);
+    const event = (n: number) => ({ source: "ado_run_failed" as const, subject: "o/p/1", dedupKey: `e${n}`, title: `Run ${n}`, payload: {}, at: Date.now() });
+    const first = (await p.deliverEvent(event(1))).started[0];
+    await until(() => p.spawnLog(first), (s) => s.length > 0);
+    await p.deliverEvent(event(2));
+    await p.pauseSchedule(ws.id, true);
+    await p.configure(ws.id, watch(2), null);
+    expect((await p.settings(ws.id))!.paused).toBe(true);
+    const [waited] = await p.events(ws.id);
+    expect(waited.skipped).toBe("Skipped: this thread now watches o/p/2, and this was about o/p/1.");
+    p.release(first);
+    await until(() => runOf(p, first), (r) => r.status === "done");
+    await p.pauseSchedule(ws.id, false);
+    expect(await p.restart()).toEqual([]);
+    await p.configure(ws.id, oneTask(), null);
+    expect((await p.settings(ws.id))!.paused).toBe(false);
+  });
+
   it("schedules: runs when due in the same session, skips while busy, never catches up, pauses after 3 failures", async () => {
     const { backend, ws, p } = await setup();
     await expect(p.setSchedule(ws.id, { kind: "interval", minutes: 10 })).rejects.toThrow(/template/);

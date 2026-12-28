@@ -138,12 +138,11 @@ fn now_stamp() -> String {
 
 /// Brings the poller's state up to date with the threads (each poll, before
 /// the checks): a pipeline a thread watches gets its state row (its quiet
-/// period starting now); a pipeline with a failure-report thread watching has
-/// an open report window, one without has none (its kept runs dropped, so a
-/// report thread resumed after a pause starts a new window); a thread new
-/// to the poller, or whose mode or branches changed, takes only runs that
-/// finish from now on, and one that stopped watching (paused, archived) is
-/// forgotten, so resuming it never replays what finished meanwhile.
+/// period starting now); a thread new to the poller, or whose mode or
+/// branches changed, takes only runs that finish from now on, and a
+/// failure-report one opens its window now; one that stopped watching
+/// (paused, archived) is forgotten, so resuming it never replays or reports
+/// what finished meanwhile.
 pub fn sync(db: &Connection) -> Result<Vec<Watcher>, String> {
     sync_at(db, &now_stamp())
 }
@@ -162,50 +161,20 @@ pub fn sync_at(db: &Connection, now: &str) -> Result<Vec<Watcher>, String> {
         let (org, project) = crate::pipeline_templates::ado_link_parts(&mine[0].link)
             .map(|(o, p, _)| (o, p))
             .unwrap_or((org, project));
-        let id = state_id(db, subject)?;
-        let id = match id {
-            Some(id) => id,
-            None => {
-                let id = uuid::Uuid::new_v4().to_string();
-                let name: String = db
-                    .query_row(
-                        "SELECT name FROM workstreams WHERE id=?1",
-                        [&mine[0].workstream_id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or_else(|_| subject.to_string());
-                db.execute(
+        if state_id(db, subject)?.is_none() {
+            let name: String = db
+                .query_row(
+                    "SELECT name FROM workstreams WHERE id=?1",
+                    [&mine[0].workstream_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|_| subject.to_string());
+            db.execute(
                     "INSERT INTO ado_pipelines (id, subject, organization, project_id, project_name, definition_id, name, created_at, notify_after)
                      VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?7)",
-                    params![id, subject, org, project, definition, name, now],
+                    params![uuid::Uuid::new_v4().to_string(), subject, org, project, definition, name, now],
                 )
                 .map_err(|e| e.to_string())?;
-                id
-            }
-        };
-        if mine.iter().any(|w| w.mode == Mode::FailureReport) {
-            db.execute(
-                "UPDATE ado_pipelines SET digest_since=COALESCE(digest_since, ?2) WHERE id=?1",
-                params![id, now],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-    }
-    let open: Vec<(String, String)> = db
-        .prepare("SELECT id, subject FROM ado_pipelines WHERE digest_since IS NOT NULL AND subject IS NOT NULL")
-        .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
-        .map_err(|e| e.to_string())?;
-    for (id, subject) in open {
-        let reported = watchers
-            .iter()
-            .any(|w| w.subject == subject && w.mode == Mode::FailureReport);
-        if !reported {
-            db.execute(
-                "UPDATE ado_pipelines SET digest_since=NULL WHERE id=?1",
-                [&id],
-            )
-            .map_err(|e| e.to_string())?;
-            crate::pipeline_digest::drop_undigested(db, &id)?;
         }
     }
     for w in &watchers {
@@ -218,23 +187,27 @@ pub fn sync_at(db: &Connection, now: &str) -> Result<Vec<Watcher>, String> {
             .optional()
             .map_err(|e| e.to_string())?;
         if seen.as_ref() != Some(&(w.config_key(), w.subject.clone())) {
+            let report_since = (w.mode == Mode::FailureReport).then_some(now);
             db.execute(
-                "INSERT OR REPLACE INTO ado_watchers (workstream_id, subject, config_key, since) VALUES (?1, ?2, ?3, ?4)",
-                params![w.workstream_id, w.subject, w.config_key(), now],
+                "INSERT OR REPLACE INTO ado_watchers (workstream_id, subject, config_key, since, report_since) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![w.workstream_id, w.subject, w.config_key(), now, report_since],
             )
             .map_err(|e| e.to_string())?;
+            // It takes nothing that finished by now, so what it reported is moot.
+            crate::pipeline_digest::forget_thread(db, &w.workstream_id)?;
         }
     }
-    let gone: Vec<String> = db
+    let known: Vec<String> = db
         .prepare("SELECT workstream_id FROM ado_watchers")
         .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
         .map_err(|e| e.to_string())?;
-    for id in gone
+    for id in known
         .into_iter()
         .filter(|id| !watchers.iter().any(|w| w.workstream_id == *id))
     {
         db.execute("DELETE FROM ado_watchers WHERE workstream_id=?1", [&id])
             .map_err(|e| e.to_string())?;
+        crate::pipeline_digest::forget_thread(db, &id)?;
     }
     Ok(watchers)
 }
@@ -266,6 +239,18 @@ pub fn raise_since(
     Ok(())
 }
 
+/// Where a failure-report thread's open window started.
+pub fn report_since(db: &Connection, workstream: &str) -> Result<Option<String>, String> {
+    db.query_row(
+        "SELECT report_since FROM ado_watchers WHERE workstream_id=?1",
+        [workstream],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
+    .map_err(|e| e.to_string())
+}
+
 /// The poller's state row of a pipeline, by subject.
 pub fn state_id(db: &Connection, subject: &str) -> Result<Option<String>, String> {
     db.query_row(
@@ -277,7 +262,7 @@ pub fn state_id(db: &Connection, subject: &str) -> Result<Option<String>, String
     .map_err(|e| e.to_string())
 }
 
-fn later(a: Option<String>, b: Option<String>) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(crate) fn later(a: Option<String>, b: Option<String>) -> Option<chrono::DateTime<chrono::Utc>> {
     let a = a.as_deref().and_then(parse_time);
     let b = b.as_deref().and_then(parse_time);
     match (a, b) {
@@ -324,16 +309,16 @@ pub fn run_event(target: &PipelineTarget, name: &str, run: &Run) -> Event {
 /// thread takes the failed runs on its branches that finished after the
 /// pipeline's quiet period and since it watches as it does, not expired from
 /// the Inbox and not taken before, all in one batch. A thread with triage off
-/// also keeps each in the Inbox's Pipelines section. Returns the runs started.
-pub fn deliver_runs(
+/// also keeps each in the Inbox's Pipelines section. In the caller's
+/// transaction; it starts the deliveries returned once that is committed.
+pub fn queue_runs(
     db: &Connection,
-    session_root: &Path,
     target: &PipelineTarget,
     watchers: &[Watcher],
     runs: &[Run],
     default_branch: Option<&str>,
     notices: &mut Vec<Notice>,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<pipeline_events::Delivery>, String> {
     let (notify_after, name): (Option<String>, String) = db
         .query_row(
             "SELECT notify_after, name FROM ado_pipelines WHERE id=?1",
@@ -347,7 +332,7 @@ pub fn deliver_runs(
             .cmp(&parse_time(&b.finished_at))
             .then(a.id.cmp(&b.id))
     });
-    let mut started = vec![];
+    let mut deliveries = vec![];
     for w in watchers.iter().filter(|w| w.mode == Mode::Failures) {
         let since: Option<String> = db
             .query_row(
@@ -386,15 +371,11 @@ pub fn deliver_runs(
             continue;
         }
         let events: Vec<Event> = found.iter().map(|(_, e)| e.clone()).collect();
-        let delivery = pipeline_events::deliver_batch_to(
-            db,
-            session_root,
-            &events,
-            &|p| p.workstream_id == w.workstream_id,
-            notices,
-        )?;
-        started.extend(delivery.started);
-        if w.triage || !delivery.queued.contains(&w.workstream_id) {
+        let delivery =
+            pipeline_events::queue_batch(db, &events, &|p, _| p.workstream_id == w.workstream_id)?;
+        let shown = !w.triage && delivery.queued.contains(&w.workstream_id);
+        deliveries.push(delivery);
+        if !shown {
             continue;
         }
         for (run, _) in &found {
@@ -415,7 +396,7 @@ pub fn deliver_runs(
         }
         notices.push(Notice::Inbox);
     }
-    Ok(started)
+    Ok(deliveries)
 }
 
 /// "Failure report — CI-Main · last 4 h" (`reportTitle` in TS).
@@ -477,32 +458,21 @@ pub fn report_event(subject: &str, report: &PipelineDigest) -> Event {
     }
 }
 
-/// Hands a due report to the pipeline's Failure-report threads. Returns the
-/// runs started, and whether a thread with triage off took it (the Inbox then
-/// shows the report itself; otherwise only a triage that finds something
-/// does).
-pub fn deliver_report(
+/// Queues a thread's due report for it, in the caller's transaction.
+/// Returns the delivery to start once that is committed, and whether the
+/// Inbox shows the report itself (triage off; otherwise only a triage that
+/// finds something does).
+pub fn queue_report(
     db: &Connection,
-    session_root: &Path,
-    subject: &str,
+    w: &Watcher,
     report: &PipelineDigest,
-    notices: &mut Vec<Notice>,
-) -> Result<(Vec<String>, bool), String> {
-    let reporting: Vec<Watcher> = watchers_of(db, subject)?
-        .into_iter()
-        .filter(|w| w.mode == Mode::FailureReport)
-        .collect();
-    let delivery = pipeline_events::deliver_batch_to(
-        db,
-        session_root,
-        &[report_event(subject, report)],
-        &|p| reporting.iter().any(|w| w.workstream_id == p.workstream_id),
-        notices,
-    )?;
-    let shown = reporting
-        .iter()
-        .any(|w| !w.triage && delivery.queued.contains(&w.workstream_id));
-    Ok((delivery.started, shown))
+) -> Result<(pipeline_events::Delivery, bool), String> {
+    let delivery =
+        pipeline_events::queue_batch(db, &[report_event(&w.subject, report)], &|p, _| {
+            p.workstream_id == w.workstream_id
+        })?;
+    let shown = !w.triage && delivery.queued.contains(&w.workstream_id);
+    Ok((delivery, shown))
 }
 
 // ── Triage entries ──────────────────────────────────────────────────────

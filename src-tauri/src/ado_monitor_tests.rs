@@ -178,7 +178,10 @@ fn sync_keeps_state_per_pipeline_and_forgets_a_thread_that_stopped_watching() {
     assert_eq!(watching[1].mode, Mode::FailureReport);
     assert_eq!(watching[1].schedule.as_str(), "days:1@09:00");
     let rows: Vec<(String, String, Option<String>)> = db
-        .prepare("SELECT subject, notify_after, digest_since FROM ado_pipelines ORDER BY subject")
+        .prepare(
+            "SELECT p.subject, p.notify_after, MIN(w.report_since) FROM ado_pipelines p
+             JOIN ado_watchers w ON w.subject = p.subject GROUP BY p.subject ORDER BY 1",
+        )
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .unwrap()
@@ -201,7 +204,7 @@ fn sync_keeps_state_per_pipeline_and_forgets_a_thread_that_stopped_watching() {
     assert_eq!(watchers, 2);
     let since: Option<String> = db
         .query_row(
-            "SELECT digest_since FROM ado_pipelines WHERE subject=?1",
+            "SELECT MIN(report_since) FROM ado_watchers WHERE subject=?1",
             [subject(1)],
             |r| r.get(0),
         )
@@ -331,8 +334,8 @@ fn report(db: &Connection, state: &str, first: u64) -> PipelineDigest {
     .unwrap();
     for (run, step) in [(first, Some("Run tests")), (first + 1, None)] {
         db.execute(
-            "INSERT INTO pipeline_digest_runs (watch_id, run_id, run_number, result, branch, trigger_label, finished_at, step, step_state, digest_id, seen_at)
-             VALUES (?1, ?2, ?3, 'failed', 'main', 'CI', ?4, ?5, ?6, ?7, 'x')",
+            "INSERT INTO pipeline_digest_runs (watch_id, run_id, run_number, result, branch, trigger_label, finished_at, step, step_state, seen_at)
+             VALUES (?1, ?2, ?3, 'failed', 'main', 'CI', ?4, ?5, ?6, 'x')",
             params![
                 state,
                 run,
@@ -340,8 +343,12 @@ fn report(db: &Connection, state: &str, first: u64) -> PipelineDigest {
                 format!("2026-03-02T1{}:00:00Z", run - first + 1),
                 step,
                 if step.is_some() { "fetched" } else { "not_fetched" },
-                id
             ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO pipeline_digest_members (digest_id, watch_id, run_id, result) VALUES (?1, ?2, ?3, 'failed')",
+            params![id, state, run],
         )
         .unwrap();
     }
@@ -371,7 +378,7 @@ fn a_report_event_names_its_period_and_each_failed_runs_failing_step() {
 }
 
 #[test]
-fn a_report_reaches_its_report_threads_and_shows_in_the_inbox_only_with_triage_off() {
+fn a_report_is_queued_for_its_thread_only_and_shows_in_the_inbox_only_with_triage_off() {
     let db = db();
     let y = watch(&db, 3, "Nightly", Mode::FailureReport);
     let plain = thread_of(&db, &y);
@@ -381,36 +388,21 @@ fn a_report_reaches_its_report_threads_and_shows_in_the_inbox_only_with_triage_o
         "Nightly triage",
         &[("mode", "failure_report"), ("triage", "on")],
     );
-    let failures = thread(&db, 3, "Nightly failures", &[]);
-    sync_at(&db, OLD).unwrap();
-    let made = report(&db, &y, 1);
-    let (started, shown) = deliver_report(
-        &db,
-        Path::new("/nonexistent"),
-        &subject(3),
-        &made,
-        &mut vec![],
-    )
-    .unwrap();
+    let watching = sync_at(&db, OLD).unwrap();
+    for (w, visible) in watching.iter().zip([true, false]) {
+        let (delivery, shown) =
+            queue_report(&db, w, &report(&db, &y, 1 + 2 * visible as u64)).unwrap();
+        assert_eq!(delivery.queued, vec![w.workstream_id.clone()]);
+        assert!(delivery.started.is_empty(), "it starts once committed");
+        assert_eq!(shown, visible);
+    }
+    // The app closed before starting them: the next start does.
+    let started =
+        pipeline_events::drain_all(&db, Path::new("/nonexistent"), 1, &mut vec![]).unwrap();
     assert_eq!(started.len(), 2);
-    assert!(shown);
-    assert_eq!(runs_of(&db, &plain).len(), 1);
-    assert_eq!(runs_of(&db, &triaging).len(), 1);
-    assert!(
-        runs_of(&db, &failures).is_empty(),
-        "a Failures thread takes no report"
-    );
-    set_input(&db, &plain, "triage", "on");
-    let next = report(&db, &y, 3);
-    let (_, shown) = deliver_report(
-        &db,
-        Path::new("/nonexistent"),
-        &subject(3),
-        &next,
-        &mut vec![],
-    )
-    .unwrap();
-    assert!(!shown);
+    for ws in [&plain, &triaging] {
+        assert_eq!(runs_of(&db, ws)[0].config.batch.len(), 1);
+    }
 }
 
 // ── Triage entries ──
@@ -808,8 +800,8 @@ fn a_missed_report_is_caught_up_once_and_an_ordinary_schedule_not_at_all() {
     let ws = thread_of(&db, &y);
     set_input(&db, &ws, "schedule", "4h");
     db.execute(
-        "UPDATE ado_pipelines SET digest_since='2026-03-02T08:00:00.000Z' WHERE id=?1",
-        [&y],
+        "UPDATE ado_watchers SET report_since='2026-03-02T08:00:00.000Z' WHERE workstream_id=?1",
+        [&ws],
     )
     .unwrap();
     let digest = thread(&db, 3, "Digest", &[]);
@@ -890,8 +882,8 @@ fn a_missed_report_with_only_older_failures_than_the_limit_never_runs() {
     ] {
         set_input(&db, &ws, "schedule", schedule);
         db.execute(
-            "UPDATE ado_pipelines SET digest_since=?2 WHERE id=?1",
-            params![y, since],
+            "UPDATE ado_watchers SET report_since=?2 WHERE workstream_id=?1",
+            params![ws, since],
         )
         .unwrap();
         let id = ms(failure) as u64;
@@ -915,10 +907,226 @@ fn a_report_thread_resumed_after_a_pause_starts_a_new_window() {
     sync_at(&db, "2026-03-04T09:00:00.000Z").unwrap();
     let since: String = db
         .query_row(
-            "SELECT digest_since FROM ado_pipelines WHERE id=?1",
-            [&y],
+            "SELECT report_since FROM ado_watchers WHERE workstream_id=?1",
+            [&ws],
             |r| r.get(0),
         )
         .unwrap();
     assert_eq!(since, "2026-03-04T09:00:00.000Z");
+}
+
+// ── One thread's report is its own (review round 1) ──
+
+fn details(db: &Connection, ws: &str) -> Vec<String> {
+    let mut all: Vec<String> = runs_of(db, ws)
+        .iter()
+        .map(|r| {
+            r.config.batch[0].payload["detail"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    all.reverse();
+    all
+}
+
+fn on(branch: &str, run: Run) -> Run {
+    Run {
+        branch: branch.into(),
+        ..run
+    }
+}
+
+/// Two report threads on one pipeline, polled once for both: each on its own
+/// schedule, for its own branches, with every run it hasn't reported yet.
+#[test]
+fn report_threads_on_one_pipeline_keep_their_own_schedule_branches_and_runs() {
+    let db = db();
+    let a = thread(
+        &db,
+        1,
+        "A",
+        &[("mode", "failure_report"), ("schedule", "4h")],
+    );
+    let b = thread(
+        &db,
+        1,
+        "B",
+        &[
+            ("mode", "failure_report"),
+            ("schedule", "8h"),
+            ("branches", "all"),
+            ("triage", "on"),
+        ],
+    );
+    sync_at(&db, "2026-03-02T08:00:00.000Z").unwrap();
+    let state = state_id(&db, &subject(1)).unwrap().unwrap();
+    db.execute(
+        "UPDATE ado_pipelines SET default_branch='main', notify_after=?1",
+        [OLD],
+    )
+    .unwrap();
+    assert_eq!(
+        inbox::targets(&db).unwrap().len(),
+        1,
+        "one request per poll"
+    );
+    apply(
+        &db,
+        &state,
+        &[
+            run(1, "failed", "2026-03-02T09:00:00Z"),
+            on("feature/x", run(2, "failed", "2026-03-02T09:30:00Z")),
+        ],
+    );
+    covered(&db, &state, "2026-03-02T12:00:00.000Z");
+    assert_eq!(due(&db, "2026-03-02T12:00:00Z"), 1);
+    assert_eq!(details(&db, &a).len(), 1);
+    assert!(details(&db, &a)[0].starts_with("1 of 1 runs failed"));
+    assert!(details(&db, &b).is_empty(), "every 8 hours, not every 4");
+    finish_all(&db, &a);
+
+    apply(&db, &state, &[run(3, "failed", "2026-03-02T15:00:00Z")]);
+    covered(&db, &state, "2026-03-02T16:00:00.000Z");
+    assert_eq!(due(&db, "2026-03-02T16:00:00Z"), 2);
+    assert!(details(&db, &a)[1].starts_with("1 of 1 runs failed"));
+    let all = &details(&db, &b)[0];
+    assert!(
+        all.starts_with("3 of 3 runs failed in the last 8 h"),
+        "{all}"
+    );
+    // Each report lists its own runs; the triaging thread's stays hidden.
+    let shown = crate::pipeline_digest::digests(&db).unwrap();
+    assert_eq!(shown.len(), 2);
+    assert!(shown.iter().all(|d| d.runs.len() == 1));
+}
+
+fn finish_all(db: &Connection, ws: &str) {
+    for r in runs_of(db, ws) {
+        if r.status != "stopped" {
+            crate::pipelines::act(db, &r.id, crate::pipelines::Action::Stop, None, &mut vec![])
+                .unwrap();
+        }
+    }
+}
+
+/// What finished while a report thread was paused, or before its branches
+/// changed, isn't in its next report, though ADO still lists it.
+#[test]
+fn a_report_leaves_out_what_finished_while_its_thread_was_paused_or_watched_otherwise() {
+    let db = db();
+    let y = watch(&db, 2, "Y", Mode::FailureReport);
+    let ws = thread_of(&db, &y);
+    set_input(&db, &ws, "schedule", "4h");
+    crate::pipeline_schedule::set_paused(&db, &ws, true, 0).unwrap();
+    sync_at(&db, "2026-03-02T09:00:00.000Z").unwrap();
+    crate::pipeline_schedule::set_paused(&db, &ws, false, 0).unwrap();
+    sync_at(&db, "2026-03-04T09:00:00.000Z").unwrap();
+    let listed = [
+        run(1, "failed", "2026-03-03T10:00:00Z"),
+        run(2, "failed", "2026-03-04T10:00:00Z"),
+    ];
+    apply(&db, &y, &listed);
+    covered(&db, &y, "2026-03-04T13:00:00.000Z");
+    assert_eq!(due(&db, "2026-03-04T13:00:00Z"), 1);
+    assert!(details(&db, &ws)[0].starts_with("1 of 1 runs failed"));
+    finish_all(&db, &ws);
+
+    apply(&db, &y, &[run(3, "failed", "2026-03-04T14:00:00Z")]);
+    set_input(&db, &ws, "branches", "all");
+    sync_at(&db, "2026-03-04T15:00:00.000Z").unwrap();
+    let feature = on("feature/x", run(4, "failed", "2026-03-04T14:30:00Z"));
+    apply(
+        &db,
+        &y,
+        &[feature, run(5, "failed", "2026-03-04T16:00:00Z")],
+    );
+    covered(&db, &y, "2026-03-04T19:00:00.000Z");
+    assert_eq!(due(&db, "2026-03-04T19:00:00Z"), 1);
+    assert!(details(&db, &ws)[1].starts_with("1 of 1 runs failed"));
+}
+
+/// ADO lists a rarely run pipeline's failure for months: reported once, it
+/// is never in a later report, however long ago that was.
+#[test]
+fn a_reported_run_ado_still_lists_months_later_is_never_reported_again() {
+    let db = db();
+    let y = watch(&db, 2, "Y", Mode::FailureReport);
+    let ws = thread_of(&db, &y);
+    set_input(&db, &ws, "schedule", "7d@09:00");
+    let listed = [run(1, "failed", "2026-03-02T10:00:00Z")];
+    let zone = crate::pipeline_digest::SystemZone;
+    let mut now = parse_time("2026-03-04T12:00:00Z").unwrap();
+    let mut reports = 0;
+    for _ in 0..12 {
+        let at = stamp(now);
+        crate::inbox_retention::expire(&db, &at).unwrap();
+        apply(&db, &y, &listed);
+        covered(&db, &y, &at);
+        let clock = crate::pipeline_digest::Clock { now, zone: &zone };
+        reports +=
+            crate::pipeline_digest::run_due(&db, Path::new("/nonexistent"), &clock, &mut vec![])
+                .unwrap()
+                .len();
+        // Read, so retention drops the report and its runs.
+        db.execute("UPDATE pipeline_digests SET is_read=1", [])
+            .unwrap();
+        now += chrono::Duration::days(8);
+    }
+    assert_eq!(reports, 1);
+    assert_eq!(runs_of(&db, &ws).len(), 1);
+}
+
+/// A report's window moves on only with its event queued and its Inbox
+/// visibility decided.
+#[test]
+fn a_report_that_fails_to_queue_stays_due_and_is_never_half_made() {
+    let db = db();
+    let y = watch(&db, 2, "Y", Mode::FailureReport);
+    let ws = thread_of(&db, &y);
+    set_input(&db, &ws, "schedule", "4h");
+    set_input(&db, &ws, "triage", "on");
+    apply(&db, &y, &[run(1, "failed", "2026-03-02T10:00:00Z")]);
+    let at = "2026-03-02T13:00:00.000Z";
+    covered(&db, &y, at);
+    let try_due =
+        || crate::pipeline_digest::run_due(&db, Path::new("/nonexistent"), &clock(at), &mut vec![]);
+    let reports = || -> i64 {
+        db.query_row("SELECT COUNT(*) FROM pipeline_digests", [], |r| r.get(0))
+            .unwrap()
+    };
+    for boom in [
+        "CREATE TRIGGER boom BEFORE INSERT ON monitor_events BEGIN SELECT RAISE(ABORT, 'closed'); END;",
+        "CREATE TRIGGER boom BEFORE UPDATE ON pipeline_digests BEGIN SELECT RAISE(ABORT, 'closed'); END;",
+    ] {
+        db.execute_batch(boom).unwrap();
+        let _ = try_due();
+        db.execute_batch("DROP TRIGGER boom").unwrap();
+        assert!(crate::pipeline_digest::digests(&db).unwrap().is_empty(), "nothing half-made shows");
+    }
+    let made = try_due().unwrap().len() as i64;
+    assert_eq!((reports(), runs_of(&db, &ws).len()), (1, 1), "{made}");
+}
+
+/// A failed run and its Inbox entry are kept together (triage off).
+#[test]
+fn a_check_that_fails_to_record_its_inbox_entries_queues_none_of_its_runs() {
+    let db = db();
+    let x = watch(&db, 1, "X", Mode::Failures);
+    let failed = [run(7, "failed", "2026-03-02T10:00:00Z")];
+    db.execute_batch("CREATE TRIGGER boom BEFORE INSERT ON pipeline_events BEGIN SELECT RAISE(ABORT, 'closed'); END;").unwrap();
+    inbox::apply_runs_on(
+        &db,
+        Path::new("/nonexistent"),
+        &target(&db, &x),
+        &failed,
+        "2026-03-02",
+        &mut vec![],
+    )
+    .unwrap_err();
+    db.execute_batch("DROP TRIGGER boom").unwrap();
+    apply(&db, &x, &failed);
+    assert_eq!(inbox_runs(&db), [7]);
+    assert_eq!(runs_of(&db, &thread_of(&db, &x)).len(), 1);
 }

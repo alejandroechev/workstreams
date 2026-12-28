@@ -225,7 +225,8 @@ pub fn set_schedule(
 }
 
 /// Saves a pipeline's settings and its schedule (none: Run by hand) together,
-/// so the scheduler never sees the new settings on the old schedule.
+/// so the scheduler never sees the new settings on the old schedule. A
+/// monitor or schedule that was paused stays paused on the same template.
 pub fn configure(
     conn: &Connection,
     workstream: &str,
@@ -237,8 +238,17 @@ pub fn configure(
         validate_frequency(f)?;
     }
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let before = pipelines::pipeline(&tx, workstream)?;
     pipelines::set_config(&tx, workstream, config)?;
     set_schedule(&tx, workstream, frequency, now)?;
+    let paused = before.is_some_and(|p| {
+        p.paused
+            && (p.frequency.is_some() || p.config.trigger.is_some())
+            && p.config.template.id == config.template.id
+    });
+    if paused && (frequency.is_some() || config.trigger.is_some()) {
+        set_paused(&tx, workstream, true, now)?;
+    }
     tx.commit().map_err(|e| e.to_string())?;
     pipelines::pipeline(conn, workstream)?.ok_or_else(|| "The pipeline went away.".into())
 }

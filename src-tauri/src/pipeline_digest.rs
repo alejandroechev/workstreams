@@ -99,28 +99,102 @@ pub fn parse_time(text: &str) -> Option<DateTime<Utc>> {
 
 // ── Keeping runs ────────────────────────────────────────────────────────
 
-/// Keeps the runs a Daily-failures check saw that count for its digest:
-/// in-scope runs that finished after the quiet period. A failed run gets a
-/// fetch slot for its failing step while the pipeline has fewer than
-/// [`FETCHES_PER_DAY`] today; later ones are marked "not fetched". A run
-/// already covered by a digest is never changed.
+/// A failure-report thread and what it may still report of its pipeline.
+struct Reporter {
+    workstream: String,
+    branches: crate::pipeline_inbox::BranchScope,
+    default_branch: Option<String>,
+    /// It reports only runs that finished after this: the pipeline's quiet
+    /// period, and since it watches as it does (`ado_watchers.since`).
+    floor: DateTime<Utc>,
+    consumed: std::collections::HashSet<u64>,
+}
+
+impl Reporter {
+    fn wants(&self, run: u64, branch: &str, finished_at: &str) -> bool {
+        self.branches
+            .includes(branch, self.default_branch.as_deref())
+            && parse_time(finished_at).is_some_and(|at| at > self.floor)
+            && !self.consumed.contains(&run)
+    }
+}
+
+/// The failure-report threads watching a pipeline now.
+fn reporters(db: &Connection, watch_id: &str) -> Result<Vec<Reporter>, String> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = db
+        .query_row(
+            "SELECT subject, notify_after, default_branch FROM ado_pipelines WHERE id=?1",
+            [watch_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((Some(subject), notify_after, default_branch)) = row else {
+        return Ok(vec![]);
+    };
+    let mut found = vec![];
+    for w in crate::ado_monitor::watchers_of(db, &subject)? {
+        if w.mode != crate::ado_monitor::Mode::FailureReport {
+            continue;
+        }
+        let since: Option<String> = db
+            .query_row(
+                "SELECT since FROM ado_watchers WHERE workstream_id=?1 AND subject=?2 AND report_since IS NOT NULL",
+                params![w.workstream_id, subject],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        // Not known to the poller yet: it takes runs from its next pass on.
+        if since.is_none() {
+            continue;
+        }
+        let Some(floor) = crate::ado_monitor::later(notify_after.clone(), since) else {
+            continue;
+        };
+        let consumed = db
+            .prepare("SELECT run_id FROM ado_report_consumed WHERE workstream_id=?1")
+            .and_then(|mut s| s.query_map([&w.workstream_id], |r| r.get(0))?.collect())
+            .map_err(|e| e.to_string())?;
+        found.push(Reporter {
+            workstream: w.workstream_id,
+            branches: w.branches,
+            default_branch: default_branch.clone(),
+            floor,
+            consumed,
+        });
+    }
+    Ok(found)
+}
+
+/// Keeps the runs a check saw that a failure-report thread watching the
+/// pipeline may still report, once for all of them. A failed run gets a fetch
+/// slot for its failing step while the pipeline has fewer than
+/// [`FETCHES_PER_DAY`] today; later ones are marked "not fetched". A run a
+/// report already lists is never changed.
 pub(crate) fn store_runs(
     db: &Connection,
     watch_id: &str,
-    runs: &[&Run],
+    runs: &[Run],
     local_day: &str,
 ) -> Result<(), String> {
+    let reporters = reporters(db, watch_id)?;
     for run in runs {
+        if !reporters
+            .iter()
+            .any(|r| r.wants(run.id, &run.branch, &run.finished_at))
+        {
+            continue;
+        }
         db.execute(
             "INSERT INTO pipeline_digest_runs
             (watch_id,run_id,run_number,result,branch,trigger_label,finished_at,commit_sha,seen_at)
-            SELECT ?1,?2,?3,?4,?5,?6,?7,?8,strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM ado_pipelines
-            WHERE id=?1 AND julianday(?7) > julianday(notify_after)
-            AND NOT EXISTS (SELECT 1 FROM pipeline_digest_consumed c WHERE c.watch_id=?1 AND c.run_id=?2)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,strftime('%Y-%m-%dT%H:%M:%fZ','now'))
             ON CONFLICT(watch_id,run_id) DO UPDATE SET result=excluded.result,
               run_number=excluded.run_number, finished_at=excluded.finished_at,
               commit_sha=excluded.commit_sha
-            WHERE digest_id IS NULL AND result <> excluded.result",
+            WHERE result <> excluded.result AND NOT EXISTS (SELECT 1 FROM pipeline_digest_members m
+              WHERE m.watch_id=excluded.watch_id AND m.run_id=excluded.run_id)",
             params![
                 watch_id,
                 run.id,
@@ -150,7 +224,7 @@ pub(crate) fn store_runs(
         };
         db.execute(
             "UPDATE pipeline_digest_runs SET step_state=?3, fetch_day=?4
-            WHERE watch_id=?1 AND run_id=?2 AND result='failed' AND step_state='none' AND digest_id IS NULL",
+            WHERE watch_id=?1 AND run_id=?2 AND result='failed' AND step_state='none'",
             params![watch_id, run.id, state, day],
         )
         .map_err(|e| e.to_string())?;
@@ -158,14 +232,76 @@ pub(crate) fn store_runs(
     Ok(())
 }
 
-/// Forgets a pipeline's runs that no digest covered: they will never be in one.
-pub(crate) fn drop_undigested(db: &Connection, watch_id: &str) -> Result<(), String> {
+/// Drops a pipeline's kept runs that no report lists and no thread will
+/// report: covered, passed over, or from before every thread's window.
+pub(crate) fn drop_unwanted(db: &Connection, watch_id: &str) -> Result<(), String> {
+    let reporters = reporters(db, watch_id)?;
+    let loose = runs_where(
+        db,
+        "watch_id=?1 AND NOT EXISTS (SELECT 1 FROM pipeline_digest_members m
+          WHERE m.watch_id=pipeline_digest_runs.watch_id AND m.run_id=pipeline_digest_runs.run_id)",
+        watch_id,
+    )?;
+    for run in loose {
+        if !reporters
+            .iter()
+            .any(|r| r.wants(run.run_id, &run.branch, &run.finished_at))
+        {
+            db.execute(
+                "DELETE FROM pipeline_digest_runs WHERE watch_id=?1 AND run_id=?2",
+                params![watch_id, run.run_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Forgets which runs a thread reported: it starts afresh, or is gone.
+pub(crate) fn forget_thread(db: &Connection, workstream: &str) -> Result<(), String> {
     db.execute(
-        "UPDATE pipeline_digest_runs SET digest_id='dropped' WHERE watch_id=?1 AND digest_id IS NULL",
-        [watch_id],
+        "DELETE FROM ado_report_consumed WHERE workstream_id=?1",
+        [workstream],
     )
     .map(|_| ())
     .map_err(|e| e.to_string())
+}
+
+/// Inbox retention's part: runs no report lists any more go, and so do the
+/// records of runs reported more than 30 days ago, each once its thread's
+/// no-replay point has moved past it. ADO may list such a run for months; a
+/// window is never that long, so nothing unreported is passed over.
+pub(crate) fn expire_runs(db: &Connection, now: DateTime<Utc>) -> Result<(), String> {
+    let cutoff = now - Duration::milliseconds(crate::pipeline_events::KEEP_EVENTS_MS);
+    let rows: Vec<(String, u64, String, String)> = db
+        .prepare(
+            "SELECT c.workstream_id, c.run_id, c.finished_at, w.subject FROM ado_report_consumed c
+             JOIN ado_watchers w ON w.workstream_id=c.workstream_id",
+        )
+        .and_then(|mut s| {
+            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect()
+        })
+        .map_err(|e| e.to_string())?;
+    for (workstream, run, finished_at, subject) in rows {
+        if parse_time(&finished_at).is_none_or(|at| at >= cutoff) {
+            continue;
+        }
+        crate::ado_monitor::raise_since(db, &workstream, &subject, &finished_at)?;
+        db.execute(
+            "DELETE FROM ado_report_consumed WHERE workstream_id=?1 AND run_id=?2",
+            params![workstream, run],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let pipelines: Vec<String> = db
+        .prepare("SELECT DISTINCT watch_id FROM pipeline_digest_runs")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .map_err(|e| e.to_string())?;
+    for id in pipelines {
+        drop_unwanted(db, &id)?;
+    }
+    Ok(())
 }
 
 // ── Report schedules ────────────────────────────────────────────────────
@@ -415,57 +551,40 @@ pub struct Posted {
     pub shown: bool,
 }
 
-/// Makes every report that is due: each pipeline with an open report window
-/// (a Failure-report thread watches it) whose next slot on its thread's
-/// schedule (the oldest such thread's) has come gets one report if it had a
-/// failed run in the window (at most the larger of 7 days and its period),
-/// handed to its Failure-report threads; and its next window starts now.
-/// While the Inbox is muted, a due report is dropped and its window still
-/// moves on. Returns the reports made.
+/// Makes every report that is due: each failure-report thread whose next slot
+/// on its own schedule has come gets one report if its pipeline had a failed
+/// run on its branches in its window (at most the larger of 7 days and its
+/// period) that it hasn't reported, and its next window starts now. The report,
+/// the window, the event queued for the thread and whether the Inbox shows it
+/// are saved together. While the Inbox is muted, a due report is dropped and
+/// the window still moves on. Returns the reports made.
 pub fn run_due(
     db: &Connection,
     session_root: &std::path::Path,
     clock: &Clock,
     notices: &mut Vec<crate::pipelines::Notice>,
 ) -> Result<Vec<Posted>, String> {
-    let now = clock.stamp();
-    type Watch = (
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
-    let watches: Vec<Watch> = {
-        let mut stmt = db
-            .prepare("SELECT id, subject, digest_since, covered_back_to, covered_at FROM ado_pipelines WHERE digest_since IS NOT NULL ORDER BY id")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?
-    };
     let muted = crate::inbox_mute::is_muted_at(db, clock.now)?;
-    let watchers = crate::ado_monitor::watchers(db)?;
     let mut posted = Vec::new();
-    for (watch_id, subject, since, covered, covered_at) in watches {
-        let Some(subject) = subject else {
+    for w in crate::ado_monitor::watchers(db)? {
+        if w.mode != crate::ado_monitor::Mode::FailureReport {
             continue;
-        };
-        let Some(schedule) = watchers
-            .iter()
-            .find(|w| w.subject == subject && w.mode == crate::ado_monitor::Mode::FailureReport)
-            .map(|w| w.schedule.clone())
+        }
+        let state: Option<(String, Option<String>, Option<String>)> = db
+            .query_row(
+                "SELECT id, covered_back_to, covered_at FROM ado_pipelines WHERE subject=?1",
+                [&w.subject],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let since = crate::ado_monitor::report_since(db, &w.workstream_id)?;
+        let (Some((watch_id, covered, covered_at)), Some(since)) =
+            (state, since.as_deref().and_then(parse_time))
         else {
             continue;
         };
-        let Some(since) = since.as_deref().and_then(parse_time) else {
-            continue;
-        };
-        let next = schedule.next_slot(since, clock.zone);
+        let next = w.schedule.next_slot(since, clock.zone);
         if next > clock.now {
             continue;
         }
@@ -473,8 +592,8 @@ pub fn run_due(
         // the report covers at most the larger of 7 days and the period, and
         // older runs are dropped unreported. A normal window keeps every run
         // it holds.
-        let oldest = (schedule.next_slot(next, clock.zone) <= clock.now)
-            .then(|| clock.now - schedule.max_window());
+        let oldest = (w.schedule.next_slot(next, clock.zone) <= clock.now)
+            .then(|| clock.now - w.schedule.max_window());
         let window_start = oldest.map_or(since, |oldest| since.max(oldest));
         // Only from a check after the slot that knew every run back to the
         // window's start; otherwise it waits for a later one.
@@ -489,74 +608,119 @@ pub fn run_due(
         if !complete {
             continue;
         }
-        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
-        let runs: Vec<KeptRun> = undigested(&tx, &watch_id)?
-            .into_iter()
-            .filter(|r| {
-                oldest.is_none_or(|oldest| parse_time(&r.finished_at).is_some_and(|t| t >= oldest))
-            })
-            .collect();
-        let failed = runs.iter().filter(|r| r.result == "failed").count();
-        let mut made = None;
-        if muted || failed == 0 {
-            drop_undigested(&tx, &watch_id)?;
-        } else {
-            let id = uuid::Uuid::new_v4().to_string();
-            let newest = runs.last().map(|r| r.result.clone()).unwrap_or_default();
-            // A run seen only after the previous report (it finished just
-            // before it) is counted here, and the window shown covers it.
-            let window_start = runs
-                .iter()
-                .filter_map(|r| parse_time(&r.finished_at))
-                .min()
-                .map_or(window_start, |first| window_start.min(first));
-            tx.execute(
-                "INSERT INTO pipeline_digests (id, watch_id, window_start, window_end, total, failed, newest_result, created_at)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?4)",
-                params![id, watch_id, stamp(window_start), now, runs.len() as i64, failed as i64, newest],
-            )
-            .map_err(|e| e.to_string())?;
-            for run in &runs {
-                tx.execute(
-                    "UPDATE pipeline_digest_runs SET digest_id=?3 WHERE watch_id=?1 AND run_id=?2",
-                    params![watch_id, run.run_id, id],
-                )
-                .map_err(|e| e.to_string())?;
+        let made = crate::db::atomic(db, || {
+            make_report(db, &w, &watch_id, window_start, oldest, muted, clock)
+        });
+        let (digest_id, mut delivery, shown) = match made {
+            Ok(Some(made)) => made,
+            Ok(None) => continue,
+            // Still due: the next pass tries again, and the other threads go on.
+            Err(error) => {
+                eprintln!(
+                    "[pipeline-digest] {}'s report waits: {error}",
+                    w.workstream_id
+                );
+                continue;
             }
-            drop_undigested(&tx, &watch_id)?;
-            made = Some(id);
-        }
-        tx.execute(
-            "UPDATE ado_pipelines SET digest_since=?2 WHERE id=?1",
-            params![watch_id, now],
-        )
-        .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-        let Some(id) = made else {
-            continue;
         };
-        let report = digest_by_id(db, &id)?.ok_or("The report was not stored")?;
-        let (started, shown) =
-            crate::ado_monitor::deliver_report(db, session_root, &subject, &report, notices)?;
         if shown {
             notices.push(crate::pipelines::Notice::Inbox);
-        } else {
-            // Only its thread's triage speaks for it: not in the Inbox. Read,
-            // so retention expires it.
-            db.execute(
-                "UPDATE pipeline_digests SET triage_id='thread', is_read=1 WHERE id=?1",
-                [&id],
-            )
-            .map_err(|e| e.to_string())?;
         }
+        crate::pipeline_events::start_queued(db, session_root, &mut delivery, notices);
         posted.push(Posted {
-            digest_id: id,
+            digest_id,
             watch_id,
-            started,
+            started: delivery.started,
             shown,
         });
     }
     Ok(posted)
+}
+
+type Made = (String, crate::pipeline_events::Delivery, bool);
+
+/// One thread's due report, in the caller's transaction: None when it has no
+/// failure to report (or the Inbox is muted). Either way every run up to now
+/// is behind it.
+fn make_report(
+    db: &Connection,
+    w: &crate::ado_monitor::Watcher,
+    watch_id: &str,
+    window_start: DateTime<Utc>,
+    oldest: Option<DateTime<Utc>>,
+    muted: bool,
+    clock: &Clock,
+) -> Result<Option<Made>, String> {
+    let now = clock.stamp();
+    let kept: Vec<KeptRun> = match reporters(db, watch_id)?
+        .into_iter()
+        .find(|r| r.workstream == w.workstream_id)
+    {
+        Some(me) => runs_where(db, "watch_id=?1", watch_id)?
+            .into_iter()
+            .filter(|r| me.wants(r.run_id, &r.branch, &r.finished_at))
+            .collect(),
+        None => vec![],
+    };
+    let runs: Vec<&KeptRun> = kept
+        .iter()
+        .filter(|r| {
+            oldest.is_none_or(|oldest| parse_time(&r.finished_at).is_some_and(|t| t >= oldest))
+        })
+        .collect();
+    let failed = runs.iter().filter(|r| r.result == "failed").count();
+    let id = (!muted && failed > 0).then(|| uuid::Uuid::new_v4().to_string());
+    if let Some(id) = &id {
+        let newest = runs.last().map(|r| r.result.clone()).unwrap_or_default();
+        // A run seen only after the previous report (it finished just
+        // before it) is counted here, and the window shown covers it.
+        let window_start = runs
+            .iter()
+            .filter_map(|r| parse_time(&r.finished_at))
+            .min()
+            .map_or(window_start, |first| window_start.min(first));
+        db.execute(
+            "INSERT INTO pipeline_digests (id, watch_id, window_start, window_end, total, failed, newest_result, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?4)",
+            params![id, watch_id, stamp(window_start), now, runs.len() as i64, failed as i64, newest],
+        )
+        .map_err(|e| e.to_string())?;
+        for run in &runs {
+            db.execute(
+                "INSERT INTO pipeline_digest_members (digest_id, watch_id, run_id, result) VALUES (?1, ?2, ?3, ?4)",
+                params![id, watch_id, run.run_id, run.result],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    for run in &kept {
+        db.execute(
+            "INSERT OR IGNORE INTO ado_report_consumed (workstream_id, run_id, finished_at) VALUES (?1, ?2, ?3)",
+            params![w.workstream_id, run.run_id, run.finished_at],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    db.execute(
+        "UPDATE ado_watchers SET report_since=?2 WHERE workstream_id=?1",
+        params![w.workstream_id, now],
+    )
+    .map_err(|e| e.to_string())?;
+    drop_unwanted(db, watch_id)?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let report = digest_by_id(db, &id)?.ok_or("The report was not stored")?;
+    let (delivery, shown) = crate::ado_monitor::queue_report(db, w, &report)?;
+    if !shown {
+        // Only its thread's triage speaks for it: not in the Inbox. Read,
+        // so retention expires it.
+        db.execute(
+            "UPDATE pipeline_digests SET triage_id='thread', is_read=1 WHERE id=?1",
+            [&id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(Some((id, delivery, shown)))
 }
 
 /// A failed run in a digest.
@@ -675,7 +839,12 @@ fn digests_where(
         let Some(view) = crate::pipeline_inbox::watch_view(db, &watch_id)? else {
             continue;
         };
-        let mut runs: Vec<DigestRun> = runs_where(db, "digest_id=?1 AND result='failed'", &id)?
+        let mut runs: Vec<DigestRun> = runs_where(
+            db,
+            "EXISTS (SELECT 1 FROM pipeline_digest_members m WHERE m.digest_id=?1 AND m.result='failed'
+              AND m.watch_id=pipeline_digest_runs.watch_id AND m.run_id=pipeline_digest_runs.run_id)",
+            &id,
+        )?
             .into_iter()
             .map(|r| {
                 let item = run_item_id(&id, r.run_id);
@@ -776,10 +945,11 @@ pub(crate) fn fetch_steps(
             [local_day()],
         )
         .map_err(|e| e.to_string())?;
+        drop_unwanted(&db, &target.id)?;
         let mut stmt = db
             .prepare(
                 "SELECT run_id FROM pipeline_digest_runs WHERE watch_id=?1 AND step_state='pending'
-                AND result='failed' AND (digest_id IS NULL OR digest_id <> 'dropped') ORDER BY run_id",
+                AND result='failed' ORDER BY run_id",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -842,7 +1012,8 @@ fn reserve_request(
 ) -> Result<bool, String> {
     let daily: bool = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM ado_pipelines WHERE id=?1 AND digest_since IS NOT NULL)",
+            "SELECT EXISTS(SELECT 1 FROM ado_watchers w JOIN ado_pipelines p ON p.subject=w.subject
+             WHERE p.id=?1 AND w.report_since IS NOT NULL)",
             [watch_id],
             |r| r.get(0),
         )
@@ -888,9 +1059,18 @@ pub struct KeptRun {
     pub step_state: String,
 }
 
-/// The runs of a pipeline no digest has covered yet, oldest first.
+/// The kept runs of a pipeline a thread has yet to report, oldest first.
+#[cfg(test)]
 pub fn undigested(db: &Connection, watch_id: &str) -> Result<Vec<KeptRun>, String> {
-    runs_where(db, "watch_id=?1 AND digest_id IS NULL", watch_id)
+    let reporters = reporters(db, watch_id)?;
+    Ok(runs_where(db, "watch_id=?1", watch_id)?
+        .into_iter()
+        .filter(|run| {
+            reporters
+                .iter()
+                .any(|r| r.wants(run.run_id, &run.branch, &run.finished_at))
+        })
+        .collect())
 }
 
 fn runs_where(db: &Connection, condition: &str, key: &str) -> Result<Vec<KeptRun>, String> {
@@ -1449,8 +1629,8 @@ pub(crate) mod tests {
         let h = watch(&conn, 1, "H", PipelineMode::FailureReport);
         set_schedule(&conn, &h, &Schedule::parse("4h").unwrap()).unwrap();
         conn.execute(
-            "UPDATE ado_pipelines SET digest_since='2026-03-02T11:00:00.000Z' WHERE id=?1",
-            [&h],
+            "UPDATE ado_watchers SET report_since='2026-03-02T11:00:00.000Z' WHERE workstream_id=?1",
+            [&thread_of(&conn, &h)],
         )
         .unwrap();
         let ado = PagedAdo {
@@ -1476,8 +1656,8 @@ pub(crate) mod tests {
             );
             let since: String = conn
                 .query_row(
-                    "SELECT digest_since FROM ado_pipelines WHERE id=?1",
-                    [&h],
+                    "SELECT report_since FROM ado_watchers WHERE workstream_id=?1",
+                    [&thread_of(&conn, &h)],
                     |r| r.get(0),
                 )
                 .unwrap();
@@ -1588,9 +1768,14 @@ pub(crate) mod tests {
 
     pub(crate) fn since(db: &Connection, id: &str, text: &str) {
         db.execute(
-            "UPDATE ado_pipelines SET digest_since=?2, notify_after='2020-01-01T00:00:00.000Z',
+            "UPDATE ado_pipelines SET notify_after='2020-01-01T00:00:00.000Z',
             covered_back_to='1970-01-01T00:00:00.000Z', covered_at='9999-12-31T00:00:00.000Z' WHERE id=?1",
-            params![id, text],
+            [id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE ado_watchers SET report_since=?2 WHERE workstream_id=?1",
+            params![thread_of(db, id), text],
         )
         .unwrap();
     }

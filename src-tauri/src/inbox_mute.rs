@@ -184,14 +184,10 @@ fn lift_inside(db: &Connection, was: &MuteState, at: DateTime<Utc>) -> Result<()
             [&at],
         )
         .map_err(|e| e.to_string())?;
+        // Each open report window restarts; the quiet period leaves out what
+        // finished before.
         db.execute(
-            "UPDATE ado_pipelines SET digest_since=?1 WHERE digest_since IS NOT NULL",
-            [&at],
-        )
-        .map_err(|e| e.to_string())?;
-        db.execute(
-            "UPDATE pipeline_digest_runs SET digest_id='dropped' WHERE digest_id IS NULL
-            AND julianday(finished_at) <= julianday(?1)",
+            "UPDATE ado_watchers SET report_since=?1 WHERE report_since IS NOT NULL",
             [&at],
         )
         .map_err(|e| e.to_string())?;

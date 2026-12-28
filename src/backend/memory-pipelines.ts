@@ -110,6 +110,10 @@ export interface PipelineHost {
   postPhone(thread: string, workstreamId: string, text: string, title: string): Promise<void>;
   sessionTodos(sessionId: string): Array<{ id: string; status: string }>;
   copilotCommand(workstreamId: string): string | null;
+  /** A repository's name, when the subject of an event is one. */
+  projectName?(id: string): string | null;
+  /** Mute all (ADR 045). */
+  muted?(): boolean;
   emit(event: string, payload: unknown): void;
   /** A prompt step's notice with `entry: "triage"`: the Inbox's triage entry (`ado_monitor::post_triage`). */
   postTriage?(run: PipelineRun, step: TemplateStep, answer: string): Promise<void>;
@@ -285,7 +289,7 @@ export class MemoryPipelines implements PipelinesPort {
    * subject in different ways), then each thread that stored one runs once
    * with all of them when it can.
    */
-  async deliverBatch(events: MonitorEvent[], accept: (settings: PipelineSettings) => boolean = () => true): Promise<Delivery> {
+  async deliverBatch(events: MonitorEvent[], accept: (settings: PipelineSettings, event: MonitorEvent) => boolean = () => true): Promise<Delivery> {
     const delivery: Delivery = { queued: [], started: [], skipped: [], duplicates: [], muted: [] };
     const stored = new Map<string, number>();
     for (const event of events) {
@@ -296,7 +300,7 @@ export class MemoryPipelines implements PipelinesPort {
       const kind = typeof raw === "string" ? raw : null;
       for (const workstreamId of this.subscribers(event.source, subject)) {
         const settings = this.settingsByWs.get(workstreamId);
-        if (!settings || !accept(settings)) continue;
+        if (!settings || !accept(settings, event)) continue;
         if (kind && isMuted(settings.config, kind, event.at)) {
           delivery.muted.push(workstreamId);
           continue;
@@ -341,6 +345,17 @@ export class MemoryPipelines implements PipelinesPort {
     for (const e of this.monitorEvents) if (e.workstreamId === workstreamId && !e.runId && !e.skipped) e.skipped = reason;
     const p = this.settingsByWs.get(workstreamId);
     if (p) Object.assign(p, { lastResult: "skipped", lastError: reason, lastRunAt: now, revision: p.revision + 1 });
+  }
+
+  /** Its trigger changed: what waits from what it watched before is skipped, with why (`pipeline_events::skip_other_subjects`). */
+  private skipOtherSubjects(workstreamId: string, config: PipelineConfig): void {
+    const trigger = config.trigger;
+    if (!trigger) return;
+    const name = (subject: string) => this.host.projectName?.(subject) ?? subject;
+    for (const e of this.monitorEvents) {
+      if (e.workstreamId !== workstreamId || e.runId || e.skipped || (e.source === trigger.source && e.subject === trigger.subject)) continue;
+      e.skipped = `Skipped: this thread now watches ${name(trigger.subject)}, and this was about ${name(e.subject)}.`;
+    }
   }
 
   /** Starts a run with every queued event when the thread can (`pipeline_events::drain`). */
@@ -435,6 +450,7 @@ export class MemoryPipelines implements PipelinesPort {
         lastRunAt: null, lastResult: null, lastError: null, failures: 0, revision: 0,
       });
     }
+    this.skipOtherSubjects(workstreamId, config);
     // A monitor thread's mutes or thresholds are read by its source at once (`pipeline_set_settings`).
     this.host.emit("state-changed", { entity: "workstream", id: workstreamId, action: "updated" });
   }
@@ -472,8 +488,13 @@ export class MemoryPipelines implements PipelinesPort {
       const problem = validateFrequency(frequency);
       if (problem) throw new Error(problem);
     }
+    const before = structuredClone(this.settingsByWs.get(workstreamId));
     await this.setSettings(workstreamId, config);
-    return this.setSchedule(workstreamId, frequency);
+    await this.setSchedule(workstreamId, frequency);
+    // A monitor or schedule that was paused stays paused on the same template.
+    const p = this.settingsByWs.get(workstreamId)!;
+    p.paused = !!before?.paused && !!(before.frequency || before.config.trigger) && !!(frequency || config.trigger) && before.config.template.id === config.template.id;
+    return structuredClone(p);
   }
 
   /**
@@ -802,7 +823,9 @@ export class MemoryPipelines implements PipelinesPort {
         await this.host.postInbox(run.workstreamId, tile, level, clip(headline, 120), body, !optional);
         this.host.emit("state-changed", { entity: "agent_message", id: "", action: "added" });
       }
-      if (phoneWants(run.config.phone, effect.event)) {
+      // Mute all silences what a monitor has to say on the phone too; its gates, questions and failures get through.
+      const silenced = !!run.config.template.trigger && optional && (this.host.muted?.() ?? false);
+      if (!silenced && phoneWants(run.config.phone, effect.event)) {
         const reply = effect.event === "question" ? "\n\nReply to answer." : effect.event === "gate" ? "\n\nReply “approve” or “stop”." : "";
         const tag = effect.gateId ? ` [${effect.gateId}]` : "";
         await this.host.postPhone(`pipeline:${run.workstreamId}`, run.workstreamId, clip(`${headline}${tag}\n${text}${reply}`, NOTIFY_MAX), `Pipeline: ${name}`);

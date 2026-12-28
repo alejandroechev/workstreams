@@ -72,6 +72,22 @@ describe("PR inbox offline backend, through PR reviews threads", () => {
     expect((await backend.getPrInbox()).items.map((i) => i.id).sort()).toEqual(["a", "b"]);
   });
 
+  it("gives each of a repo's threads only the PRs of the role it watches", async () => {
+    const backend = new MemoryBackend();
+    const r = await repo(backend, "repo");
+    const reviewing = await backend.startPrReviewsThread(r.id, "reviewer");
+    const mine = await backend.startPrReviewsThread(r.id, "author");
+    await backend.recordPrInboxEvents([
+      { ...event("a", r.id, { pr_id: 1 }), roles: ["reviewer"] },
+      { ...event("b", r.id, { pr_id: 2 }), roles: ["author"] },
+      { ...event("c", r.id, { pr_id: 3 }), roles: ["author", "reviewer"] },
+    ]);
+    const taken = async (ws: string) => (await backend.pipelines().events(ws)).map((e) => (e.payload as { pr: number }).pr).sort();
+    expect(await taken(reviewing)).toEqual([1, 3]);
+    expect(await taken(mine)).toEqual([2, 3]);
+    expect((await backend.getPrInbox()).items).toHaveLength(3);
+  });
+
   it("Stop tracking mutes events like one in its repo's thread, reading the matching ones", async () => {
     const backend = new MemoryBackend();
     const r = await repo(backend, "repo");

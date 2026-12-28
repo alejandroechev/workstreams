@@ -112,4 +112,23 @@ describe("MemoryBackend Mute all", () => {
     expect((await b.pipelines().runs(workstreamId)).map((r) => r.config.batch?.length)).toEqual([2]);
     expect(b.syncNotifications().map((e) => e.kind)).toEqual(["cpu", "disk"]);
   });
+
+  it("silences a monitor's notice on the phone too when muted after its event came, but not another pipeline's result", async () => {
+    const b = new MemoryBackend();
+    const pipes = b.pipelines();
+    pipes.delayMs = 1;
+    const start = async (name: string, templateId: string, inputs: Record<string, string>, when: "event" | "manual") =>
+      (await b.topics().start({ goal: name, name, workMode: "pipeline", place: "folder", pipeline: { templateId, inputs, when } })).workstreamId;
+    const sync = await start("Sync", "sync-server", {}, "event");
+    const task = await start("Task", "one-task", { prompt: "Go" }, "manual");
+    await b.setWorkstreamMode(sync, (await b.listTiles(sync))[0].id, "conversation", "{}");
+    await pipes.deliverEvent({ source: "sync_problem", subject: "server", dedupKey: "c", title: "CPU", payload: {}, at: Date.now() });
+    await b.setInboxMute(true);
+    await b.setWorkstreamMode(sync, (await b.listTiles(sync))[0].id, "pipeline", "{}");
+    await pipes.runNow(task);
+    await new Promise((r) => setTimeout(r, 60));
+    expect((await pipes.runs()).map((r) => r.status)).toEqual(["done", "done"]);
+    const threads = (await b.companionListSessions()).filter((s) => s.messages.length > 0).map((s) => s.tileId);
+    expect(threads).toEqual([`pipeline:${task}`]);
+  });
 });

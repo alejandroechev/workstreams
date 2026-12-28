@@ -467,6 +467,9 @@ pub fn set_config(conn: &Connection, workstream: &str, config: &Config) -> Resul
         params![workstream, json, now],
     )
     .map_err(|e| e.to_string())?;
+    if let Some(trigger) = &config.trigger {
+        crate::pipeline_events::skip_other_subjects(conn, workstream, trigger)?;
+    }
     Ok(())
 }
 
@@ -627,7 +630,13 @@ fn store_effects(
                 if !phone_only {
                     notices.push(Notice::Inbox);
                 }
-                if engine::phone_wants(&run.config.phone, event) {
+                // Mute all silences what a monitor has to say on the phone as in
+                // the Inbox. Its gates, questions and failures still get through,
+                // and other pipelines' phone messages are the companion's (ADR 045).
+                let muted = run.config.template.trigger.is_some()
+                    && matches!(*event, "notice" | "finish")
+                    && crate::inbox_mute::is_muted(conn)?;
+                if !muted && engine::phone_wants(&run.config.phone, event) {
                     let reply = match *event {
                         "question" => "\n\nReply to answer.",
                         "gate" => "\n\nReply “approve” or “stop”.",

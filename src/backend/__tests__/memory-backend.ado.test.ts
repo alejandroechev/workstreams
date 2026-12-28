@@ -170,6 +170,46 @@ describe("MemoryBackend ADO pipeline watch threads (monitors as pipelines, Phase
     expect((await b.getPrInbox()).pipeline_digests![0].period).toBe("last 4 h");
   });
 
+  it("keeps each report thread's own schedule, branches and reported runs, polled once", async () => {
+    const { b, setNow } = await setup();
+    b.seedPipelineDefinition({ organization: "skype", project: "SCC", definition_id: 1, name: "CI", default_branch: "main" });
+    const a = await b.startAdoPipelineWatch(link(1), { mode: "failure_report", schedule: "4h", triage: "off" });
+    const all = await b.startAdoPipelineWatch(link(1), { mode: "failure_report", schedule: "8h", branches: "all", triage: "off" });
+    await b.pollPipelines();
+    expect(b.adoRequestCount()).toBe(1);
+    const listed = (runs: MemoryPipelineRun[]) => b.pollPipelines(runs.map((r) => ({ pipeline: link(1), run: r })));
+    await listed([run(1, "failed", local(1, 10)), run(2, "failed", local(1, 11), { branch: "feature/x" })]);
+    setNow(local(1, 13, 30));
+    expect(await b.runDigestPass()).toHaveLength(1);
+    await listed([run(1, "failed", local(1, 10)), run(3, "failed", local(1, 15))]);
+    setNow(local(1, 17, 30));
+    expect(await b.runDigestPass()).toHaveLength(2);
+    const reported = async (ws: string) => (await runsOf(b, ws)).flatMap((r) => r.config.batch ?? []).map((e) => (e.payload as { detail: string }).detail.split("\n")[0]);
+    await new Promise((r) => setTimeout(r, 30));
+    expect((await reported(a)).every((d) => d.startsWith("1 of 1 runs failed"))).toBe(true);
+    expect(await reported(all)).toEqual(["3 of 3 runs failed in the last 8 h; still failing."]);
+  });
+
+  it("never reports what finished while its thread was paused, nor a run again months later", async () => {
+    const { b, setNow } = await setup();
+    const ws = await b.startAdoPipelineWatch(link(1), { mode: "failure_report", schedule: "4h", triage: "off" });
+    await b.pollPipelines();
+    await b.pipelines().pauseSchedule(ws, true);
+    await b.pollPipelines();
+    setNow(local(3, 9, 30));
+    await b.pipelines().pauseSchedule(ws, false);
+    await b.pollPipelines([{ pipeline: link(1), run: run(1, "failed", local(2, 10)) }, { pipeline: link(1), run: run(2, "failed", local(3, 10)) }]);
+    setNow(local(3, 13, 30));
+    expect(await b.runDigestPass()).toHaveLength(1);
+    expect((await b.getPrInbox()).pipeline_digests![0].runs.map((r) => r.run_id)).toEqual([2]);
+    for (const day of [20, 31]) {
+      setNow(local(day, 9));
+      await b.pollPipelines([{ pipeline: link(1), run: run(2, "failed", local(3, 10)) }]);
+      setNow(local(day, 14));
+      expect(await b.runDigestPass()).toEqual([]);
+    }
+  });
+
   it("shows a failed check on its pipeline, and an expired read run goes", async () => {
     const { b } = await setup();
     await b.startAdoPipelineWatch(link(5), { triage: "off" });

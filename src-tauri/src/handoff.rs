@@ -855,27 +855,36 @@ pub fn active_topic(db: &Connection, name: &str, project: Option<&str>) -> Resul
     }
 }
 
-/// Saves the workstream, its session tile and its first message, together.
+/// Saves the workstream, its session tile and its first message, together
+/// (with whatever else the caller's transaction does, when it has one).
 pub fn record(
     db: &Connection,
     plan: &Plan,
     made: &Made,
     created_by: Option<&str>,
 ) -> Result<Started, String> {
-    let tx = db.unchecked_transaction().map_err(err)?;
+    crate::db::atomic(db, || record_in(db, plan, made, created_by))
+}
+
+fn record_in(
+    tx: &Connection,
+    plan: &Plan,
+    made: &Made,
+    created_by: Option<&str>,
+) -> Result<Started, String> {
     let project = plan.repo.as_ref().map(|r| r.id.clone());
     let topic_id = match &plan.destination {
         Destination::Topic(id) => Some(id.clone()),
         // Two agents may ask for the same new topic while a worktree is made.
-        Destination::New(name) => Some(match topics::find_topics(&tx, name)?.first() {
+        Destination::New(name) => Some(match topics::find_topics(tx, name)?.first() {
             Some(topic) => topic.id.clone(),
-            None => topics::create_topic(&tx, name, project.as_deref())?.id,
+            None => topics::create_topic(tx, name, project.as_deref())?.id,
         }),
-        Destination::Named(name) => Some(active_topic(&tx, name, project.as_deref())?),
+        Destination::Named(name) => Some(active_topic(tx, name, project.as_deref())?),
         Destination::Own => None,
     };
     let workstream = crate::insert_workstream(
-        &tx,
+        tx,
         crate::NewWorkstream {
             name: plan.name.clone(),
             directory: Some(made.directory.clone()),
@@ -917,7 +926,7 @@ pub fn record(
     let pipeline = pipeline_config(&plan.options)?;
     let (tile_type, tile_config) = match mode {
         "pairing" => {
-            let mut pair = json!({ "task": first_prompt(&tx, plan, &workstream.topic_id, made)? });
+            let mut pair = json!({ "task": first_prompt(tx, plan, &workstream.topic_id, made)? });
             if let Some(session) = &made.session_id {
                 pair["sessionId"] = json!(session);
             }
@@ -927,7 +936,7 @@ pub fn record(
         _ => ("copilot_session", config),
     };
     let tile = crate::insert_tile(
-        &tx,
+        tx,
         &workstream.id,
         tile_type,
         Some(plan.name.clone()),
@@ -939,15 +948,15 @@ pub fn record(
     )
     .map_err(err)?;
     if mode == "conversation" {
-        let prompt = first_prompt(&tx, plan, &workstream.topic_id, made)?;
-        set_start_prompt(&tx, &tile.id, &prompt)?;
+        let prompt = first_prompt(tx, plan, &workstream.topic_id, made)?;
+        set_start_prompt(tx, &tile.id, &prompt)?;
     }
     if let Some(config) = &pipeline {
-        crate::pipelines::set_config(&tx, &workstream.id, config)?;
+        crate::pipelines::set_config(tx, &workstream.id, config)?;
         let chosen = plan.options.pipeline.clone().unwrap_or_default();
         if chosen.when == "schedule" {
             crate::pipeline_schedule::set_schedule(
-                &tx,
+                tx,
                 &workstream.id,
                 chosen.frequency.as_ref(),
                 crate::pipelines::now_ms(),
@@ -955,7 +964,7 @@ pub fn record(
         }
     }
     let started = Started {
-        topic: topics::get_topic(&tx, &workstream.topic_id)?.name,
+        topic: topics::get_topic(tx, &workstream.topic_id)?.name,
         topic_id: workstream.topic_id,
         workstream_id: workstream.id,
         tile_id: tile.id,
@@ -965,7 +974,7 @@ pub fn record(
     };
     if plan.options.is_fork() && mode == "conversation" {
         add_ask(
-            &tx,
+            tx,
             "fork",
             &plan
                 .parent
@@ -978,9 +987,8 @@ pub fn record(
         )?;
     }
     if let Some(ask) = &plan.options.ask {
-        remove_ask(&tx, ask)?;
+        remove_ask(tx, ask)?;
     }
-    tx.commit().map_err(err)?;
     Ok(started)
 }
 

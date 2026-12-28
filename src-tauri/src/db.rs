@@ -375,11 +375,12 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             UNIQUE(watch_id, run_id, result)
         );
 
-        -- Runs of Daily-failures pipelines kept for the daily digest (ADR 045):
-        -- every in-scope run seen after the quiet period, so a digest can say
-        -- 5 of 12 failed. step_state: none (not failed), pending (a timeline
-        -- fetch is due), fetched, not_fetched (over the daily cap). digest_id is
-        -- NULL until a digest covers the run, or 'dropped' when it never will.
+        -- Runs kept for failure reports (ADR 045, ADR 067), once per pipeline
+        -- however many threads report on it, while one of them hasn't reported
+        -- them yet or a report lists them. step_state: none (not failed),
+        -- pending (a timeline fetch is due), fetched, not_fetched (over the
+        -- daily cap). (A database from before monitor threads also has
+        -- digest_id here until monitor_migration moves it.)
         CREATE TABLE IF NOT EXISTS pipeline_digest_runs (
             watch_id TEXT NOT NULL,
             run_id INTEGER NOT NULL,
@@ -392,25 +393,26 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             step TEXT,
             step_state TEXT NOT NULL DEFAULT 'none',
             fetch_day TEXT,
-            digest_id TEXT,
             seen_at TEXT NOT NULL,
             PRIMARY KEY (watch_id, run_id)
         );
-        -- Runs a digest covered or dropped (ADR 045), kept apart from Inbox
-        -- retention so a re-seen run is never counted twice. Only the last
-        -- 7 days can count, so 14 days are kept.
-        CREATE TABLE IF NOT EXISTS pipeline_digest_consumed (
+        -- The runs each report lists, with the result it counted.
+        CREATE TABLE IF NOT EXISTS pipeline_digest_members (
+            digest_id TEXT NOT NULL,
             watch_id TEXT NOT NULL,
             run_id INTEGER NOT NULL,
-            finished_at TEXT NOT NULL,
-            PRIMARY KEY (watch_id, run_id)
+            result TEXT NOT NULL,
+            PRIMARY KEY (digest_id, run_id)
         );
-        CREATE TRIGGER IF NOT EXISTS pipeline_digest_runs_consumed
-        AFTER UPDATE OF digest_id ON pipeline_digest_runs WHEN NEW.digest_id IS NOT NULL
-        BEGIN
-            INSERT OR IGNORE INTO pipeline_digest_consumed (watch_id, run_id, finished_at)
-            VALUES (NEW.watch_id, NEW.run_id, NEW.finished_at);
-        END;
+        CREATE INDEX IF NOT EXISTS pipeline_digest_members_run_idx ON pipeline_digest_members (watch_id, run_id);
+        -- The runs each thread has reported or passed over, so it never reports
+        -- one twice. A row goes once ado_watchers.since has moved past its run.
+        CREATE TABLE IF NOT EXISTS ado_report_consumed (
+            workstream_id TEXT NOT NULL,
+            run_id INTEGER NOT NULL,
+            finished_at TEXT NOT NULL,
+            PRIMARY KEY (workstream_id, run_id)
+        );
         -- When Mute all was on (ADR 045): a PR event with a time inside one
         -- is dropped even if first seen after unmuting.
         CREATE TABLE IF NOT EXISTS inbox_mute_intervals (
@@ -737,8 +739,7 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         // The ADO poller's state per watched pipeline (monitors as pipelines):
         // which ADO pipeline (`subject`, as its threads name it), the last run
         // seen, the quiet period (`notify_after`: runs that finished before it
-        // never notify), the open failure-report window (`digest_since`, while a
-        // thread reports on it) and how far back its runs are known. Which
+        // never notify) and how far back its runs are known. Which
         // pipelines are watched, and how, is the ADO pipeline watch threads'
         // business.
         conn.execute_batch(
@@ -763,26 +764,34 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
                 default_branch TEXT,
                 default_branch_checked INTEGER NOT NULL DEFAULT 0,
                 default_branch_version INTEGER NOT NULL DEFAULT 0,
-                digest_since TEXT,
                 covered_back_to TEXT,
                 covered_at TEXT,
                 subject TEXT,
                 UNIQUE(organization COLLATE NOCASE, project_id COLLATE NOCASE, definition_id)
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS ado_pipelines_subject_idx ON ado_pipelines (subject);",
+            );",
+        )?;
+        if let Err(error) = crate::monitor_migration::repair_ado_pipelines(conn) {
+            eprintln!("[monitors] couldn't finish converting the pipelines: {error}");
+        }
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ado_pipelines_subject_idx ON ado_pipelines (subject);",
         )?;
     }
     // Each ADO pipeline watch thread as the poller last saw it: its mode and
-    // branches (`config_key`), and since when it takes runs (`since`, reset when
-    // they change), so a new or changed thread never replays older runs.
+    // branches (`config_key`), since when it takes runs (`since`, reset when
+    // they change or it is resumed), so it never replays older runs, and for a
+    // failure-report thread when its open window started (`report_since`).
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS ado_watchers (
             workstream_id TEXT PRIMARY KEY,
             subject TEXT NOT NULL,
             config_key TEXT NOT NULL,
-            since TEXT NOT NULL
+            since TEXT NOT NULL,
+            report_since TEXT
         );",
     )?;
+    // A table from before reports were per thread; it errors when it is there.
+    let _ = conn.execute_batch("ALTER TABLE ado_watchers ADD COLUMN report_since TEXT");
     crate::pr_inbox::backfill_mute_keys(conn)?;
 
     crate::topics::migrate(conn)?;
@@ -1039,6 +1048,28 @@ pub fn switch_tile_type(
         ));
     }
     Ok(())
+}
+
+/// Does `work` in full or not at all, inside the caller's transaction when
+/// there is one (a savepoint, so these nest where `unchecked_transaction`
+/// can't). What an error, or a panic, left half done is taken back.
+pub fn atomic<T>(conn: &Connection, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    struct Undo<'a>(&'a Connection, bool);
+    impl Drop for Undo<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = self.0.execute_batch("ROLLBACK TO atomic; RELEASE atomic");
+            }
+        }
+    }
+    conn.execute_batch("SAVEPOINT atomic")
+        .map_err(|e| e.to_string())?;
+    let mut undo = Undo(conn, true);
+    let done = work()?;
+    conn.execute_batch("RELEASE atomic")
+        .map_err(|e| e.to_string())?;
+    undo.1 = false;
+    Ok(done)
 }
 
 pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {

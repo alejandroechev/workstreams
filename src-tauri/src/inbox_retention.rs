@@ -81,23 +81,15 @@ pub fn expire(db: &Connection, now: &str) -> Result<usize, String> {
         "DELETE FROM agent_messages WHERE is_read=1 AND {old}"
     ))?;
     run(&format!(
-        "UPDATE pipeline_digest_runs SET digest_id='dropped' WHERE digest_id IN
+        "DELETE FROM pipeline_digest_members WHERE digest_id IN
         (SELECT id FROM pipeline_digests WHERE is_read=1 AND {old})"
     ))?;
     deleted += run(&format!(
         "DELETE FROM pipeline_digests WHERE is_read=1 AND {old}"
     ))?;
-    tx.execute(
-        "DELETE FROM pipeline_digest_runs WHERE digest_id='dropped'",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
-    // What a digest consumed outlives its entry: only runs past any window go.
-    tx.execute(
-        "DELETE FROM pipeline_digest_consumed WHERE julianday(finished_at) < julianday(?1) - 14",
-        [now],
-    )
-    .map_err(|e| e.to_string())?;
+    if let Some(now) = crate::pipeline_digest::parse_time(now) {
+        crate::pipeline_digest::expire_runs(&tx, now)?;
+    }
     // A digest's investigation outlives its entry while its workstream
     // exists: the pipeline's next digests follow up in it (ADR 045).
     tx.execute(
@@ -277,9 +269,14 @@ mod tests {
             )
             .unwrap();
             db.execute(
-                "INSERT INTO pipeline_digest_runs (watch_id,run_id,run_number,result,branch,trigger_label,finished_at,digest_id,seen_at)
-                VALUES ('w',?3,'1','failed','main','S',?2,?1,?2)",
-                params![id, at, if read == 1 { 1 } else { 2 }],
+                "INSERT INTO pipeline_digest_runs (watch_id,run_id,run_number,result,branch,trigger_label,finished_at,seen_at)
+                VALUES ('w',?2,'1','failed','main','S',?1,?1)",
+                params![at, if read == 1 { 1 } else { 2 }],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO pipeline_digest_members (digest_id,watch_id,run_id,result) VALUES (?1,'w',?2,'failed')",
+                params![id, if read == 1 { 1 } else { 2 }],
             )
             .unwrap();
         }

@@ -85,8 +85,11 @@ workstreams agent call pipeline.event source=pr_event subject=<project id> title
 
 - What one check finds runs once, as one batch. Events arriving during a run,
   or while the thread is in another mode, wait and run as one batch; a key the
-  thread has seen is ignored. Starting a thread again with `pipeline.start`
-  replaces all its settings: change one with `pipeline.update_config`.
+  thread has seen is ignored. Starting a thread again with `pipeline.start` on
+  its own template changes what you give and keeps the rest, a pause included;
+  another template starts from its own defaults.
+- Pointed at another pipeline or repository, a thread skips the events that
+  still waited from the old one; `pipeline.get` lists them with the reason.
 - After the app was closed nothing is caught up, except a failure report whose
   time passed (once, at most the larger of 7 days and its period).
 - `config.limits`: `cap24h` (event-triggered runs in 24 hours; an event over

@@ -217,9 +217,16 @@ pub fn pipeline_start(
     }
     let has_trigger = template.trigger.is_some();
     let topic = template.topic.clone().filter(|t| !t.trim().is_empty());
-    let mut config = merge_config(&Config::new(template, inputs), params)?;
-    if let Some(saved) = pipelines::pipeline(context.db, &workstream).map_err(pipeline_error)? {
-        config.restore_secrets(&saved.config);
+    let saved = pipelines::pipeline(context.db, &workstream)
+        .map_err(pipeline_error)?
+        .map(|p| p.config);
+    let base = match &saved {
+        Some(saved) => saved.restarted(template, inputs),
+        None => Config::new(template, inputs),
+    };
+    let mut config = merge_config(&base, params)?;
+    if let Some(saved) = &saved {
+        config.restore_secrets(saved);
     }
     let frequency = frequency_param(params)?;
     let when = optional_str(params, "when").unwrap_or_else(|| {

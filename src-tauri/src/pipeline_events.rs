@@ -74,6 +74,9 @@ pub struct Delivery {
     /// Each event a thread had seen already, as (thread, dedup key).
     #[serde(skip)]
     pub seen: Vec<(String, String)>,
+    /// Threads with something new waiting, and the newest event's time.
+    #[serde(skip)]
+    waiting: Vec<(String, i64)>,
 }
 
 impl Delivery {
@@ -198,19 +201,20 @@ pub fn deliver_event(
         conn,
         session_root,
         std::slice::from_ref(event),
-        &|_| true,
+        &|_, _| true,
         notices,
     )
 }
 
-/// What a source checks a thread against before it takes an event: its
-/// mode or branches, for a source whose threads watch one subject in
-/// different ways (the ADO pipeline watch).
-pub type Accept<'a> = &'a dyn Fn(&pipelines::Pipeline) -> bool;
+/// What a source checks a thread against before it takes an event, for a
+/// source whose threads watch one subject in different ways (an ADO
+/// pipeline's mode and branches, a repository's roles).
+pub type Accept<'a> = &'a dyn Fn(&pipelines::Pipeline, &Event) -> bool;
 
 /// Routes events a poll found together: each goes to the subscribed threads
 /// `accept` takes, and then each thread that stored one starts one run with
-/// all of them when it can (two failures in one poll are one batch).
+/// all of them when it can (two failures in one poll are one batch). A source
+/// with state of its own queues them with it instead (`queue_batch`).
 pub fn deliver_batch_to(
     conn: &Connection,
     session_root: &Path,
@@ -218,8 +222,21 @@ pub fn deliver_batch_to(
     accept: Accept<'_>,
     notices: &mut Vec<Notice>,
 ) -> Result<Delivery, String> {
+    let mut delivery = crate::db::atomic(conn, || queue_batch(conn, events, accept))?;
+    start_queued(conn, session_root, &mut delivery, notices);
+    Ok(delivery)
+}
+
+/// Stores events in their threads' queues, starting nothing. A source calls
+/// this in the transaction that saves what it saw and what the Inbox shows of
+/// it, so the app closing in between loses or doubles nothing, and
+/// `start_queued` once that is committed.
+pub fn queue_batch(
+    conn: &Connection,
+    events: &[Event],
+    accept: Accept<'_>,
+) -> Result<Delivery, String> {
     let mut delivery = Delivery::default();
-    let mut stored_in: Vec<(String, i64)> = vec![];
     for event in events {
         if !templates::EVENT_SOURCES.contains(&event.source.as_str()) {
             return Err(format!(
@@ -235,7 +252,7 @@ pub fn deliver_batch_to(
         let kind = event.payload.get("kind").and_then(Value::as_str);
         for workstream in subscribers(conn, &event.source, &subject)? {
             let config = pipelines::pipeline(conn, &workstream)?;
-            if !config.as_ref().is_some_and(accept) {
+            if !config.as_ref().is_some_and(|p| accept(p, event)) {
                 continue;
             }
             if let Some(kind) = kind {
@@ -271,21 +288,36 @@ pub fn deliver_batch_to(
             if !delivery.queued.contains(&workstream) {
                 delivery.queued.push(workstream.clone());
             }
-            match stored_in.iter_mut().find(|(w, _)| *w == workstream) {
+            match delivery.waiting.iter_mut().find(|(w, _)| *w == workstream) {
                 Some((_, at)) => *at = (*at).max(event.at),
-                None => stored_in.push((workstream, event.at)),
+                None => delivery.waiting.push((workstream, event.at)),
             }
         }
     }
-    for (workstream, at) in stored_in {
-        let before = skipped_count(conn, &workstream)?;
-        match drain(conn, session_root, &workstream, at, notices)? {
-            Some(run) => delivery.started.push(run),
-            None if skipped_count(conn, &workstream)? > before => delivery.skipped.push(workstream),
-            None => {}
+    Ok(delivery)
+}
+
+/// Starts a run for each thread that just queued something, when it can. One
+/// that can't be started now stays queued: the scheduler's next pass, or the
+/// next start of the app, takes it (`drain_all`).
+pub fn start_queued(
+    conn: &Connection,
+    session_root: &Path,
+    delivery: &mut Delivery,
+    notices: &mut Vec<Notice>,
+) {
+    for (workstream, at) in std::mem::take(&mut delivery.waiting) {
+        let started = skipped_count(conn, &workstream).and_then(|before| {
+            let run = drain(conn, session_root, &workstream, at, notices)?;
+            Ok((run, skipped_count(conn, &workstream)? > before))
+        });
+        match started {
+            Ok((Some(run), _)) => delivery.started.push(run),
+            Ok((None, true)) => delivery.skipped.push(workstream),
+            Ok((None, false)) => {}
+            Err(error) => eprintln!("[pipeline] {workstream}'s events wait: {error}"),
         }
     }
-    Ok(delivery)
 }
 
 fn skipped_count(conn: &Connection, workstream: &str) -> Result<i64, String> {
@@ -312,6 +344,39 @@ fn skip_queued(conn: &Connection, workstream: &str, reason: &str, now: i64) -> R
     Ok(())
 }
 
+/// What an event is about, as its thread names it: a repository by its name.
+fn subject_name(conn: &Connection, subject: &str) -> String {
+    conn.query_row("SELECT name FROM projects WHERE id = ?1", [subject], |r| {
+        r.get(0)
+    })
+    .unwrap_or_else(|_| subject.to_string())
+}
+
+/// A thread's trigger changed: what still waits from what it watched before
+/// is recorded as skipped, so it never runs as if it were about the new one.
+pub fn skip_other_subjects(
+    conn: &Connection,
+    workstream: &str,
+    trigger: &templates::EventTrigger,
+) -> Result<(), String> {
+    for event in queued(conn, workstream)? {
+        if event.source == trigger.source && event.subject == trigger.subject {
+            continue;
+        }
+        let reason = format!(
+            "Skipped: this thread now watches {}, and this was about {}.",
+            subject_name(conn, &trigger.subject),
+            subject_name(conn, &event.subject)
+        );
+        conn.execute(
+            "UPDATE monitor_events SET skipped = ?2 WHERE id = ?1",
+            params![event.id, reason],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Starts a run with every queued event of a thread when it can: idle, in
 /// Pipeline mode, not archived or paused, and under its 24-hour cap (over it,
 /// the queue is recorded as skipped). Returns the run it started.
@@ -322,15 +387,25 @@ pub fn drain(
     now: i64,
     notices: &mut Vec<Notice>,
 ) -> Result<Option<String>, String> {
-    let waiting = queued(conn, workstream)?;
+    let mut waiting = queued(conn, workstream)?;
     if waiting.is_empty() {
         return Ok(None);
     }
     let Some(p) = pipelines::pipeline(conn, workstream)? else {
         return Ok(None);
     };
-    if p.config.trigger.is_none() {
+    let Some(trigger) = &p.config.trigger else {
         return Ok(None);
+    };
+    if waiting
+        .iter()
+        .any(|e| e.source != trigger.source || e.subject != trigger.subject)
+    {
+        skip_other_subjects(conn, workstream, trigger)?;
+        waiting = queued(conn, workstream)?;
+        if waiting.is_empty() {
+            return Ok(None);
+        }
     }
     let limits = p.config.limits_in_force().unwrap_or_default();
     if runs_in_window(conn, workstream, now)? >= limits.cap_24h {
@@ -504,7 +579,8 @@ fn horizon(event: &StoredEvent, completed_prs: &HashSet<String>) -> Horizon {
 
 /// Drops the handled events (their run over, or skipped) older than
 /// [`KEEP_EVENTS_MS`] whose source can't deliver them again, so a thread
-/// never runs one twice. ADO lists a pipeline's newest runs whatever their
+/// never runs one twice, and that the 24-hour cap no longer counts (an event
+/// may have waited long before its run). ADO lists a pipeline's newest runs whatever their
 /// age, so pruning one also moves its thread's no-replay point
 /// (`ado_watchers.since`) past it. Returns how many went.
 pub fn prune(conn: &Connection, now: i64) -> Result<usize, String> {
@@ -513,11 +589,11 @@ pub fn prune(conn: &Connection, now: i64) -> Result<usize, String> {
     let old: Vec<StoredEvent> = tx
         .prepare(&format!(
             "SELECT {COLUMNS} FROM monitor_events
-             WHERE received_at < ?1 AND (skipped IS NOT NULL OR (run_id IS NOT NULL
+             WHERE received_at < ?1 AND COALESCE(run_started_at, 0) <= ?2 AND (skipped IS NOT NULL OR (run_id IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM pipeline_runs r
                                WHERE r.id = run_id AND r.status NOT IN ('done', 'stopped'))))"
         ))
-        .and_then(|mut s| s.query_map([cutoff], from_row)?.collect())
+        .and_then(|mut s| s.query_map([cutoff, now - DAY_MS], from_row)?.collect())
         .map_err(|e| e.to_string())?;
     if old.is_empty() {
         return Ok(0);

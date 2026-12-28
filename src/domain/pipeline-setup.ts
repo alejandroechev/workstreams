@@ -71,11 +71,23 @@ export function setupProblem(setup: PipelineSetup, entries: TemplateEntry[]): st
   return setup.when === "schedule" ? validateFrequency(setup.frequency) : null;
 }
 
-export function configOf(setup: PipelineSetup, entries: TemplateEntry[]): PipelineConfig {
+/**
+ * The settings a setup asks for. On the template the thread already has, only
+ * the inputs and when it runs change and every other setting stays (the name
+ * follows a new main input); another template starts from its own defaults.
+ */
+export function configOf(setup: PipelineSetup, entries: TemplateEntry[], previous?: PipelineConfig | null): PipelineConfig {
   const template = entries.find((e) => e.id === setup.templateId)?.template;
   if (!template) throw new Error("Choose a template.");
   const inputs = Object.fromEntries(template.inputs.map((i) => [i.id, (setup.inputs[i.id] ?? "").trim()]));
-  const config = defaultConfig(template, inputs);
+  const fresh = defaultConfig(template, inputs);
+  let config = fresh;
+  if (previous && previous.template.id === template.id) {
+    const main = mainInput(template);
+    const renamed = !!main && (previous.inputs[main.id] ?? "") !== (fresh.inputs[main.id] ?? "");
+    config = { ...previous, template: fresh.template, inputs: fresh.inputs, name: renamed ? fresh.name : previous.name, trigger: fresh.trigger };
+    delete config.batch;
+  }
   // Only "On an event" subscribes the thread to its template's events.
   if (setup.when !== "event") delete config.trigger;
   return config;
@@ -94,12 +106,7 @@ export interface SetupPort {
 export async function applySetup(port: SetupPort, workstreamId: string, setup: PipelineSetup, entries: TemplateEntry[], previous?: PipelineConfig | null): Promise<PipelineRun | null> {
   const problem = setupProblem(setup, entries);
   if (problem) throw new Error(problem);
-  let config = configOf(setup, entries);
-  // A monitor thread changed on the same template (a new key) keeps its mutes and thresholds.
-  if (previous && previous.template.id === config.template.id) {
-    if (previous.mutes) config = { ...config, mutes: previous.mutes };
-    if (previous.thresholds) config = { ...config, thresholds: previous.thresholds };
-  }
+  const config = configOf(setup, entries, previous);
   await port.configure(workstreamId, config, setup.when === "schedule" ? setup.frequency : null);
   // "On an event" waits for one: events start its runs.
   return setup.when === "now" ? port.start(workstreamId, config, setup.startAt) : null;

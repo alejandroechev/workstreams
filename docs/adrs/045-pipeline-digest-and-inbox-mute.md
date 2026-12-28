@@ -10,8 +10,10 @@ date: 2026-11-25
 
 **Partly superseded by [ADR 067](067-monitors-are-pipeline-threads.md)** (2026-12-28): a
 failure report goes to an **ADO pipeline watch** thread, on the schedule in that
-thread's inputs. **Mute all** still holds, and so do kept runs, the consumed
-ledger and the failing-step fetch cap.
+thread's inputs. The record of reported runs is per thread and outlives the 14
+days below (`ado_report_consumed` replaces `pipeline_digest_consumed`). **Mute
+all** still holds, and also silences a monitor thread's notices on the phone; so
+do kept runs and the failing-step fetch cap.
 
 Accepted (2026-11-25). Amends [ADR 038](038-pipeline-notifications.md) (a new
 pipeline mode, digest entries, batch investigations) and adds an Inbox-wide

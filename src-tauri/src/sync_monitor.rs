@@ -373,7 +373,7 @@ pub struct Applied {
     pub started: Vec<String>,
 }
 
-/// Replaces the open problems, and delivers a check's new alerts, as one batch,
+/// Replaces the open problems, and in the same transaction delivers a check's new alerts, as one batch,
 /// to the Sync server thread, each as a `sync_problem` event (its id is the dedup key, so applying
 /// twice is harmless), where the thread's Notify step posts it. A kind muted
 /// in the thread's settings delivers nothing; while the Inbox is muted
@@ -385,24 +385,11 @@ pub fn apply(
     new_events: &[Event],
     notices: &mut Vec<Notice>,
 ) -> Result<Applied, String> {
-    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM sync_problems", [])
-        .map_err(|e| e.to_string())?;
-    for p in open {
-        tx.execute(
-            "INSERT INTO sync_problems (kind, severity, started_at, message, hint) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![p.kind, p.severity, p.started_at, p.message, p.hint],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    tx.commit().map_err(|e| e.to_string())?;
-    let mut applied = Applied::default();
     // Mute all drops sync alerts like every other Inbox source (ADR 045).
-    if crate::inbox_mute::is_muted(db)? {
-        return Ok(applied);
-    }
+    let muted = crate::inbox_mute::is_muted(db)?;
     let found: Vec<crate::pipeline_events::Event> = new_events
         .iter()
+        .filter(|_| !muted)
         .map(|e| crate::pipeline_events::Event {
             source: SOURCE.into(),
             subject: SUBJECT.into(),
@@ -412,15 +399,27 @@ pub fn apply(
             at: e.at,
         })
         .collect();
-    let delivery =
-        crate::pipeline_events::deliver_batch_to(db, session_root, &found, &|_| true, notices)?;
-    applied.delivered = new_events
-        .iter()
-        .filter(|e| delivery.accepted(e.id.trim()))
-        .map(|e| e.id.clone())
-        .collect();
-    applied.started = delivery.started;
-    Ok(applied)
+    let mut delivery = crate::db::atomic(db, || {
+        db.execute("DELETE FROM sync_problems", [])
+            .map_err(|e| e.to_string())?;
+        for p in open {
+            db.execute(
+                "INSERT INTO sync_problems (kind, severity, started_at, message, hint) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![p.kind, p.severity, p.started_at, p.message, p.hint],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        crate::pipeline_events::queue_batch(db, &found, &|_, _| true)
+    })?;
+    crate::pipeline_events::start_queued(db, session_root, &mut delivery, notices);
+    Ok(Applied {
+        delivered: new_events
+            .iter()
+            .filter(|e| delivery.accepted(e.id.trim()))
+            .map(|e| e.id.clone())
+            .collect(),
+        started: delivery.started,
+    })
 }
 
 /// Marks an alert recorded before the monitor became a thread read or unread
@@ -692,6 +691,30 @@ mod tests {
         let runs = crate::pipelines::list(&db, Some("sync")).unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].config.batch.len(), 2);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A check's problems and its alerts are kept together or not at all: a
+    /// problem recorded without its alert would never be announced.
+    #[test]
+    fn a_check_that_fails_to_queue_its_alerts_keeps_none_of_its_problems() {
+        let db = db();
+        let root = root();
+        sync_thread(&db, "sync", "");
+        let cpu = Problem {
+            kind: "cpu".into(),
+            severity: "critical".into(),
+            started_at: 5,
+            message: "m".into(),
+            hint: "h".into(),
+        };
+        db.execute_batch("CREATE TRIGGER boom BEFORE INSERT ON monitor_events BEGIN SELECT RAISE(ABORT, 'closed'); END;").unwrap();
+        let open = std::slice::from_ref(&cpu);
+        apply(&db, &root, open, &[started("cpu", 5)], &mut vec![]).unwrap_err();
+        assert!(problems(&db).unwrap().is_empty());
+        db.execute_batch("DROP TRIGGER boom").unwrap();
+        let again = apply(&db, &root, open, &[started("cpu", 7)], &mut vec![]).unwrap();
+        assert_eq!(again.delivered, ["cpu-7-started"]);
         std::fs::remove_dir_all(&root).ok();
     }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { applySetup, chooseTemplate, configOf, defaultSetup, setupProblem, usableTemplates, whenChoices, withMainInput } from "../pipeline-setup";
-import { BUILTIN_TEMPLATES, type TemplateEntry } from "../pipelines";
+import { BUILTIN_TEMPLATES, type PipelineConfig, type TemplateEntry } from "../pipelines";
 
 const entries: TemplateEntry[] = [
   ...BUILTIN_TEMPLATES.map((t) => ({ id: t.id, name: t.name, builtin: true, path: null, template: t, errors: [] })),
@@ -77,5 +77,23 @@ describe("changing a monitor thread", () => {
     const other = port();
     await applySetup(other, "w", { ...defaultSetup({ prompt: "Go" }), when: "manual" }, entries, previous);
     expect(other.configure).toHaveBeenCalledWith("w", expect.not.objectContaining({ mutes: expect.anything() }), null);
+  });
+
+  it("changes only the inputs and when it runs on the same template: every other setting stays", async () => {
+    const watch = chooseTemplate(defaultSetup({ pipeline: "https://dev.azure.com/o/p/_build?definitionId=3" }), entries, "ado-pipeline-watch");
+    const previous: PipelineConfig = {
+      ...configOf(watch, entries), phone: "none", model: "gpt-6-sol", stepModels: { triage: "gpt-6-luna" }, agentMayAsk: false, skip: { notify: true },
+      limits: { cap24h: 3, timeoutMinutes: 5, keepRuns: 2 }, stepNotify: { triage: { when: "always" } }, mutes: { x: 9 },
+    };
+    const p = port();
+    await applySetup(p, "w", { ...watch, inputs: { ...watch.inputs, pipeline: "https://dev.azure.com/o/p/_build?definitionId=4" } }, entries, previous);
+    expect(p.configure).toHaveBeenCalledWith("w", { ...previous, inputs: { ...previous.inputs, pipeline: "https://dev.azure.com/o/p/_build?definitionId=4" }, trigger: { source: "ado_run_failed", subject: "o/p/4" } }, null);
+  });
+
+  it("names the run after a new main input, and keeps the name otherwise", () => {
+    const task = defaultSetup({ prompt: "Write the notes" });
+    const previous = { ...configOf(task, entries), name: "my-notes" };
+    expect(configOf(task, entries, previous).name).toBe("my-notes");
+    expect(configOf({ ...task, inputs: { prompt: "Another thing" } }, entries, previous).name).toBe("another-thing");
   });
 });
