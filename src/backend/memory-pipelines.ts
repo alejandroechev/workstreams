@@ -173,6 +173,8 @@ export class MemoryPipelines implements PipelinesPort {
   private nextPid = 50_000;
   private lastTick: number | null = null;
   private monitorEvents: StoredMonitorEvent[] = [];
+  /** When event runs started; outlives the runs `trimRuns` deletes. */
+  private eventRunStarts: { workstreamId: string; at: number }[] = [];
   private eventSeq = 0;
   delayMs = 20;
   /** The length of a minute for step timeouts, so tests can hit one. */
@@ -332,7 +334,7 @@ export class MemoryPipelines implements PipelinesPort {
   }
 
   private runsInWindow(workstreamId: string, now: number): number {
-    return [...this.runsById.values()].filter((r) => r.workstreamId === workstreamId && r.trigger === "event" && r.createdAt > now - DAY_MS && r.createdAt <= now).length;
+    return this.eventRunStarts.filter((r) => r.workstreamId === workstreamId && r.at > now - DAY_MS && r.at <= now).length;
   }
 
   private skipQueued(workstreamId: string, reason: string, now: number): void {
@@ -581,6 +583,7 @@ export class MemoryPipelines implements PipelinesPort {
       engine: started.state, status: started.state.status, createdAt: now, updatedAt: now,
     };
     this.runsById.set(run.id, run);
+    if (trigger === "event") this.eventRunStarts.push({ workstreamId, at: now });
     const events = config.batch?.length ?? 0;
     const why = trigger === "schedule" ? " on its schedule" : trigger === "event" ? ` for ${events} event${events === 1 ? "" : "s"}` : "";
     this.log(run.id, first, "config", `Started “${config.template.name}” in ${run.directory}${why}.`);
@@ -717,11 +720,22 @@ export class MemoryPipelines implements PipelinesPort {
     return run.id;
   }
 
-  /** As the app starting: a run left mid-step stops at a failure gate. */
+  /** As the app closed and started again: runs left under way are settled, then the scheduler's first pass. */
+  async restart(now: number = Date.now()): Promise<string[]> {
+    await this.interruptAll();
+    return this.tick(now, null);
+  }
+
+  /** As the app starting: a run left mid-step stops at a failure gate; an event run between turns goes on. */
   async interruptAll(): Promise<void> {
     for (const run of this.runsById.values()) {
       if (!run.engine.running && run.engine.status !== "running") continue;
-      this.pending.delete(run.id);
+      if (!run.engine.running && run.trigger === "event") {
+        this.kick(run.id);
+        continue;
+      }
+      // A turn that never answers leaves nothing driving its run.
+      if (this.pending.delete(run.id)) this.driving.delete(run.id);
       const result = interrupt(run.engine, run.config);
       if (result.effects.length === 0) continue;
       run.engine = result.state;

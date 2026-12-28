@@ -32,7 +32,7 @@ import {
   type KeptRun,
   type PipelineDigest,
 } from "../domain/pipeline-digest";
-import { digestRunItemId, type InboxMuteState } from "../domain/inbox-mute";
+import { type InboxMuteState } from "../domain/inbox-mute";
 import type { TriageEntry } from "../domain/pipeline-triage";
 import { untrusted } from "../domain/pipeline-investigate";
 import type { PipelineRun, Spawn } from "../domain/pipeline-engine";
@@ -322,11 +322,10 @@ export class MemoryBackend implements Backend {
       pipeline_items: [...this.pipelineItems]
         .map((item) => {
           const state = [...this.adoStates.values()].find((s) => s.id === item.pipeline_id);
-          const investigation = this.investigations.get(item.id);
           return {
             ...item,
             repo: state ? pipelineRepoLabel(state.adoRepo, [...this.projects.values()]) : null,
-            investigation: investigation && this.workstreams.has(investigation.workstream_id) ? investigation.workstream_id : null,
+            investigation: null,
           };
         })
         .sort((a, b) => compareTimes(b.finished_at, a.finished_at) || b.run_id - a.run_id),
@@ -434,8 +433,6 @@ export class MemoryBackend implements Backend {
   }
   setSyncHealth(health: "ok" | "slow" | "down"): void { this.syncServer.health = health; }
   setSyncVitals(vitals: SyncVitals | null): void { this.syncServer.vitals = vitals; }
-  /** Stored checks, as if made earlier (for the panel's history). */
-  seedSyncChecks(checks: SyncCheck[]): void { this.syncStore.checks = structuredClone(checks); }
   /** Desktop notifications shown so far. */
   syncNotifications(): SyncEvent[] { return structuredClone(this.syncNotified); }
   planningOrphansFetchCount(): number { return this.planningOrphanFetches; }
@@ -565,19 +562,18 @@ export class MemoryBackend implements Backend {
     });
   }
 
-  /** As sync_monitor::apply: the problems saved, each new alert delivered to the Sync server thread. */
+  /** As sync_monitor::apply: the problems saved, a check's new alerts delivered to the Sync server thread as one batch. */
   async syncMonitorApply(problems: SyncProblem[], events: SyncEvent[], notify: SyncEvent[]): Promise<void> {
     this.syncStore.problems = structuredClone(problems);
     // Mute all drops sync alerts like every other Inbox source (ADR 045).
     if (this.isInboxMuted()) return;
-    const delivered = new Set<string>();
-    for (const e of events) {
-      const delivery = await this.memoryPipelines.deliverEvent({
-        source: "sync_problem", subject: "server", dedupKey: e.id, title: e.message,
-        payload: { kind: e.kind, event: e.event, detail: e.hint }, at: e.at,
-      });
-      if (delivery.queued.some((ws) => !delivery.skipped.includes(ws))) delivered.add(e.id);
-    }
+    const seen = (e: SyncEvent) => this.memoryPipelines.subscribers("sync_problem", "server").filter((ws) => this.memoryPipelines.hasEvent(ws, e.id));
+    const before = new Map(events.map((e) => [e.id, seen(e)]));
+    const delivery = await this.memoryPipelines.deliverBatch(events.map((e) => ({
+      source: "sync_problem", subject: "server", dedupKey: e.id, title: e.message,
+      payload: { kind: e.kind, event: e.event, detail: e.hint }, at: e.at,
+    })));
+    const delivered = new Set(events.filter((e) => seen(e).some((ws) => !before.get(e.id)!.includes(ws) && !delivery.skipped.includes(ws))).map((e) => e.id));
     // Only what a thread took is notified, so a repeat never alerts twice.
     this.syncNotified.push(...structuredClone(notify.filter((e) => delivered.has(e.id))));
   }
@@ -826,12 +822,6 @@ export class MemoryBackend implements Backend {
       .map(({ digest_id: _d, fetch_day: _f, ...run }) => run));
   }
   private stepsByRun = new Map<string, string | null>();
-  private timelineLog: number[] = [];
-  private timelineFailures = new Set<number>();
-  /** Run ids whose timeline was asked for, in order. */
-  timelineRequests(): number[] { return [...this.timelineLog]; }
-  /** Makes the next timeline request for this run fail, as a network error does. */
-  failNextTimeline(runId: number): void { this.timelineFailures.add(runId); }
   /** As pipeline_step_requests: `${state}|${day}` -> the distinct runs asked for that day. */
   private stepRequests = new Map<string, Set<number>>();
   /** As pipeline_digest::fetch_steps on a poll: one request per run waiting for its step. */
@@ -848,8 +838,6 @@ export class MemoryBackend implements Backend {
         if (!asked.has(run.run_id) && asked.size >= STEP_FETCHES_PER_DAY) break;
         asked.add(run.run_id);
         this.stepRequests.set(`${watchId}|${day}`, asked);
-        this.timelineLog.push(run.run_id);
-        if (this.timelineFailures.delete(run.run_id)) continue;
         Object.assign(run, { step: this.stepsByRun.get(`${watchId}:${run.run_id}`) ?? null, step_state: "fetched" });
       }
     }
@@ -897,10 +885,12 @@ export class MemoryBackend implements Backend {
         this.adoStates.set(subject, state);
       }
       if (mine.some((w) => w.mode === "failure_report")) state.digestSince ??= at;
-      else if (state.digestSince) {
-        state.digestSince = null;
-        this.dropUndigested(state.id);
-      }
+    }
+    // No report thread watching (another mode, paused, archived): no window.
+    for (const state of this.adoStates.values()) {
+      if (!state.digestSince || watchers.some((w) => w.subject === state.subject && w.mode === "failure_report")) continue;
+      state.digestSince = null;
+      this.dropUndigested(state.id);
     }
     for (const w of watchers) {
       const key = `${w.mode}|${w.branches}`;
@@ -1085,18 +1075,16 @@ export class MemoryBackend implements Backend {
         .filter((r) => r.digest_id === d.id && r.result === "failed")
         .sort((a, b) => compareTimes(b.finished_at, a.finished_at) || b.run_id - a.run_id)
         .map((r) => {
-          const investigation = this.investigations.get(digestRunItemId(d.id, r.run_id));
           return { run_id: r.run_id, run_number: r.run_number, branch: r.branch, trigger: r.trigger, finished_at: r.finished_at, commit: r.commit,
             url: adoRunUrl(state, r.run_id), step: r.step, step_state: r.step_state,
-            investigation: investigation && this.workstreams.has(investigation.workstream_id) ? investigation.workstream_id : null };
+            investigation: null };
         });
-      const investigation = this.investigations.get(d.id);
       return [{
         id: d.id, pipeline_id: d.watch_id, pipeline_name: state.name, project: state.project, organization: state.organization,
         repo: pipelineRepoLabel(state.adoRepo, [...this.projects.values()]), window_start: d.window_start, window_end: d.window_end,
         period: periodLabel(d.window_start, d.window_end), total: d.total, failed: d.failed,
         state: d.newest_result === "succeeded" ? "passed_since" as const : "still_failing" as const, runs, is_read: d.is_read, created_at: d.created_at,
-        investigation: investigation && this.workstreams.has(investigation.workstream_id) ? investigation.workstream_id : null,
+        investigation: null,
       }];
     });
   }
@@ -1140,30 +1128,42 @@ export class MemoryBackend implements Backend {
   private prEventsSeen = new Set<string>();
   private mutedSince: number | null = null;
   private muteIntervals: Array<{ start: number; end: number }> = [];
+  /** A PR poll that found one event. */
+  recordPrInboxEvent(item: PrInboxItem): Promise<void> {
+    return this.recordPrInboxEvents([item]);
+  }
   /**
-   * What a PR poll does with one observed event (E2E seam, `pr_inbox::publish`):
-   * found once per (PR, kind, summary), and dropped (still marked seen) while
-   * the Inbox is muted; otherwise delivered to the repo's PR reviews threads
-   * as a `pr_event`, and recorded in the Inbox when one took it (a thread
-   * whose settings mute it takes nothing). Its Notify step tells the phone.
+   * What a PR poll does with the events it finds (E2E seam, `pr_inbox::publish`):
+   * each is found once per (PR, kind, summary), and dropped (still marked
+   * seen) while the Inbox is muted; the rest go to their repo's PR reviews
+   * threads as `pr_event`s, as one batch, and each is recorded in the Inbox
+   * when a thread took it (a thread whose settings mute it takes nothing).
+   * Its Notify step tells the phone.
    */
-  async recordPrInboxEvent(item: PrInboxItem): Promise<void> {
-    const key = `${item.project_id}|${item.pr_id}|${item.kind}|${item.summary}`;
-    if (!this.prThreads().some((t) => t.projectId === item.project_id)) return;
-    this.markPolled(item.project_id);
-    this.prInbox.polled.get(item.project_id)!.last_checked = new Date().toISOString();
-    if (this.prEventsSeen.has(key)) return;
-    this.prEventsSeen.add(key);
-    if (this.isInboxMuted()) return;
-    // As was_muted_at: an event timed inside a past mute is dropped whenever it is seen.
-    const at = Date.parse(item.discovered_at);
-    if (this.muteIntervals.some((m) => at >= m.start && at <= m.end)) return;
-    const delivery = await this.memoryPipelines.deliverEvent({
-      source: "pr_event", subject: item.project_id, dedupKey: key, title: `PR #${item.pr_id} ${item.title}`,
+  async recordPrInboxEvents(items: PrInboxItem[]): Promise<void> {
+    const key = (item: PrInboxItem) => `${item.project_id}|${item.pr_id}|${item.kind}|${item.summary}`;
+    const found: PrInboxItem[] = [];
+    for (const item of items) {
+      if (!this.prThreads().some((t) => t.projectId === item.project_id)) continue;
+      this.markPolled(item.project_id);
+      this.prInbox.polled.get(item.project_id)!.last_checked = new Date().toISOString();
+      if (this.prEventsSeen.has(key(item))) continue;
+      this.prEventsSeen.add(key(item));
+      if (this.isInboxMuted()) continue;
+      // As was_muted_at: an event timed inside a past mute is dropped whenever it is seen.
+      const at = Date.parse(item.discovered_at);
+      if (this.muteIntervals.some((m) => at >= m.start && at <= m.end)) continue;
+      found.push(item);
+    }
+    if (found.length === 0) return;
+    await this.memoryPipelines.deliverBatch(found.map((item) => ({
+      source: "pr_event", subject: item.project_id, dedupKey: key(item), title: `PR #${item.pr_id} ${item.title}`,
       payload: { kind: prMuteKey(item), event: item.kind, pr: item.pr_id, detail: item.summary, url: item.url }, at: Date.now(),
-    });
-    if (delivery.queued.length === 0 && delivery.duplicates.length === 0) return;
-    if (!this.prInbox.items.some((i) => i.id === item.id)) this.prInbox.items.unshift(structuredClone(item));
+    })));
+    for (const item of found) {
+      if (!this.prRepoThreads(item.project_id).some((t) => this.memoryPipelines.hasEvent(t.workstreamId, key(item)))) continue;
+      if (!this.prInbox.items.some((i) => i.id === item.id)) this.prInbox.items.unshift(structuredClone(item));
+    }
   }
   private unmuteInboxNow(effective: Date = this.digestClock()): void {
     const was = this.inboxMute.muted;
@@ -1340,12 +1340,6 @@ export class MemoryBackend implements Backend {
     this.adoWorktreeStates.set(ws.id, "clean");
     return { cwd: path, log: state === "behind" ? `Brought the worktree to origin/${base}'s tip.` : `The worktree is at origin/${base}'s tip.` };
   }
-
-  // ── Pipeline investigations made before triage (ADR 038, ADR 045): only read now ──
-  /** An entry's investigation workstream, by notification, report or `drun:<report>:<run>` id. */
-  private investigations = new Map<string, { workstream_id: string }>();
-  /** An investigation made before the upgrade (E2E seam): the entry links to its workstream. */
-  seedInvestigation(eventId: string, workstreamId: string): void { this.investigations.set(eventId, { workstream_id: workstreamId }); }
 
   /** Sets a repo's git remote, as the native side detects it from the folder. */
   setProjectRemote(id: string, remote: string | null): void {

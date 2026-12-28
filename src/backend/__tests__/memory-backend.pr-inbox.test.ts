@@ -62,6 +62,16 @@ describe("PR inbox offline backend, through PR reviews threads", () => {
     expect(backend.pipelines().spawnLog()).toEqual([]);
   });
 
+  it("AT-13: the events one poll finds run as one batch", async () => {
+    const backend = new MemoryBackend();
+    const r = await repo(backend, "repo");
+    const thread = await backend.startPrReviewsThread(r.id);
+    await backend.recordPrInboxEvents([event("a", r.id), event("again", r.id), event("b", r.id, { summary: "Ana commented: another" })]);
+    const runs = await backend.pipelines().runs(thread);
+    expect(runs.map((x) => x.config.batch?.length)).toEqual([2]);
+    expect((await backend.getPrInbox()).items.map((i) => i.id).sort()).toEqual(["a", "b"]);
+  });
+
   it("Stop tracking mutes events like one in its repo's thread, reading the matching ones", async () => {
     const backend = new MemoryBackend();
     const r = await repo(backend, "repo");

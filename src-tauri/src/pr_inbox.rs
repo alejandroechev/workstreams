@@ -463,6 +463,18 @@ pub struct Found {
 }
 
 impl Found {
+    /// The event's retention key, which a thread dedups on.
+    pub fn key(&self) -> String {
+        crate::inbox_retention::pr_key(
+            &self.project_id,
+            &self.source,
+            &self.identity,
+            self.pr_id,
+            &self.kind,
+            &self.dedupe_key,
+        )
+    }
+
     /// What a thread's mute matches it on: `kind:subject[:outcome]`.
     pub fn mute_key(&self) -> String {
         mute_key(&self.kind, &self.subject, &self.outcome)
@@ -550,8 +562,8 @@ fn record_event_read(
     Ok(())
 }
 
-/// Hands each event a poll found to its repo's PR reviews threads as a
-/// `pr_event` (the key a thread dedups on is the event's retention key), and
+/// Hands the events a poll found, as one batch, to their repo's PR reviews
+/// threads, each as a `pr_event` (the key a thread dedups on is the event's retention key), and
 /// records it in the Inbox's Pull requests section when a thread took it: a
 /// thread whose settings mute it (`kind:subject:outcome`, see [`mute_key`])
 /// takes nothing, and nothing is recorded. The thread's Notify step tells
@@ -562,38 +574,26 @@ pub fn publish(
     found: &[Found],
     notices: &mut Vec<crate::pipelines::Notice>,
 ) -> Result<Vec<String>, String> {
-    let mut started = vec![];
-    for f in found {
-        let delivery = crate::pipeline_events::deliver_event(
-            db,
-            session_root,
-            &crate::pipeline_events::Event {
-                source: SOURCE.into(),
-                subject: f.project_id.clone(),
-                dedup_key: crate::inbox_retention::pr_key(
-                    &f.project_id,
-                    &f.source,
-                    &f.identity,
-                    f.pr_id,
-                    &f.kind,
-                    &f.dedupe_key,
-                ),
-                title: format!("PR #{} {}", f.pr_id, f.title),
-                payload: serde_json::json!({
-                    "kind": f.mute_key(),
-                    "event": f.kind,
-                    "pr": f.pr_id,
-                    "detail": f.summary,
-                    "url": f.url,
-                }),
-                at: crate::pipelines::now_ms(),
-            },
-            notices,
-        )?;
-        started.extend(delivery.started);
-        if delivery.queued.is_empty() && delivery.duplicates.is_empty() {
-            continue;
-        }
+    let events: Vec<crate::pipeline_events::Event> = found
+        .iter()
+        .map(|f| crate::pipeline_events::Event {
+            source: SOURCE.into(),
+            subject: f.project_id.clone(),
+            dedup_key: f.key(),
+            title: format!("PR #{} {}", f.pr_id, f.title),
+            payload: serde_json::json!({
+                "kind": f.mute_key(),
+                "event": f.kind,
+                "pr": f.pr_id,
+                "detail": f.summary,
+                "url": f.url,
+            }),
+            at: crate::pipelines::now_ms(),
+        })
+        .collect();
+    let delivery =
+        crate::pipeline_events::deliver_batch_to(db, session_root, &events, &|_| true, notices)?;
+    for f in found.iter().filter(|f| delivery.has(f.key().trim())) {
         db.execute(
             "INSERT INTO pr_inbox_events
             (id,project_id,source,identity,pr_id,kind,title,author,summary,url,created_at,dedupe_key,subject,outcome,is_read)
@@ -619,7 +619,7 @@ pub fn publish(
         .map_err(|e| e.to_string())?;
         notices.push(crate::pipelines::Notice::Inbox);
     }
-    Ok(started)
+    Ok(delivery.started)
 }
 
 /// A poll's result, end to end: the state it moves ([`apply_snapshot`]), then
@@ -3420,6 +3420,37 @@ mod tests {
         settle_gate(&mut db, &target, 5, "CI", "approved");
         assert_eq!(gates(&db), vec![5, 1], "new outcomes notify again");
         assert!(mute(&db, "missing").is_err());
+    }
+
+    /// AT-13: what the first poll after a start finds runs once, as one batch.
+    #[test]
+    fn the_events_one_poll_finds_run_as_one_batch_and_only_taken_ones_are_recorded() {
+        let mut db = db();
+        configure(&db, "p", WatchMode::Reviewer).unwrap();
+        let target = targets(&db).unwrap().remove(0);
+        apply(&mut db, &target, "me", &[]).unwrap();
+        let mut config = crate::pipelines::pipeline(&db, "thread-p")
+            .unwrap()
+            .unwrap()
+            .config;
+        config
+            .mutes
+            .insert("assigned:Muted".into(), crate::pipeline_templates::FOREVER);
+        crate::pipelines::set_config(&db, "thread-p", &config).unwrap();
+        let muted = WatchedPr {
+            author: "Muted".into(),
+            ..pr(3)
+        };
+        apply(&mut db, &target, "me", &[pr(1), pr(2), muted]).unwrap();
+        let runs = crate::pipelines::list(&db, Some("thread-p")).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].config.batch.len(), 2);
+        let mut recorded = kinds(&db);
+        recorded.sort();
+        assert_eq!(
+            recorded,
+            [("assigned".to_string(), 1), ("assigned".to_string(), 2)]
+        );
     }
 
     /// AT-8: each repo's thread mutes its own kinds; Mute all silences

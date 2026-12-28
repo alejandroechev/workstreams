@@ -10,12 +10,6 @@ import { countUnreadPrs, parseAdoRemote, type PrInboxItem } from "./pr-inbox";
 /** Whose runs notify: the repo's default branch (the default), or every branch. */
 export type BranchScope = "default" | "all";
 
-export const BRANCH_SCOPES: BranchScope[] = ["default", "all"];
-
-export function isBranchScope(value: string): value is BranchScope {
-  return (BRANCH_SCOPES as string[]).includes(value);
-}
-
 /** Without a known default branch, `main` and `master` count as default (as on the native side). */
 export function branchScopeIncludes(scope: BranchScope, branch: string, defaultBranch: string | null): boolean {
   if (scope === "all") return true;
@@ -39,12 +33,6 @@ export interface AdoRepoRef {
   kind: "azure" | "github";
   organization: string;
   project: string;
-  name: string;
-}
-
-/** A Workstreams repo a pipeline is linked to. */
-export interface RepoRef {
-  id: string;
   name: string;
 }
 

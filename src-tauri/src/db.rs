@@ -800,6 +800,7 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             payload_json TEXT NOT NULL DEFAULT '{}',
             received_at INTEGER NOT NULL,
             run_id TEXT,
+            run_started_at INTEGER,
             skipped TEXT,
             UNIQUE (workstream_id, dedup_key)
         );

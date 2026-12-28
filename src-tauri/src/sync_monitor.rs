@@ -373,8 +373,8 @@ pub struct Applied {
     pub started: Vec<String>,
 }
 
-/// Replaces the open problems, and delivers each new alert to the Sync server
-/// thread as a `sync_problem` event (its id is the dedup key, so applying
+/// Replaces the open problems, and delivers a check's new alerts, as one batch,
+/// to the Sync server thread, each as a `sync_problem` event (its id is the dedup key, so applying
 /// twice is harmless), where the thread's Notify step posts it. A kind muted
 /// in the thread's settings delivers nothing; while the Inbox is muted
 /// (ADR 045) nothing is delivered. The caller kicks the runs started.
@@ -401,29 +401,25 @@ pub fn apply(
     if crate::inbox_mute::is_muted(db)? {
         return Ok(applied);
     }
-    for e in new_events {
-        let delivery = crate::pipeline_events::deliver_event(
-            db,
-            session_root,
-            &crate::pipeline_events::Event {
-                source: SOURCE.into(),
-                subject: SUBJECT.into(),
-                dedup_key: e.id.clone(),
-                title: e.message.clone(),
-                payload: serde_json::json!({ "kind": e.kind, "event": e.event, "detail": e.hint }),
-                at: e.at,
-            },
-            notices,
-        )?;
-        applied.started.extend(delivery.started);
-        if delivery
-            .queued
-            .iter()
-            .any(|ws| !delivery.skipped.contains(ws))
-        {
-            applied.delivered.push(e.id.clone());
-        }
-    }
+    let found: Vec<crate::pipeline_events::Event> = new_events
+        .iter()
+        .map(|e| crate::pipeline_events::Event {
+            source: SOURCE.into(),
+            subject: SUBJECT.into(),
+            dedup_key: e.id.clone(),
+            title: e.message.clone(),
+            payload: serde_json::json!({ "kind": e.kind, "event": e.event, "detail": e.hint }),
+            at: e.at,
+        })
+        .collect();
+    let delivery =
+        crate::pipeline_events::deliver_batch_to(db, session_root, &found, &|_| true, notices)?;
+    applied.delivered = new_events
+        .iter()
+        .filter(|e| delivery.accepted(e.id.trim()))
+        .map(|e| e.id.clone())
+        .collect();
+    applied.started = delivery.started;
     Ok(applied)
 }
 
@@ -679,6 +675,23 @@ mod tests {
             1
         );
         assert!(problems(&db).unwrap().is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// AT-13: the problems the first check after a start finds run once, as one batch.
+    #[test]
+    fn the_problems_one_check_finds_run_as_one_batch_and_each_is_notified() {
+        let db = db();
+        let root = root();
+        sync_thread(&db, "sync", "");
+        mute(&db, "memory", 24, 0).unwrap();
+        let found = [started("cpu", 5), started("memory", 5), started("disk", 5)];
+        let applied = apply(&db, &root, &[], &found, &mut vec![]).unwrap();
+        assert_eq!(applied.delivered, ["cpu-5-started", "disk-5-started"]);
+        assert_eq!(applied.started.len(), 1);
+        let runs = crate::pipelines::list(&db, Some("sync")).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].config.batch.len(), 2);
         std::fs::remove_dir_all(&root).ok();
     }
 

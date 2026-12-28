@@ -19,7 +19,9 @@ pairing workstream" button of [ADR 051](051-pair-pilot.md). Builds on the
 headless runner of ADR 046, the topics and Start dialog of
 [ADR 063](063-topics-and-starting-workstreams.md), the agent CLI of
 [ADR 026](026-agent-driven-workstreams.md) and the phone companion of
-[ADR 033](033-phone-companion.md).
+[ADR 033](033-phone-companion.md). **Extended by**
+[ADR 067](067-monitors-are-pipeline-threads.md) (events and monitors; see the
+update at the end).
 
 ## Context
 
@@ -179,67 +181,24 @@ grill, spec, acceptance tests, plan and its graph.
   another tile holds it, and switching waits for the session to be free.
 - Users with feature runs, schedules or loops lose them (there were none in
   use); the backup keeps the rows.
-- Pipelines have no events beyond time yet (PR comments, CI failures, phone
-  messages): that is the monitoring mode left for later.
+- Pipelines had no events beyond time when this was accepted; ADR 067 added
+  them.
 
-## Update: events, notify-when, Notify steps and limits (monitors, Phase 1)
+## Update (2026-12-28): events, notify-when, Notify steps and limits
 
-The monitors-as-pipelines feature (`files/features/monitors-as-pipelines/`,
-to be recorded in ADR 067) extends this ADR's engine without changing how
-One task and Feature run:
+[ADR 067](067-monitors-are-pipeline-threads.md) makes the app's monitors
+Pipeline threads and extends this ADR's engine, without changing how One task
+and Feature run:
 
-- A template may declare `trigger: {event, subject}` (`sync_problem`,
-  `pr_event`, `ado_run_failed`) and a `topic`. A thread whose settings run
-  **On an event** (`config.trigger`) subscribes to that source and subject;
-  `pipeline_events::deliver_event` (the router the native pollers call)
-  queues each event in `monitor_events` (deduplicated per thread) and starts
-  a run with every queued event as `config.batch` (`{{events}}`,
-  `{{event_count}}`) when the thread is idle, in Pipeline mode and under its
-  cap; otherwise the events wait for the run's end or the switch back.
-- A prompt step may set `notify: always | never | marker` (`notify_marker`,
-  `quiet_marker`, `level`); a **notify** step posts `text` with no Copilot
-  turn; a step may run only when an input has a value (`when_input`). When any
-  step notifies, the run's end posts nothing more.
-- `config.limits` (`cap24h`, `timeoutMinutes`, `keepRuns`; defaults 10, 60,
-  10 for event threads) cap event-triggered runs in 24 hours (an event over it
-  is recorded as skipped with the reason), stop a step at the timeout, and
-  trim old runs.
-- Phase 2 (sync server): a monitor thread's settings gain `mutes` (event
-  kind → muted until; an event whose `payload.kind` is muted is not delivered
-  to that thread, `Delivery.muted`) and `thresholds` (read by its source). A
-  template input marked `secret` (the monitor key) reads `••••••` in the agent
-  CLI's output, and a masked value written back keeps the saved one. The sync
-  monitor's settings are migrated into a Sync server thread on first start,
-  after a `<db>.before-monitors.bak` backup shared by the later sources
-  (`monitor_migration.rs`).
-- Phase 3 (PR reviews): a mute key covers its kind and every kind under it,
-  part by part, whatever the case (`vote` covers `vote:Ana:10`); a mute with
-  no end is `FOREVER` (9999-12-31, safe in JavaScript). A Notify step can say
-  `inbox: false`: it tells the phone only, because its events' source keeps
-  their Inbox entries (the PR reviews template, whose events stay in the
-  Inbox's Pull requests view). A template can set a new thread's `phone`
-  (none, finish or every; default every): PR reviews says `none`, since PR
-  events never went to the phone. The PR reviews template gains a `watch`
-  input (reviewer, author, both). `pr_inbox` polls the repos PR reviews threads
-  watch and records an event only when a thread took it; the PR inbox's repos
-  are migrated into threads working in the repository itself, with the old
-  global mutes in each and phone notices off.
-- Phase 4 (ADO pipelines and triage): `ado_monitor.rs` reads the pipelines
-  watched from ADO pipeline watch threads (`ado_watchers` keeps each thread's
-  no-replay point; `pipeline_watches` became the state-only `ado_pipelines`).
-  `pipeline_inbox` polls each watched pipeline once and delivers one
-  `ado_run_failed` event per failed run, the runs of one poll as one batch
-  (`pipeline_events::deliver_batch_to`). In failure-report mode,
-  `pipeline_digest` builds the report on the thread's `schedule` input (an
-  input kind validated like ADR 047 schedules) and delivers it as one event.
-  A prompt step may say `entry: triage`: its ISSUE or inconclusive answer
-  becomes the Inbox's triage entry (Fix in a new workstream = a branch-off
-  from the thread with the answer as its brief; Open thread). Before each
-  turn, a runtime `prepare` hook gives an ADO thread with a repo its own
-  long-lived worktree (made once, `monitor/<slug>`) and brings it to the
-  default branch's tip when clean, or notes in the prompt and log that it has
-  local changes. The Inbox keeps `pipeline_events`, `pipeline_digests` and
-  `pipeline_triages` as its views, written only for what a thread took. The
-  Pipelines dialog, the triage cap, the headless triages and the
-  `inbox.pipeline*` / `inbox.triage*` commands (now hints to `pipeline.*`)
-  are gone; old watches migrate into threads (`migrate_ado`).
+- a template may declare a `trigger` (an event source and subject), a `topic`
+  and a default `phone`; a thread then runs **On an event**, with the events
+  found together, or waiting, as one batch (`{{events}}`);
+- a prompt step may say when it notifies (always, never or by a marker) and a
+  **notify** step posts with no Copilot turn; a step may run only when an input
+  has a value (`when_input`);
+- a thread has limits (event runs in 24 hours, minutes a step, past runs kept),
+  mutes, thresholds and secret inputs;
+- at app start an event run left **between turns** goes on, while a turn cut off
+  still stops at a failure gate;
+- `pipeline.update_config` also changes a thread's saved settings
+  (`workstream=`).

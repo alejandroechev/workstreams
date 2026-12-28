@@ -1647,10 +1647,15 @@ mod tests {
         // Another database is another root, with its own lock.
         assert!(claim_runs_root(&b).unwrap().is_some());
         drop(first);
-        assert!(
-            claim_runs_root(&a).unwrap().is_some(),
-            "free again once released"
-        );
+        // A process another test is spawning holds a copy of the lock until it execs.
+        let freed = (0..100).any(|_| {
+            let claimed = claim_runs_root(&a).unwrap().is_some();
+            if !claimed {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            claimed
+        });
+        assert!(freed, "free again once released");
         std::fs::remove_dir_all(&base).ok();
     }
 

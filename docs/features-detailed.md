@@ -114,6 +114,59 @@ workstreams agent call planning.publish
 The draft commands change the same draft the view shows. See
 [ADR 039](adrs/039-ado-planning.md).
 
+## Monitor threads
+
+The app watches three things for you: Azure DevOps pipelines, pull requests and
+the shared sync server. Each watched pipeline, repository or server is a
+**thread**: a Pipeline workstream made from a built-in template (Start dialog →
+Pipeline), in the topic of its source.
+
+| Template | Topic | Watches | Details |
+| --- | --- | --- | --- |
+| ADO pipeline watch | ADO pipelines | One pipeline's failed runs, with triage if you want it | [Pipelines](#pipelines) |
+| PR reviews | PR reviews | One repository's pull requests | [Pull requests](#pull-requests) |
+| Sync server | Sync server | The sync server's problems | [below](#sync-server-monitoring) |
+
+The app checks each watched thing once every two minutes while it is open, and
+nothing that no thread watches. What one check finds runs the thread once, as one
+batch. Events that arrive while the thread runs, or while it is in Conversation
+or Pairing, wait and run as one batch afterwards. The notices land in the
+**Inbox**, your one feed.
+
+A thread's **Settings** hold everything about its monitor: whether it runs on
+events, when a step notifies, phone notices, mutes, thresholds (Sync server) and
+its **limits**: event-triggered runs in 24 hours (10; events over it are listed
+as skipped, with the reason), minutes a step may run (60) and past runs kept
+(10). **Pause events** stops it, **Change** edits its inputs, and its recent
+events are listed under its runs.
+
+**After Workstreams was closed**, nothing is caught up, with one exception:
+
+- What the first check finds runs once, as one batch, and so do events that were
+  waiting when you quit.
+- A **failure report** whose time passed is made once, covering at most the
+  larger of 7 days and its period.
+- Other schedules wait for their next time.
+- A Copilot turn that was cut off waits in its thread, and in the Inbox, for you
+  to press **Retry** or **Stop**. New events wait behind it.
+
+Handled events are forgotten after 30 days, except those the source could still
+report again.
+
+Agents manage monitors with the same `pipeline.*` commands as any pipeline:
+
+```sh
+workstreams agent call pipeline.start workstream="App PRs" template=pr-reviews inputs='{"repository":"<project id>"}'
+workstreams agent call pipeline.update_config workstream="App PRs" config='{"mutes":{"vote":253402300799999},"limits":{"cap24h":5}}'
+workstreams agent call pipeline.update_config workstream="App PRs" config='{"mutes":{"vote":null}}'   # null lifts it
+workstreams agent call pipeline.schedule workstream="App PRs" paused=true
+workstreams agent call pipeline.get workstream="App PRs"    # template, event source, inputs, limits, mutes, events
+workstreams agent call pipeline.list                        # threads (never-run monitors too) and runs
+workstreams agent help pipeline                             # the commands, from the app's own list
+```
+
+See [ADR 067](adrs/067-monitors-are-pipeline-threads.md).
+
 ## Sync server monitoring
 
 The shared sync server is watched by a **Sync server** thread: a Pipeline
@@ -150,7 +203,7 @@ workstreams agent call sync.mute kind=cpu hours=24   # in the thread's settings
 workstreams agent call pipeline.get workstream="Sync server"   # the key reads ••••••
 ```
 
-See [ADR 040](adrs/040-sync-server-monitoring.md).
+See [ADR 040](adrs/040-sync-server-monitoring.md) and [ADR 067](adrs/067-monitors-are-pipeline-threads.md).
 
 ## Inbox: pull requests and pipelines
 
@@ -200,7 +253,7 @@ count, any trigger, and only runs that finish after the thread started (or
 changed its mode or branches): nothing older is replayed. A pipeline whose
 check fails shows the error in the Inbox. A paused or archived thread watches
 nothing. See [ADR 038](adrs/038-pipeline-notifications.md) and
-[ADR 064](adrs/064-modes-and-pipelines.md) (Phase 4 update).
+[ADR 067](adrs/067-monitors-are-pipeline-threads.md).
 
 **Each batch of failures.** The failed runs of one poll are one event batch
 for the thread (`{{events}}`); runs arriving during a run wait and run as one
@@ -217,7 +270,7 @@ finish time, link and **failing step** (one ADO request per failed run, at
 most 20 per pipeline per day; later runs say "step not fetched"). No failures,
 no run. If Workstreams was closed at a slot, the report comes within a poll
 after the next start, covering the gap (at most the larger of 7 days and the
-period). With triage off, the report is posted to the Inbox as it is.
+period). A thread resumed after a pause starts a new window instead. With triage off, the report is posted to the Inbox as it is.
 
 #### Triage
 
@@ -281,7 +334,7 @@ settings (below).
 
 The PR part of the Inbox collects Azure DevOps pull request activity as a
 stream of events, grouped per pull request. A repository is watched by its
-**PR reviews thread** (monitors as pipelines): a Pipeline-mode workstream in the
+**PR reviews thread**: a Pipeline-mode workstream in the
 **PR reviews** topic, started from the **PR reviews** template with the
 repository and which pull requests to watch. Its settings hold its mutes, its
 phone notices and its limits; pausing it stops the polling of that repo. Each
@@ -366,12 +419,14 @@ where their job is done now.
 `inbox.list` includes each event's kind, summary and mute key (`subject`,
 `outcome`), notification URLs, read state, and per repo its connection error,
 last successful check and PR reviews thread (`workstream_id`).
-See [ADR 030](adrs/030-ado-pr-inbox.md) and [ADR 031](adrs/031-pr-inbox-event-stream.md).
+See [ADR 030](adrs/030-ado-pr-inbox.md),
+[ADR 031](adrs/031-pr-inbox-event-stream.md) and
+[ADR 067](adrs/067-monitors-are-pipeline-threads.md).
 
 On first start after the PR inbox became PR reviews threads, each repo the
 PR inbox watched became a thread named after the repo, working in the
-repository itself, with the old global mutes in every thread's settings and phone notices off
-(US-10). The poller's state moved to `pr_inbox_state`; what it had seen and
+repository itself, with the old global mutes in every thread's settings and
+phone notices off. The poller's state moved to `pr_inbox_state`; what it had seen and
 its baselines stayed, so nothing old is announced again. `pr_inbox_config`
 and `pr_inbox_mutes` were dropped after a backup
 (`<db>.before-monitors.bak`).

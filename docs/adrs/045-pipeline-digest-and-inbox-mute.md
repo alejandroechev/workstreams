@@ -8,7 +8,10 @@ date: 2026-11-25
 
 ## Status
 
-> **Being superseded by monitor threads (ADR 067, monitors as pipelines Phase 4): failure reports are scheduled runs of an ADO pipeline watch thread (its `schedule` input); Mute all is unchanged. See ADR 064's Phase 4 update.**
+**Partly superseded by [ADR 067](067-monitors-are-pipeline-threads.md)** (2026-12-28): a
+failure report goes to an **ADO pipeline watch** thread, on the schedule in that
+thread's inputs. **Mute all** still holds, and so do kept runs, the consumed
+ledger and the failing-step fetch cap.
 
 Accepted (2026-11-25). Amends [ADR 038](038-pipeline-notifications.md) (a new
 pipeline mode, digest entries, batch investigations) and adds an Inbox-wide

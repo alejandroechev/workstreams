@@ -1,9 +1,12 @@
 /**
- * Monitors as topics and threads, Phase 1 (the engine): AT-1..AT-6 of
+ * Monitors as topics and threads (ADR 067): AT-1..AT-6 of
  * files/features/monitors-as-pipelines/acceptance.md at the engine and UI
  * level, in the real app over the in-memory backend. Events come through
- * `MemoryPipelines.deliverEvent` (the router the native sources call in
- * later phases); triage turns run on its scripted fake Copilot.
+ * `MemoryPipelines.deliverEvent` (the router the native sources call);
+ * triage turns run on its scripted fake Copilot. The sources have their own
+ * specs: sync-monitor (AT-7), pr-inbox (AT-8, AT-12, AT-14), pipeline-inbox
+ * and pipeline-digest (AT-1, AT-9, AT-13) and pipeline-triage (AT-10); AT-11
+ * is monitor_migration.rs.
  */
 import { test, expect, type Page } from "@playwright/test";
 import { start, trackPageErrors } from "./pair-pilot-harness";

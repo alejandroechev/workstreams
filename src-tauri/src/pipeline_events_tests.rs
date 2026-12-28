@@ -303,6 +303,37 @@ fn a_thread_keeps_its_newest_runs_only() {
 }
 
 #[test]
+fn the_cap_counts_the_runs_that_were_trimmed() {
+    let conn = db();
+    let root = temp_root();
+    let mut config = thread(&conn, "x", "pr-reviews", &[("repository", "repo-1")]);
+    config.limits = Some(Limits {
+        cap_24h: 3,
+        timeout_minutes: 60,
+        keep_runs: 1,
+    });
+    pipelines::set_config(&conn, "x", &config).unwrap();
+    let send = |n: i64, at: i64| {
+        let delivery = deliver_event(
+            &conn,
+            &root,
+            &pr_event("repo-1", &format!("c{n}"), at),
+            &mut vec![],
+        )
+        .unwrap();
+        for run in &delivery.started {
+            finish(&conn, run);
+        }
+        delivery.started.len()
+    };
+    let started: Vec<usize> = (0..4).map(|n| send(n, T0 + n * HOUR)).collect();
+    assert_eq!(started, [1, 1, 1, 0]);
+    assert_eq!(send(4, T0 + 24 * HOUR), 1, "the first run left the window");
+    assert_eq!(runs(&conn, "x").len(), 1);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn paused_archived_and_unsubscribed_threads_get_nothing_and_a_bad_event_is_refused() {
     let conn = db();
     let root = temp_root();
@@ -715,4 +746,274 @@ fn a_kind_muted_in_a_thread_delivers_nothing_to_it() {
     )
     .unwrap();
     assert_eq!(later.queued, ["sync"], "the mute has ended");
+}
+
+// ── After the app was closed (US-12, AT-13) ──
+
+/// A Notify-only event run the app closed on before its step began: nothing
+/// was cut off, so it goes on at the next start and posts once.
+#[test]
+fn an_event_run_the_app_closed_on_between_turns_goes_on_at_the_next_start() {
+    let conn = db();
+    let root = temp_root();
+    thread(&conn, "sync", "sync-server", &[]);
+    let run = deliver_event(
+        &conn,
+        &root,
+        &sync_problem("cpu", "cpu-1-started", T0),
+        &mut vec![],
+    )
+    .unwrap()
+    .started
+    .remove(0);
+    assert!(pipelines::interrupt_stale(&conn).unwrap().is_empty());
+    assert_eq!(
+        pipelines::unfinished_events(&conn).unwrap(),
+        vec![run.clone()]
+    );
+    let launcher = Arc::new(Counting(Default::default()));
+    let (db, runtime) = runtime(
+        conn,
+        launcher,
+        Arc::new(periodic_runner::SystemClock),
+        root.clone(),
+    );
+    runtime.kick(&run);
+    assert_eq!(wait_until(&db, &runtime, &run, "done"), "done");
+    let conn = db.lock().unwrap();
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM agent_messages"), 1);
+    assert!(pipelines::unfinished_events(&conn).unwrap().is_empty());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// An agent turn the app closed on waits at a failure gate (ADR 064), and
+/// what arrives meanwhile waits behind it: one batch once it ends.
+#[test]
+fn a_turn_cut_off_by_closing_waits_for_the_user_and_later_events_queue_behind_it() {
+    let conn = db();
+    let root = temp_root();
+    thread(&conn, "x", "ado-pipeline-watch", &[("pipeline", X)]);
+    let first = deliver_event(
+        &conn,
+        &root,
+        &failed_run("contoso/app/11", 1, "main", T0),
+        &mut vec![],
+    )
+    .unwrap()
+    .started
+    .remove(0);
+    let mut run = pipelines::get(&conn, &first).unwrap().unwrap();
+    crate::pipeline_engine::advance(&mut run.engine, &run.config);
+    crate::pipeline_engine::begin_step(&mut run.engine, &run.config).unwrap();
+    pipelines::save(&conn, &mut run).unwrap();
+
+    assert_eq!(
+        pipelines::interrupt_stale(&conn).unwrap(),
+        vec![first.clone()]
+    );
+    assert!(pipelines::unfinished_events(&conn).unwrap().is_empty());
+    let found: Vec<Event> = [2, 3]
+        .iter()
+        .map(|n| failed_run("contoso/app/11", *n, "main", T0 + HOUR))
+        .collect();
+    let held = deliver_batch_to(&conn, &root, &found, &|_| true, &mut vec![]).unwrap();
+    assert!(held.started.is_empty());
+    finish(&conn, &first);
+    assert_eq!(
+        drain_all(&conn, &root, T0 + 2 * HOUR, &mut vec![])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(runs(&conn, "x")[0].config.batch.len(), 2);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Events still queued when the app closed run once, as one batch, on the
+/// scheduler's first pass.
+#[test]
+fn events_queued_when_the_app_closed_run_as_one_batch_on_the_first_pass() {
+    let conn = db();
+    let root = temp_root();
+    thread(&conn, "x", "ado-pipeline-watch", &[("pipeline", X)]);
+    conn.execute("UPDATE workstreams SET mode = 'conversation'", [])
+        .unwrap();
+    for n in 1..=2 {
+        deliver_event(
+            &conn,
+            &root,
+            &failed_run("contoso/app/11", n, "main", T0),
+            &mut vec![],
+        )
+        .unwrap();
+    }
+    conn.execute("UPDATE workstreams SET mode = 'pipeline'", [])
+        .unwrap();
+    let tick = |now: i64| {
+        crate::pipeline_schedule::tick(&conn, &root, now, None, &|_| false, &mut vec![]).unwrap()
+    };
+    assert_eq!(tick(T0 + 72 * HOUR).len(), 1);
+    assert!(tick(T0 + 73 * HOUR).is_empty());
+    assert_eq!(runs(&conn, "x")[0].config.batch.len(), 2);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+// ── Pruning ──
+
+const OLD: i64 = T0 - KEEP_EVENTS_MS - HOUR;
+
+fn keys(conn: &Connection, workstream: &str) -> Vec<String> {
+    let mut keys: Vec<String> = events(conn, workstream, 100)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.dedup_key)
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// Stores events for a thread, each handled by a run that is over.
+fn handled(conn: &Connection, root: &Path, events: &[Event]) {
+    let started = deliver_batch_to(conn, root, events, &|_| true, &mut vec![])
+        .unwrap()
+        .started;
+    for run in started {
+        finish(conn, &run);
+    }
+}
+
+fn ado_run(state: &str, id: u64, finished: &str, at: i64) -> Event {
+    Event {
+        source: "ado_run_failed".into(),
+        subject: X.into(),
+        dedup_key: crate::inbox_retention::pipeline_key(state, id, "failed"),
+        title: format!("Run {id} failed"),
+        payload: serde_json::json!({ "runId": id, "finishedAt": finished }),
+        at,
+    }
+}
+
+#[test]
+fn only_old_handled_events_are_pruned_never_queued_ones_or_those_of_a_run_under_way() {
+    let conn = db();
+    let root = temp_root();
+    thread(&conn, "sync", "sync-server", &[]);
+    let alert = |kind: &str, at: i64| {
+        let mut event = sync_problem(kind, &format!("{kind}-{at}-started"), at);
+        event.payload = serde_json::json!({ "kind": kind, "event": "started" });
+        event
+    };
+    handled(&conn, &root, &[alert("cpu", OLD), alert("cpu", T0)]);
+    let going = deliver_event(&conn, &root, &alert("disk", OLD), &mut vec![]).unwrap();
+    assert_eq!(going.started.len(), 1);
+    deliver_event(&conn, &root, &alert("memory", OLD), &mut vec![]).unwrap();
+    assert_eq!(prune(&conn, T0).unwrap(), 1);
+    assert_eq!(
+        keys(&conn, "sync"),
+        [
+            format!("cpu-{T0}-started"),
+            format!("disk-{OLD}-started"),
+            format!("memory-{OLD}-started")
+        ]
+    );
+    assert_eq!(queued(&conn, "sync").unwrap().len(), 1);
+    // A skipped event is handled too; the run over, its events go.
+    finish(&conn, &going.started[0]);
+    skip_queued(&conn, "sync", "Skipped.", T0).unwrap();
+    assert_eq!(prune(&conn, T0).unwrap(), 2);
+    assert_eq!(prune(&conn, T0).unwrap(), 0);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// ADO lists a pipeline's newest 50 runs whatever their age, so an old run is
+/// offered again on every poll: pruning moves the thread's no-replay point
+/// past it.
+#[test]
+fn a_pruned_ado_run_still_listed_by_ado_never_runs_again() {
+    use crate::ado_monitor::tests as ado;
+    let conn = ado::db();
+    let state = ado::watch(&conn, 1, "Weekly", crate::ado_monitor::Mode::Failures);
+    let ws = ado::thread_of(&conn, &state);
+    let listed = [
+        ado::run(7, "failed", "2026-03-02T10:00:00.1234567Z"),
+        ado::run(8, "failed", "2026-03-02T10:00:00.1234568Z"),
+    ];
+    for run in ado::apply(&conn, &state, &listed) {
+        finish(&conn, &run);
+    }
+    let now = chrono::DateTime::parse_from_rfc3339("2026-03-10T00:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    conn.execute(
+        "UPDATE monitor_events SET received_at = ?1",
+        [now - KEEP_EVENTS_MS - 1],
+    )
+    .unwrap();
+    assert_eq!(prune(&conn, now).unwrap(), 0, "they finished 8 days ago");
+    let later = now + KEEP_EVENTS_MS;
+    assert_eq!(prune(&conn, later).unwrap(), 2);
+    assert!(keys(&conn, &ws).is_empty());
+    let mut offered = listed.to_vec();
+    assert!(ado::apply(&conn, &state, &offered).is_empty());
+    assert_eq!(runs(&conn, &ws).len(), 1, "no second run");
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM pipeline_events"), 2);
+    offered.push(ado::run(9, "failed", "2026-03-02T10:00:01Z"));
+    assert_eq!(
+        ado::apply(&conn, &state, &offered).len(),
+        1,
+        "a newer run still reaches the thread"
+    );
+}
+
+#[test]
+fn ado_reports_are_pruned_and_a_run_with_no_finish_time_is_kept() {
+    let conn = db();
+    let root = temp_root();
+    thread(&conn, "x", "ado-pipeline-watch", &[("pipeline", X)]);
+    let mut report = ado_run("s", 1, "2026-01-01T00:00:00Z", OLD);
+    report.dedup_key = "report:r1".into();
+    report.payload = serde_json::json!({ "report": "r1" });
+    let mut unknown = ado_run("s", 2, "", OLD);
+    unknown.payload = serde_json::json!({ "runId": 2 });
+    let kept = unknown.dedup_key.clone();
+    handled(&conn, &root, &[report, unknown]);
+    assert_eq!(prune(&conn, T0).unwrap(), 1);
+    assert_eq!(keys(&conn, "x"), [kept]);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// A vote or gate of an open (or abandoned, which can be reactivated) PR can
+/// come back with the same key at any time; a completed PR's never can.
+#[test]
+fn pr_events_are_pruned_only_once_their_pr_is_completed_and_unknown_keys_never() {
+    let conn = db();
+    let root = temp_root();
+    thread(&conn, "prs", "pr-reviews", &[("repository", "repo")]);
+    conn.execute(
+        "INSERT INTO projects (id, name, directory, color, created_at, updated_at) VALUES ('repo', 'Repo', '/repo', '#fff', 't', 't')",
+        [],
+    )
+    .unwrap();
+    for (id, status) in [(1, "completed"), (2, "active"), (3, "abandoned")] {
+        conn.execute(
+            "INSERT INTO pr_inbox_seen (id, project_id, source, identity, pr_id, title, author, url, notified, discovered_at, role, pr_status)
+             VALUES (?1, 'repo', 'src', 'me', ?1, 'T', 'A', 'u', 1, 'x', 'reviewer', ?2)",
+            params![id, status],
+        )
+        .unwrap();
+    }
+    let vote = |pr: u64| crate::inbox_retention::pr_key("repo", "src", "me", pr, "vote", "ana:10");
+    let events: Vec<Event> = [vote(1), vote(2), vote(3), vote(4), "by-hand".into()]
+        .iter()
+        .map(|key| pr_event("repo", key, OLD))
+        .collect();
+    handled(&conn, &root, &events);
+    assert_eq!(prune(&conn, T0).unwrap(), 1);
+    assert_eq!(
+        keys(&conn, "prs"),
+        ["by-hand".into(), vote(2), vote(3), vote(4)]
+    );
+    let again = deliver_event(&conn, &root, &pr_event("repo", &vote(2), T0), &mut vec![]).unwrap();
+    assert_eq!(again.duplicates, ["prs"]);
+    std::fs::remove_dir_all(&root).ok();
 }

@@ -153,6 +153,23 @@ describe("MemoryBackend ADO pipeline watch threads (monitors as pipelines, Phase
     expect(b.digestRunsFor((await b.getPrInbox()).pipelines![0].id)).toEqual([]);
   });
 
+  it("starts a new report window when a report thread is resumed after a pause", async () => {
+    const { b, setNow } = await setup();
+    const ws = await b.startAdoPipelineWatch(link(1), { mode: "failure_report", schedule: "4h", triage: "off" });
+    await b.pollPipelines();
+    await b.pipelines().pauseSchedule(ws, true);
+    await b.pollPipelines();
+    setNow(local(3, 9, 30));
+    await b.pipelines().pauseSchedule(ws, false);
+    await b.pollPipelines();
+    setNow(local(3, 13, 0));
+    expect(await b.runDigestPass()).toEqual([]);
+    await b.pollPipelines([{ pipeline: link(1), run: run(2, "failed", local(3, 13)) }]);
+    setNow(local(3, 13, 30));
+    expect(await b.runDigestPass()).toHaveLength(1);
+    expect((await b.getPrInbox()).pipeline_digests![0].period).toBe("last 4 h");
+  });
+
   it("shows a failed check on its pipeline, and an expired read run goes", async () => {
     const { b } = await setup();
     await b.startAdoPipelineWatch(link(5), { triage: "off" });

@@ -6692,6 +6692,20 @@ pub fn run() {
                     },
                 ));
             }
+            // Event runs the app closed on between turns go on, and so do the
+            // ones the poller started before the runner was there to take them.
+            {
+                let state = app.state::<AppState>();
+                let waiting = state
+                    .db
+                    .lock()
+                    .map_err(|e| e.to_string())
+                    .and_then(|conn| pipelines::unfinished_events(&conn));
+                match waiting {
+                    Ok(runs) => runs.iter().for_each(|run| pipelines::kick(run)),
+                    Err(error) => eprintln!("[pipeline] Resuming event runs failed: {error}"),
+                }
+            }
             pipeline_commands::spawn_scheduler(
                 app.handle().clone(),
                 Arc::clone(&app.state::<AppState>().db),

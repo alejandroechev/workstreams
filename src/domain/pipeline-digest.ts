@@ -91,7 +91,6 @@ export function localInstant(year: number, month: number, day: number, hour: num
 const WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
 const WEEKDAY_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 export type Weekday = (typeof WEEKDAYS)[number];
-export const SCHEDULE_WEEKDAYS: Weekday[] = [...WEEKDAYS];
 
 /** A schedule, read: every N hours, every N days at a local time, or weekdays at a local time. */
 export type Schedule =

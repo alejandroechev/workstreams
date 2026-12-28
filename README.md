@@ -59,14 +59,15 @@ instead of buried behind tabs.
   - **Run now or on a schedule** (hourly, every N hours or minutes, daily or
     weekly; never more often than every 5 minutes, missed times not caught
     up), always in the same workstream and session.
-  - **On an event** (monitors, in progress): the **ADO pipeline watch**,
-    **PR reviews** and **Sync server** templates run on the native sources'
-    events, each thread in its source's topic. Events arriving during a run
-    or in another mode wait and run as one batch; a step can notify only when
-    its answer starts with a marker (`ISSUE:`), so a quiet run leaves no
-    trace; a **Notify** step posts without an agent; each thread has its own
-    24-hour cap, step timeout and run history (`pipeline.event` delivers one
-    by hand).
+  - **On an event** (monitors): the **ADO pipeline watch**, **PR reviews** and
+    **Sync server** templates each watch one thing, in a thread in its source's
+    topic. What a check finds runs once, as one batch; events arriving during
+    a run or in another mode wait for the next. A step can notify only when its
+    answer starts with a marker (`ISSUE:`), so a quiet run leaves no trace, and
+    a **Notify** step posts without an agent. Each thread has its own 24-hour
+    cap, step timeout, run history and mutes. After the app was closed, only a
+    missed failure report is caught up, once
+    ([ADR 067](docs/adrs/067-monitors-are-pipeline-threads.md)).
   - **The Pipeline view:** steps and their state, approve / answer / request
     changes / retry at a gate, the run's log, past runs, settings and the plan
     graph. Start from a later step when the grill or spec already exist.
@@ -225,8 +226,8 @@ instead of buried behind tabs.
   (a Pipeline workstream in the *PR reviews* topic) follows reviews assigned
   to you, PRs you opened, or both, with comment, vote, build-gate and closure
   events: they land in the Inbox grouped per PR, with no agent (its Notify
-  step can also tell your phone, once turned on in the thread's settings). Kinds of event are muted in the thread's
-  settings, or one at a time with **Stop tracking**; repos the PR inbox
+  step can also tell your phone, once turned on in the thread's settings).
+  Kinds of event are muted in the thread's settings, or one at a time with **Stop tracking**; repos the PR inbox
   watched before are moved into threads on first start. An **ADO pipeline
   watch** thread (in the *ADO pipelines* topic) watches any ADO pipeline by
   its link and is told about its failed runs, one batch per poll, on the
@@ -243,9 +244,9 @@ instead of buried behind tabs.
     (kept at the default branch's tip), and answers `ISSUE:` or `NO_ISSUE:`;
     only an issue (or an inconclusive triage) posts an entry, with **Fix in a
     new workstream** (a branch-off with the answer as its brief) and **Open
-    thread** ([ADR 047](docs/adrs/047-failure-reports-and-headless-triage.md),
-    [ADR 064](docs/adrs/064-modes-and-pipelines.md)). Pipelines watched
-    before become threads on first start.
+    thread**
+    ([ADR 067](docs/adrs/067-monitors-are-pipeline-threads.md)).
+    Pipelines watched before become threads on first start.
   - **Mute all** silences every source, until you turn it off or until a date
     ([ADR 045](docs/adrs/045-pipeline-digest-and-inbox-mute.md)); a kind of
     event you don't care about can be muted in its monitor thread.
@@ -261,7 +262,8 @@ instead of buried behind tabs.
   clears. The monitor key is the thread's input; mutes (24 h per kind) and
   thresholds are in its settings; the sidebar's status dot opens it. A monitor
   configured before is moved into the thread on first start
-  ([ADR 040](docs/adrs/040-sync-server-monitoring.md)).
+  ([ADR 040](docs/adrs/040-sync-server-monitoring.md),
+  [ADR 067](docs/adrs/067-monitors-are-pipeline-threads.md)).
 - **Phone companion** *(opt-in)* — pair the
   [Android companion](https://github.com/alejandroechev/workstreams-companion)
   by QR code to see your workstreams from your phone, load or create one,

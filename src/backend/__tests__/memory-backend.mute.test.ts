@@ -99,4 +99,17 @@ describe("MemoryBackend Mute all", () => {
     await b.recordPrInboxEvent(comment("after", { project_id: repo.id, summary: "Dev commented: after", discovered_at: new Date(2100, 2, 2, 11).toISOString() }));
     expect((await b.getPrInbox()).items.map((i) => i.id).sort()).toEqual(["after", "before"]);
   });
+
+  it("AT-13: the problems one sync check finds run as one batch, each notified once", async () => {
+    const b = new MemoryBackend();
+    const { workstreamId } = await b.topics().start({
+      goal: "Watch the sync server", name: "Sync server", workMode: "pipeline", place: "folder",
+      pipeline: { templateId: "sync-server", inputs: {}, when: "event" },
+    });
+    const found = ["cpu", "disk"].map((kind) => ({ id: `${kind}-1-started`, kind, event: "started" as const, at: 1, message: kind, hint: "h", is_read: false }));
+    await b.syncMonitorApply([], found, found);
+    await b.syncMonitorApply([], found, found);
+    expect((await b.pipelines().runs(workstreamId)).map((r) => r.config.batch?.length)).toEqual([2]);
+    expect(b.syncNotifications().map((e) => e.kind)).toEqual(["cpu", "disk"]);
+  });
 });

@@ -38,6 +38,8 @@ interface Props {
   onChange: (config: PipelineConfig) => void;
   /** A run's steps: started ones can't be turned off any more. */
   stepStates?: Record<string, StepState>;
+  /** How the trigger's subject is shown (a repository by its name). */
+  subjectName?: (subject: string) => string;
 }
 
 const LIMIT_FIELDS: Array<[keyof Limits, string, string]> = [
@@ -53,7 +55,7 @@ const LIMIT_FIELDS: Array<[keyof Limits, string, string]> = [
  * runs on events also shows its trigger, its limits and each step's
  * notify-when (monitors), and a monitor thread its mutes and thresholds.
  */
-export function PipelineConfigForm({ config, onChange, stepStates = {} }: Props) {
+export function PipelineConfigForm({ config, onChange, stepStates = {}, subjectName = (subject) => subject }: Props) {
   const [now] = useState(() => Date.now());
   const set = (patch: Partial<PipelineConfig>) => onChange({ ...config, ...patch });
   const mutes = config.template.trigger ? MONITOR_MUTES[config.template.trigger.event] : undefined;
@@ -109,7 +111,7 @@ export function PipelineConfigForm({ config, onChange, stepStates = {} }: Props)
           <label style={{ display: "flex", gap: 8, alignItems: "center", cursor: "pointer" }}>
             <input type="checkbox" data-testid="pipeline-config-trigger" checked={!!config.trigger}
               onChange={(e) => set({ trigger: e.target.checked ? { source: config.template.trigger!.event, subject: eventSubject(config.template, config.inputs) ?? "" } : null })} />
-            On an event: {EVENT_SOURCE_LABELS[config.template.trigger.event]} about <code>{eventSubject(config.template, config.inputs)}</code>
+            On an event: {EVENT_SOURCE_LABELS[config.template.trigger.event]} about <code data-testid="pipeline-config-subject">{subjectName(eventSubject(config.template, config.inputs) ?? "")}</code>
           </label>
         </>
       )}

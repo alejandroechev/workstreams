@@ -1,5 +1,5 @@
 /**
- * Triage entries in the Inbox (monitors as pipelines, Phase 4). An ADO
+ * Triage entries in the Inbox (ADR 067). An ADO
  * pipeline watch thread with triage on triages its failures in its one
  * session and its own worktree; its triage step posts an entry only for an
  * ISSUE, or when it can't tell. The native side

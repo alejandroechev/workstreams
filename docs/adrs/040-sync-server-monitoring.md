@@ -8,13 +8,13 @@ date: 2026-10-30
 
 ## Status
 
-Accepted (2026-10-30). Being superseded by monitors as topics and threads
-(ADR 067, written at the end of that feature): since 2026-12-23 the monitor
-is configured in a **Sync server** Pipeline thread (its key as the thread's
-input, mutes and thresholds in its settings) and delivers each alert to it as
-a `sync_problem` event, which the thread's Notify step posts; the panel and
-its settings are gone, and the dot opens the thread. Checks, rules, problems
-and the desktop notification are as below.
+Accepted (2026-10-30). **Partly superseded by
+[ADR 067](067-monitors-are-pipeline-threads.md)** (2026-12-28): the monitor is
+configured in a **Sync server** Pipeline thread (its key as the thread's input,
+mutes and thresholds in its settings). What a check finds goes to it as one
+batch of `sync_problem` events, which the thread's Notify step posts. The panel
+and its settings are gone, and the dot opens the thread. The checks, rules,
+problems and the desktop notification below still hold.
 
 ## Context
 

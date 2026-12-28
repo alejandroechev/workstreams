@@ -417,3 +417,137 @@ fn a_secret_input_is_masked_in_the_cli_and_kept_when_written_back_masked() {
         "mutes are set like any setting"
     );
 }
+
+/// US-13: a thread's saved settings change one key at a time, with no run
+/// under way and without giving its inputs again.
+#[test]
+fn a_threads_saved_settings_change_through_update_config_and_read_back_in_get() {
+    let db = db();
+    let update = |params: Value| call(&db, "pipeline.update_config", params);
+    let none = update(json!({ "workstream": "w2", "config": { "phone": "every" } })).unwrap_err();
+    assert_eq!(none.code, "NO_PIPELINE");
+    call(
+        &db,
+        "pipeline.start",
+        json!({ "workstream": "w2", "template": "sync-server", "inputs": "{\"key\":\"s3cret\"}",
+                "config": { "mutes": { "cpu": 99 }, "limits": { "cap24h": 5, "timeoutMinutes": 7, "keepRuns": 3 } } }),
+    )
+    .unwrap();
+    let saved = update(json!({ "workstream": "w2", "config":
+        "{\"mutes\":{\"disk\":77},\"limits\":{\"cap24h\":2},\"phone\":\"none\",\"thresholds\":{\"cpuPercent\":90}}" }))
+    .unwrap();
+    assert!(!saved.data.to_string().contains("s3cret"), "{}", saved.data);
+    call(
+        &db,
+        "pipeline.schedule",
+        json!({ "workstream": "w2", "paused": "true" }),
+    )
+    .unwrap();
+    let got = call(&db, "pipeline.get", json!({ "workstream": "w2" }))
+        .unwrap()
+        .data;
+    assert_eq!(
+        got["template"],
+        json!({ "id": "sync-server", "name": "Sync server" })
+    );
+    assert_eq!(got["trigger"]["source"], "sync_problem");
+    assert_eq!(got["mutes"], json!({ "cpu": 99, "disk": 77 }));
+    assert_eq!(got["thresholds"], json!({ "cpuPercent": 90.0 }));
+    assert_eq!(
+        got["limits"],
+        json!({ "cap24h": 2, "timeoutMinutes": 7, "keepRuns": 3 })
+    );
+    assert_eq!(
+        (&got["phone"], &got["paused"]),
+        (&json!("none"), &json!(true))
+    );
+    assert_eq!(got["inputs"]["key"], templates::SECRET_MASK);
+
+    // null lifts one mute, or puts a whole setting back to its default.
+    update(json!({ "workstream": "w2", "config": { "mutes": { "cpu": null }, "limits": null, "inputs": { "key": templates::SECRET_MASK } } })).unwrap();
+    let config = crate::pipelines::pipeline(&db, "w2")
+        .unwrap()
+        .unwrap()
+        .config;
+    assert_eq!(config.mutes, [("disk".to_string(), 77)].into());
+    assert_eq!(config.limits, None);
+    assert_eq!(config.inputs["key"], "s3cret");
+
+    // The event trigger, off and on again.
+    update(json!({ "workstream": "w2", "when": "manual" })).unwrap();
+    assert_eq!(
+        crate::pipelines::pipeline(&db, "w2")
+            .unwrap()
+            .unwrap()
+            .config
+            .trigger,
+        None
+    );
+    let on = update(json!({ "workstream": "w2", "when": "event" })).unwrap();
+    assert_eq!(on.data["config"]["trigger"]["subject"], "server");
+    for bad in [
+        json!({ "workstream": "w2" }),
+        json!({ "workstream": "w2", "when": "daily" }),
+        json!({ "workstream": "w2", "config": { "phone": "sometimes" } }),
+    ] {
+        assert!(update(bad.clone()).is_err(), "{bad}");
+    }
+}
+
+/// The run under way takes the change too, as when the Pipeline view saves it.
+#[test]
+fn update_config_on_a_thread_changes_its_current_run_and_notify_when() {
+    let db = db();
+    let link = "https://dev.azure.com/contoso/app/_build?definitionId=11";
+    call(
+        &db,
+        "pipeline.start",
+        json!({ "workstream": "w2", "template": "ado-pipeline-watch", "inputs": { "pipeline": link } }),
+    )
+    .unwrap();
+    call(
+        &db,
+        "pipeline.event",
+        json!({ "source": "ado_run_failed", "subject": link, "title": "Run 1 failed", "key": "1" }),
+    )
+    .unwrap();
+    call(
+        &db,
+        "pipeline.update_config",
+        json!({ "workstream": "w2", "config": { "limits": { "cap24h": 4 }, "stepNotify": { "triage": { "when": "always" } } } }),
+    )
+    .unwrap();
+    let run = crate::pipelines::current(&db, "w2").unwrap().unwrap();
+    assert_eq!(run.config.limits.unwrap().cap_24h, 4);
+    assert_eq!(run.config.batch.len(), 1, "its events stay");
+    let got = call(&db, "pipeline.get", json!({ "workstream": "w2" }))
+        .unwrap()
+        .data;
+    assert_eq!(got["notify"]["triage"]["when"], "always");
+    assert_eq!(got["limits"]["cap24h"], 4);
+}
+
+/// `pipeline.list` names the threads, so a monitor that hasn't run is found.
+#[test]
+fn list_shows_monitor_threads_that_never_ran() {
+    let db = db();
+    call(
+        &db,
+        "pipeline.start",
+        json!({ "workstream": "w2", "template": "pr-reviews", "inputs": "{\"repository\":\"repo-1\"}" }),
+    )
+    .unwrap();
+    let listed = call(&db, "pipeline.list", json!({})).unwrap().data;
+    assert_eq!(listed["runs"], json!([]));
+    assert_eq!(listed["threads"].as_array().unwrap().len(), 1);
+    let thread = &listed["threads"][0];
+    assert_eq!(
+        (
+            &thread["workstreamId"],
+            &thread["template"],
+            &thread["paused"]
+        ),
+        (&json!("w2"), &json!("pr-reviews"), &json!(false))
+    );
+    assert_eq!(thread["trigger"]["subject"], "repo-1");
+}

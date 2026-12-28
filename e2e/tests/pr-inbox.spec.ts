@@ -3,7 +3,7 @@
  * pipelines, Phase 3): the in-memory backend plays the PR poller
  * (`recordPrInboxEvent`, as `pr_inbox::publish`). Each repo is watched by
  * its PR reviews thread, whose settings hold its mutes; the Inbox keeps its
- * per-PR view. Covers AT-8 and the PR parts of AT-12 of
+ * per-PR view. Covers AT-8, AT-12 and the UI half of AT-14 of
  * files/features/monitors-as-pipelines/acceptance.md.
  */
 import { test, expect, type Page } from "@playwright/test";
@@ -190,4 +190,51 @@ test("AT-12: the PR inbox's repository settings and mute list are gone", async (
   await page.getByTestId("pr-inbox-button").click();
   await expect(page.getByTestId("pr-inbox-muted-toggle")).toHaveCount(0);
   await expect(page.getByTestId("inbox-mute-all")).toBeVisible();
+});
+
+test("AT-12: a thread's settings hold its source, inputs, mutes and limits; the Inbox lists monitor notices and agent messages together, under one Mute all", async ({ page }) => {
+  const repo = await repoId(page, "ADO repo");
+  const thread = await watchRepo(page, "ADO repo");
+  const tile = await page.evaluate(async (ws) => (await (window as unknown as W).__WS_BACKEND__.listTiles(ws))[0].id, thread);
+  for (const gone of ["pipelines-button", "sync-panel", "repo-inbox-mode"]) await expect(page.getByTestId(gone)).toHaveCount(0);
+
+  await page.getByTestId("workstream-item").filter({ hasText: "ADO repo" }).first().click();
+  await expect(page.locator('[data-testid="pipeline-schedule"]:visible')).toContainText("On a pull request event about ADO repo");
+  await page.locator('[data-testid="pipeline-settings"]:visible').click();
+  await expect(page.getByTestId("pipeline-config-trigger")).toBeChecked();
+  await expect(page.getByTestId("pipeline-config-mutes")).toContainText("Votes");
+  await expect(page.getByTestId("pipeline-config-cap")).toHaveValue("10");
+  await page.locator('[data-testid="pipeline-edit"]:visible').click();
+  await expect(page.locator('[data-testid="pipeline-input-repository"]:visible')).toHaveValue(repo);
+
+  await poll(page, event(repo, { id: "notice" }));
+  await backend(page, "postAgentMessage", thread, tile, "done", "Benchmarks finished", "");
+  await page.getByTestId("pr-inbox-button").click();
+  await expect(page.getByTestId("pr-notification-notice")).toBeVisible({ timeout: 12_000 });
+  await expect(page.locator("[data-testid^='agent-message-']").filter({ hasText: "Benchmarks finished" }).first()).toBeVisible();
+  await page.getByTestId("inbox-mute-all").click();
+  await page.getByTestId("inbox-mute-confirm").click();
+  await expect(page.getByTestId("inbox-muted-banner")).toBeVisible();
+  await poll(page, event(repo, { id: "muted", summary: "Dev: while muted" }));
+  expect(await backend(page, "postAgentMessage", thread, tile, "done", "Also muted", "")).toBeNull();
+  const kept = await backend<{ items: unknown[]; agent_messages: unknown[] }>(page, "getPrInbox");
+  expect([kept.items.length, kept.agent_messages.length]).toEqual([1, 1]);
+});
+
+test("AT-14: what an agent sets in a monitor thread shows in its settings", async ({ page }) => {
+  const thread = await watchRepo(page, "ADO repo");
+  await page.getByTestId("workstream-item").filter({ hasText: "ADO repo" }).first().click();
+  await expect(page.locator('[data-testid="pipeline-pause-schedule"]:visible')).toContainText("Pause events");
+  // What pipeline.update_config and pipeline.schedule save (agent_cli_scenario.rs runs the CLI itself).
+  await page.evaluate(async (id) => {
+    const p = (window as unknown as W).__WS_BACKEND__.pipelines();
+    const { config } = (await p.settings(id))!;
+    await p.setSettings(id, { ...config, phone: "every", mutes: { vote: 253_402_300_799_999 }, limits: { cap24h: 3, timeoutMinutes: 60, keepRuns: 10 } });
+    await p.pauseSchedule(id, true);
+  }, thread);
+  await expect(page.locator('[data-testid="pipeline-pause-schedule"]:visible')).toContainText("Resume events");
+  await page.locator('[data-testid="pipeline-settings"]:visible').click();
+  await expect(page.getByTestId("pipeline-config-muted-vote")).toHaveText("muted");
+  await expect(page.getByTestId("pipeline-config-cap")).toHaveValue("3");
+  await expect(page.getByTestId("pipeline-config-phone-every")).toBeChecked();
 });

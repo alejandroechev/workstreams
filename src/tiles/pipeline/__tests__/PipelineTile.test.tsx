@@ -18,8 +18,9 @@ vi.mock("@tauri-apps/api/event", () => ({
 (window as unknown as { __WS_EMIT__: (e: string, p?: unknown) => void }).__WS_EMIT__ = (event, payload) =>
   handlers.get(event)?.forEach((h) => h({ payload }));
 
-async function setup() {
+async function setup(seed?: (backend: MemoryBackend) => Promise<unknown>) {
   const backend = new MemoryBackend();
+  await seed?.(backend);
   const ws = await backend.createWorkstream("digest", "/work");
   const tile = await backend.createTile(ws.id, "pipeline", "Pipeline", "{}");
   await backend.updateWorkstream(ws.id, { mode: "pipeline" });
@@ -199,5 +200,14 @@ describe("PipelineTile for a monitor thread", () => {
     fireEvent.click(screen.getByTestId("pipeline-pause-schedule"));
     await waitFor(async () => expect((await p.settings(ws.id))?.paused).toBe(true));
     expect(screen.getByTestId("pipeline-pause-schedule").textContent).toMatch(/Resume events/);
+  });
+
+  it("names the repository a PR reviews thread watches, not its id", async () => {
+    let repo = "";
+    const { p, ws } = await setup(async (b) => { repo = (await b.createProject("Demo", "/demo")).id; });
+    await act(async () => p.setSettings(ws.id, defaultConfig(BUILTIN_TEMPLATES.find((t) => t.id === "pr-reviews")!, { repository: repo })));
+    await waitFor(() => expect(screen.getByTestId("pipeline-schedule").textContent).toBe("On a pull request event about Demo"));
+    fireEvent.click(screen.getByTestId("pipeline-settings"));
+    expect(screen.getByTestId("pipeline-config-subject").textContent).toBe("Demo");
   });
 });

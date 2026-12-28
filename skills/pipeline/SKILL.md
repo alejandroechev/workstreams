@@ -1,6 +1,6 @@
 ---
 name: pipeline
-description: 'Drive Workstreams pipelines and modes (ADR 064) from a Copilot session running inside Workstreams: choose a workstream''s pipeline (One task, Feature or a template file), run it now or on a schedule, act on its gates and questions, and switch a workstream between Conversation, Pairing and Pipeline on its one Copilot session. Uses the `workstreams agent` CLI over a local socket; no MCP, no secrets. Only works inside a Workstreams session tile, gated on $WORKSTREAMS_SOCKET. Trigger phrases - "/pipeline", "run this as a pipeline", "run it in the background", "schedule this", "approve the pipeline", "what is my pipeline waiting for", "switch it to pairing", "stop the pipeline".'
+description: 'Drive Workstreams pipelines and modes (ADR 064) from a Copilot session running inside Workstreams: choose a workstream''s pipeline (One task, Feature, a monitor of an ADO pipeline, a repo''s PRs or the sync server, or a template file), run it now, on a schedule or on events, act on its gates and questions, and switch a workstream between Conversation, Pairing and Pipeline on its one Copilot session. Uses the `workstreams agent` CLI over a local socket; no MCP, no secrets. Only works inside a Workstreams session tile, gated on $WORKSTREAMS_SOCKET. Trigger phrases - "/pipeline", "run this as a pipeline", "run it in the background", "schedule this", "approve the pipeline", "watch this ADO pipeline", "monitor this repo''s PRs", "mute votes in that monitor", "what is my pipeline waiting for", "switch it to pairing", "stop the pipeline".'
 ---
 
 # Pipelines and modes (agent side)
@@ -71,14 +71,24 @@ failure report's `4h` | `2d@09:00` | `weekly:mon,thu@09:00`, `triage` on|off),
 (ADO pipelines, PR reviews, Sync server).
 
 ```sh
-workstreams agent call pipeline.start workstream="App PRs" template=pr-reviews inputs='{"repository":"<project id>"}' config='{"limits":{"cap24h":5}}'
+# A new one: ws.branch_off work_mode=pipeline template=pr-reviews inputs='…' brief='…'. On a Pipeline workstream you have:
+workstreams agent call pipeline.start workstream="App PRs" template=pr-reviews inputs='{"repository":"<project id>"}'
+# Then one setting at a time (limits, mutes, thresholds, inputs, stepNotify, phone); null lifts a mute or resets a setting:
+workstreams agent call pipeline.update_config workstream="App PRs" config='{"limits":{"cap24h":5},"mutes":{"vote":253402300799999}}'
+workstreams agent call pipeline.update_config workstream="App PRs" config='{"mutes":{"vote":null}}'
+workstreams agent call pipeline.update_config workstream="App PRs" when=manual   # its event trigger off (when=event: on)
 workstreams agent call pipeline.schedule workstream="App PRs" paused=true     # pause its events
-workstreams agent call pipeline.get workstream="App PRs"                      # trigger, limits, notify, events
+workstreams agent call pipeline.get workstream="App PRs"                      # template, trigger, inputs, limits, mutes, thresholds, notify, phone, paused, events
+workstreams agent call pipeline.list                                          # threads: every monitor, never-run ones too
 workstreams agent call pipeline.event source=pr_event subject=<project id> title="A comment on PR 9" key=pr-9:c1 payload='{"detail":"One nit."}'
 ```
 
-- Events arriving during a run, or while the thread is in another mode, wait
-  and run as one batch; a key the thread has seen is ignored.
+- What one check finds runs once, as one batch. Events arriving during a run,
+  or while the thread is in another mode, wait and run as one batch; a key the
+  thread has seen is ignored. Starting a thread again with `pipeline.start`
+  replaces all its settings: change one with `pipeline.update_config`.
+- After the app was closed nothing is caught up, except a failure report whose
+  time passed (once, at most the larger of 7 days and its period).
 - `config.limits`: `cap24h` (event-triggered runs in 24 hours; an event over
   it is skipped with the reason), `timeoutMinutes` (a step running longer is
   stopped), `keepRuns` (past runs kept). Defaults 10, 60, 10.
@@ -113,9 +123,8 @@ workstreams agent call pipeline.event source=pr_event subject=<project id> title
   Open thread) only when its answer starts with `ISSUE:` or it can't tell;
   `NO_ISSUE:` leaves no trace. With `triage=off` the Inbox's Pipelines
   section keeps the runs or the report, and its Notify step tells only the
-  phone. Its limits are the thread's `config.limits` (the old triage cap is
-  gone); pausing it stops the polling. The old `inbox.pipeline*` and
-  `inbox.triage*` commands are gone and say so.
+  phone. Its limits are the thread's `config.limits`; pausing it stops the
+  polling.
 - A `secret` input (the Sync server's `key`) reads `••••••` in the output;
   passing that value back keeps the saved key.
 - `pipeline.event` sources: `sync_problem` (subject `server`), `pr_event`
@@ -127,6 +136,7 @@ workstreams agent call pipeline.event source=pr_event subject=<project id> title
 ## Follow it
 
 ```sh
+workstreams agent help pipeline                          # the commands and their parameters
 workstreams agent call pipeline.templates
 workstreams agent call pipeline.list
 workstreams agent call pipeline.get workstream=Digest     # its settings, schedule and current run
@@ -149,7 +159,8 @@ workstreams agent call pipeline.continue id=<id>          # paused because its s
 workstreams agent call pipeline.run_now workstream=Digest
 workstreams agent call pipeline.schedule workstream=Digest frequency=every:2h
 workstreams agent call pipeline.schedule workstream=Digest paused=true
-workstreams agent call pipeline.update_config id=<id> config='{"phone":"finish"}'
+workstreams agent call pipeline.update_config id=<id> config='{"phone":"finish"}'          # this run only
+workstreams agent call pipeline.update_config workstream=Digest config='{"phone":"finish"}' # its saved settings and current run
 workstreams agent call pipeline.kill_step id=<id> execution=<n>
 workstreams agent call pipeline.stop id=<id>
 ```

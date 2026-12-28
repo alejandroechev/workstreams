@@ -1,7 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
   branchScopeIncludes,
-  isBranchScope,
   compareTimes,
   countUnreadInbox,
   groupPipelineItems,
@@ -36,8 +35,6 @@ describe("pipeline branch scope", () => {
     expect(branchScopeIncludes("default", "main", null)).toBe(true);
     expect(branchScopeIncludes("default", "master", null)).toBe(true);
     expect(branchScopeIncludes("all", "users/ana/experiment", "main")).toBe(true);
-    expect(isBranchScope("all")).toBe(true);
-    expect(isBranchScope("feature")).toBe(false);
   });
 });
 

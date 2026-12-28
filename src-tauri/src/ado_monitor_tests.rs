@@ -733,3 +733,192 @@ fn a_thread_without_a_repository_is_told_so_and_other_turns_are_left_alone() {
     other.config.template.trigger = None;
     assert_eq!(prepare_turn(&db, &other, &spawn), None);
 }
+
+// ── After the app was closed (US-12, AT-13) ──
+
+/// What a check at `at` knew: every run back to the epoch.
+fn covered(db: &Connection, state: &str, at: &str) {
+    db.execute(
+        "UPDATE ado_pipelines SET covered_back_to='1970-01-01T00:00:00.000Z', covered_at=?2 WHERE id=?1",
+        params![state, at],
+    )
+    .unwrap();
+}
+
+fn clock(at: &str) -> crate::pipeline_digest::Clock<'static> {
+    crate::pipeline_digest::Clock {
+        now: parse_time(at).unwrap(),
+        zone: &crate::pipeline_digest::SystemZone,
+    }
+}
+
+fn due(db: &Connection, at: &str) -> usize {
+    crate::pipeline_digest::run_due(db, Path::new("/nonexistent"), &clock(at), &mut vec![])
+        .unwrap()
+        .len()
+}
+
+fn ms(at: &str) -> i64 {
+    parse_time(at).unwrap().timestamp_millis()
+}
+
+/// AT-13: the first poll after the start finds two failures: one run lists
+/// both, and neither the scheduler's first pass nor the next polls add one.
+#[test]
+fn failures_found_on_the_first_poll_after_the_app_was_closed_run_once_as_one_batch() {
+    let db = db();
+    let x = watch(&db, 1, "X", Mode::Failures);
+    let ws = thread_of(&db, &x);
+    let restart = ms("2026-03-05T09:00:00Z");
+    let tick = |now: i64, active: Option<i64>| {
+        crate::pipeline_schedule::tick(
+            &db,
+            Path::new("/nonexistent"),
+            now,
+            active,
+            &|_| false,
+            &mut vec![],
+        )
+        .unwrap()
+    };
+    assert!(tick(restart, None).is_empty(), "nothing was waiting");
+    let missed = [
+        run(7, "failed", "2026-03-03T10:00:00Z"),
+        run(8, "succeeded", "2026-03-03T12:00:00Z"),
+        run(9, "failed", "2026-03-04T11:00:00Z"),
+    ];
+    let started = apply(&db, &x, &missed);
+    assert_eq!(started.len(), 1);
+    assert!(apply(&db, &x, &missed).is_empty());
+    assert!(tick(restart + 20_000, Some(restart)).is_empty());
+    let runs = runs_of(&db, &ws);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        titles(&runs[0]),
+        ["Run 2026.7 failed on main", "Run 2026.9 failed on main"]
+    );
+}
+
+/// AT-13: one report for the windows missed while the app was closed, then
+/// none until the next slot; an ordinary schedule due meanwhile doesn't run.
+#[test]
+fn a_missed_report_is_caught_up_once_and_an_ordinary_schedule_not_at_all() {
+    let db = db();
+    let y = watch(&db, 2, "Y", Mode::FailureReport);
+    let ws = thread_of(&db, &y);
+    set_input(&db, &ws, "schedule", "4h");
+    db.execute(
+        "UPDATE ado_pipelines SET digest_since='2026-03-02T08:00:00.000Z' WHERE id=?1",
+        [&y],
+    )
+    .unwrap();
+    let digest = thread(&db, 3, "Digest", &[]);
+    let one_task = builtins().into_iter().find(|t| t.id == "one-task").unwrap();
+    let config = Config::new(one_task, [("prompt".to_string(), "Go".to_string())].into());
+    crate::pipeline_schedule::configure(
+        &db,
+        &digest,
+        &config,
+        Some(&json!({ "kind": "interval", "minutes": 60 })),
+        ms("2026-03-02T08:00:00Z"),
+    )
+    .unwrap();
+
+    // Closed from 09:00 to 17:00: the 12:00 and 16:00 slots were missed.
+    let restart = "2026-03-02T17:00:00.000Z";
+    assert_eq!(due(&db, restart), 0, "not before a check saw the window");
+    apply(
+        &db,
+        &y,
+        &[
+            run(1, "failed", "2026-03-02T10:00:00Z"),
+            run(2, "failed", "2026-03-02T15:00:00Z"),
+        ],
+    );
+    covered(&db, &y, restart);
+    assert_eq!(due(&db, restart), 1);
+    covered(&db, &y, "2026-03-02T20:59:00.000Z");
+    for at in ["2026-03-02T17:00:02Z", "2026-03-02T20:59:00Z"] {
+        assert_eq!(due(&db, at), 0);
+    }
+    let reports = runs_of(&db, &ws);
+    assert_eq!(reports.len(), 1);
+    assert_eq!(titles(&reports[0]), ["Failure report — Y · last 9 h"]);
+    let detail = reports[0].config.batch[0].payload["detail"]
+        .as_str()
+        .unwrap();
+    assert!(detail.starts_with("2 of 2 runs failed"), "{detail}");
+
+    let ticked = crate::pipeline_schedule::tick(
+        &db,
+        Path::new("/nonexistent"),
+        ms(restart),
+        None,
+        &|_| false,
+        &mut vec![],
+    )
+    .unwrap();
+    assert!(ticked.is_empty());
+    assert!(runs_of(&db, &digest).is_empty());
+    let next = crate::pipelines::pipeline(&db, &digest)
+        .unwrap()
+        .unwrap()
+        .next_run_at;
+    assert_eq!(next, Some(ms("2026-03-02T18:00:00Z")), "planned afresh");
+}
+
+/// AT-13: windows older than max(7 days, the period) are not caught up.
+#[test]
+fn a_missed_report_with_only_older_failures_than_the_limit_never_runs() {
+    let db = db();
+    let y = watch(&db, 2, "Y", Mode::FailureReport);
+    let ws = thread_of(&db, &y);
+    for (schedule, since, failure, restart) in [
+        (
+            "4h",
+            "2026-03-01T08:00:00.000Z",
+            "2026-03-01T10:00:00Z",
+            "2026-03-09T10:00:00.000Z",
+        ),
+        // Every 10 days: the limit is the period, not 7 days.
+        (
+            "10d@09:00",
+            "2026-04-01T12:00:00.000Z",
+            "2026-04-02T10:00:00Z",
+            "2026-05-01T12:00:00.000Z",
+        ),
+    ] {
+        set_input(&db, &ws, "schedule", schedule);
+        db.execute(
+            "UPDATE ado_pipelines SET digest_since=?2 WHERE id=?1",
+            params![y, since],
+        )
+        .unwrap();
+        let id = ms(failure) as u64;
+        apply(&db, &y, &[run(id, "failed", failure)]);
+        covered(&db, &y, restart);
+        assert_eq!(due(&db, restart), 0, "{schedule}");
+    }
+    assert!(runs_of(&db, &ws).is_empty());
+}
+
+/// A pause isn't the app being closed: what finished during it isn't reported.
+#[test]
+fn a_report_thread_resumed_after_a_pause_starts_a_new_window() {
+    let db = db();
+    let y = watch(&db, 2, "Y", Mode::FailureReport);
+    let ws = thread_of(&db, &y);
+    set_input(&db, &ws, "schedule", "4h");
+    crate::pipeline_schedule::set_paused(&db, &ws, true, 0).unwrap();
+    sync_at(&db, "2026-03-02T09:00:00.000Z").unwrap();
+    crate::pipeline_schedule::set_paused(&db, &ws, false, 0).unwrap();
+    sync_at(&db, "2026-03-04T09:00:00.000Z").unwrap();
+    let since: String = db
+        .query_row(
+            "SELECT digest_since FROM ado_pipelines WHERE id=?1",
+            [&y],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(since, "2026-03-04T09:00:00.000Z");
+}

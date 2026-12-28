@@ -67,6 +67,9 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
   /** The name being typed for "Save as template"; null when the field is closed. */
   const [templateName, setTemplateName] = useState<string | null>(null);
 
+  /** What a trigger watches, as shown: a repository by its name. */
+  const subjectName = (subject: string) => projects.find((p) => p.id === subject)?.name ?? subject;
+
   const load = useCallback(async () => {
     const [list, s, r, e] = await Promise.all([port.templates(), port.settings(workstreamId), port.runs(workstreamId), port.events(workstreamId)]);
     setNow(Date.now());
@@ -186,7 +189,7 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
         <span data-testid="pipeline-headline" style={{ fontSize: 11, color: run?.status === "waiting" ? "#f9e2af" : "#a6adc8" }}>{headline}</span>
         <span data-testid="pipeline-schedule" style={{ fontSize: 11, color: "#7f849c" }}>
           {settings!.config.trigger
-            ? `On ${EVENT_SOURCE_LABELS[settings!.config.trigger.source]} about ${settings!.config.trigger.subject}${settings!.paused ? " · paused" : ""}${settings!.lastResult === "skipped" && settings!.lastError ? ` · ${settings!.lastError}` : ""}`
+            ? `On ${EVENT_SOURCE_LABELS[settings!.config.trigger.source]} about ${subjectName(settings!.config.trigger.subject)}${settings!.paused ? " · paused" : ""}${settings!.lastResult === "skipped" && settings!.lastError ? ` · ${settings!.lastError}` : ""}`
             : settings!.frequency
               ? `${describeFrequency(settings!.frequency)} · ${settings!.paused ? "paused" : `next ${formatNextRun(settings!.nextRunAt, now)}`}${settings!.lastResult === "skipped" && settings!.lastError ? ` · ${settings!.lastError}` : ""}`
               : "Runs when you press Run"}
@@ -249,7 +252,7 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
       )}
       {draft && (
         <div data-testid="pipeline-settings-panel" style={{ padding: "4px 12px 10px", borderBottom: "1px solid #313244", maxHeight: "55%", overflow: "auto" }}>
-          <PipelineConfigForm config={draft} onChange={setDraft} stepStates={current?.engine.steps} />
+          <PipelineConfigForm config={draft} onChange={setDraft} stepStates={current?.engine.steps} subjectName={subjectName} />
           <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 10 }}>
             <button type="button" onClick={() => setDraft(null)} style={buttonStyle}>Cancel</button>
             <button type="button" data-testid="pipeline-settings-save" style={{ ...buttonStyle, background: "#89b4fa", color: "#11111b" }}

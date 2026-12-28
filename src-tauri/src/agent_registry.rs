@@ -460,7 +460,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "inbox.mute",
         log_params: &["id"],
-        summary: "Stop tracking PR events like this notification: a mute in its repo's PR reviews threads' settings (see them with pipeline.get; lift one by saving config.mutes without it); marks the repo's existing ones read (params: id)",
+        summary: "Stop tracking PR events like this notification: a mute in its repo's PR reviews threads' settings (see them with pipeline.get; lift one with pipeline.update_config workstream=<thread> config='{\"mutes\":{\"<key>\":null}}'); marks the repo's existing ones read (params: id)",
         requires_identity: true,
         destructive: false,
         handler: inbox_mute,
@@ -1018,7 +1018,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pipeline.templates",
         log_params: &[],
-        summary: "Pipeline templates (ADR 064): the built-ins (one-task, feature) and the YAML files in ~/.workstreams/pipelines, each with its inputs and steps, or the errors that keep it from starting",
+        summary: "Pipeline templates (ADR 064): the built-ins (one-task, feature, and the monitors ado-pipeline-watch, pr-reviews and sync-server, with their event source) and the YAML files in ~/.workstreams/pipelines, each with its inputs and steps, or the errors that keep it from starting",
         requires_identity: true,
         destructive: false,
         handler: crate::pipeline_agent::pipeline_templates,
@@ -1034,7 +1034,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pipeline.list",
         log_params: &["workstream"],
-        summary: "Pipeline runs you may act on, newest first: id, workstream, template, status (running, waiting, failed, stopped, done), headline (\"Step 3/10: Spec\" or \"Waiting for you\"), the waiting gate (params: workstream= to narrow)",
+        summary: "Pipeline runs you may act on, newest first: id, workstream, template, status (running, waiting, failed, stopped, done), headline (\"Step 3/10: Spec\" or \"Waiting for you\"), the waiting gate; and threads: each workstream with a pipeline, its template, event trigger, schedule and whether it is paused, monitors that never ran included (params: workstream= to narrow)",
         requires_identity: true,
         destructive: false,
         handler: crate::pipeline_agent::pipeline_list,
@@ -1042,7 +1042,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pipeline.get",
         log_params: &["id", "workstream"],
-        summary: "One run with its steps, gate and typed log (params: id), or a workstream's pipeline: its mode, settings, schedule, event trigger, limits, notify-when per step, recent events (queued, taken by a run, or skipped with why), current or latest run and past runs (params: workstream = id or name, default yours)",
+        summary: "One run with its steps, gate and typed log (params: id), or a workstream's pipeline: its mode, template, inputs (secret ones masked), event trigger, notify-when per step, limits, mutes, thresholds, phone, paused, all its settings and schedule (pipeline), recent events (queued, taken by a run, or skipped with why), current or latest run and past runs (params: workstream = id or name, default yours)",
         requires_identity: true,
         destructive: false,
         handler: crate::pipeline_agent::pipeline_get,
@@ -1058,7 +1058,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "pipeline.schedule",
         log_params: &["workstream", "frequency", "paused"],
-        summary: "Set, clear, pause or resume a pipeline's schedule; runs happen in the same workstream and session, never more often than every 5 minutes, and a missed time is not caught up (params: workstream, frequency = every:30m | hourly | daily:09:00 | weekly:mon:09:00 | off, paused = true|false)",
+        summary: "Set or clear a pipeline's schedule, and pause or resume its schedule and its events (a paused monitor thread gets none, and its source isn't polled for it); runs happen in the same workstream and session, never more often than every 5 minutes, and a missed time is not caught up (params: workstream, frequency = every:30m | hourly | daily:09:00 | weekly:mon:09:00 | off, paused = true|false)",
         requires_identity: true,
         destructive: false,
         handler: crate::pipeline_agent::pipeline_schedule,
@@ -1129,8 +1129,8 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "pipeline.update_config",
-        log_params: &["id"],
-        summary: "Change a running pipeline's Skip, models, asking, phone notifications, event prompts, limits and notify-when; applies to steps and prompts not started yet, each change logged (params: id, config = JSON as in pipeline.start; config=@- reads stdin). The thread's saved settings change with pipeline.start when=… config=…",
+        log_params: &["id", "workstream", "when"],
+        summary: "Change a pipeline's settings: a thread's saved ones and its current run's (params: workstream = id or name), or one run's only (params: id). config = JSON of the settings to change, as in pipeline.start (config=@- reads stdin); limits, mutes, thresholds, inputs, skip, stepModels and stepNotify change key by key, and null removes a key, as in {\"mutes\":{\"vote\":null}}, or resets a setting. With workstream=, when=event | manual turns its event trigger on or off, and inputs may change; a run's template and inputs are fixed. Applies to steps and prompts not started yet",
         requires_identity: true,
         destructive: false,
         handler: crate::pipeline_agent::pipeline_update_config,
@@ -4263,11 +4263,11 @@ const MOVED: &[(&str, &str)] = &[
     ),
     (
         "inbox.unmute_all",
-        "PR mutes live in each PR reviews thread's settings now (config.mutes): read them with pipeline.get workstream=<thread>, and save them with pipeline.start workstream=<thread> template=pr-reviews when=event config='{\"mutes\":{}}'.",
+        "PR mutes live in each PR reviews thread's settings now (config.mutes): read them with pipeline.get workstream=<thread>, and lift them with pipeline.update_config workstream=<thread> config='{\"mutes\":null}'.",
     ),
     (
         "inbox.pipelines",
-        "Watched ADO pipelines are ADO pipeline watch threads now: pipeline.list shows them (template ado-pipeline-watch), and inbox.list shows each pipeline's last result and check error (pipelines).",
+        "Watched ADO pipelines are ADO pipeline watch threads now: pipeline.list shows them (threads, template ado-pipeline-watch), and inbox.list shows each pipeline's last result and check error (pipelines).",
     ),
     (
         "inbox.pipeline_add",
@@ -4275,11 +4275,11 @@ const MOVED: &[(&str, &str)] = &[
     ),
     (
         "inbox.pipeline_mode",
-        "A pipeline is configured in its ADO pipeline watch thread now: its inputs pipeline, branches (default | all), mode (failures | failure_report), schedule (4h, 2d@09:00 or weekly:mon,thu@09:00) and triage (on | off); read them with pipeline.get workstream=<thread>, change them with pipeline.start workstream=<thread> template=ado-pipeline-watch when=event inputs='{...}', and pause it with pipeline.schedule paused=true.",
+        "A pipeline is configured in its ADO pipeline watch thread now: its inputs pipeline, branches (default | all), mode (failures | failure_report), schedule (4h, 2d@09:00 or weekly:mon,thu@09:00) and triage (on | off); read them with pipeline.get workstream=<thread>, change them with pipeline.update_config workstream=<thread> config='{\"inputs\":{...}}', and pause it with pipeline.schedule paused=true.",
     ),
     (
         "inbox.pipeline_branches",
-        "A pipeline is configured in its ADO pipeline watch thread now: its inputs pipeline, branches (default | all), mode (failures | failure_report), schedule (4h, 2d@09:00 or weekly:mon,thu@09:00) and triage (on | off); read them with pipeline.get workstream=<thread>, change them with pipeline.start workstream=<thread> template=ado-pipeline-watch when=event inputs='{...}', and pause it with pipeline.schedule paused=true.",
+        "A pipeline is configured in its ADO pipeline watch thread now: its inputs pipeline, branches (default | all), mode (failures | failure_report), schedule (4h, 2d@09:00 or weekly:mon,thu@09:00) and triage (on | off); read them with pipeline.get workstream=<thread>, change them with pipeline.update_config workstream=<thread> config='{\"inputs\":{...}}', and pause it with pipeline.schedule paused=true.",
     ),
     (
         "inbox.pipeline_set_repo",
@@ -4291,15 +4291,15 @@ const MOVED: &[(&str, &str)] = &[
     ),
     (
         "inbox.pipeline_triage",
-        "A pipeline is configured in its ADO pipeline watch thread now: its inputs pipeline, branches (default | all), mode (failures | failure_report), schedule (4h, 2d@09:00 or weekly:mon,thu@09:00) and triage (on | off); read them with pipeline.get workstream=<thread>, change them with pipeline.start workstream=<thread> template=ado-pipeline-watch when=event inputs='{...}', and pause it with pipeline.schedule paused=true.",
+        "A pipeline is configured in its ADO pipeline watch thread now: its inputs pipeline, branches (default | all), mode (failures | failure_report), schedule (4h, 2d@09:00 or weekly:mon,thu@09:00) and triage (on | off); read them with pipeline.get workstream=<thread>, change them with pipeline.update_config workstream=<thread> config='{\"inputs\":{...}}', and pause it with pipeline.schedule paused=true.",
     ),
     (
         "inbox.triage",
-        "Triage runs in an ADO pipeline watch thread with triage=on (its triage step, in the thread's session and worktree), within the thread's limits (config.limits: cap24h, timeoutMinutes, keepRuns); read them with pipeline.get workstream=<thread>.",
+        "Triage runs in an ADO pipeline watch thread with triage=on (its triage step, in the thread's session and worktree), within the thread's limits (config.limits: cap24h, timeoutMinutes, keepRuns); read them with pipeline.get workstream=<thread>, change them with pipeline.update_config workstream=<thread>.",
     ),
     (
         "inbox.triage_cap",
-        "Triage runs in an ADO pipeline watch thread with triage=on (its triage step, in the thread's session and worktree), within the thread's limits (config.limits: cap24h, timeoutMinutes, keepRuns); read them with pipeline.get workstream=<thread>.",
+        "Triage runs in an ADO pipeline watch thread with triage=on (its triage step, in the thread's session and worktree), within the thread's limits (config.limits: cap24h, timeoutMinutes, keepRuns); read them with pipeline.get workstream=<thread>, change them with pipeline.update_config workstream=<thread>.",
     ),
 ];
 

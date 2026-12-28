@@ -189,15 +189,8 @@ export interface PrInboxSnapshot {
   pipeline_digests?: PipelineDigest[];
   /** Triages that found an issue or couldn't decide (ADR 047). */
   pipeline_triages?: TriageEntry[];
-  /** The cap on automatic triages per rolling 24 hours. */
-  triage_cap?: number;
   /** Mute all (ADR 045). */
   mute?: InboxMuteState;
-}
-
-/** UI eligibility only; native code independently validates every HTTP destination. */
-export function supportsPrInbox(remote: string | null): boolean {
-  return parseAdoRemote(remote) !== null;
 }
 
 /** An Azure Repos clone URL (HTTPS in either host form, or SSH) as [organization, project, repository], decoded. */

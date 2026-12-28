@@ -16,6 +16,7 @@ use std::time::Duration;
 pub const USAGE: &str = "Usage:
   workstreams agent ping
   workstreams agent call <command> [key=value ...]
+  workstreams agent help [text]    every command, or those that mention text
 
 Output: JSON on stdout, diagnostics on stderr, non-zero exit on failure.
 
@@ -73,8 +74,24 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
                 token: agent_token(),
             })
         }
+        "help" => {
+            println!("{:#}", help(rest.first().map(String::as_str)));
+            Ok(())
+        }
         _ => Err(USAGE.to_string()),
     }
+}
+
+/// The commands this build answers (no app needed), narrowed to those whose
+/// id or summary has `text`.
+fn help(text: Option<&str>) -> serde_json::Value {
+    let wanted = text.unwrap_or_default().to_lowercase();
+    let commands: Vec<serde_json::Value> = crate::agent_registry::COMMANDS
+        .iter()
+        .filter(|c| c.id.contains(&wanted) || c.summary.to_lowercase().contains(&wanted))
+        .map(|c| serde_json::json!({ "id": c.id, "summary": c.summary, "destructive": c.destructive }))
+        .collect();
+    serde_json::json!({ "ok": true, "data": { "commands": commands } })
 }
 
 /// Parses `key=value` arguments into request parameters.
@@ -209,6 +226,22 @@ fn exit_code_for(code: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_lists_the_commands_and_narrows_them() {
+        let ids = |text| -> Vec<String> {
+            help(text)["data"]["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(ids(None).len(), crate::agent_registry::COMMANDS.len());
+        let monitors = ids(Some("PR-Reviews"));
+        assert!(monitors.contains(&"pipeline.start".to_string()));
+        assert!(!monitors.contains(&"agent.ping".to_string()));
+    }
 
     #[test]
     fn key_value_pairs_are_passed_through_as_strings() {

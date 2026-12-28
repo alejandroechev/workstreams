@@ -112,3 +112,38 @@ test("AT-13: a slot missed while closed is caught up once, covering at most 7 da
   expect(report.period).toBe("last 7 days");
   await expect.poll(async () => (await runsOf(page, y)).length).toBe(1);
 });
+
+test("AT-13: after the app was closed, two failures run once, a missed report once, an older one and an ordinary schedule never", async ({ page }) => {
+  const x = await call<string>(page, "startAdoPipelineWatch", LINK, { triage: "off" }, { name: "Failures" });
+  const y = await call<string>(page, "startAdoPipelineWatch", LINK, { mode: "failure_report", schedule: "4h", triage: "off" }, { name: "Report" });
+  const [task] = await page.evaluate(async () => {
+    const b = (window as unknown as SpecWindow).__WS_BACKEND__;
+    const started = await b.topics().start({
+      goal: "Summarise the day", workMode: "pipeline", place: "folder",
+      pipeline: { templateId: "one-task", inputs: { prompt: "Summarise the day" }, when: "schedule", frequency: { kind: "interval", minutes: 60 } },
+    });
+    return [started.workstreamId];
+  });
+  await call(page, "pollPipelines");
+  /** The app starts again `hours` later: its first scheduler pass, the poller's first pass, then the due reports. */
+  const reopen = async (found: Array<{ id: number; at: string }>, hours: number) => {
+    await page.evaluate((h) => (window as unknown as SpecWindow).__WS_BACKEND__.pipelines().restart(Date.now() + h * 3_600_000), hours);
+    await call(page, "pollPipelines", found.map(({ id, at }) => ({ pipeline: LINK, run: { id, number: String(id), result: "failed", branch: "main", finished_at: at } })));
+    return call<string[]>(page, "runDigestPass");
+  };
+
+  // Closed from 09:30 to 15:00: two failures, and the 13:30 slot missed.
+  await setNow(page, 1, 15, 0);
+  const missed = [{ id: 1, at: await localIso(page, 1, 10) }, { id: 2, at: await localIso(page, 1, 11) }];
+  expect(await reopen(missed, 6)).toHaveLength(1);
+  expect(await reopen(missed, 6)).toEqual([]);
+  await expect.poll(async () => (await runsOf(page, x)).map((r) => [r.status, r.config.batch?.length])).toEqual([["done", 2]]);
+  await expect.poll(async () => (await runsOf(page, y)).map((r) => [r.status, r.config.batch?.[0].title])).toEqual([["done", "Failure report — Nightly · last 6 h"]]);
+  expect(await runsOf(page, task)).toEqual([]);
+
+  // Closed for 20 days, with one failure on the first of them: too old to report.
+  await setNow(page, 21, 15, 0);
+  expect(await reopen([{ id: 3, at: await localIso(page, 2, 10) }], 480)).toEqual([]);
+  expect(await runsOf(page, y)).toHaveLength(1);
+  expect(await runsOf(page, task)).toEqual([]);
+});

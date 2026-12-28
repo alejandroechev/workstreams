@@ -177,6 +177,34 @@ describe("memory pipelines (mirror of pipelines.rs)", () => {
     expect((await runOf(p2, stale.id)).engine.gate?.kind).toBe("failure");
   });
 
+  it("AT-13: at a restart, queued events run once as one batch, a cut turn waits at a failure gate, and an event run between turns goes on", async () => {
+    const { ws, p } = await setup();
+    const sync = BUILTIN_TEMPLATES.find((t) => t.id === "sync-server")!;
+    const ask = (id: string) => ({ id, type: "prompt" as const, label: id, prompt: "Look at {{events}}" });
+    await p.setSettings(ws.id, defaultConfig({ ...sync, steps: [ask("one"), ask("two")] }, {}));
+    const event = (n: number) => ({ source: "sync_problem" as const, subject: "server", dedupKey: `e${n}`, title: `Problem ${n}`, payload: {}, at: Date.now() });
+
+    p.gapMs = 60;
+    const between = (await p.deliverEvent(event(1))).started[0];
+    await until(() => runOf(p, between), (r) => r.engine.steps.one === "done" && !r.engine.running);
+    expect(await p.restart()).toEqual([]);
+    expect((await runOf(p, between)).engine.gate).toBeNull();
+    await until(() => runOf(p, between), (r) => r.status === "done");
+
+    p.gapMs = 0;
+    p.setScript([{ outcome: "hold", times: 1 }]);
+    const cut = (await p.deliverEvent(event(2))).started[0];
+    await until(() => runOf(p, cut), (r) => !!r.engine.running);
+    await p.deliverBatch([event(3), event(4)]);
+    expect(await p.restart()).toEqual([]);
+    const gate = (await runOf(p, cut)).engine.gate!;
+    expect(gate.kind).toBe("failure");
+    await p.retry(cut, gate.id);
+    await until(() => runOf(p, cut), (r) => r.status === "done");
+    const all = await until(() => p.runs(ws.id), (r) => r.length === 3 && r.every((x) => x.status === "done"));
+    expect(all.map((r) => r.config.batch?.length).sort()).toEqual([1, 1, 2]);
+  });
+
   it("schedules: runs when due in the same session, skips while busy, never catches up, pauses after 3 failures", async () => {
     const { backend, ws, p } = await setup();
     await expect(p.setSchedule(ws.id, { kind: "interval", minutes: 10 })).rejects.toThrow(/template/);
@@ -412,6 +440,22 @@ describe("monitor events (mirror of pipeline_events.rs)", () => {
     const failedRun = await until(() => runOf(p3, hung), (r) => r.status === "failed");
     expect(failedRun.engine.gate?.text).toMatch(/after 1 minute, its thread's timeout/);
     expect(p3.killLog().map((k) => k.runId)).toEqual([hung]);
+  });
+
+  it("counts trimmed runs toward the 24-hour cap", async () => {
+    const { ws, p } = await thread({ ...prs(), limits: { cap24h: 3, timeoutMinutes: 60, keepRuns: 1 } });
+    const hour = 60 * 60 * 1000;
+    const t0 = Date.now();
+    const send = async (n: number, at: number) => {
+      const { started } = await p.deliverEvent({ source: "pr_event", subject: "repo-1", dedupKey: `c${n}`, title: `C${n}`, at });
+      for (const run of started) await until(() => runOf(p, run), (r) => r.status === "done");
+      return started.length;
+    };
+    const started: number[] = [];
+    for (const n of [0, 1, 2, 3]) started.push(await send(n, t0 + n * hour));
+    expect(started).toEqual([1, 1, 1, 0]);
+    expect(await send(4, t0 + 24 * hour)).toBe(1);
+    expect(await p.runs(ws.id)).toHaveLength(1);
   });
 
   it("starts a monitor thread in its template's topic from the Start dialog's options", async () => {

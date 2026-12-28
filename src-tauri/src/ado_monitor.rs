@@ -1,5 +1,4 @@
-//! ADO pipeline watch threads (monitors as pipelines, Phase 4; supersedes the
-//! Pipelines dialog of ADR 038/045/047).
+//! ADO pipeline watch threads (ADR 067).
 //!
 //! Each Pipeline-mode thread on the **ADO pipeline watch** template watches
 //! one pipeline (its `pipeline` input, the trigger's subject
@@ -139,8 +138,9 @@ fn now_stamp() -> String {
 
 /// Brings the poller's state up to date with the threads (each poll, before
 /// the checks): a pipeline a thread watches gets its state row (its quiet
-/// period starting now); a pipeline with a failure-report thread has an open
-/// report window, one without has none (its kept runs dropped); a thread new
+/// period starting now); a pipeline with a failure-report thread watching has
+/// an open report window, one without has none (its kept runs dropped, so a
+/// report thread resumed after a pause starts a new window); a thread new
 /// to the poller, or whose mode or branches changed, takes only runs that
 /// finish from now on, and one that stopped watching (paused, archived) is
 /// forgotten, so resuming it never replays what finished meanwhile.
@@ -189,22 +189,23 @@ pub fn sync_at(db: &Connection, now: &str) -> Result<Vec<Watcher>, String> {
                 params![id, now],
             )
             .map_err(|e| e.to_string())?;
-        } else {
-            let open: bool = db
-                .query_row(
-                    "SELECT digest_since IS NOT NULL FROM ado_pipelines WHERE id=?1",
-                    [&id],
-                    |r| r.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            if open {
-                db.execute(
-                    "UPDATE ado_pipelines SET digest_since=NULL WHERE id=?1",
-                    [&id],
-                )
-                .map_err(|e| e.to_string())?;
-                crate::pipeline_digest::drop_undigested(db, &id)?;
-            }
+        }
+    }
+    let open: Vec<(String, String)> = db
+        .prepare("SELECT id, subject FROM ado_pipelines WHERE digest_since IS NOT NULL AND subject IS NOT NULL")
+        .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+        .map_err(|e| e.to_string())?;
+    for (id, subject) in open {
+        let reported = watchers
+            .iter()
+            .any(|w| w.subject == subject && w.mode == Mode::FailureReport);
+        if !reported {
+            db.execute(
+                "UPDATE ado_pipelines SET digest_since=NULL WHERE id=?1",
+                [&id],
+            )
+            .map_err(|e| e.to_string())?;
+            crate::pipeline_digest::drop_undigested(db, &id)?;
         }
     }
     for w in &watchers {
@@ -236,6 +237,33 @@ pub fn sync_at(db: &Connection, now: &str) -> Result<Vec<Watcher>, String> {
             .map_err(|e| e.to_string())?;
     }
     Ok(watchers)
+}
+
+/// Moves a thread's no-replay point up to a run it took (never back): what
+/// finished by then is never delivered to it again, even once its events are
+/// pruned. A thread the poller doesn't know starts from now anyway.
+pub fn raise_since(
+    db: &Connection,
+    workstream: &str,
+    subject: &str,
+    finished_at: &str,
+) -> Result<(), String> {
+    let since: Option<String> = db
+        .query_row(
+            "SELECT since FROM ado_watchers WHERE workstream_id=?1 AND subject=?2",
+            params![workstream, subject],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if since.is_some_and(|since| parse_time(&since) < parse_time(finished_at)) {
+        db.execute(
+            "UPDATE ado_watchers SET since=?2 WHERE workstream_id=?1",
+            params![workstream, finished_at],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// The poller's state row of a pipeline, by subject.

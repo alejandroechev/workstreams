@@ -124,8 +124,6 @@ const GAP_MS = 6 * 60_000;
 const MB = 2 ** 20;
 const GB = 2 ** 30;
 
-export const MUTE_KINDS = ["unreachable", "cpu", "memory", "disk", "logins", "doc_size", "doc_growth"] as const;
-
 export const baseKind = (kind: string) => kind.split(":")[0];
 
 export function thresholdsFrom(raw: Partial<Record<keyof SyncThresholds, unknown>> | null | undefined): SyncThresholds {

@@ -1,4 +1,4 @@
-//! Monitor events (monitors as topics and threads, Phase 1): the router the
+//! Monitor events (ADR 067): the router the
 //! native pollers (sync server, PR inbox, ADO pipeline runs) hand their
 //! events to. An event reaches only the Pipeline threads whose saved
 //! settings run "On an event" of its source and subject. Each thread keeps a
@@ -8,13 +8,15 @@
 //! Otherwise the events wait, and the next run takes them when the current
 //! one ends or the thread is back in Pipeline mode. An event over the cap is
 //! recorded as skipped, with the reason, and stays out of the queue. The
-//! table is made in `db.rs`.
+//! table is made in `db.rs`, and `prune` drops the handled events no source
+//! can deliver again (ADR 067).
 
 use crate::pipeline_templates::{self as templates, BatchEvent};
 use crate::pipelines::{self, Notice};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::Path;
 
 pub const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -66,6 +68,29 @@ pub struct Delivery {
     pub duplicates: Vec<String>,
     /// Threads whose settings mute its kind (`payload.kind`): nothing is kept.
     pub muted: Vec<String>,
+    /// Each event stored, as (thread, dedup key), for the source's own records.
+    #[serde(skip)]
+    pub stored: Vec<(String, String)>,
+    /// Each event a thread had seen already, as (thread, dedup key).
+    #[serde(skip)]
+    pub seen: Vec<(String, String)>,
+}
+
+impl Delivery {
+    /// Whether a thread stored the event now or before.
+    pub fn has(&self, key: &str) -> bool {
+        self.stored
+            .iter()
+            .chain(&self.seen)
+            .any(|(_, stored)| stored == key)
+    }
+
+    /// Whether a thread stored the event now and runs it, or will.
+    pub fn accepted(&self, key: &str) -> bool {
+        self.stored
+            .iter()
+            .any(|(thread, stored)| stored == key && !self.skipped.contains(thread))
+    }
 }
 
 pub fn cap_reason(cap: i64) -> String {
@@ -148,11 +173,12 @@ pub fn subscribers(conn: &Connection, source: &str, subject: &str) -> Result<Vec
     Ok(found)
 }
 
-/// Event-triggered runs a thread started in the 24 hours up to `now`.
+/// Event-triggered runs a thread started in the 24 hours up to `now`, counted
+/// from the events they took: `trim_runs` may have deleted the runs already.
 pub fn runs_in_window(conn: &Connection, workstream: &str, now: i64) -> Result<i64, String> {
     conn.query_row(
-        "SELECT COUNT(*) FROM pipeline_runs WHERE workstream_id = ?1 AND trigger = 'event'
-           AND created_at > ?2 AND created_at <= ?3",
+        "SELECT COUNT(DISTINCT run_id) FROM monitor_events WHERE workstream_id = ?1
+           AND run_started_at > ?2 AND run_started_at <= ?3",
         params![workstream, now - DAY_MS, now],
         |r| r.get(0),
     )
@@ -233,12 +259,15 @@ pub fn deliver_batch_to(
                     ],
                 )
                 .map_err(|e| e.to_string())?;
+            let entry = (workstream.clone(), event.dedup_key.trim().to_string());
             if stored == 0 {
+                delivery.seen.push(entry);
                 if !delivery.duplicates.contains(&workstream) {
                     delivery.duplicates.push(workstream);
                 }
                 continue;
             }
+            delivery.stored.push(entry);
             if !delivery.queued.contains(&workstream) {
                 delivery.queued.push(workstream.clone());
             }
@@ -387,17 +416,18 @@ pub fn drain_all(
     Ok(started)
 }
 
-/// A run takes its events (in `start`'s transaction).
+/// A run started at `now` takes its events (in `start`'s transaction).
 pub fn take(
     conn: &Connection,
     workstream: &str,
     run_id: &str,
     batch: &[BatchEvent],
+    now: i64,
 ) -> Result<(), String> {
     for event in batch {
         conn.execute(
-            "UPDATE monitor_events SET run_id = ?3 WHERE id = ?1 AND workstream_id = ?2 AND run_id IS NULL",
-            params![event.id, workstream, run_id],
+            "UPDATE monitor_events SET run_id = ?3, run_started_at = ?4 WHERE id = ?1 AND workstream_id = ?2 AND run_id IS NULL",
+            params![event.id, workstream, run_id, now],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -426,6 +456,104 @@ pub fn trim_runs(conn: &Connection, workstream: &str, keep: i64) -> Result<(), S
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// How long a handled event stays at least, for the thread's recent events.
+pub const KEEP_EVENTS_MS: i64 = 30 * DAY_MS;
+
+/// Whether an event's source can never deliver its key again, and what to do
+/// first for that to hold.
+enum Horizon {
+    /// The key may come back, or isn't one the app's sources make: kept.
+    Open,
+    /// The key was made for that one delivery.
+    Past,
+    /// An ADO run finished then: past once the thread takes only later runs.
+    AdoRun(String),
+}
+
+fn horizon(event: &StoredEvent, completed_prs: &HashSet<String>) -> Horizon {
+    let key = event.dedup_key.as_str();
+    let text = |field: &str| event.payload.get(field).and_then(Value::as_str);
+    let past = |holds: bool| if holds { Horizon::Past } else { Horizon::Open };
+    match event.source.as_str() {
+        // `<kind>-<check time>-<started|resolved>`: a check's time never repeats.
+        "sync_problem" => past(
+            matches!((text("kind"), text("event")), (Some(kind), Some(what))
+            if key == format!("{kind}-{}-{what}", event.received_at)),
+        ),
+        "ado_run_failed" => {
+            if let Some(report) = text("report") {
+                return past(key == format!("report:{report}"));
+            }
+            match text("finishedAt") {
+                Some(at) if key.starts_with("pipeline|") => Horizon::AdoRun(at.to_string()),
+                _ => Horizon::Open,
+            }
+        }
+        // `pr|project|source|identity|PR|kind|…`: a completed PR can't be
+        // reactivated, and is never read again.
+        "pr_event" => past(
+            key.match_indices('|')
+                .nth(4)
+                .is_some_and(|(end, _)| completed_prs.contains(&key[..end])),
+        ),
+        _ => Horizon::Open,
+    }
+}
+
+/// Drops the handled events (their run over, or skipped) older than
+/// [`KEEP_EVENTS_MS`] whose source can't deliver them again, so a thread
+/// never runs one twice. ADO lists a pipeline's newest runs whatever their
+/// age, so pruning one also moves its thread's no-replay point
+/// (`ado_watchers.since`) past it. Returns how many went.
+pub fn prune(conn: &Connection, now: i64) -> Result<usize, String> {
+    let cutoff = now - KEEP_EVENTS_MS;
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let old: Vec<StoredEvent> = tx
+        .prepare(&format!(
+            "SELECT {COLUMNS} FROM monitor_events
+             WHERE received_at < ?1 AND (skipped IS NOT NULL OR (run_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM pipeline_runs r
+                               WHERE r.id = run_id AND r.status NOT IN ('done', 'stopped'))))"
+        ))
+        .and_then(|mut s| s.query_map([cutoff], from_row)?.collect())
+        .map_err(|e| e.to_string())?;
+    if old.is_empty() {
+        return Ok(0);
+    }
+    let completed_prs: HashSet<String> = tx
+        .prepare(
+            "SELECT 'pr|'||project_id||'|'||source||'|'||identity||'|'||pr_id FROM pr_inbox_seen
+             WHERE lower(pr_status) = 'completed'",
+        )
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .map_err(|e| e.to_string())?;
+    let mut dropped = 0;
+    for event in &old {
+        match horizon(event, &completed_prs) {
+            Horizon::Open => continue,
+            Horizon::Past => {}
+            Horizon::AdoRun(finished) => {
+                let over = crate::pipeline_digest::parse_time(&finished)
+                    .is_some_and(|at| at.timestamp_millis() < cutoff);
+                if !over {
+                    continue;
+                }
+                crate::ado_monitor::raise_since(
+                    &tx,
+                    &event.workstream_id,
+                    &event.subject,
+                    &finished,
+                )?;
+            }
+        }
+        dropped += tx
+            .execute("DELETE FROM monitor_events WHERE id = ?1", [event.id])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(dropped)
 }
 
 /// After a run ended, a stop or a switch back to Pipeline: queued events go on now.

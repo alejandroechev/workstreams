@@ -17,6 +17,14 @@ fn pipeline_error(error: String) -> AgentError {
     )
 }
 
+fn no_pipeline() -> AgentError {
+    AgentError::new(
+        "NO_PIPELINE",
+        "This workstream has no pipeline",
+        "Choose one with pipeline.start first.",
+    )
+}
+
 /// A value as the agent CLI shows it: secret inputs (a monitor key) masked.
 fn masked<T: serde::Serialize>(value: T) -> Value {
     let mut value = serde_json::to_value(value).unwrap_or_default();
@@ -104,14 +112,43 @@ fn json_param(params: &Value, key: &str) -> Result<Option<Value>, AgentError> {
     }
 }
 
-/// Merges `config=` (JSON) over a base config: the run's or the template's defaults.
+/// Merges `config=` (JSON) over a base config: the run's, the thread's or the
+/// template's defaults. A setting that is a map (limits, mutes, skip…) merges
+/// key by key; null removes a key, or puts the whole setting back to its default.
 fn merge_config(base: &Config, params: &Value) -> Result<Config, AgentError> {
     let mut merged = serde_json::to_value(base).unwrap_or_default();
     if let (Some(given), Some(target)) = (json_param(params, "config")?, merged.as_object_mut()) {
-        for (key, value) in given.as_object().into_iter().flatten() {
-            if key != "template" {
-                target.insert(key.clone(), value.clone());
+        let given = given.as_object().cloned().ok_or_else(|| {
+            AgentError::new(
+                "BAD_PARAM",
+                "config is not a JSON object",
+                "Pass config as a JSON object of settings.",
+            )
+        })?;
+        for (key, value) in given {
+            if key == "template" {
+                continue;
             }
+            let Value::Object(changes) = value else {
+                if value.is_null() {
+                    target.remove(&key);
+                } else {
+                    target.insert(key, value);
+                }
+                continue;
+            };
+            let mut map = match target.remove(&key) {
+                Some(Value::Object(map)) => map,
+                _ => Default::default(),
+            };
+            for (name, value) in changes {
+                if value.is_null() {
+                    map.remove(&name);
+                } else {
+                    map.insert(name, value);
+                }
+            }
+            target.insert(key, Value::Object(map));
         }
     }
     let mut config: Config = serde_json::from_value(merged).map_err(|e| {
@@ -121,6 +158,13 @@ fn merge_config(base: &Config, params: &Value) -> Result<Config, AgentError> {
             "See pipeline.start's summary for its fields.",
         )
     })?;
+    if !["none", "finish", "every"].contains(&config.phone.as_str()) {
+        return Err(AgentError::new(
+            "BAD_PARAM",
+            format!("Unknown phone setting: {}", config.phone),
+            "Use phone = none, finish or every.",
+        ));
+    }
     // A key read back masked from pipeline.get stays the one saved.
     config.restore_secrets(base);
     Ok(config)
@@ -294,7 +338,33 @@ pub fn pipeline_list(
             })
         })
         .collect();
-    Ok(CommandOutcome::read(json!({ "runs": runs })))
+    // The threads too: a monitor that hasn't run yet has no run to list.
+    let mut threads = vec![];
+    for p in pipelines::pipelines(context.db).map_err(pipeline_error)? {
+        let wanted = only.as_ref().is_none_or(|id| *id == p.workstream_id);
+        if !wanted || may_act_on(context.db, caller, &p.workstream_id).is_err() {
+            continue;
+        }
+        let row: Option<(String, String)> = context
+            .db
+            .query_row(
+                "SELECT name, status FROM workstreams WHERE id = ?1",
+                [&p.workstream_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        let Some((name, _)) = row.filter(|(_, status)| status != "archived") else {
+            continue;
+        };
+        threads.push(json!({
+            "workstreamId": p.workstream_id, "name": name, "template": p.config.template.id,
+            "trigger": p.config.trigger, "frequency": p.frequency, "paused": p.paused,
+            "lastResult": p.last_result, "lastError": p.last_error,
+        }));
+    }
+    Ok(CommandOutcome::read(
+        json!({ "runs": runs, "threads": threads }),
+    ))
 }
 
 /// A run (`id=`), or a workstream's pipeline: its settings, schedule and current or latest run.
@@ -336,7 +406,7 @@ pub fn pipeline_get(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(CommandOutcome::read(masked(json!({
+    let mut data = masked(json!({
         "workstreamId": workstream, "mode": mode, "pipeline": settings, "run": run,
         "headline": shown.map(|r| crate::pipeline_engine::headline(&r.status, &r.engine, &r.config)),
         "trigger": settings.as_ref().and_then(|p| p.config.trigger.clone()),
@@ -344,11 +414,23 @@ pub fn pipeline_get(
         "notify": notify,
         "events": events,
         "runs": runs.iter().map(|r| json!({ "id": r.id, "status": r.status, "trigger": r.trigger, "createdAt": r.created_at })).collect::<Vec<_>>(),
-    }))))
+    }));
+    // The settings an agent reads most, next to the whole of them (`pipeline`),
+    // copied once masked.
+    if let Some(p) = &settings {
+        let config = data["pipeline"]["config"].clone();
+        data["template"] = json!({ "id": p.config.template.id, "name": p.config.template.name });
+        data["paused"] = json!(p.paused);
+        data["phone"] = config["phone"].clone();
+        data["inputs"] = config["inputs"].clone();
+        data["mutes"] = json!(p.config.mutes);
+        data["thresholds"] = json!(p.config.thresholds);
+    }
+    Ok(CommandOutcome::read(data))
 }
 
 /// Delivers an event to the Pipeline threads that watch it, as a native
-/// source would (for agents and tests while the sources move to threads).
+/// source would (for trying a monitor out, and for an agent's own events).
 pub fn pipeline_event(
     context: &CommandContext,
     params: &Value,
@@ -436,13 +518,7 @@ pub fn pipeline_schedule(
     }
     let saved = pipelines::pipeline(context.db, &workstream)
         .map_err(pipeline_error)?
-        .ok_or_else(|| {
-            AgentError::new(
-                "NO_PIPELINE",
-                "This workstream has no pipeline",
-                "Choose one with pipeline.start first.",
-            )
-        })?;
+        .ok_or_else(no_pipeline)?;
     Ok(CommandOutcome::changed(
         masked(saved),
         StateChange::new("workstream", &workstream, "updated"),
@@ -539,10 +615,66 @@ pub fn pipeline_continue(
     act(context, params, Action::Continue, "continued")
 }
 
+/// Changes a thread's saved settings (`workstream=`), its current run's
+/// included, as saving them in the Pipeline view does; `when=event|manual`
+/// turns its event trigger on or off.
+fn update_thread(context: &CommandContext, params: &Value) -> Result<CommandOutcome, AgentError> {
+    let workstream = target_workstream(context, params)?;
+    let saved = pipelines::pipeline(context.db, &workstream)
+        .map_err(pipeline_error)?
+        .ok_or_else(no_pipeline)?;
+    let mut config = merge_config(&saved.config, params)?;
+    match optional_str(params, "when").as_deref() {
+        None => {}
+        Some("manual") => config.trigger = None,
+        Some("event") => {
+            config.trigger = Config::new(config.template.clone(), config.inputs.clone()).trigger;
+            if config.trigger.is_none() {
+                return Err(AgentError::new(
+                    "BAD_PARAM",
+                    "This template doesn't run on events.",
+                    "Use pipeline.schedule to run it on a schedule.",
+                ));
+            }
+        }
+        Some(other) => {
+            return Err(AgentError::new(
+                "BAD_PARAMS",
+                format!("Unknown when: {other}"),
+                "Use when=event or manual; pipeline.schedule sets a schedule.",
+            ))
+        }
+    }
+    let mut notices = vec![];
+    pipelines::set_config(context.db, &workstream, &config).map_err(pipeline_error)?;
+    if let Some(run) = pipelines::current(context.db, &workstream).map_err(pipeline_error)? {
+        let action = Action::UpdateConfig(Box::new(config));
+        pipelines::act(context.db, &run.id, action, None, &mut notices).map_err(pipeline_error)?;
+    }
+    pipelines::announce(notices);
+    let saved = pipelines::pipeline(context.db, &workstream)
+        .map_err(pipeline_error)?
+        .ok_or_else(no_pipeline)?;
+    Ok(CommandOutcome::changed(
+        masked(saved),
+        StateChange::new("workstream", &workstream, "updated"),
+    ))
+}
+
 pub fn pipeline_update_config(
     context: &CommandContext,
     params: &Value,
 ) -> Result<CommandOutcome, AgentError> {
+    if optional_str(params, "id").is_none() && optional_str(params, "workstream").is_some() {
+        if params.get("config").is_none() && params.get("when").is_none() {
+            return Err(AgentError::new(
+                "MISSING_PARAM",
+                "config is required",
+                "Pass config as a JSON object of the settings to change, or when=event|manual.",
+            ));
+        }
+        return update_thread(context, params);
+    }
     let run = target_run(context, params)?;
     if params.get("config").is_none() {
         return Err(AgentError::new(

@@ -872,7 +872,7 @@ pub fn start_at_time(
             _ => String::new(),
         }
     );
-    crate::pipeline_events::take(&tx, workstream, &run.id, &config.batch)?;
+    crate::pipeline_events::take(&tx, workstream, &run.id, &config.batch, now)?;
     if let Some(limits) = config.limits_in_force() {
         crate::pipeline_events::trim_runs(&tx, workstream, limits.keep_runs)?;
     }
@@ -1188,11 +1188,14 @@ pub fn kill_step(
 }
 
 /// At app start: a run left mid-turn (or between turns) stops at a
-/// recoverable failure gate. Returns the runs changed.
+/// recoverable failure gate, except an event run between turns, which had
+/// nothing cut off and goes on (`unfinished_events`). Returns the runs changed.
 pub fn interrupt_stale(conn: &Connection) -> Result<Vec<String>, String> {
     let mut changed = vec![];
     for mut run in list(conn, None)? {
-        if run.engine.running.is_none() && run.engine.status != "running" {
+        if run.engine.running.is_none()
+            && (run.engine.status != "running" || run.trigger == "event")
+        {
             continue;
         }
         let effects = engine::interrupt(&mut run.engine, &run.config);
@@ -1203,6 +1206,18 @@ pub fn interrupt_stale(conn: &Connection) -> Result<Vec<String>, String> {
         changed.push(run.id.clone());
     }
     Ok(changed)
+}
+
+/// The event runs with a next step to take and no turn under way: at app
+/// start the caller kicks them, so a monitor never waits behind a notice the
+/// app closed on.
+pub fn unfinished_events(conn: &Connection) -> Result<Vec<String>, String> {
+    Ok(list(conn, None)?
+        .into_iter()
+        .filter(|r| r.trigger == "event" && r.engine.status == "running")
+        .filter(|r| r.engine.running.is_none() && !r.engine.paused)
+        .map(|r| r.id)
+        .collect())
 }
 
 /// The workstream's run, paused for another mode (C2). Refused mid-turn.

@@ -694,6 +694,139 @@ fn the_sync_server_thread_is_configured_muted_and_read_through_the_cli() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// AT-14 (monitors as pipelines): an agent makes a PR reviews thread, mutes
+/// votes in it, sets its cap, turns its phone notices on, pauses it and reads
+/// it back, each change on its own; and `help` lists none of the commands of
+/// the removed screens, which now say where their job went.
+#[test]
+fn an_agent_sets_up_and_reads_back_a_pr_reviews_thread_through_the_cli() {
+    let dir = scratch_dir("at14");
+    let path = socket_path_in(&dir, 34);
+    let db_path = dir.join("ws.db");
+    let db = workstreams_lib::db::open_db(&db_path).expect("db");
+    db.execute_batch(
+        "INSERT INTO projects(id,name,directory,git_remote,color,created_at,updated_at)
+           VALUES ('repo','Repo','/repo','https://dev.azure.com/org/proj/_git/repo','#fff','t','t');
+         INSERT INTO workstreams (id, name, directory, status, created_at, updated_at)
+           VALUES ('ws-1','Home','/home-ws','active','2026-01-01','2026-01-01');
+         INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at)
+           VALUES ('tile-1','ws-1','copilot_session','{}','x','x');
+         INSERT INTO workstreams (id, name, directory, status, mode, created_by_session, created_at, updated_at)
+           VALUES ('ws-2','Repo PRs','/repo','active','pipeline','tile-1','2026-01-01','2026-01-01');
+         INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at)
+           VALUES ('tile-2','ws-2','pipeline','{}','x','x');",
+    )
+    .expect("seed");
+    let identities = std::sync::Arc::new(IdentityRegistry::new());
+    let token = identities.issue("tile-1", "ws-1");
+    let server = AgentSocketServer::start(
+        path.clone(),
+        serve_with_db(std::sync::Arc::clone(&identities), db_path.clone()),
+    )
+    .expect("start server");
+    let agent = |args: &[&str]| {
+        cli()
+            .arg("agent")
+            .args(args)
+            .env(SOCKET_ENV_VAR, &path)
+            .env(TOKEN_ENV_VAR, &token)
+            .output()
+            .expect("run the CLI")
+    };
+    let run = |args: &[&str]| {
+        let output = agent(&[&["call"], args].concat());
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("parse stdout")
+    };
+    let ok = |args: &[&str]| {
+        let answer = run(args);
+        assert_eq!(answer["ok"], true, "{answer}");
+        answer["data"].clone()
+    };
+
+    ok(&[
+        "pipeline.start",
+        "workstream=Repo PRs",
+        "template=pr-reviews",
+        r#"inputs={"repository":"repo"}"#,
+    ]);
+    for change in [
+        r#"config={"mutes":{"vote":253402300799999}}"#,
+        r#"config={"limits":{"cap24h":3}}"#,
+        r#"config={"phone":"every","inputs":{"watch":"author"}}"#,
+    ] {
+        ok(&["pipeline.update_config", "workstream=ws-2", change]);
+    }
+    assert_eq!(
+        workstreams_lib::pr_inbox::targets(&db).unwrap()[0]
+            .mode
+            .as_str(),
+        "author"
+    );
+    ok(&["pipeline.schedule", "workstream=ws-2", "paused=true"]);
+
+    let got = ok(&["pipeline.get", "workstream=ws-2"]);
+    assert_eq!(got["template"]["id"], "pr-reviews", "{got}");
+    assert_eq!(
+        got["trigger"],
+        serde_json::json!({ "source": "pr_event", "subject": "repo" })
+    );
+    assert_eq!(
+        got["mutes"],
+        serde_json::json!({ "vote": 253_402_300_799_999_i64 })
+    );
+    assert_eq!(got["limits"]["cap24h"], 3);
+    assert_eq!(got["limits"]["timeoutMinutes"], 60, "the others stay");
+    assert_eq!(got["phone"], "every");
+    assert_eq!(got["paused"], true);
+    let listed = ok(&["pipeline.list"]);
+    assert_eq!(listed["threads"][0]["name"], "Repo PRs", "{listed}");
+    assert_eq!(listed["threads"][0]["paused"], true);
+    assert!(
+        workstreams_lib::pr_inbox::targets(&db).unwrap().is_empty(),
+        "paused: not polled"
+    );
+
+    ok(&["pipeline.schedule", "workstream=ws-2", "paused=false"]);
+    let event = |kind: &str| {
+        ok(&[
+            "pipeline.event",
+            "source=pr_event",
+            "subject=repo",
+            &format!("title=A {kind} on PR 9"),
+            &format!("key=pr-9:{kind}"),
+            &format!(r#"payload={{"kind":"{kind}:Ana"}}"#),
+        ])
+    };
+    assert_eq!(event("vote")["muted"][0], "ws-2");
+    assert_eq!(event("comment")["queued"][0], "ws-2");
+
+    let help = String::from_utf8(agent(&["help"]).stdout).expect("utf-8 help");
+    assert!(help.contains("pipeline.update_config"), "{help}");
+    for gone in [
+        "inbox.configure",
+        "inbox.unmute_all",
+        "inbox.pipelines",
+        "inbox.pipeline_add",
+        "inbox.pipeline_mode",
+        "inbox.pipeline_branches",
+        "inbox.pipeline_set_repo",
+        "inbox.pipeline_remove",
+        "inbox.pipeline_triage",
+        "inbox.triage",
+        "inbox.triage_cap",
+    ] {
+        assert!(!help.contains(gone), "help lists {gone}");
+        let answer = run(&[gone]);
+        assert_eq!(answer["code"], "UNKNOWN_COMMAND", "{gone}");
+        let hint = answer["hint"].as_str().unwrap_or_default();
+        assert!(hint.contains("pipeline."), "{gone}: {hint}");
+    }
+
+    drop(server);
+    drop(db);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Archives and restores a repository through the real CLI/socket/database path.
 #[test]
 fn repositories_archive_and_restore_through_the_cli() {

@@ -3,7 +3,8 @@
 //! Every Inbox kind — PR events, pipeline runs, sync alerts, agent messages —
 //! loses its read entries 5 days after they arrived. Unread ones stay. An
 //! expired event leaves a content-free tombstone for 30 days so the poller
-//! that reported it doesn't report it again as new.
+//! that reported it doesn't report it again as new. The same hourly pass
+//! prunes the monitor threads' old handled events (`pipeline_events::prune`).
 
 use rusqlite::{params, Connection};
 
@@ -144,6 +145,10 @@ impl RetentionWorker {
             if let Ok(conn) = db.lock() {
                 if let Err(error) = expire_now(&conn) {
                     eprintln!("[inbox] Expiring read entries failed: {error}");
+                }
+                if let Err(error) = crate::pipeline_events::prune(&conn, crate::pipelines::now_ms())
+                {
+                    eprintln!("[pipeline] Pruning monitor events failed: {error}");
                 }
             }
             // A message or a dropped sender (the app closing) ends it.
@@ -332,13 +337,19 @@ mod tests {
     }
 
     #[test]
-    fn the_worker_expires_at_start() {
+    fn the_worker_expires_entries_and_prunes_monitor_events_at_start() {
         let shared = std::sync::Arc::new(std::sync::Mutex::new(db()));
         {
             let db = shared.lock().unwrap();
             db.execute(
                 "INSERT INTO agent_messages (id,workstream_id,workstream_name,tile_id,level,title,body,is_read,created_at)
                 VALUES ('old','ws','B','t','done','T','',1,'2000-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO monitor_events (workstream_id, source, subject, dedup_key, title, payload_json, received_at, run_id)
+                VALUES ('ws','sync_problem','server','cpu-5-started','T','{\"kind\":\"cpu\",\"event\":\"started\"}',5,'gone')",
                 [],
             )
             .unwrap();
@@ -349,13 +360,17 @@ mod tests {
             let left: i64 = shared
                 .lock()
                 .unwrap()
-                .query_row("SELECT COUNT(*) FROM agent_messages", [], |r| r.get(0))
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM agent_messages) + (SELECT COUNT(*) FROM monitor_events)",
+                    [],
+                    |r| r.get(0),
+                )
                 .unwrap();
             if left == 0 {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        panic!("the worker never expired the old message");
+        panic!("the worker never dropped the old message and event");
     }
 }
