@@ -76,7 +76,11 @@ worktree something was changed in meanwhile: it is kept, and you are told.
   message waits never reaches the agent.
 - **A brief is written by the parent's agent.** The app asks it (`agent_asks`),
   only between turns and never into a message you are typing (keystrokes made
-  while it types are held back and follow), and the agent
+  while it types are held back and follow). The turns are the session's own: the
+  CLI writes background agents' events into the same history, marked with an
+  `agentId`, and those are left out, here, in where a full fork ends and in
+  what `ws.parent` reads (added 2026-12-28; until then a brief waited for every
+  background agent to end). While it waits, its row says why. The agent
   starts the workstream itself with `ws.branch_off`. Starting without a brief
   claims the same request, so a late brief finds nothing to start. A brief well
   over 400 words is sent back. On start, `recover` sends again what wasn't surely

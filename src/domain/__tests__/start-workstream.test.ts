@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { askLabel, asksToSend, pipelineStartConfig, type AgentAsk, type AgentState } from "../start-workstream";
+import { askLabel, asksToSend, pipelineStartConfig, waitReasons, type AgentAsk, type AgentState } from "../start-workstream";
 import { BUILTIN_TEMPLATES, type TemplateEntry } from "../pipelines";
 
 const ask = (id: string, over: Partial<AgentAsk> = {}): AgentAsk => ({
@@ -20,6 +20,16 @@ describe("asksToSend", () => {
     expect(send([ask("a"), ask("b"), ask("c", { tileId: "t2" })])).toEqual(["a", "c"]);
     expect(send([ask("a", { status: "asked" }), ask("b")])).toEqual([]);
     expect(send([ask("a", { status: "failed" }), ask("b", { tileId: null })])).toEqual([]);
+  });
+});
+
+it("says why a waiting ask hasn't gone out, and nothing for one that is going", () => {
+  const states: Record<string, AgentState> = { t1: "busy", t2: "typing", t3: "idle" };
+  const asks = [ask("a"), ask("b", { tileId: "t2" }), ask("c", { tileId: "t3" }), ask("d", { tileId: "t3" }), ask("e", { status: "asked", tileId: "t4" })];
+  expect(waitReasons(asks, (a) => states[a.tileId!])).toEqual({
+    a: "Goes out when its agent finishes its turn",
+    b: "Goes out when you send or clear what you are typing there",
+    d: "Goes out after another request to the same agent",
   });
 });
 

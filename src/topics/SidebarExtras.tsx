@@ -6,6 +6,8 @@ import { Button, colors, Dialog, errorText, fieldStyle, labelStyle } from "./ui"
 
 interface AsksProps {
   asks: AgentAsk[];
+  /** Why a waiting one hasn't gone to its agent yet, by id. */
+  reasons?: Record<string, string>;
   nameOf: (workstreamId: string) => string;
   onStartWithoutBrief: (ask: AgentAsk) => void;
   onStartWithBrief: (ask: AgentAsk) => void;
@@ -14,7 +16,7 @@ interface AsksProps {
 }
 
 /** What is under way with an agent: a brief being written, a copy, or a Finish. */
-export function AsksList({ asks, nameOf, onStartWithoutBrief, onStartWithBrief, onReviewFinish, onDismiss }: AsksProps) {
+export function AsksList({ asks, reasons = {}, nameOf, onStartWithoutBrief, onStartWithBrief, onReviewFinish, onDismiss }: AsksProps) {
   return (
     <>
       {asks.map((ask) => {
@@ -37,6 +39,7 @@ export function AsksList({ asks, nameOf, onStartWithoutBrief, onStartWithBrief, 
             <div data-testid={`ask-label-${ask.id}`} style={{ marginTop: 2, color: failed ? colors.red : colors.faint, overflowWrap: "anywhere" }}>
               {askLabel(ask)}{!failed && ask.kind === "brief" && `, from ${nameOf(ask.workstreamId)}`}
             </div>
+            {ask.status === "waiting" && reasons[ask.id] && <div data-testid={`ask-reason-${ask.id}`} style={{ marginTop: 2, color: colors.faint }}>{reasons[ask.id]}</div>}
             {ask.kind === "brief" && !working && <Button small style={{ marginTop: 4 }} data-testid={`ask-start-${ask.id}`} onClick={() => onStartWithoutBrief(ask)}>Start without a brief</Button>}
             {ask.kind === "fork" && failed && <Button small style={{ marginTop: 4 }} data-testid={`ask-brief-${ask.id}`} onClick={() => onStartWithBrief(ask)}>Start with a brief</Button>}
             {ask.kind === "finish" && ask.status === "ready" && <Button small primary style={{ marginTop: 4 }} data-testid={`ask-review-${ask.id}`} onClick={() => onReviewFinish(ask)}>Choose what to keep</Button>}

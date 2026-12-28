@@ -204,6 +204,7 @@ test("AT-12: a busy agent isn't interrupted, and you can start without a brief",
   }
   const asks = page.locator('[data-kind="brief"]');
   await expect(asks).toHaveCount(2);
+  await expect(asks.first()).toContainText("Goes out when its agent finishes its turn");
   await page.waitForTimeout(3000);
   expect((await typed(page)).join("")).not.toContain("idea");
   await asks.filter({ hasText: "First idea" }).getByText("Start without a brief").click();

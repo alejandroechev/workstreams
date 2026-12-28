@@ -132,6 +132,20 @@ export function askLabel(ask: AgentAsk): string {
 
 export type AgentState = "idle" | "busy" | "typing" | "stopped";
 
+/** Why each waiting ask hasn't gone to its agent yet, by id; one about to go has no reason. */
+export function waitReasons(asks: readonly AgentAsk[], stateOf: (ask: AgentAsk) => AgentState): Record<string, string> {
+  const going = new Set(asksToSend(asks, stateOf).map((a) => a.id));
+  const reasons: Record<string, string> = {};
+  for (const ask of asks) {
+    if (ask.status !== "waiting" || !ask.tileId || going.has(ask.id)) continue;
+    const state = stateOf(ask);
+    reasons[ask.id] = state === "busy" ? "Goes out when its agent finishes its turn"
+      : state === "typing" ? "Goes out when you send or clear what you are typing there"
+      : "Goes out after another request to the same agent";
+  }
+  return reasons;
+}
+
 /**
  * Which waiting asks can go to their agents now. An agent gets one at a time,
  * never mid-turn and never into a message you are typing. A stopped one is

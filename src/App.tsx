@@ -2373,6 +2373,7 @@ export default function App() {
           <>
             <AsksList
               asks={agentAsks.asks}
+              reasons={agentAsks.reasons}
               nameOf={(id) => workstreams.find((w) => w.id === id)?.name ?? "a workstream"}
               onStartWithoutBrief={(ask) => void topicsPort.startWithoutBrief(ask.id).then((started) => openStarted(started, false)).catch(() => {}).finally(agentAsks.refresh)}
               onStartWithBrief={(ask) => void briefInstead(ask)}

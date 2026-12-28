@@ -1441,7 +1441,8 @@ a new worktree, and the dialog says how many uncommitted files stay behind.
 **Works in** can also pick the repository itself, one of its existing
 worktrees, or a folder of its own.
 
-If the agent is busy you'll see **Brief pending**; nothing interrupts it, and
+If the agent is busy you'll see **Brief pending** and why it waits; nothing
+interrupts it (background agents it started don't count as busy), and
 **Start without a brief** is there if you don't want to wait. You can also just
 ask in chat, on the laptop or the phone: "start a Kaksin workstream from here to
 add an npx command", or "full fork".

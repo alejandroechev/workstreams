@@ -5,9 +5,11 @@
 //! real sessions; the caller must check that the copy opens.
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// What stays with the parent: locks, its goal, running commands and prompts,
 /// and files this module writes itself.
@@ -46,7 +48,16 @@ fn event_type(line: &[u8]) -> Option<String> {
     Some(event.get("type")?.as_str()?.to_string())
 }
 
-/// Finds the end of the last finished turn. An agent's turn is many
+/// Whether an event is a background agent's: the CLI writes those into its
+/// parent's history too, each with the `agentId`. The parent's own have none.
+fn is_agents(line: &[u8]) -> bool {
+    // Few lines name it, so few are parsed; a payload may name one too.
+    String::from_utf8_lossy(line).contains("\"agentId\":")
+        && serde_json::from_slice::<Value>(line)
+            .is_ok_and(|e| e["agentId"].as_str().is_some_and(|id| !id.is_empty()))
+}
+
+/// Finds the end of the last finished turn of the session's own agent. An agent's turn is many
 /// `turn_start`/`turn_end` pairs, one per model call; it is finished at the
 /// first end whose message asked for no more tools.
 fn find_cut(events: &Path) -> Result<Cut, String> {
@@ -73,6 +84,9 @@ fn find_cut(events: &Path) -> Result<Cut, String> {
         let Some(kind) = event_type(&line) else {
             continue;
         };
+        if is_agents(&line) {
+            continue;
+        }
         let data = || {
             serde_json::from_slice::<Value>(&line)
                 .map(|v| v["data"].clone())
@@ -369,66 +383,119 @@ fn read_from(path: &Path, offset: u64) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Whether the session's agent has finished its turn, from the end of its
-/// history: a long session is hundreds of megabytes, and this is asked often.
-/// Between two model calls of one turn it is still busy. Anything unclear
-/// counts as busy: the answer decides whether the app types into its terminal.
+/// Where a session's own agent is in its turn, as its events tell it.
+#[derive(Clone, Copy, Default)]
+struct Turn {
+    /// `None` until an event says.
+    busy: Option<bool>,
+    wants_tools: bool,
+}
+
+impl Turn {
+    /// Takes the next event. `cut_off`: events before the first weren't read.
+    fn take(&mut self, line: &[u8], cut_off: bool) {
+        let kind = event_type(line);
+        let busy = match kind.as_deref() {
+            Some("assistant.message" | "user.message" | "assistant.turn_start") => true,
+            // Without its message in view, whether it asked for tools is unknown.
+            Some("assistant.turn_end") if self.busy.is_none() && cut_off => return,
+            Some("assistant.turn_end") => self.wants_tools,
+            Some("abort" | "session.task_complete" | "session.resume" | "session.error") => false,
+            // Its process ended; a new one hasn't opened it yet.
+            Some("session.shutdown") => true,
+            Some(kind) if kind.starts_with("tool.") => true,
+            _ => return,
+        };
+        if is_agents(line) {
+            return;
+        }
+        self.busy = Some(busy);
+        if kind.as_deref() == Some("assistant.message") {
+            self.wants_tools = serde_json::from_slice::<Value>(line).is_ok_and(|e| {
+                e["data"]["toolRequests"]
+                    .as_array()
+                    .is_some_and(|t| !t.is_empty())
+            });
+        }
+    }
+}
+
+/// How far a history was read, and what it said up to there.
+#[derive(Clone, Copy)]
+struct Looked {
+    offset: u64,
+    turn: Turn,
+}
+
+static LOOKED: Mutex<Option<HashMap<PathBuf, Looked>>> = Mutex::new(None);
+
+/// Whether the session's own agent has finished its turn; background agents
+/// may still be at work. Read from the end of its history, which can be
+/// hundreds of megabytes, and this is asked often: a later look reads only
+/// what was added. Between two model calls of one turn it is still busy.
+/// Anything unclear counts as busy: the answer decides whether the app types
+/// into its terminal.
 pub fn is_idle(session_dir: &Path) -> bool {
     let events = session_dir.join("events.jsonl");
     let Ok(length) = std::fs::metadata(&events).map(|m| m.len()) else {
         return false;
     };
+    let Ok(mut looked) = LOOKED.lock() else {
+        return false;
+    };
+    let looked = looked.get_or_insert_with(HashMap::new);
+    let before = looked.remove(&events).filter(|l| l.offset <= length);
+    let found = match before {
+        Some(before) => read_from(&events, before.offset)
+            .ok()
+            .map(|bytes| look(&bytes, before.offset, before.turn, false)),
+        None => first_look(&events, length),
+    };
+    let Some((now, whole)) = found else {
+        return false;
+    };
+    looked.insert(events, now);
+    whole && now.turn.busy == Some(false)
+}
+
+/// Reads back from the end until an event of the session's own agent says
+/// where it is: one huge event, or a background agent's many, can fill a lot.
+fn first_look(events: &Path, length: u64) -> Option<(Looked, bool)> {
     let mut tail = 512 * 1024;
     loop {
         let start = length.saturating_sub(tail);
-        let Ok(bytes) = read_from(&events, start) else {
-            return false;
+        let bytes = read_from(events, start).ok()?;
+        // The first line may have begun before what was read.
+        let skip = if start == 0 {
+            0
+        } else {
+            bytes
+                .iter()
+                .position(|b| *b == b'\n')
+                .map_or(bytes.len(), |n| n + 1)
         };
-        match idle_in(&bytes, start > 0) {
-            Some(idle) => return idle,
-            None if start == 0 => return false,
-            // One huge event can fill the whole tail.
-            None => tail *= 4,
+        let found = look(
+            &bytes[skip..],
+            start + skip as u64,
+            Turn::default(),
+            start > 0,
+        );
+        if found.0.turn.busy.is_some() || start == 0 {
+            return Some(found);
         }
+        tail *= 4;
     }
 }
 
-/// What the end of a history says, or `None` when it says nothing.
-fn idle_in(tail: &[u8], cut_off: bool) -> Option<bool> {
-    let mut lines = tail.split(|b| *b == b'\n');
-    if cut_off {
-        lines.next();
+/// Takes the whole events in `bytes`, which begin at `offset`. False when the
+/// last one is still being written.
+fn look(bytes: &[u8], offset: u64, mut turn: Turn, cut_off: bool) -> (Looked, bool) {
+    let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
+    for line in bytes[..end].split(|b| *b == b'\n') {
+        turn.take(line, cut_off);
     }
-    let (mut busy, mut wants_tools) = (None, false);
-    for line in lines {
-        match event_type(line).as_deref() {
-            Some("assistant.message") => {
-                busy = Some(true);
-                wants_tools = serde_json::from_slice::<Value>(line).is_ok_and(|e| {
-                    e["data"]["toolRequests"]
-                        .as_array()
-                        .is_some_and(|t| !t.is_empty())
-                });
-            }
-            // Without its message in view, whether it asked for tools is unknown.
-            Some("assistant.turn_end") if busy.is_none() && cut_off => {}
-            Some("assistant.turn_end") => busy = Some(wants_tools),
-            Some("abort" | "session.task_complete" | "session.resume" | "session.error") => {
-                busy = Some(false)
-            }
-            // Its process ended; a new one hasn't opened it yet.
-            Some("session.shutdown") => busy = Some(true),
-            Some(kind)
-                if kind == "user.message"
-                    || kind == "assistant.turn_start"
-                    || kind.starts_with("tool.") =>
-            {
-                busy = Some(true)
-            }
-            _ => {}
-        }
-    }
-    busy.map(|busy| !busy)
+    let offset = offset + end as u64;
+    (Looked { offset, turn }, end == bytes.len())
 }
 
 pub fn remove(sessions_root: &Path, id: &str) {
@@ -473,6 +540,9 @@ pub fn read_messages(session_dir: &Path, query: Option<&str>) -> Result<Vec<Mess
             Some("assistant.message") => "agent",
             _ => continue,
         };
+        if is_agents(&line) {
+            continue;
+        }
         let Ok(event) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
@@ -804,6 +874,121 @@ mod tests {
         lines.push(event(11, "abort", json!({})));
         home.write(&lines);
         assert!(is_idle(&home.parent()));
+    }
+
+    /// A background agent's event, as the CLI writes it into its parent's history.
+    fn agent_event(n: usize, kind: &str, data: Value) -> String {
+        event(n, kind, data).replace(",\"id\":", ",\"agentId\":\"a1\",\"id\":")
+    }
+
+    fn agent_at_work(from: usize) -> Vec<String> {
+        vec![
+            agent_event(from, "user.message", json!({ "content": "Fix FACTB" })),
+            agent_event(from + 1, "assistant.turn_start", json!({})),
+            agent_event(
+                from + 2,
+                "assistant.message",
+                json!({ "content": "On it", "toolRequests": [{}] }),
+            ),
+            agent_event(from + 3, "assistant.turn_end", json!({})),
+            agent_event(from + 4, "tool.execution_start", json!({})),
+        ]
+    }
+
+    #[test]
+    fn a_background_agent_at_work_does_not_make_the_session_busy() {
+        let home = Home::new();
+        let mut lines = finished_turn();
+        lines.extend(agent_at_work(8));
+        home.write(&lines);
+        assert!(is_idle(&home.parent()));
+        // Nor does it end the turn its parent is in.
+        lines.push(event(13, "user.message", json!({ "agentId": "a1" })));
+        lines.push(event(14, "assistant.turn_start", json!({})));
+        lines.push(agent_event(
+            15,
+            "assistant.message",
+            json!({ "content": "Done" }),
+        ));
+        lines.push(agent_event(16, "assistant.turn_end", json!({})));
+        lines.push(agent_event(17, "session.error", json!({})));
+        home.write(&lines);
+        assert!(!is_idle(&home.parent()));
+    }
+
+    #[test]
+    fn the_turn_is_found_behind_a_long_stretch_of_a_background_agent() {
+        let home = Home::new();
+        let mut lines = finished_turn();
+        for n in 0..4 {
+            lines.push(agent_event(
+                8 + n,
+                "tool.execution_complete",
+                json!({ "result": "x".repeat(600_000) }),
+            ));
+        }
+        home.write(&lines);
+        assert!(is_idle(&home.parent()));
+        // Later looks read only what was added.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(home.parent().join("events.jsonl"))
+            .unwrap();
+        let mut add = |line: &str| file.write_all(line.as_bytes()).unwrap();
+        add(&agent_event(20, "assistant.turn_start", json!({})));
+        assert!(is_idle(&home.parent()));
+        let prompt = event(21, "user.message", json!({}));
+        let (half, rest) = prompt.split_at(30);
+        add(half);
+        assert!(!is_idle(&home.parent()), "an event is being written");
+        add(rest);
+        assert!(!is_idle(&home.parent()));
+        add(&event(22, "assistant.message", json!({ "content": "Hi" })));
+        add(&event(23, "assistant.turn_end", json!({})));
+        assert!(is_idle(&home.parent()));
+        // Written over by a shorter one: read again from scratch.
+        home.write(&finished_turn()[..5]);
+        assert!(!is_idle(&home.parent()));
+    }
+
+    #[test]
+    fn a_copy_ends_at_the_sessions_own_last_turn_whatever_a_background_agent_does() {
+        let home = Home::new();
+        let mut lines = finished_turn();
+        lines.extend(agent_at_work(8));
+        home.write(&lines);
+        let own = |id: &str| {
+            let events = home.events(id);
+            events[events.len() - 1]["id"].as_str().unwrap().to_string()
+        };
+        let (id, _) = fork(&home.parent(), &home.0, "/new", "n").unwrap();
+        assert_eq!(own(&id), "e7", "all that was said, not what is under way");
+        // A new turn of its own under way, in which the agent finishes one.
+        lines.push(event(13, "user.message", json!({ "content": "And?" })));
+        lines.push(event(14, "assistant.turn_start", json!({})));
+        lines.push(agent_event(
+            15,
+            "assistant.message",
+            json!({ "content": "Done" }),
+        ));
+        lines.push(agent_event(16, "assistant.turn_end", json!({})));
+        home.write(&lines);
+        let (id, _) = fork(&home.parent(), &home.0, "/new", "n").unwrap();
+        assert_eq!(own(&id), "e7", "never in the middle of a turn");
+    }
+
+    #[test]
+    fn a_background_agents_words_are_not_the_conversations() {
+        let home = Home::new();
+        let mut lines = finished_turn();
+        lines.extend(agent_at_work(8));
+        home.write(&lines);
+        let said = |query| {
+            let found = read_messages(&home.parent(), query).unwrap();
+            found.into_iter().map(|m| m.text).collect::<Vec<_>>()
+        };
+        assert_eq!(said(None), ["Remember FACTA", "Looking", "Noted"]);
+        assert!(said(Some("factb")).is_empty());
     }
 
     #[test]

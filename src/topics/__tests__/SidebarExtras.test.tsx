@@ -24,6 +24,15 @@ it("AsksList offers the way on that each ask has", () => {
   expect(screen.queryByTestId("ask-dismiss-d")).toBeNull();
 });
 
+it("says why a request still waits, until it goes out", () => {
+  const waiting: AgentAsk = { id: "a", kind: "brief", workstreamId: "w", tileId: "t", status: "waiting", data: { name: "X" }, error: null };
+  const props = { reasons: { a: "Goes out later" }, nameOf: () => "Editor", onStartWithoutBrief: vi.fn(), onStartWithBrief: vi.fn(), onReviewFinish: vi.fn(), onDismiss: vi.fn() };
+  const { rerender } = render(<AsksList asks={[waiting]} {...props} />);
+  expect(screen.getByTestId("ask-reason-a")).toHaveTextContent("Goes out later");
+  rerender(<AsksList asks={[{ ...waiting, status: "asked" }]} {...props} />);
+  expect(screen.queryByTestId("ask-reason-a")).toBeNull();
+});
+
 it("MoveDialog moves to another topic or a new one", async () => {
   const onMove = vi.fn().mockRejectedValueOnce(new Error("gone")).mockResolvedValue(undefined);
   render(<MoveDialog workstreamName="Flights" topicId="t1" topics={[topic("t1", "Flights"), topic("t2", "Madrid")]} onMove={onMove} onCancel={vi.fn()} />);

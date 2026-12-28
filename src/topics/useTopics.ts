@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type { TopicsPort } from "../backend/topics-port";
-import { asksToSend, type AgentAsk, type AgentState } from "../domain/start-workstream";
+import { asksToSend, waitReasons, type AgentAsk, type AgentState } from "../domain/start-workstream";
 import type { Tag, Topic } from "../domain/topics";
 import { errorText } from "./ui";
 
@@ -49,7 +49,8 @@ const CHECK_EVERY_MS = 2500;
  * What is under way with agents, and the delivery of what waits for them: an
  * ask goes out when its agent is between turns and you aren't typing to it.
  */
-export function useAgentAsks(port: TopicsPort, delivery: AskDelivery): { asks: AgentAsk[]; refresh: () => Promise<void> } {
+export function useAgentAsks(port: TopicsPort, delivery: AskDelivery): { asks: AgentAsk[]; reasons: Record<string, string>; refresh: () => Promise<void> } {
+  const [reasons, setReasons] = useState<Record<string, string>>({});
   const [asks, setAsks] = useState<AgentAsk[]>([]);
   const refresh = useCallback(async () => {
     try {
@@ -77,7 +78,10 @@ export function useAgentAsks(port: TopicsPort, delivery: AskDelivery): { asks: A
         const current = await port.listAsks();
         const states = new Map<string, AgentState>();
         for (const ask of current) if (ask.status === "waiting") states.set(ask.id, await deliveryRef.current.stateOf(ask));
-        for (const ask of asksToSend(current, (a) => states.get(a.id) ?? "busy")) {
+        const stateOf = (a: AgentAsk) => states.get(a.id) ?? "busy";
+        const next = waitReasons(current, stateOf);
+        setReasons((was) => (JSON.stringify(was) === JSON.stringify(next) ? was : next));
+        for (const ask of asksToSend(current, stateOf)) {
           try {
             if (states.get(ask.id) === "stopped") await deliveryRef.current.startWith(ask);
             else await deliveryRef.current.type(ask);
@@ -97,5 +101,5 @@ export function useAgentAsks(port: TopicsPort, delivery: AskDelivery): { asks: A
     const timer = setInterval(() => void deliver(), CHECK_EVERY_MS);
     return () => clearInterval(timer);
   }, [waiting, port, refresh]);
-  return { asks, refresh };
+  return { asks, reasons, refresh };
 }
