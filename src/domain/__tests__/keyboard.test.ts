@@ -191,8 +191,12 @@ describe("parseKeyAction", () => {
   });
 
   it("returns null for unrecognized keys", () => {
-    expect(parseKeyAction({ key: "z", ...alt })).toBeNull();
+    expect(parseKeyAction({ key: "y", ...alt })).toBeNull();
     expect(parseKeyAction({ key: "Enter", ...noMod })).toBeNull();
+  });
+
+  it("Alt+Z hides or shows the left pane, on macOS too", () => {
+    expect(parseKeyAction({ key: "Ω", code: "KeyZ", ...alt })).toEqual({ type: "toggleSidebar" });
   });
 
   it("Alt+N (old terminal shortcut) is no longer mapped", () => {
@@ -264,7 +268,7 @@ describe("parseKeyAction", () => {
     });
 
     it("does not map an unrelated code", () => {
-      expect(parseKeyAction({ key: "Ω", code: "KeyZ", ...alt })).toBeNull();
+      expect(parseKeyAction({ key: "¥", code: "KeyY", ...alt })).toBeNull();
     });
   });
 });
@@ -304,6 +308,7 @@ describe("APP_KEY_BINDINGS registry", () => {
         "Alt+F",
         "Alt+K",
         "Alt+S",
+        "Alt+Z",
       ].sort(),
     );
   });

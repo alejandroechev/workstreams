@@ -1,5 +1,6 @@
 // @test-skip: sidebar UI shell, behavior covered by backend tests
-import { MODE_ICONS } from "./mode-icons";
+import { AutomaticPipelineIcon, MODE_ICONS } from "./mode-icons";
+import type { PipelineAutomation } from "../domain/pipelines";
 import { MODE_LABELS } from "../domain/session-switch";
 import { STATUS_COLORS, type StatusLevel } from "../domain/sync-monitor";
 import { useState, useRef, useEffect } from "react";
@@ -12,6 +13,7 @@ import {
   matchesFilter,
   tagColor,
   topicRows,
+  type SidebarView,
   type Tag,
   type Topic,
   type TopicRow, relatives } from "../domain/topics";
@@ -22,7 +24,8 @@ import { RepoManagerModal } from "./RepoManagerModal";
 import type { ProvisioningState } from "../domain/worktree-provisioning";
 import {
   BellAlertIcon,
-  CheckIcon,
+  ChevronDoubleLeftIcon,
+  ChevronDoubleRightIcon,
   EllipsisHorizontalIcon,
   MoonIcon,
   PlusIcon,
@@ -43,6 +46,7 @@ import {
 } from "@heroicons/react/20/solid";
 import { getAppSettings } from "../domain/app-settings";
 import { selectableRepositories } from "../domain/repository-visibility";
+import { shortcutLabel } from "../domain/platform";
 import { WorkstreamActionMenu } from "./WorkstreamActionMenu";
 
 const SYNC_TITLES: Record<StatusLevel, string> = {
@@ -73,6 +77,13 @@ interface Props {
   pairRunningWsIds?: ReadonlySet<string>;
   /** A Pipeline workstream's current run: its step, or "Waiting for you" (ADR 064). */
   pipelineHeadlines?: ReadonlyMap<string, string>;
+  /** Workstreams whose pipeline run is at work now (a mauve working dot). */
+  pipelineRunningWsIds?: ReadonlySet<string>;
+  /** Workstreams whose pipeline runs on its own: a schedule, or the events it watches. */
+  automations?: ReadonlyMap<string, PipelineAutomation>;
+  /** Hides the whole pane but a thin strip to bring it back. */
+  collapsed?: boolean;
+  onToggleCollapsed?: () => void;
   /** Optional: set of workstream ids that have been loaded into the app's
    * `wsStates` map (i.e. tiles + activity wired up). Workstreams not in this
    * set render a "stopped" indicator (gray hollow square). */
@@ -168,7 +179,7 @@ const addButtonStyle: React.CSSProperties = {
   transition: "background 0.1s, color 0.1s",
 };
 
-function ActivityIndicator({ bell, active, stopped, pairing = false }: { bell: boolean; active: boolean; stopped: boolean; pairing?: boolean }) {
+function ActivityIndicator({ bell, active, stopped, pairing = false, pipeline = false, automatic = false }: { bell: boolean; active: boolean; stopped: boolean; pairing?: boolean; pipeline?: boolean; automatic?: boolean }) {
   // Fixed 14×14 slot so rows don't reflow as state changes.
   const slot: React.CSSProperties = { width: 14, height: 14, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 };
   if (bell) {
@@ -178,11 +189,13 @@ function ActivityIndicator({ bell, active, stopped, pairing = false }: { bell: b
       </span>
     );
   }
-  if (pairing || active) {
-    // A pairing mid-turn: the working dot, green instead of blue.
-    const color = pairing ? "#a6e3a1" : "#89b4fa";
+  if (pairing || pipeline || active) {
+    // The working dot: green for a pairing mid-turn, mauve for a pipeline run, else blue.
+    const [color, title, testid] = pairing ? ["#a6e3a1", "Pairing", "ws-indicator-pairing"]
+      : pipeline ? ["#cba6f7", "Pipeline running", "ws-indicator-pipeline"]
+      : ["#89b4fa", "Working", "ws-indicator-working"];
     return (
-      <span style={slot} title={pairing ? "Pairing" : "Working"} data-testid={pairing ? "ws-indicator-pairing" : "ws-indicator-working"}>
+      <span style={slot} title={title} data-testid={testid}>
         <span
           style={{
             width: 8,
@@ -198,7 +211,7 @@ function ActivityIndicator({ bell, active, stopped, pairing = false }: { bell: b
   }
   if (stopped) {
     return (
-      <span style={slot} title="Stopped (not loaded)" data-testid="ws-indicator-stopped">
+      <span style={slot} title={automatic ? "Not loaded; its pipeline still runs on its own" : "Stopped (not loaded)"} data-testid="ws-indicator-stopped">
         <MoonIcon style={{ width: 12, height: 12, color: "#6c7086" }} />
       </span>
     );
@@ -214,6 +227,10 @@ export default function WorkstreamSidebar({
   pairingWsIds,
   pipelineHeadlines,
   pairRunningWsIds,
+  pipelineRunningWsIds,
+  automations,
+  collapsed = false,
+  onToggleCollapsed,
   loadedWsIds,
   searchFocusToken,
   onSelectWorkstream,
@@ -257,9 +274,7 @@ export default function WorkstreamSidebar({
   const [actionMenuAnchor, setActionMenuAnchor] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [hoveredWsId, setHoveredWsId] = useState<string | null>(null);
   const [draggedWsId, setDraggedWsId] = useState<string | null>(null);
-  // The list starts expanded and the filter collapsed; either choice is remembered.
-  const [workstreamsCollapsed, setWorkstreamsCollapsed] = useState(() => readFlag(LIST_COLLAPSED_KEY));
-  const toggleWorkstreams = () => setWorkstreamsCollapsed((v) => writeFlag(LIST_COLLAPSED_KEY, !v));
+  // The search and tags start collapsed; opening them is remembered.
   const [filterOpen, setFilterOpen] = useState(() => readFlag(FILTER_OPEN_KEY));
   const toggleFilter = () => setFilterOpen((v) => writeFlag(FILTER_OPEN_KEY, !v));
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean | undefined>>(
@@ -293,24 +308,10 @@ export default function WorkstreamSidebar({
   // A deleted tag must not leave the list filtered by nothing you can see.
   const tagId = tags.some((t) => t.id === tagFilter) ? tagFilter : null;
 
-  // The Loaded chip (as on the phone): only workstreams whose tiles are open.
-  const [loadedOnly, setLoadedOnly] = useState<boolean>(() => {
-    try {
-      const raw = localStorage.getItem("ws-sidebar-loaded-only");
-      if (raw !== null) return raw === "1";
-      // The old Loaded stop carries over.
-      return localStorage.getItem("ws-sidebar-list-filter") === "loaded";
-    } catch {
-      return false;
-    }
-  });
-  const toggleLoaded = () => {
-    setLoadedOnly((on) => {
-      try {
-        localStorage.setItem("ws-sidebar-loaded-only", on ? "0" : "1");
-      } catch { /* persistence is best-effort */ }
-      return !on;
-    });
+  const [view, setView] = useState<SidebarView>(readView);
+  const chooseView = (next: SidebarView) => {
+    setView(next);
+    try { localStorage.setItem(VIEW_KEY, next); } catch { /* persistence is best-effort */ }
   };
   /**
    * Free-text filter over the list.
@@ -324,14 +325,13 @@ export default function WorkstreamSidebar({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   // Alt+K. Skips the first render so the box is not focused at startup, which
   // would swallow keystrokes meant for the terminal you just opened.
-  // The box may be hidden (list or filter collapsed): it is shown first, then focused once rendered.
+  // The box may be hidden (its section or the pane collapsed): it is shown first, then focused once rendered.
   const searchFocusHandled = useRef(searchFocusToken);
   const searchFocusPending = useRef(false);
   useEffect(() => {
     if (searchFocusToken === searchFocusHandled.current) return;
     searchFocusHandled.current = searchFocusToken;
     searchFocusPending.current = true;
-    setWorkstreamsCollapsed((v) => (v ? writeFlag(LIST_COLLAPSED_KEY, false) : v));
     setFilterOpen((v) => (v ? v : writeFlag(FILTER_OPEN_KEY, true)));
   }, [searchFocusToken]);
   useEffect(() => {
@@ -377,10 +377,11 @@ export default function WorkstreamSidebar({
     projectId ? projects.find((p) => p.id === projectId) : undefined;
   const repoName = (projectId: string | null) => getProject(projectId)?.name;
   const searching = isSearching(search);
-  const filtering = searching || loadedOnly || tagId !== null;
+  const filtering = searching || tagId !== null;
+  const automaticWsIds = new Set(automations?.keys());
   const byId = new Map(workstreams.map((w) => [w.id, w]));
   const removalFailed = new Set([...(provisioning ?? [])].filter(([, state]) => !!state.warning).map(([id]) => id));
-  const rows = topicRows({ topics, workstreams, loadedOnly, alwaysShow: removalFailed, tagId, search, loadedWsIds, repoName });
+  const rows = topicRows({ topics, workstreams, view, alwaysShow: removalFailed, tagId, search, loadedWsIds, automaticWsIds, repoName });
   const visibleWorkstreams = rows.flatMap((row) => row.workstreams);
   // Archived workstreams aren't in the sidebar at all, so they aren't "elsewhere" either.
   const archivedTopics = new Set(topics.filter((t) => t.status === "archived").map((t) => t.id));
@@ -404,6 +405,7 @@ export default function WorkstreamSidebar({
           const project = getProject(ws.project_id);
           const isBeingDragged = draggedWsId === ws.id;
           const archived = isArchived(ws);
+          const automation = automations?.get(ws.id);
           return (
             <div
               key={ws.id}
@@ -453,13 +455,18 @@ export default function WorkstreamSidebar({
                     active={working.has(ws.id)}
                     stopped={!!loadedWsIds && !loadedWsIds.has(ws.id)}
                     pairing={pairRunningWsIds?.has(ws.id) ?? false}
+                    pipeline={pipelineRunningWsIds?.has(ws.id) ?? false}
+                    automatic={!!automation && !automation.paused}
                   />
                   {(() => {
                     const mode = ws.mode ?? "conversation";
                     const Icon = MODE_ICONS[mode];
+                    const label = automation
+                      ? `${MODE_LABELS[mode]} mode, ${automation.by === "schedule" ? "runs on a schedule" : "runs on events"}${automation.paused ? " (paused)" : ""}`
+                      : `${MODE_LABELS[mode]} mode`;
                     return (
-                      <span data-testid={`ws-mode-${ws.id}`} data-mode={mode} role="img" aria-label={`${MODE_LABELS[mode]} mode`} title={`${MODE_LABELS[mode]} mode`} style={{ display: "flex", flexShrink: 0, color: "#7f849c" }}>
-                        <Icon style={{ width: 12, height: 12 }} />
+                      <span data-testid={`ws-mode-${ws.id}`} data-mode={mode} data-automatic={automation?.by} role="img" aria-label={label} title={label} style={{ display: "flex", flexShrink: 0, color: "#7f849c", opacity: automation?.paused ? 0.5 : 1 }}>
+                        {automation ? <AutomaticPipelineIcon size={14} /> : <Icon style={{ width: 12, height: 12 }} />}
                       </span>
                     );
                   })()}
@@ -501,6 +508,9 @@ export default function WorkstreamSidebar({
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {ws.name}
                     </span>
+                  )}
+                  {automation?.paused && !pipelineHeadlines?.get(ws.id) && (
+                    <span data-testid={`ws-automation-paused-${ws.id}`} title="It doesn't run on its own until you resume it" style={{ ...RUN_BADGE_STYLE, background: "#45475a55", color: "#a6adc8" }}>Paused</span>
                   )}
                   {pipelineHeadlines?.get(ws.id) && (
                     <span
@@ -633,6 +643,7 @@ export default function WorkstreamSidebar({
                   onArchive={() => onArchiveWorkstream(ws.id)}
                   onCloseWorkstream={onCloseWorkstream ? () => onCloseWorkstream(ws.id) : undefined}
                   isLoaded={!!loadedWsIds && loadedWsIds.has(ws.id)}
+                  keepsRunning={(!!automation && !automation.paused) || (pipelineRunningWsIds?.has(ws.id) ?? false)}
                 />
               )}
 
@@ -752,7 +763,7 @@ export default function WorkstreamSidebar({
                   : collapsed ? <ChevronRightIcon style={{ width: 12, height: 12, flexShrink: 0 }} /> : <ChevronDownIcon style={{ width: 12, height: 12, flexShrink: 0 }} />}
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{topic.name}</span>
                 {collapsed && members.length > 0 && (
-                  <ActivityIndicator bell={members.some((w) => finished.has(w.id))} active={members.some((w) => working.has(w.id))} stopped={false} pairing={members.some((w) => pairRunningWsIds?.has(w.id))} />
+                  <ActivityIndicator bell={members.some((w) => finished.has(w.id))} active={members.some((w) => working.has(w.id))} stopped={false} pairing={members.some((w) => pairRunningWsIds?.has(w.id))} pipeline={members.some((w) => pipelineRunningWsIds?.has(w.id))} />
                 )}
               </button>
               {tagLabels(topic)}
@@ -772,6 +783,23 @@ export default function WorkstreamSidebar({
       </div>
     );
   };
+
+  if (collapsed) {
+    return (
+      <div data-testid="sidebar-strip" style={{ width: 30, minWidth: 30, background: "#11111b", borderRight: "1px solid #313244", display: "flex", flexDirection: "column", alignItems: "center", padding: "8px 0", gap: 6 }}>
+        <button type="button" data-testid="sidebar-expand" aria-label="Show the left pane" title={`Show the left pane (${shortcutLabel("Alt+Z")})`} onClick={onToggleCollapsed} style={addButtonStyle}>
+          <ChevronDoubleRightIcon style={{ width: 14, height: 14 }} />
+        </button>
+        <div style={{ flex: 1 }} />
+        {onOpenInbox && (
+          <button type="button" data-testid="strip-inbox" aria-label={inboxMuted ? "Inbox, muted" : `Inbox, ${inboxUnread} unread`} title={inboxMuted ? "Inbox (muted)" : inboxUnread > 0 ? `${inboxUnread} unread in the Inbox` : "Inbox"} onClick={onOpenInbox} style={{ ...addButtonStyle, position: "relative" }}>
+            {inboxMuted ? <BellSlashIcon style={{ width: 14, height: 14, color: "#f9e2af" }} /> : <InboxIcon style={{ width: 14, height: 14, color: inboxUnread > 0 ? "#f38ba8" : "inherit" }} />}
+            {inboxUnread > 0 && !inboxMuted && <span aria-hidden style={{ position: "absolute", top: 1, right: 1, width: 6, height: 6, borderRadius: "50%", background: "#f38ba8" }} />}
+          </button>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div style={{
@@ -796,32 +824,7 @@ export default function WorkstreamSidebar({
         justifyContent: "space-between",
         alignItems: "center",
       }}>
-        <button
-          data-testid="workstreams-toggle"
-          onClick={toggleWorkstreams}
-          aria-expanded={!workstreamsCollapsed}
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 4,
-            background: "none",
-            border: "none",
-            color: "#585b70",
-            cursor: "pointer",
-            padding: 0,
-            fontSize: 10,
-            fontWeight: 600,
-            textTransform: "uppercase",
-            letterSpacing: 1,
-            fontFamily: "inherit",
-          }}
-          title={workstreamsCollapsed ? "Show workstreams" : "Hide workstreams"}
-        >
-          {workstreamsCollapsed
-            ? <ChevronRightIcon style={{ width: 12, height: 12 }} />
-            : <ChevronDownIcon style={{ width: 12, height: 12 }} />}
-          Workstreams
-        </button>
+        <span>Workstreams</span>
         <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
         <button
           type="button"
@@ -848,12 +851,30 @@ export default function WorkstreamSidebar({
         >
           <PlusIcon style={{ width: 16, height: 16 }} />
         </button>
+        {onToggleCollapsed && (
+          <button type="button" data-testid="sidebar-collapse" aria-label="Hide the left pane" title={`Hide the left pane (${shortcutLabel("Alt+Z")})`} onClick={onToggleCollapsed} style={addButtonStyle}>
+            <ChevronDoubleLeftIcon style={{ width: 14, height: 14 }} />
+          </button>
+        )}
         </div>
       </div>
 
       {startArea}
-      {workstreamsCollapsed && <div style={{ flex: 1 }} />}
-      {!workstreamsCollapsed && (
+      <div role="group" aria-label="Show" data-testid="ws-view" style={{ display: "flex", margin: "2px 8px 6px", border: "1px solid #313244", borderRadius: 5, overflow: "hidden", flexShrink: 0 }}>
+        {VIEWS.map(({ id, label, title }) => (
+          <button
+            key={id}
+            type="button"
+            data-testid={`ws-view-${id}`}
+            aria-pressed={view === id}
+            title={title}
+            onClick={() => chooseView(id)}
+            style={{ flex: 1, padding: "3px 0", background: view === id ? "#89b4fa33" : "transparent", color: view === id ? "#89b4fa" : "#7f849c", border: "none", fontSize: 10, fontWeight: view === id ? 600 : 400, cursor: "pointer", fontFamily: "inherit" }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
       <div style={{ flex: 1, overflowY: "auto", padding: "0 4px" }}>
         {activeWorkstreams.length === 0 && (
           <div style={{ padding: "8px 8px", color: "#45475a", fontSize: 11 }}>
@@ -938,24 +959,12 @@ export default function WorkstreamSidebar({
             data-testid="ws-search-elsewhere"
             style={{ padding: "4px 6px", color: "#f9e2af", fontSize: 10 }}
           >
-            No matches {loadedOnly ? "among loaded workstreams" : "with this tag"} — {elsewhereCount}{" "}
-            {loadedOnly ? "not loaded" : "under another tag"}
+            No matches {view === "all" ? "with this tag" : `among ${view} workstreams`} — {elsewhereCount}{" "}
+            {view === "loaded" ? "not loaded" : view === "automatic" ? "not automatic" : "under another tag"}
           </div>
         )}
         {(
           <div data-testid="ws-tag-filter" style={{ display: "flex", flexWrap: "wrap", gap: 3, padding: "4px 4px 6px", alignItems: "center" }}>
-            <button
-              type="button"
-              data-testid="ws-filter-loaded"
-              aria-pressed={loadedOnly}
-              title={loadedOnly ? "Showing loaded workstreams only" : "Show loaded workstreams only"}
-              onClick={toggleLoaded}
-              style={{ display: "inline-flex", alignItems: "center", gap: 3, background: loadedOnly ? "#89b4fa33" : "transparent", color: "#89b4fa", border: `1px solid #89b4fa${loadedOnly ? "" : "55"}`, borderRadius: 8, padding: "0 7px", fontSize: 10, lineHeight: "16px", cursor: "pointer", fontFamily: "inherit" }}
-            >
-              {loadedOnly && <CheckIcon style={{ width: 10, height: 10 }} />}
-              Loaded
-            </button>
-            {tags.length > 0 && <span aria-hidden style={{ width: 1, height: 12, background: "#45475a", margin: "0 2px" }} />}
             {(tags.length > 0 ? [null, ...tags.slice().sort((a, b) => a.name.localeCompare(b.name))] : []).map((tag) => {
               const chosen = tagId === (tag?.id ?? null);
               const color = tag ? tagColor(tag.id) : "#a6adc8";
@@ -981,9 +990,13 @@ export default function WorkstreamSidebar({
         )}
         </div>
         )}
+        {activeWorkstreams.length > 0 && rows.length === 0 && !searching && (
+          <div data-testid="ws-view-empty" style={{ padding: "8px 8px", color: "#6c7086", fontSize: 11 }}>
+            {tagId !== null ? "Nothing here with this tag" : view === "automatic" ? "No pipeline runs on a schedule or on events" : view === "loaded" ? "No workstream is loaded" : "No workstreams"}
+          </div>
+        )}
         {rows.map(renderTopic)}
       </div>
-      )}
 
       {/* Divider */}
       <div style={{ borderTop: "1px solid #313244", margin: "4px 8px" }} />
@@ -1117,6 +1130,24 @@ export default function WorkstreamSidebar({
   );
 }
 
+const VIEWS: readonly { id: SidebarView; label: string; title: string }[] = [
+  { id: "all", label: "All", title: "Every workstream that isn't archived" },
+  { id: "loaded", label: "Loaded", title: "Workstreams whose tiles are open" },
+  { id: "automatic", label: "Automatic", title: "Pipelines that run on their own, on a schedule or on events, loaded or not" },
+];
+const VIEW_KEY = "ws-sidebar-view";
+
+function readView(): SidebarView {
+  try {
+    const saved = VIEWS.find((v) => v.id === localStorage.getItem(VIEW_KEY));
+    if (saved) return saved.id;
+    // The Loaded chip this replaced.
+    return localStorage.getItem("ws-sidebar-loaded-only") === "1" ? "loaded" : "all";
+  } catch {
+    return "all";
+  }
+}
+
 const sidebarBtnStyle: React.CSSProperties = {
   background: "none",
   border: "none",
@@ -1144,7 +1175,6 @@ const footerButtonStyle: React.CSSProperties = {
   fontFamily: "inherit",
 };
 
-const LIST_COLLAPSED_KEY = "ws-sidebar-list-collapsed";
 const FILTER_OPEN_KEY = "ws-sidebar-filter-open";
 
 function readFlag(key: string): boolean {

@@ -175,9 +175,10 @@ instead of buried behind tabs.
   and where it works: a new worktree, an **existing worktree** of the
   repository, the repository itself, or its own folder.
 - **A list that stays short** — only work that isn't archived, every workstream
-  under its topic's header; filter by tag, by the **Loaded** chip, or by typing
-  (`Alt+K`) in the filter section, which is collapsed until you open it (the
-  funnel lights up while a filter is on). The list itself collapses too. A topic whose workstreams are
+  under its topic's header. **All / Loaded / Automatic** is always there
+  (Automatic: pipelines that run on a schedule or on events, open or not);
+  filter by tag or by typing (`Alt+K`) in the section behind the funnel. The
+  whole left pane hides to give your tiles its room (`Alt+Z`). A topic whose workstreams are
   all archived leaves the list; an archived workstream of an active topic is on
   its topic page. The set you had open comes back open on the next launch,
   without respawning everything in it.

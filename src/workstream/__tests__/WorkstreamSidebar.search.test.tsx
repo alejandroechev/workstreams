@@ -145,11 +145,10 @@ describe("workstream list search across filter stops", () => {
       mkWs("media archive", { status: "archived" }),
       mkWs("encoder"),
     ]);
-    fireEvent.click(screen.getByTestId("ws-filter-loaded"));
+    fireEvent.click(screen.getByTestId("ws-view-loaded"));
     type("media");
     expect(visibleNames()).toEqual([]);
     expect(screen.getByTestId("ws-search-elsewhere")).toHaveTextContent("1 not loaded");
-    fireEvent.click(screen.getByTestId("ws-filter-loaded"));
   });
 
   it("stays quiet when nothing matches anywhere", () => {

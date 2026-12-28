@@ -41,6 +41,7 @@ pub mod pipeline_templates;
 mod pipeline_triage;
 pub mod pipelines;
 mod pty;
+mod quit;
 mod repo_create;
 mod session_db;
 mod session_fork;
@@ -6980,6 +6981,8 @@ pub fn run() {
             pipeline_commands::pipeline_set_schedule,
             pipeline_commands::pipeline_configure,
             pipeline_commands::pipeline_pause_schedule,
+            pipeline_commands::pipeline_automations,
+            quit::quit_app,
             pipeline_commands::pipeline_run_now,
             pipeline_commands::pipeline_phone_reply,
             companion_post_app_message,
@@ -7040,19 +7043,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
-                let state = app_handle.state::<AppState>();
-                state.pty.close_all();
-                // Pair Pilot's run_command process groups (ADR 051).
-                if let Some(pair) = app_handle.try_state::<pair_pilot::PairPilotState>() {
-                    pair.commands.kill_all();
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if !quit::finished() {
+                    api.prevent_exit();
+                    quit::begin(app_handle);
                 }
-                if let Some(runtime) = pipelines::runtime() {
-                    runtime.kill_all(std::time::Duration::from_secs(2));
-                }
-                // Nothing new starts, every generation is cancelled, and their
-                // workers get up to 2 s to remove their run folders (ADR 048).
-                diagram_image::jobs().shutdown(std::time::Duration::from_secs(2));
             }
         });
 }

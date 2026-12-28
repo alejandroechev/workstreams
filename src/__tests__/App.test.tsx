@@ -321,7 +321,7 @@ function createBackend(): Backend {
     topics: () => topicsPort,
     listSessionAcceptanceTests: vi.fn(async () => []),
     setSessionAcceptanceStatus: vi.fn(),
-    pipelines: vi.fn(() => ({ runs: vi.fn(async () => []), templates: vi.fn(async () => []) }) as never),
+    pipelines: vi.fn(() => ({ runs: vi.fn(async () => []), automations: vi.fn(async () => []), templates: vi.fn(async () => []) }) as never),
     setWorkstreamMode: vi.fn(),
   } as Backend;
 }
@@ -338,7 +338,7 @@ async function renderApp(backend = createBackend()) {
 
 beforeEach(() => {
   mocks.listAll.mockReturnValue([]);
-  mocks.invoke.mockResolvedValue(null);
+  mocks.invoke.mockClear().mockResolvedValue(null);
   mocks.destroy.mockClear();
   mocks.onCloseRequested.mockClear();
   mocks.unlisten.mockClear();
@@ -426,15 +426,16 @@ describe("dirty file buffer close confirmations", () => {
     expect(getCurrentWindow).toHaveBeenCalled();
     expect(preventDefault).toHaveBeenCalledOnce();
     expect(window.confirm).not.toHaveBeenCalled();
-    // The dialog is opened; destroy fires only after user confirms it.
-    expect(mocks.destroy).not.toHaveBeenCalled();
+    // The dialog is opened; quitting starts only after user confirms it.
+    expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "quit_app")).toHaveLength(0);
     expect(await screen.findByTestId("confirm-close-dialog")).toBeTruthy();
     // User confirms.
     fireEvent.click(screen.getByTestId("confirm-close-confirm"));
-    await waitFor(() => expect(mocks.destroy).toHaveBeenCalledOnce());
+    await waitFor(() => expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "quit_app")).toHaveLength(1));
+    expect(screen.getByTestId("closing-overlay")).toBeTruthy();
   });
 
-  it("skips the confirm-close dialog and destroys immediately when the pref is disabled", async () => {
+  it("skips the confirm-close dialog and quits at once when the pref is disabled", async () => {
     mocks.invoke.mockImplementation(async (cmd: unknown, args?: unknown) => {
       if (
         cmd === "get_setting" &&
@@ -453,10 +454,11 @@ describe("dirty file buffer close confirmations", () => {
     expect(preventDefault).toHaveBeenCalledOnce();
     expect(window.confirm).not.toHaveBeenCalled();
     expect(screen.queryByTestId("confirm-close-dialog")).toBeNull();
-    await waitFor(() => expect(mocks.destroy).toHaveBeenCalledOnce());
+    await waitFor(() => expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "quit_app")).toHaveLength(1));
+    expect(screen.getByTestId("closing-overlay")).toBeTruthy();
   });
 
-  it("prevents app quit and destroys the window when dirty buffers are discarded", async () => {
+  it("prevents a plain close and quits in the background when dirty buffers are discarded", async () => {
     mocks.listAll.mockReturnValue([
       { path: "C:\\repo\\one\\file.ts", dirty: true },
       { path: "C:\\repo\\one\\other.ts", dirty: true },
@@ -471,10 +473,10 @@ describe("dirty file buffer close confirmations", () => {
     expect(window.confirm).toHaveBeenCalledWith(
       "You have unsaved changes in 2 file(s):\n\n  • C:\\repo\\one\\file.ts\n  • C:\\repo\\one\\other.ts\n\nClose anyway and discard?",
     );
-    expect(mocks.destroy).toHaveBeenCalledOnce();
+    expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "quit_app")).toHaveLength(1);
   });
 
-  it("prevents app quit without destroying the window when dirty buffer discard is canceled", async () => {
+  it("prevents app quit when dirty buffer discard is canceled", async () => {
     mocks.listAll.mockReturnValue([
       { path: "C:\\repo\\one\\file.ts", dirty: true },
     ]);
@@ -485,7 +487,7 @@ describe("dirty file buffer close confirmations", () => {
     await mocks.getCloseHandler()?.({ preventDefault });
 
     expect(preventDefault).toHaveBeenCalledOnce();
-    expect(mocks.destroy).not.toHaveBeenCalled();
+    expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "quit_app")).toHaveLength(0);
   });
 });
 

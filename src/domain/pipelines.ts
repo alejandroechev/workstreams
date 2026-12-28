@@ -657,6 +657,13 @@ export interface PipelineSettings {
   revision: number;
 }
 
+/** A pipeline that runs without you (`Automation` in pipelines.rs). */
+export interface PipelineAutomation {
+  workstreamId: string;
+  by: "schedule" | "event";
+  paused: boolean;
+}
+
 /** Models offered for a run and its steps (any name can be typed). */
 export const MODEL_SUGGESTIONS = ["claude-opus-5.5", "claude-sonnet-5.5", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"];
 

@@ -445,6 +445,43 @@ pub fn pipeline(conn: &Connection, workstream: &str) -> Result<Option<Pipeline>,
     .map_err(|e| e.to_string())
 }
 
+/// A pipeline that runs without you: on a schedule, or on the events it watches.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Automation {
+    pub workstream_id: String,
+    /// `schedule` or `event`.
+    pub by: &'static str,
+    pub paused: bool,
+}
+
+/// The pipelines that run on their own, in workstreams in Pipeline mode (in
+/// another mode a schedule skips and events wait).
+pub fn automations(conn: &Connection) -> Result<Vec<Automation>, String> {
+    let in_mode: std::collections::HashSet<String> = conn
+        .prepare("SELECT id FROM workstreams WHERE mode = 'pipeline'")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .map_err(|e| e.to_string())?;
+    Ok(pipelines(conn)?
+        .into_iter()
+        .filter(|p| in_mode.contains(&p.workstream_id))
+        .filter_map(|p| {
+            let by = if p.frequency.is_some() {
+                "schedule"
+            } else if p.config.trigger.is_some() {
+                "event"
+            } else {
+                return None;
+            };
+            Some(Automation {
+                workstream_id: p.workstream_id,
+                by,
+                paused: p.paused,
+            })
+        })
+        .collect())
+}
+
 /// Every workstream's pipeline; one whose settings can't be read is left out,
 /// so it never stops the others.
 pub fn pipelines(conn: &Connection) -> Result<Vec<Pipeline>, String> {

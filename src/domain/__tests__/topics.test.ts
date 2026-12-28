@@ -72,12 +72,12 @@ describe("topicRows", () => {
     expect(list({ topics, workstreams, search: "done" })).toEqual([]);
   });
 
-  it("the Loaded chip shows only workstreams whose tiles are open", () => {
+  it("Loaded shows only workstreams whose tiles are open", () => {
     const topics = [topic("t"), topic("u"), topic("kept", { log_count: 1 })];
     const workstreams = [member("open", "t"), member("idle", "t"), member("other", "u")];
     const loadedWsIds = new Set([workstreams[0].id]);
-    expect(list({ topics, workstreams, loadedOnly: true, loadedWsIds })).toEqual([["t", "open"]]);
-    expect(list({ topics, workstreams, loadedOnly: false, loadedWsIds })).toEqual([["kept", ""], ["t", "idle,open"], ["u", "other"]]);
+    expect(list({ topics, workstreams, view: "loaded", loadedWsIds })).toEqual([["t", "open"]]);
+    expect(list({ topics, workstreams, view: "all", loadedWsIds })).toEqual([["kept", ""], ["t", "idle,open"], ["u", "other"]]);
   });
 
   it("finds by workstream, topic or repo name, within the tag and filter", () => {
@@ -99,7 +99,7 @@ describe("topicRows", () => {
   it("never hides a failed creation", () => {
     const topics = [topic("t")];
     const workstreams = [member("broken", "t", "create_failed")];
-    expect(list({ topics, workstreams, loadedOnly: true, tagId: "other", search: "zzz" })).toEqual([["t", "broken"]]);
+    expect(list({ topics, workstreams, view: "loaded", tagId: "other", search: "zzz" })).toEqual([["t", "broken"]]);
   });
 });
 
@@ -107,17 +107,23 @@ describe("matchesFilter", () => {
   const withStatus = (status: Workstream["status"]) => ({ ...ws("a", "Alpha"), status });
   const loaded = new Set(["a"]);
 
-  it("Loaded means tiles are open; without it every unarchived workstream shows", () => {
+  it("Loaded means tiles are open; All means every unarchived workstream", () => {
     const active = withStatus("active");
-    expect(matchesFilter(active, true, loaded)).toBe(true);
-    expect(matchesFilter(active, true, new Set())).toBe(false);
-    expect(matchesFilter(active, false, new Set())).toBe(true);
+    expect(matchesFilter(active, "loaded", { loadedWsIds: loaded })).toBe(true);
+    expect(matchesFilter(active, "loaded", { loadedWsIds: new Set() })).toBe(false);
+    expect(matchesFilter(active, "all", { loadedWsIds: new Set() })).toBe(true);
+  });
+
+  it("Automatic means its pipeline runs on its own, loaded or not", () => {
+    const active = withStatus("active");
+    expect(matchesFilter(active, "automatic", { automaticWsIds: new Set(["a"]) })).toBe(true);
+    expect(matchesFilter(active, "automatic", { loadedWsIds: loaded })).toBe(false);
   });
 
   it("never shows an archived workstream, but shows one whose worktree is still being removed", () => {
-    expect(matchesFilter(withStatus("archived"), false, loaded)).toBe(false);
-    expect(matchesFilter(withStatus("archived"), true, loaded)).toBe(false);
-    expect(matchesFilter(withStatus("archiving"), true, new Set())).toBe(true);
+    expect(matchesFilter(withStatus("archived"), "all", { loadedWsIds: loaded })).toBe(false);
+    expect(matchesFilter(withStatus("archived"), "loaded", { loadedWsIds: loaded })).toBe(false);
+    expect(matchesFilter(withStatus("archiving"), "loaded", { loadedWsIds: new Set() })).toBe(true);
   });
 
   /**
@@ -127,13 +133,13 @@ describe("matchesFilter", () => {
    */
   it("never hides creating or create_failed", () => {
     for (const status of ["creating", "create_failed"] as const) {
-      for (const loadedOnly of [true, false]) expect(matchesFilter(withStatus(status), loadedOnly, new Set()), `${status}`).toBe(true);
+      for (const view of ["all", "loaded", "automatic"] as const) expect(matchesFilter(withStatus(status), view, { loadedWsIds: new Set() }), `${status}`).toBe(true);
     }
   });
 
   it("treats a missing loaded set as nothing loaded", () => {
-    expect(matchesFilter(ws("a", "Alpha"), true, undefined)).toBe(false);
-    expect(matchesFilter(ws("a", "Alpha"), false, undefined)).toBe(true);
+    expect(matchesFilter(ws("a", "Alpha"), "loaded", { loadedWsIds: undefined })).toBe(false);
+    expect(matchesFilter(ws("a", "Alpha"), "all", { loadedWsIds: undefined })).toBe(true);
   });
 });
 

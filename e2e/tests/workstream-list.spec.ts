@@ -52,10 +52,8 @@ test.describe("workstream list", () => {
   test("the filter selection sticks and keeps open work visible", async ({ page }) => {
     await createWorkstream(page, "Open one");
 
-    // The filter section starts collapsed; opening it is remembered too.
-    await page.locator('[data-testid="ws-filter-toggle"]').click();
-    await page.locator('[data-testid="ws-filter-loaded"]').click();
-    await expect(page.locator('[data-testid="ws-filter-loaded"]')).toHaveAttribute(
+    await page.locator('[data-testid="ws-view-loaded"]').click();
+    await expect(page.locator('[data-testid="ws-view-loaded"]')).toHaveAttribute(
       "aria-pressed",
       "true",
     );
@@ -68,10 +66,34 @@ test.describe("workstream list", () => {
     // widen again the next time the app starts.
     await page.reload();
     await page.waitForLoadState("networkidle");
-    await expect(page.locator('[data-testid="ws-filter-loaded"]')).toHaveAttribute(
+    await expect(page.locator('[data-testid="ws-view-loaded"]')).toHaveAttribute(
       "aria-pressed",
       "true",
     );
+  });
+
+  test("the left pane hides to give the workspace its room, and comes back", async ({ page }) => {
+    await createWorkstream(page, "Wide work");
+    const terminal = page.locator(".xterm-screen").first();
+    const before = (await terminal.boundingBox())!.width;
+
+    await page.getByTestId("sidebar-collapse").click();
+    await expect(page.locator('[data-testid="workstream-item"]')).toHaveCount(0);
+    await expect(page.getByTestId("repo-manager-button")).toHaveCount(0);
+    await expect.poll(async () => (await terminal.boundingBox())!.width).toBeGreaterThan(before + 150);
+
+    await page.getByTestId("sidebar-expand").click();
+    await expect(page.locator('[data-testid="workstream-item"]', { hasText: "Wide work" })).toBeVisible();
+
+    await page.keyboard.press("Alt+z");
+    await expect(page.getByTestId("sidebar-strip")).toBeVisible();
+    // Looking for a workstream brings the pane back.
+    await page.keyboard.press("Alt+k");
+    await expect(page.getByTestId("ws-search-input")).toBeFocused();
+
+    await page.keyboard.press("Alt+z");
+    await page.reload();
+    await expect(page.getByTestId("sidebar-strip")).toBeVisible();
   });
 
   test("archived workstreams leave the list for good", async ({ page }) => {

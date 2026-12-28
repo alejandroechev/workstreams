@@ -73,21 +73,33 @@ const ALWAYS_VISIBLE: ReadonlySet<Workstream["status"]> = new Set([
   "create_failed",
 ]);
 
+/** What the sidebar lists: every live workstream, those with open tiles, or those whose pipeline runs on its own. */
+export type SidebarView = "all" | "loaded" | "automatic";
+
+/** What a view needs to know about each workstream. */
+export interface ViewSets {
+  loadedWsIds?: ReadonlySet<string> | null;
+  /** Workstreams whose pipeline runs on a schedule or on events, paused ones included. */
+  automaticWsIds?: ReadonlySet<string> | null;
+}
+
 /**
  * Whether a workstream shows in the sidebar. Archived ones don't (an archived
  * workstream of an active topic is reached from the topic's page), except
  * while its worktree is still being removed: that progress, and a removal that
- * failed, have no other place to show. "Loaded" narrows the rest to those
- * whose tiles are open right now.
+ * failed, have no other place to show. The view narrows the rest; one that is
+ * both loaded and automatic shows in either.
  */
 export function matchesFilter(
   workstream: Workstream,
-  loadedOnly: boolean,
-  loadedWsIds: ReadonlySet<string> | undefined | null,
+  view: SidebarView,
+  { loadedWsIds, automaticWsIds }: ViewSets,
 ): boolean {
   if (ALWAYS_VISIBLE.has(workstream.status) || workstream.status === "archiving") return true;
   if (ARCHIVED_STATUSES.has(workstream.status)) return false;
-  return !loadedOnly || !!loadedWsIds?.has(workstream.id);
+  if (view === "loaded") return !!loadedWsIds?.has(workstream.id);
+  if (view === "automatic") return !!automaticWsIds?.has(workstream.id);
+  return true;
 }
 
 /** One line of the list: a topic, and the workstreams of it that show. */
@@ -96,17 +108,15 @@ export interface TopicRow {
   workstreams: Workstream[];
 }
 
-export interface TopicListInput {
+export interface TopicListInput extends ViewSets {
   topics: readonly Topic[];
   workstreams: readonly Workstream[];
-  /** Only workstreams whose tiles are open now (the Loaded chip). */
-  loadedOnly?: boolean;
+  view?: SidebarView;
   /** Shown whatever else holds: an archived one whose worktree removal failed. */
   alwaysShow?: ReadonlySet<string>;
   /** Show only topics with this tag; `null` for all. */
   tagId?: string | null;
   search?: string;
-  loadedWsIds?: ReadonlySet<string> | null;
   repoName?: RepoNameLookup;
 }
 
@@ -117,7 +127,7 @@ export interface TopicListInput {
  * back up.
  */
 export function topicRows(input: TopicListInput): TopicRow[] {
-  const { topics, workstreams, loadedOnly = false, alwaysShow, tagId = null, search = "", loadedWsIds, repoName } = input;
+  const { topics, workstreams, view = "all", alwaysShow, tagId = null, search = "", loadedWsIds, automaticWsIds, repoName } = input;
   // Nothing hides these: they need doing something about, and show nowhere else.
   const needsYou = (ws: Workstream) => ws.status === "create_failed" || ws.status === "archiving" || !!alwaysShow?.has(ws.id);
   const byTopic = new Map<string, Workstream[]>();
@@ -141,8 +151,8 @@ export function topicRows(input: TopicListInput): TopicRow[] {
     const shown = members.filter((ws) =>
       // A failed creation or worktree removal has no other signal in the app, so nothing hides it.
       needsYou(ws) ||
-      (tagged && matchesFilter(ws, loadedOnly, loadedWsIds) && (named || matchesText(ws, search, repoName))));
-    const quiet = tagged && !loadedOnly && (named || !isSearching(search)) && members.length === 0;
+      (tagged && matchesFilter(ws, view, { loadedWsIds, automaticWsIds }) && (named || matchesText(ws, search, repoName))));
+    const quiet = tagged && view === "all" && (named || !isSearching(search)) && members.length === 0;
     if (shown.length > 0 || quiet) {
       rows.push({ topic, workstreams: shown.sort((a, b) => compareNames(a.name, b.name)) });
     }

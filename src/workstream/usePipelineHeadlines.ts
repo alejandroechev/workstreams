@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { runHeadline, type PipelineRun } from "../domain/pipeline-engine";
+import type { PipelineAutomation } from "../domain/pipelines";
 import type { PipelinesPort } from "../backend/types";
 import type { PipelinePosition } from "../companion/pipeline-reply";
 
@@ -25,17 +26,23 @@ export function pipelineGates(runs: PipelineRun[]): Map<string, PipelinePosition
   return out;
 }
 
+/** Workstreams whose run is at work now: not waiting for you, paused or over. */
+export function pipelinesRunning(runs: PipelineRun[]): Set<string> {
+  return new Set(runs.filter((r) => r.status === "running" && !r.engine.paused).map((r) => r.workstreamId));
+}
+
 export interface PipelineState {
   headlines: Map<string, string>;
   gates: Map<string, PipelinePosition>;
+  running: Set<string>;
 }
 
 /** Kept current from the backend's `pipeline-run` events. */
 export function usePipelineHeadlines(port: Pick<PipelinesPort, "runs">): PipelineState {
-  const [state, setState] = useState<PipelineState>({ headlines: new Map(), gates: new Map() });
+  const [state, setState] = useState<PipelineState>({ headlines: new Map(), gates: new Map(), running: new Set() });
   useEffect(() => {
     let live = true;
-    const load = () => port.runs().then((runs) => live && setState({ headlines: pipelineHeadlines(runs), gates: pipelineGates(runs) })).catch(() => undefined);
+    const load = () => port.runs().then((runs) => live && setState({ headlines: pipelineHeadlines(runs), gates: pipelineGates(runs), running: pipelinesRunning(runs) })).catch(() => undefined);
     void load();
     const off = listen("pipeline-run", () => void load());
     return () => {
@@ -44,4 +51,24 @@ export function usePipelineHeadlines(port: Pick<PipelinesPort, "runs">): Pipelin
     };
   }, [port]);
   return state;
+}
+
+/** The workstreams whose pipeline runs on its own, by id. */
+export function useAutomations(port: Pick<PipelinesPort, "automations">): ReadonlyMap<string, PipelineAutomation> {
+  const [automations, setAutomations] = useState<ReadonlyMap<string, PipelineAutomation>>(new Map());
+  useEffect(() => {
+    let live = true;
+    const load = () => port.automations().then((all) => live && setAutomations(new Map(all.map((a) => [a.workstreamId, a])))).catch(() => undefined);
+    void load();
+    // A schedule or trigger changes with its workstream; one that failed too often pauses itself with an Inbox message.
+    const offs = [
+      listen<{ entity?: string }>("state-changed", (e) => { if (["workstream", "agent_message"].includes(e.payload?.entity ?? "")) void load(); }),
+      listen("pipeline-run", () => void load()),
+    ];
+    return () => {
+      live = false;
+      for (const off of offs) void off.then((u) => u());
+    };
+  }, [port]);
+  return automations;
 }

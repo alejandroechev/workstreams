@@ -48,9 +48,19 @@ Older databases also had topics left active from before the triggers.
   so the list reads the same for every topic. The filter section (search box,
   Loaded and tag chips) is collapsed by default behind a funnel button in the
   Workstreams header, which lights up while a filter is on; `Alt+K` opens it.
-  The list collapses from the same header. Both choices are remembered
-  (`ws-sidebar-filter-open`, `ws-sidebar-list-collapsed` in localStorage). The
+  The choice is remembered (`ws-sidebar-filter-open` in localStorage). The
   "Start something" box is gone: the `+` opens the Start dialog.
+- **Amended 2026-12-28 (views, and hiding the pane):** the Loaded chip became
+  **All / Loaded / Automatic**, always shown and apart from the search and tags
+  (`ws-sidebar-view`; a Loaded chip left on carries over). Monitors made Loaded
+  misleading: a pipeline that runs on a schedule or on events works with its
+  tiles closed, so under Loaded it ran unseen. Automatic lists those, paused
+  ones included, by `pipeline_automations` (Pipeline mode only: in another mode
+  a schedule skips and events wait). It isn't called Scheduled because most
+  monitors run on events. Closing one says that its pipeline keeps running.
+  The list no longer collapses by itself; the whole pane does
+  (`ws-sidebar-hidden`, `Alt+Z`), to a strip with the Inbox, so a notice is
+  never out of sight.
 
 ## Consequences
 

@@ -1,7 +1,7 @@
 use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, ExitStatus, PtySize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -177,6 +177,26 @@ fn force_kill_process(pid: Option<u32>, process_group_id: Option<i32>) -> Result
 #[cfg(not(unix))]
 fn force_kill_process(_pid: Option<u32>, _process_group_id: Option<i32>) -> Result<(), String> {
     Err("PTY child did not exit after termination request".to_string())
+}
+
+/// Closes every item on a thread of its own and returns when all are done.
+fn close_each<T: Send>(
+    items: Vec<T>,
+    close: impl Fn(T) + Sync,
+    progress: &(dyn Fn(usize, usize) + Sync),
+) {
+    let total = items.len();
+    let closed = AtomicUsize::new(0);
+    progress(0, total);
+    std::thread::scope(|scope| {
+        for item in items {
+            let (close, closed) = (&close, &closed);
+            scope.spawn(move || {
+                close(item);
+                progress(closed.fetch_add(1, Ordering::SeqCst) + 1, total);
+            });
+        }
+    });
 }
 
 fn finish_pty_handle(mut handle: PtyHandle) -> Result<(), String> {
@@ -429,6 +449,8 @@ fn spawn_env_overrides_with(
 pub struct PtyManager {
     handles: Arc<Mutex<HashMap<String, PtyHandle>>>,
     next_generation: AtomicU64,
+    /// The app is quitting: nothing new starts.
+    closing: AtomicBool,
 }
 
 impl PtyManager {
@@ -436,6 +458,7 @@ impl PtyManager {
         Self {
             handles: Arc::new(Mutex::new(HashMap::new())),
             next_generation: AtomicU64::new(1),
+            closing: AtomicBool::new(false),
         }
     }
 
@@ -453,6 +476,9 @@ impl PtyManager {
         cols: u16,
         env: Option<HashMap<String, String>>,
     ) -> Result<Option<u32>, String> {
+        if self.closing.load(Ordering::SeqCst) {
+            return Err("Workstreams is closing.".into());
+        }
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -676,18 +702,24 @@ impl PtyManager {
         finish_pty_handle(handle)
     }
 
-    /// Close all PTY sessions (used on app shutdown)
-    pub fn close_all(&self) {
+    /// Closes every PTY session as the app quits, all at once (one may take
+    /// seconds to end), and starts no more. `progress` gets (closed, total).
+    pub fn close_all(&self, progress: &(dyn Fn(usize, usize) + Sync)) {
         let mut handles = self.handles.lock().unwrap();
+        self.closing.store(true, Ordering::SeqCst);
         let count = handles.len();
         let drained: Vec<PtyHandle> = handles.drain().map(|(_, handle)| handle).collect();
         drop(handles);
-        for handle in drained {
-            let pid = handle.pid;
-            if let Err(error) = finish_pty_handle(handle) {
-                eprintln!("[pty] Failed to close {pid:?}: {error}");
-            }
-        }
+        close_each(
+            drained,
+            |handle| {
+                let pid = handle.pid;
+                if let Err(error) = finish_pty_handle(handle) {
+                    eprintln!("[pty] Failed to close {pid:?}: {error}");
+                }
+            },
+            progress,
+        );
         if count > 0 {
             eprintln!("[pty] Closed {} PTY sessions on shutdown", count);
         }
@@ -996,8 +1028,27 @@ mod tests {
     #[test]
     fn pty_manager_close_all_on_empty_is_safe() {
         let mgr = PtyManager::new();
-        mgr.close_all();
+        mgr.close_all(&|_, _| {});
         assert!(!mgr.is_active("any-tile"));
+    }
+
+    #[test]
+    fn sessions_close_together_reporting_each() {
+        let slow = Duration::from_millis(300);
+        let seen = Mutex::new(vec![]);
+        let began = Instant::now();
+        close_each(
+            vec![(); 8],
+            |()| std::thread::sleep(slow),
+            &|closed, total| seen.lock().unwrap().push((closed, total)),
+        );
+        assert!(
+            began.elapsed() < slow * 4,
+            "one after another would take 8 times as long"
+        );
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort();
+        assert_eq!(seen, (0..=8).map(|n| (n, 8)).collect::<Vec<_>>());
     }
 
     #[test]

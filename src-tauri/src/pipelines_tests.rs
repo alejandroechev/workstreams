@@ -617,6 +617,41 @@ fn the_pipeline_settings_are_saved_per_workstream() {
 }
 
 #[test]
+fn a_pipeline_runs_on_its_own_by_schedule_or_event_and_only_in_pipeline_mode() {
+    let conn = db();
+    set_config(&conn, "w1", &one_task("x")).unwrap();
+    assert_eq!(automations(&conn).unwrap(), [], "run by hand");
+    crate::pipeline_schedule::set_schedule(
+        &conn,
+        "w1",
+        Some(&serde_json::json!({ "kind": "interval", "minutes": 30 })),
+        1_000,
+    )
+    .unwrap();
+    let only = |by: &'static str, paused: bool| {
+        vec![Automation {
+            workstream_id: "w1".into(),
+            by,
+            paused,
+        }]
+    };
+    assert_eq!(automations(&conn).unwrap(), only("schedule", false));
+    crate::pipeline_schedule::set_paused(&conn, "w1", true, 2_000).unwrap();
+    assert_eq!(automations(&conn).unwrap(), only("schedule", true));
+    crate::pipeline_schedule::set_schedule(&conn, "w1", None, 3_000).unwrap();
+    let mut watching = Config::new(template("sync-server"), Default::default());
+    watching.trigger = Some(templates::EventTrigger {
+        source: "sync_problem".into(),
+        subject: "server".into(),
+    });
+    set_config(&conn, "w1", &watching).unwrap();
+    assert_eq!(automations(&conn).unwrap(), only("event", false));
+    conn.execute("UPDATE workstreams SET mode = 'conversation'", [])
+        .unwrap();
+    assert_eq!(automations(&conn).unwrap(), []);
+}
+
+#[test]
 fn a_model_flag_is_added_unless_the_command_sets_one() {
     let spawn = engine::Spawn {
         kind: "turn",

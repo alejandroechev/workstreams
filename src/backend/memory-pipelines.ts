@@ -58,6 +58,7 @@ import {
   type MonitorEvent,
   type StoredMonitorEvent,
   type PipelineConfig,
+  type PipelineAutomation,
   type PipelineSettings,
   type PipelineTemplate,
   type TemplateEntry,
@@ -452,6 +453,12 @@ export class MemoryPipelines implements PipelinesPort {
   async settings(workstreamId: string): Promise<PipelineSettings | null> {
     const p = this.settingsByWs.get(workstreamId);
     return p ? structuredClone(p) : null;
+  }
+
+  async automations(): Promise<PipelineAutomation[]> {
+    return [...this.settingsByWs.values()]
+      .filter((p) => (p.frequency || p.config.trigger) && this.host.workstream(p.workstreamId)?.mode === "pipeline")
+      .map((p) => ({ workstreamId: p.workstreamId, by: p.frequency ? "schedule" as const : "event" as const, paused: p.paused }));
   }
 
   async setSettings(workstreamId: string, input: PipelineConfig): Promise<void> {

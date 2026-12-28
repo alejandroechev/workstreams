@@ -1,5 +1,5 @@
 import { pipelineThreadTiles, replyToPipeline, workstreamOfThread } from "./companion/pipeline-reply";
-import { usePipelineHeadlines } from "./workstream/usePipelineHeadlines";
+import { useAutomations, usePipelineHeadlines } from "./workstream/usePipelineHeadlines";
 import { useState, useEffect, useCallback, useRef, useMemo, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -11,6 +11,9 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { fileBufferRegistry } from "./files/FileBufferRegistry";
 import WorkstreamSidebar from "./workstream/WorkstreamSidebar";
+import { useSidebarHidden } from "./workstream/useSidebarHidden";
+import { useAppClosing } from "./ui/useAppClosing";
+import ClosingOverlay from "./ui/components/ClosingOverlay";
 import { usePrInbox } from "./workstream/usePrInbox";
 import { PrInboxModal } from "./workstream/PrInboxModal";
 import { fixOptions, type TriageEntry } from "./domain/pipeline-triage";
@@ -84,6 +87,8 @@ import { relinkTile } from "./companion/relink";
 import { homeDir } from "@tauri-apps/api/path";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
+
+const destroyMainWindow = () => getCurrentWindow().destroy();
 
 export default function App() {
   const backend = useBackend();
@@ -185,6 +190,7 @@ export default function App() {
   const [focusToken, setFocusToken] = useState(0);
   /** Bumped by Alt+F so the sidebar focuses its filter box. */
   const [searchFocusToken, setSearchFocusToken] = useState(0);
+  const { hidden: sidebarHidden, toggle: toggleSidebar, show: showSidebar } = useSidebarHidden();
 
   // Derived helpers for the ACTIVE workstream's state
   const activeState = (activeWsId && wsStates.get(activeWsId)) || EMPTY_STATE;
@@ -471,12 +477,17 @@ export default function App() {
   );
 
   const [confirmCloseOpen, setConfirmCloseOpen] = useState(false);
+  const { closing, closeApp, isClosing } = useAppClosing(destroyMainWindow);
   const confirmCloseFinalizeRef = useRef<(() => Promise<void>) | null>(null);
 
   useEffect(() => {
     const unsub = (async () => {
       const win = getCurrentWindow();
       const unlisten = await win.onCloseRequested(async (event) => {
+        if (isClosing()) {
+          event.preventDefault();
+          return;
+        }
         const dirty = getDirtyFileBuffers();
         // Dirty buffers get their own (more informative) confirm.
         if (dirty.length > 0) {
@@ -487,13 +498,7 @@ export default function App() {
           const ok = window.confirm(
             `You have unsaved changes in ${dirty.length} file(s):\n\n${list}\n\nClose anyway and discard?`,
           );
-          if (ok) {
-            try {
-              await win.destroy();
-            } catch (err) {
-              console.error("window.destroy failed:", err);
-            }
-          }
+          if (ok) await closeApp();
           return;
         }
 
@@ -511,25 +516,12 @@ export default function App() {
 
         if (disabled) {
           event.preventDefault();
-          try {
-            await win.destroy();
-          } catch (err) {
-            console.error(
-              "window.destroy failed (check capabilities/default.json for core:window:allow-destroy):",
-              err,
-            );
-          }
+          await closeApp();
           return;
         }
 
         event.preventDefault();
-        confirmCloseFinalizeRef.current = async () => {
-          try {
-            await win.destroy();
-          } catch (err) {
-            console.error("window.destroy failed:", err);
-          }
-        };
+        confirmCloseFinalizeRef.current = closeApp;
         setConfirmCloseOpen(true);
       });
       return unlisten;
@@ -538,7 +530,7 @@ export default function App() {
     return () => {
       unsub.then((unlisten) => unlisten?.()).catch(() => {});
     };
-  }, [getDirtyFileBuffers]);
+  }, [getDirtyFileBuffers, closeApp, isClosing]);
 
   const handleConfirmClose = useCallback(async (dontAskAgain: boolean) => {
     setConfirmCloseOpen(false);
@@ -1575,6 +1567,7 @@ export default function App() {
   const pipelinePort = useMemo(() => backend.pipelines(), [backend]);
   const pipelineState = usePipelineHeadlines(pipelinePort);
   const pipelineHeadlineMap = pipelineState.headlines;
+  const automations = useAutomations(pipelinePort);
   /**
    * Fix in a new workstream (monitors as pipelines): a branch-off from the
    * triage's thread, the triage's answer as its brief, in a new worktree of
@@ -2216,6 +2209,12 @@ export default function App() {
           // bumping a number is the same mechanism the tile grid already uses
           // to re-focus after a switch.
           setSearchFocusToken((n) => n + 1);
+          showSidebar();
+          break;
+        }
+        case "toggleSidebar": {
+          e.preventDefault();
+          toggleSidebar();
           break;
         }
         case "navigate": {
@@ -2345,6 +2344,10 @@ export default function App() {
         pairingWsIds={pairWorkstreams.pairing}
         pipelineHeadlines={pipelineHeadlineMap}
         pairRunningWsIds={pairWorkstreams.running}
+        pipelineRunningWsIds={pipelineState.running}
+        automations={automations}
+        collapsed={sidebarHidden}
+        onToggleCollapsed={toggleSidebar}
         loadedWsIds={loadedWsIds}
         searchFocusToken={searchFocusToken}
         onSelectWorkstream={openWorkstream}
@@ -2422,7 +2425,7 @@ export default function App() {
               allWorkstreams={workstreams}
               statusOf={(ws) =>
                 ws.status === "creating" ? "Being created" : ws.status === "create_failed" ? "Couldn't be created"
-                  : activity.finished.has(ws.id) ? "Waiting for you" : activity.working.has(ws.id) ? "Working"
+                  : activity.finished.has(ws.id) ? "Waiting for you" : activity.working.has(ws.id) || pipelineState.running.has(ws.id) ? "Working"
                     : pairWorkstreams.running.has(ws.id) ? "Pairing" : loadedWsIds.has(ws.id) ? "Idle" : "Stopped"}
               port={topicsPort}
               onChanged={() => void refreshTopics()}
@@ -2622,6 +2625,7 @@ export default function App() {
         open={showSettings}
         onClose={() => setShowSettings(false)}
       />
+      <ClosingOverlay progress={closing} />
       <ConfirmCloseDialog
         open={confirmCloseOpen}
         onConfirm={handleConfirmClose}

@@ -281,3 +281,31 @@ test("settings that leave no step to run are refused, with what would change tha
   await page.getByTestId("pipeline-settings-save").click();
   await expect(page.getByTestId("pipeline-settings-panel")).toHaveCount(0);
 });
+
+test("a pipeline that runs on its own is listed under Automatic, loaded or not, and works closed", async ({ page }) => {
+  await start(page);
+  const x = await watch(page, "Watch X", LINK_X);
+  const row = page.locator(`[data-testid="workstream-item"][data-workstream-id="${x.id}"]`);
+  await expect(page.getByTestId(`ws-mode-${x.id}`)).toHaveAttribute("data-automatic", "event");
+
+  // Closing it says it goes on.
+  await row.hover();
+  await page.getByTestId(`ws-actions-${x.id}`).click();
+  await page.getByText("Close (its pipeline keeps running)").click();
+  await page.getByTestId("ws-view-loaded").click();
+  await expect(row).toHaveCount(0);
+  await page.getByTestId("ws-view-automatic").click();
+  await expect(row).toBeVisible();
+
+  // An event while it's closed: its dot pulses in its own colour, then stops.
+  await pipes(page, "setScript", [{ outcome: "hold" }]);
+  await pipes(page, "deliverEvent", failed("contoso/app/11", 77));
+  await expect(row.getByTestId("ws-indicator-pipeline")).toBeVisible();
+  const run = (await runs(page, x.id))[0];
+  await pipes(page, "stop", run.id);
+  await expect(row.getByTestId("ws-indicator-pipeline")).toHaveCount(0);
+
+  await pipes(page, "pauseSchedule", x.id, true);
+  await expect(page.getByTestId(`ws-automation-paused-${x.id}`)).toBeVisible();
+  await expect(row).toBeVisible();
+});

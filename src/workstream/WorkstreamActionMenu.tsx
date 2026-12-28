@@ -45,6 +45,8 @@ export interface WorkstreamActionMenuProps {
   onCloseWorkstream?: () => void;
   /** Whether the workstream is currently loaded (has running tiles/PTYs). */
   isLoaded?: boolean;
+  /** Its pipeline goes on without its tiles, so closing doesn't stop it. */
+  keepsRunning?: boolean;
   /** Absolute coordinates for the popover (top-left of the trigger button). */
   anchor: { top: number; left: number };
 }
@@ -71,6 +73,7 @@ export function WorkstreamActionMenu({
   onArchive,
   onCloseWorkstream,
   isLoaded,
+  keepsRunning = false,
   anchor,
 }: WorkstreamActionMenuProps) {
   const ref = useRef<HTMLDivElement>(null);
@@ -185,7 +188,7 @@ export function WorkstreamActionMenu({
       {isLoaded && onCloseWorkstream && (
         <MenuItem
           icon={<MoonIcon style={iconStyle} />}
-          label="Close (stop processes)"
+          label={keepsRunning ? "Close (its pipeline keeps running)" : "Close (stop processes)"}
           onClick={close(onCloseWorkstream)}
           testid="action-close"
         />

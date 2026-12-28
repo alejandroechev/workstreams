@@ -102,22 +102,6 @@ describe("WorkstreamSidebar actions menu (non-active workstreams)", () => {
   });
 });
 
-describe("WorkstreamSidebar workstreams collapse", () => {
-  it("hides the workstream list when the header toggle is clicked", () => {
-    const { getByTestId, queryByTestId, getAllByTestId } = renderWith();
-    // Expanded by default: both workstream rows visible.
-    expect(getAllByTestId("workstream-item").length).toBe(2);
-
-    fireEvent.click(getByTestId("workstreams-toggle"));
-    expect(queryByTestId("workstream-item")).toBeNull();
-
-    // Toggling again restores the list.
-    fireEvent.click(getByTestId("workstreams-toggle"));
-    expect(getAllByTestId("workstream-item").length).toBe(2);
-    cleanup();
-  });
-});
-
 describe("WorkstreamSidebar without a pairing shortcut (ADR 064)", () => {
   it("offers only New workstream: Pairing is a mode of the Start dialog", () => {
     const { queryByTestId, getByTestId } = renderWith({});

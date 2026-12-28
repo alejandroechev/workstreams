@@ -464,6 +464,17 @@ describe("monitor events (mirror of pipeline_events.rs)", () => {
     expect(p3.killLog().map((k) => k.runId)).toEqual([hung]);
   });
 
+  it("lists the pipelines that run on their own, in Pipeline mode only", async () => {
+    const { ws, p } = await thread(watch());
+    expect(await p.automations()).toEqual([{ workstreamId: ws.id, by: "event", paused: false }]);
+    await p.pauseSchedule(ws.id, true);
+    expect((await p.automations())[0].paused).toBe(true);
+    await p.configure(ws.id, { ...watch(), trigger: undefined }, { kind: "interval", minutes: 30 });
+    expect((await p.automations())[0].by).toBe("schedule");
+    await p.configure(ws.id, { ...watch(), trigger: undefined }, null);
+    expect(await p.automations()).toEqual([]);
+  });
+
   it("counts trimmed runs toward the 24-hour cap", async () => {
     const { ws, p } = await thread({ ...prs(), limits: { cap24h: 3, timeoutMinutes: 60, keepRuns: 1 } });
     const hour = 60 * 60 * 1000;

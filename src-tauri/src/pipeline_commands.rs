@@ -62,6 +62,15 @@ pub(crate) fn pipeline_settings(
     pipelines::pipeline(&db, &workstream_id)
 }
 
+/// Which workstreams' pipelines run on their own, for the sidebar.
+#[tauri::command]
+pub(crate) fn pipeline_automations(
+    state: State<'_, AppState>,
+) -> Result<Vec<pipelines::Automation>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    pipelines::automations(&db)
+}
+
 #[tauri::command]
 pub(crate) fn pipeline_set_settings(
     app: AppHandle,

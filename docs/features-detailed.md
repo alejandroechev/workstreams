@@ -1134,7 +1134,9 @@ the window, and Reset defaults stays at the bottom on every tab:
 - Terminal scroll speed
 - Configurable Copilot CLI command (default `agency copilot --yolo`; set to
   `copilot --yolo` to use the public GitHub Copilot CLI)
-- Confirm-close dialog (with a "Don't ask again" checkbox)
+- Confirm-close dialog (with a "Don't ask again" checkbox). Closing stops the
+  sessions together, in the background, showing how many are left, and takes a
+  few seconds at most
 - **Disable GPU (WebGL) rendering** — on by default, so terminals use the
   reliable DOM renderer. Uncheck it for extra speed. If a GPU-rendered terminal
   ever goes **black** and won't recover, re-enable the setting to fall back to
@@ -1475,10 +1477,25 @@ exemption.
 If the text matches nothing with the current chips but *does* match a workstream
 they hide, the list says so and gives the count.
 
-**The list shows work that isn't archived**, by topic. The **Loaded** chip at
-the start of the tag row (as on the phone) narrows it to the workstreams you
-have open, including ones restored from the last session; the choice is
-remembered. Archived workstreams never show here (search included), except a
+**The list shows work that isn't archived**, by topic. Above it, always in
+view and apart from the search and tags, **All / Loaded / Automatic** chooses
+what it lists, and is remembered:
+
+- **Loaded**: the workstreams you have open, including ones restored from the
+  last session.
+- **Automatic**: Pipeline workstreams that run on their own, on a schedule or on
+  the events they watch, open or not. A paused one stays, marked **Paused**.
+
+An open automatic workstream is in both. Its icon has a clock. Closing it
+doesn't stop its pipeline, and the menu says so (**Close (its pipeline keeps
+running)**): to stop it, pause it or archive it. While a pipeline works, its row
+has a mauve pulsing dot, open or not (blue is a session at work, green a
+pairing).
+
+**The left pane hides** with the double arrow at its top or `Alt+Z`, leaving a
+thin strip with the way back and the Inbox. That is remembered too.
+
+Archived workstreams never show here (search included), except a
 failed creation and a worktree that is still being removed or failed to be,
 which have nowhere else to show
 ([ADR 065](adrs/065-sidebar-lists-live-work-only.md)).

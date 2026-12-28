@@ -25,7 +25,8 @@ export type KeyAction =
   | { type: "toggleFullscreen" }
   | { type: "toggleSideBySide" }
   | { type: "focusTile"; index: number }
-  | { type: "focusWorkstreamSearch" };
+  | { type: "focusWorkstreamSearch" }
+  | { type: "toggleSidebar" };
 
 /**
  * Returns true if the active element is an input, textarea, select, or xterm terminal.
@@ -128,6 +129,13 @@ export const APP_KEY_BINDINGS: readonly KeyBinding[] = [
     combo: "Alt+K",
     description: "Focus the workstream filter box in the sidebar",
     action: { type: "focusWorkstreamSearch" },
+  },
+  {
+    key: "z",
+    altKey: true,
+    combo: "Alt+Z",
+    description: "Hide the left pane to give the workspace its room, or show it again",
+    action: { type: "toggleSidebar" },
   },
   {
     key: "ArrowLeft",

@@ -5,7 +5,7 @@ import type { ScheduleFrequency } from "../domain/schedules";
 import type { DiagramAddition, DiagramBoard, PromptImageQuality, PromptImageShape } from "../diagram/types";
 import type { TopicsPort } from "./topics-port";
 import type { PipelineRun, PipelineRunDetail } from "../domain/pipeline-engine";
-import type { PipelineConfig, PipelineSettings, PipelineTemplate, StoredMonitorEvent, TemplateEntry } from "../domain/pipelines";
+import type { PipelineConfig, PipelineAutomation, PipelineSettings, PipelineTemplate, StoredMonitorEvent, TemplateEntry } from "../domain/pipelines";
 import type { PairBoardsPort, PairPilotPort } from "../domain/pair-pilot/types";
 import type { PrInboxMute, PrInboxSnapshot } from "../domain/pr-inbox";
 import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem } from "../domain/sync-monitor";
@@ -473,6 +473,8 @@ export interface PipelinesPort {
   /** Save as template: writes `<id>.yaml`; refuses a built-in's id or an existing file. Returns its path. */
   saveTemplate(template: PipelineTemplate): Promise<string>;
   settings(workstreamId: string): Promise<PipelineSettings | null>;
+  /** The pipelines that run on their own (a schedule or events), of workstreams in Pipeline mode. */
+  automations(): Promise<PipelineAutomation[]>;
   setSettings(workstreamId: string, config: PipelineConfig): Promise<void>;
   /** Files the template's steps produce that the workstream's session already has, by step. */
   existingFiles(workstreamId: string, config: PipelineConfig): Promise<Record<string, string[]>>;
