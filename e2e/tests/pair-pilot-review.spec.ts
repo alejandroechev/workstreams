@@ -65,6 +65,24 @@ test("the tour plays the PR's exact changes once you start it, and says what it 
   await expect(page.getByTestId("pp-review-finding-row")).toHaveCount(0);
 });
 
+test("interrupted mid-typing, the agent answers and then types the rest of that change", async ({ page }) => {
+  await begin(page, { background: false });
+  await expect(bar(page, "plan")).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId("pp-review-start").click();
+  const typed = async () => (await events(page)).filter((e) => e.type === "editor_insert" && e.path === "src/retry.ts").map((e) => String(e.text)).join("");
+  await expect.poll(async () => (await typed()).length, { timeout: 20_000 }).toBeGreaterThan(10);
+  await page.getByTestId("pp-ask").fill("why?");
+  await page.getByTestId("pp-ask").press("Enter");
+  const results = async () => (await pairLog(page)).filter((e) => e.kind === "tool_result" && e.name === "show_changes").map((e) => String(e.result));
+  await expect.poll(async () => (await results()).length, { timeout: 20_000 }).toBeGreaterThan(0);
+  expect((await results())[0]).toContain("NOT finished");
+  const half = (await typed()).length;
+  await expect.poll(async () => (await results())[1] ?? "", { timeout: 30_000 }).toMatch(/^Shown: f2/);
+  expect((await typed()).length).toBeGreaterThan(half);
+  // Typed once in all: the second half went on from the first.
+  expect((await typed()).match(/export async function retry/g)).toHaveLength(1);
+});
+
 test("the findings come after the tour, one by one; only approved comments are posted, as written", async ({ page }) => {
   await begin(page);
   await expect(bar(page, "plan")).toBeVisible({ timeout: 20_000 });

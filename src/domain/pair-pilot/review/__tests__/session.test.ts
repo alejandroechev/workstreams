@@ -188,16 +188,57 @@ describe("ReviewSession: the tour", () => {
     expect(t.writes).toEqual([]);
   });
 
-  it("an interruption while typing completes the change and keeps it", async () => {
+  it("an interruption stops the typing there, and the next show_changes types the rest", async () => {
     const t = setup();
     await t.started();
     const p = t.begin("show_changes", { ids: ["f1.1"], kind: "key", explanation: "The point." });
     await t.run(() => t.inserts.length > 2);
     t.c.submit("why?");
     await t.run(() => p.v !== null);
-    expect(p.v).toMatch(/INTERRUPTED .*"why\?".*Everything in that step is on screen/);
-    expect(t.c.snapshot().liveDoc!.content).toContain("TWO and more");
-    expect(t.c.snapshot().review!.coverage!.shownChanges).toBe(1);
+    expect(p.v).toMatch(/INTERRUPTED .*"why\?".*NOT finished.*show_changes.*\["f1\.1"\]/);
+    const partial = t.c.snapshot().liveDoc!.content;
+    expect(partial).not.toContain("TWO and more");
+    expect(partial).not.toBe(BEFORE);
+    expect(t.c.snapshot().unfinished).toEqual(["a.ts"]);
+    expect(t.c.snapshot().review!.coverage!.shownChanges).toBe(0);
+    // Even called routine, or left out of the next step, it is typed from where it stopped.
+    const before = t.inserts.length;
+    const cut = t.c.timeline.now();
+    expect(await t.tool("show_changes", { ids: ["f1.2"], kind: "routine", explanation: "Going on." })).toMatch(/^Shown: f1\.1, f1\.2/);
+    expect(t.inserts.length).toBeGreaterThan(before);
+    expect(t.inserts.join("")).toHaveLength("TWO and more".length + "nine and a half\n".length);
+    expect(t.c.snapshot().liveDoc!.content).toBe(AFTER);
+    expect(t.c.snapshot().unfinished).toEqual([]);
+    expect(t.c.snapshot().review!.coverage!.shownChanges).toBe(2);
+    // Rewinding shows both halves being typed.
+    expect(t.c.timeline.fileAt("a.ts", cut)).toBe(partial);
+  });
+
+  it("a Stop while the rest is typed goes back to where the interruption left it", async () => {
+    const t = setup();
+    await t.started();
+    const p = t.begin("show_changes", { ids: ["f1.1"], kind: "key", explanation: "The point." });
+    await t.run(() => t.inserts.length > 2);
+    t.c.submit("why?");
+    await t.run(() => p.v !== null);
+    const partial = t.c.snapshot().liveDoc!.content;
+    const typed = t.inserts.length;
+    t.begin("show_changes", { ids: ["f1.1"], kind: "key", explanation: "Going on." });
+    await t.run(() => t.inserts.length > typed);
+    void t.c.stop();
+    await t.run(() => !t.c.snapshot().turnActive);
+    for (let i = 0; i < 20; i++) { await flush(); await t.clock.advance(50); }
+    expect(t.c.snapshot().liveDoc!.content).toBe(partial);
+    expect(t.c.snapshot().review!.coverage!.shownChanges).toBe(0);
+  });
+
+  it("an interruption before the typing leaves the change to be shown again", async () => {
+    const t = setup();
+    await t.started();
+    t.c.submit("wait");
+    expect(await t.tool("show_changes", { ids: ["f1.1"], kind: "key", explanation: "The point." })).toMatch(/INTERRUPTED .*NOT finished.*\["f1\.1"\]/);
+    expect(t.c.snapshot().unfinished).toEqual([]);
+    expect(await t.tool("show_changes", { ids: ["f1.1"], kind: "key", explanation: "The point." })).toMatch(/^Shown: f1\.1/);
   });
 
   it("a Stop while typing takes the change back", async () => {

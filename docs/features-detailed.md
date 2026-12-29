@@ -1076,8 +1076,9 @@ PR's repository must be one of yours; otherwise the dialog offers to import it.
   length. Press **Start**, or **Shorter** / **Deeper**, or say what you want.
 - **The tour.** The app plays the exact diff from git: key changes are typed,
   routine ones appear at once, and so do lockfiles and generated files. Pause,
-  rewind, change the speed and ask as in any pairing. There is no wheel: nobody
-  edits files. The **Review** pane counts the lines shown, and lists what was
+  rewind, change the speed and ask as in any pairing. Interrupt while a change
+  is being typed and it stops there; the agent answers, then the rest of that
+  change is typed. There is no wheel: nobody edits files. The **Review** pane counts the lines shown, and lists what was
   skipped once the tour ends.
 - **Questions.** The agent reads the code, git history and the PR's text. When
   you ask it to run something you see the exact command and press **Run**.

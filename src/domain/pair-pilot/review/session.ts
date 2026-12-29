@@ -81,6 +81,8 @@ export class ReviewSession {
   private current: string | null = null;
   private command: string | null = null;
   private commandAllowed = false;
+  /** Changes an interruption left half typed, by file, and the file as it shows. */
+  private readonly partial = new Map<string, { ids: string[]; content: string }>();
   private posting = false;
   private seq: number;
   private off: (() => void) | null = null;
@@ -434,26 +436,31 @@ export class ReviewSession {
     }
     const key = a.kind === "key";
     const steps = [...byPath].map(([path, changes]): PlayedChange => {
-      const mine = changes.map((c) => c.id);
+      // Half typed before: it goes on from there, with whatever else was asked for.
+      const partial = this.partial.get(path);
+      const mine = [...new Set([...(partial?.ids ?? []), ...changes.map((c) => c.id)])];
       const file = set.file(path)!;
       const opaque = changes[0]!.kind === "opaque" && (file.binary || file.tooBig);
       return {
+        ids: mine,
         path,
-        from: opaque ? OPAQUE_TEXT : set.content(path),
+        from: opaque ? OPAQUE_TEXT : (partial?.content ?? set.content(path)),
         to: opaque ? OPAQUE_TEXT : set.content(path, mine),
         original: opaque ? OPAQUE_TEXT : file.before,
         ...(changes[0]!.kind === "delete" ? { removed: true } : {}),
         title: str(a, "title"),
-        typed: key && changes.every((c) => !c.generated),
+        typed: (key || partial !== undefined) && changes.every((c) => !c.generated),
         onShown: () => {
+          this.partial.delete(path);
           set.markShown(mine);
           this.deps.changed(true);
         },
+        onPartial: (content) => this.partial.set(path, { ids: mine, content }),
       };
     });
     return this.deps.tools().playChanges(steps, explanation, () => {
       const now = set.coverage();
-      return `Shown: ${fresh.join(", ")}. The user has now seen ${now.shownLines} of ${now.totalLines} changed lines.`;
+      return `Shown: ${steps.flatMap((s) => s.ids).join(", ")}. The user has now seen ${now.shownLines} of ${now.totalLines} changed lines.`;
     });
   }
 

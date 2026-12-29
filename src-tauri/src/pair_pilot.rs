@@ -148,7 +148,7 @@ The tour:
 - When every chapter was shown, call finish_tour.
 
 Questions:
-- If a result starts with INTERRUPTED or SKIPPED, the user cut in: answer with say (use show_file to point at code), then go on where you were.
+- If a result starts with INTERRUPTED or SKIPPED, the user cut in: answer with say (use show_file to point at code), then go on where you were. A change they interrupted is only partly typed: unless they ask to leave it, call show_changes again with the ids the result names before anything else, and the app types the rest.
 - Read whatever you need to answer. Use run_command only when the user asks you to run or test something: they must allow each command.
 
 The findings:

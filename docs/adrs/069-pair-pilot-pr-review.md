@@ -44,8 +44,12 @@ diff could change it, and nobody would notice.
   and its own tools. No shell, edits, web, MCP or sub-agents. `git_history`
   builds git's arguments itself. `run_command` shows the exact command and runs
   only from the Run button: the PR's text could ask for anything.
-- **An interruption completes the change being typed**, because the app has its
-  text. A Stop takes it back.
+- **An interruption leaves the change as far as it was typed**, marked
+  unfinished and not counted as shown. The agent answers, then calls
+  `show_changes` for it again, and the app types the rest from there, so a
+  rewind has all of it. A Stop takes back what that call typed. *(Changed
+  2026-12-29: it used to put the rest on screen at once, which skipped the part
+  you had interrupted to ask about.)*
 - **The background review is its own SDK session** (`pr_review_run.rs`), not a
   headless `copilot -p`. It follows the `focused-code-review` skill's text with
   two agents defined by the app: one GPT, one Claude, maximum effort, and each

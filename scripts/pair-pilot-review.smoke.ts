@@ -67,10 +67,12 @@ test("a real agent tours a PR, answers, and goes through a finding, without writ
   const port = new BridgePort(child, "smoke-review");
   const spoken: string[] = [];
   let snap: PairSnapshot | null = null;
+  let typed = 0;
   const c = new PairController({
     tileId: "smoke-review", workspace: root, port, voice: loggingVoice(spoken), prReview: review,
-    initial: { model: MODEL, speed: 400, pauseMs: 0, changePauseMs: 0, review: { target: { provider: "ado", prId: 1, url: "https://pr", title: "Expire cached items", author: "Ana", base, head }, background: true, models: { gpt: "g", claude: "c" } } },
+    initial: { model: MODEL, speed: 40, pauseMs: 0, changePauseMs: 0, review: { target: { provider: "ado", prId: 1, url: "https://pr", title: "Expire cached items", author: "Ana", base, head }, background: true, models: { gpt: "g", claude: "c" } } },
     onChange: (s) => (snap = s),
+    trace: (e) => e.type === "editor_insert" && (typed += e.text.length),
   });
   const phase = () => snap?.review?.phase;
   try {
@@ -78,6 +80,16 @@ test("a real agent tours a PR, answers, and goes through a finding, without writ
     await waitFor(() => !!snap?.review?.plan && snap.waitingQuestion !== null, 5 * 60_000, "a proposed tour");
     console.log("plan", JSON.stringify(snap!.review!.plan));
     c.review!.startTour();
+    await waitFor(() => typed > 20, 3 * 60_000, "some typing");
+    c.submit("Why sixty thousand?");
+    const shows = () => port.tools.filter((t) => t.name === "show_changes");
+    await waitFor(() => shows().length > 0, 30_000, "the interruption");
+    expect(shows()[0]!.result).toContain("NOT finished");
+    const half = typed;
+    await waitFor(() => shows().length > 1, 5 * 60_000, "the rest of that change");
+    expect(shows()[1]!.result).toMatch(/^Shown: f/);
+    expect(typed).toBeGreaterThan(half);
+    c.setSpeed(400);
     await waitFor(() => phase() === "toured" && !snap!.turnActive, 8 * 60_000, "the tour to end");
     c.submit("What happens to an expired item in the map?");
     await waitFor(() => snap!.turnActive, 30_000, "the question's turn");

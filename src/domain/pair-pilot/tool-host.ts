@@ -197,6 +197,8 @@ export interface ShowFileArgs {
  * both the PR's own text. Nothing is written to disk.
  */
 export interface PlayedChange {
+  /** The PR's changes it shows, as the agent names them. */
+  ids: string[];
   path: string;
   from: string;
   to: string;
@@ -208,6 +210,8 @@ export interface PlayedChange {
   /** Typed, or shown at once. */
   typed: boolean;
   onShown(): void;
+  /** Interrupted partway: what the player shows now, where the next try goes on. */
+  onPartial(content: string): void;
 }
 
 /** A review's spot in a file: lines outlined under a chapter of their own, then talked about. */
@@ -2086,12 +2090,15 @@ export class ToolHost {
 
   /**
    * The PR's own changes, one file after another under one explanation (ADR
-   * 069). An interruption while one is typed completes it at once — the app
-   * has its text — and leaves the rest unshown; a Stop takes it back.
+   * 069). An interruption while one is typed leaves it as far as it got, for
+   * the next call to go on from; a Stop takes back what this call typed.
    */
   private async playChangesImpl(steps: readonly PlayedChange[], explanation: string, done: () => string): Promise<string> {
     let shown = 0;
-    const left = () => (shown === steps.length ? "Everything in that step is on screen." : `${shown} of the ${steps.length} files in that step were shown; show_changes the rest again when you go on.`);
+    const left = () =>
+      shown === steps.length
+        ? "Everything in that step is on screen."
+        : `That step is NOT finished: the user hasn't seen all of it. When you go on, first call show_changes again with ids ${JSON.stringify(steps.slice(shown).flatMap((s) => s.ids))}; the app types the rest from where it stopped. Its explanation is one short sentence that picks up from there, not what you already said.`;
     return this.paced(
       (u) => `INTERRUPTED by the navigator. Their words: "${u}". ${left()} Answer them with say, then go on with the tour.`,
       async (run) => {
@@ -2131,19 +2138,26 @@ export class ToolHost {
       quick ? NEXT_FILE_PAUSE_MS : Infinity,
     );
     if (!opened) return false;
-    let begun: boolean;
-    if (c.typed && steps.length > 0) {
-      const typed = await this.animate(run, c.path, live, steps);
-      begun = typed.removed + typed.inserted > 0;
-    } else begun = !run.signal.aborted;
-    // What the PR says, whatever was typed so far; not begun, or stopped: as it was.
-    if (!begun || run.cancelReason) {
+    const typing = c.typed && steps.length > 0;
+    if (typing) await this.animate(run, c.path, live, steps);
+    const complete = typing ? live.current === c.to : !run.signal.aborted;
+    // Interrupted partway: it stays as far as it was typed.
+    if (!complete && run.utterance !== undefined && !run.cancelReason && live.current !== c.from) {
+      const content = live.current;
+      ui.broadcast({ type: "editor_saved", path: c.path, content });
+      this.setWork(null, c.path, true);
+      c.onPartial(content);
+      return false;
+    }
+    // Not begun, or stopped: as it was.
+    if (!complete || run.cancelReason) {
       ui.broadcast({ type: "editor_rollback", path: c.path, content: c.from });
       return false;
     }
     await this.atLive("step", run.stopAc.signal, () => {
       if (c.removed) ui.broadcast({ type: "file_deleted", path: c.path, before: c.from, title: c.title, staged: true });
       else ui.broadcast({ type: "editor_saved", path: c.path, content: c.to });
+      if (this.unfinished.has(c.path)) this.setWork(null, c.path, false);
     });
     if (!run.signal.aborted) {
       ui.setStatus("speaking");
