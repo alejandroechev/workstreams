@@ -9,6 +9,7 @@ import Editor, { type OnMount } from "@monaco-editor/react";
 import {
   ArrowUturnRightIcon,
   ChatBubbleLeftRightIcon,
+  ClipboardDocumentCheckIcon,
   CodeBracketIcon,
   Cog6ToothIcon,
   CommandLineIcon,
@@ -111,6 +112,8 @@ export function StartScreen(props: {
   );
 }
 
+/** A PR's review (ADR 069) has its own pane, and no boards. */
+const REVIEW_ENTRY = { id: "review" as const, label: "Review", Icon: ClipboardDocumentCheckIcon };
 const RAIL: Array<{ id: PaneId; label: string; Icon: typeof ChatBubbleLeftRightIcon }> = [
   { id: "changes", label: "Changes", Icon: QueueListIcon },
   { id: "files", label: "Files", Icon: FolderIcon },
@@ -122,10 +125,10 @@ const RAIL: Array<{ id: PaneId; label: string; Icon: typeof ChatBubbleLeftRightI
 ];
 
 /** The collapsed right rail: Changes, Files (ADR 061), Boards (ADR 062), Chat, Tools, Settings and Shortcuts; `hint` adds each pane's key to its tooltip. */
-export function Rail({ open, onToggle, hint }: { open: PaneId | null; onToggle(pane: PaneId): void; hint?(pane: PaneId, label: string): string }) {
+export function Rail({ open, onToggle, hint, review = false }: { open: PaneId | null; onToggle(pane: PaneId): void; hint?(pane: PaneId, label: string): string; review?: boolean }) {
   return (
     <div data-testid="pp-rail" style={{ width: 32, flexShrink: 0, borderLeft: "1px solid #313244", background: "#181825", display: "flex", flexDirection: "column", alignItems: "center", gap: 8, paddingTop: 8 }}>
-      {RAIL.map(({ id, label, Icon }) => (
+      {(review ? [REVIEW_ENTRY, ...RAIL.filter((r) => r.id !== "boards")] : RAIL).map(({ id, label, Icon }) => (
         <button
           key={id}
           data-testid={`pp-rail-${id}`}
@@ -1042,6 +1045,8 @@ export const AskBox = forwardRef<
     onRemoveChip?(id: number): void;
     onChange(v: string): void;
     onSubmit(v: string): void;
+    /** A review with lines selected (ADR 069): keeps the text as your note on them, telling the agent nothing. */
+    onSaveNote?(v: string): void;
     /** "note": while you drive it is the hand-back note (ADR 055): Enter is a new line, ⌘/Ctrl+Enter hands back. */
     mode?: "ask" | "note";
   }
@@ -1104,6 +1109,11 @@ export const AskBox = forwardRef<
           ) : (
             <button data-testid="pp-send" aria-label="Send" onClick={() => p.onSubmit(p.value)} disabled={!p.value.trim()} style={{ ...btn, justifyContent: "center", flex: 1, background: "#89b4fa", color: "#11111b", border: "none" }}>
               <PaperAirplaneIcon style={{ width: 13, height: 13 }} /> Send
+            </button>
+          )}
+          {!note && p.onSaveNote && (
+            <button data-testid="pp-save-note" title="Keep this as your note on the selected lines. The agent doesn't hear it" onClick={() => p.onSaveNote!(p.value)} disabled={!p.value.trim()} style={{ ...btn, justifyContent: "center" }}>
+              Save note
             </button>
           )}
         </div>

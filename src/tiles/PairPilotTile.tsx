@@ -38,6 +38,8 @@ import RepoExplorerTile from "./RepoExplorerTile";
 import { BoardsPane } from "./pair-pilot/BoardsPane";
 import { BoardBar } from "./pair-pilot/BoardBar";
 import { NotesPreview } from "./pair-pilot/NotesPreview";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { ReviewBar, ReviewPane, type ReviewActions } from "./pair-pilot/ReviewPane";
 import { SketchBoard, type SketchBoardHandle } from "./pair-pilot/SketchBoard";
 import { renderBoard } from "./pair-pilot/board-render";
 import { boardNameOf, boardPath, emptySceneJson, isBoardPath, sameBoardName } from "../domain/pair-pilot/boards";
@@ -77,7 +79,7 @@ const bannerBtn: React.CSSProperties = { background: "transparent", border: "1px
 /** How often the player redraws while a chapter card counts down. */
 const CARD_TICK_MS = 100;
 const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent || "");
-const PANE_SHORTCUT: Record<PaneId, ShortcutId> = { changes: "paneChanges", files: "openFile", boards: "paneBoards", chat: "paneChat", tools: "paneTools", settings: "paneSettings", shortcuts: "paneShortcuts" };
+const PANE_SHORTCUT: Record<Exclude<PaneId, "review">, ShortcutId> = { changes: "paneChanges", files: "openFile", boards: "paneBoards", chat: "paneChat", tools: "paneTools", settings: "paneSettings", shortcuts: "paneShortcuts" };
 
 export default function PairPilotTile({ tileId, workstreamDir, isFocused, workstreamVisible, configJson, onConfigChange }: Props) {
   if (!workstreamDir) {
@@ -98,7 +100,10 @@ export default function PairPilotTile({ tileId, workstreamDir, isFocused, workst
 function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, configJson, onConfigChange }: Omit<Props, "workstreamDir"> & { workspace: string }) {
   const backend = useBackend();
   const port = useMemo(() => backend.pairPilot(), [backend]);
-  const boardsPort = useMemo(() => backend.pairBoards?.() ?? null, [backend]);
+  // Reviewing a PR (ADR 069), for good: no boards, and the review's own pane.
+  const reviewing = useRef(readPairConfig(configJson).review !== undefined).current;
+  const boardsPort = useMemo(() => (reviewing ? null : backend.pairBoards?.() ?? null), [backend, reviewing]);
+  const reviewPort = useMemo(() => (reviewing ? backend.prReview?.() ?? null : null), [backend, reviewing]);
   // The Settings tab's settings are global (ADR 056): they win over the tile's own saved ones.
   // Follow file/scroll, the open pane, the marks and the player's speed stay the tile's.
   const initial = useRef<PairTileConfig>({ ...readPairConfig(configJson), ...(getPairDefaults() ?? {}) });
@@ -110,9 +115,9 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   const [rate, setRate] = useState<number>(clampRate(initial.current.rate ?? DEFAULT_RATE));
   const [marks, setMarks] = useState<MarkMode>(readMarkMode(initial.current.marks));
   const [baseline, setBaseline] = useState<ChangeBaseline>(readBaseline(initial.current.baseline));
-  const [pane, setPane] = useState<PaneId | null>(readPane(initial.current.pane));
+  const [pane, setPane] = useState<PaneId | null>(reviewing && initial.current.pane === undefined ? "review" : readPane(initial.current.pane));
   const [fontSize, setFontSize] = useState<number>(captionSize(initial.current.captionSize));
-  const extras = useRef<{ voice: string | null; rate: number; captionSize: number; pane: PaneId | null; marks: MarkMode; baseline: ChangeBaseline }>({ voice, rate, captionSize: fontSize, pane: readPane(initial.current.pane), marks, baseline });
+  const extras = useRef<{ voice: string | null; rate: number; captionSize: number; pane: PaneId | null; marks: MarkMode; baseline: ChangeBaseline }>({ voice, rate, captionSize: fontSize, pane, marks, baseline });
 
   /** Saves this tile's settings as everyone's (a no-op when nothing changed). */
   const publish = useCallback((cfg: PairTileConfig) => setPairDefaults(sanitizePairDefaults({ ...cfg, ...extras.current })), []);
@@ -153,6 +158,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       cliCommand: getAppSettings().copilotCommand,
       onChange: setSnapshot,
       ...(boardsPort ? { boards: boardsPort } : {}),
+      ...(reviewPort ? { prReview: reviewPort } : {}),
       render: renderBoard,
       onPersist: (cfg, urgent) => {
         persister.save(cfg, urgent);
@@ -163,7 +169,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
     return { controller, speaker, replaySpeaker, labSpeaker };
     // The controller lives as long as the tile; config echoes must not rebuild it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tileId, workspace, port, nativePort, boardsPort]);
+  }, [tileId, workspace, port, nativePort, boardsPort, reviewPort]);
 
   useEffect(() => {
     controller.connect();
@@ -362,11 +368,12 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   // A saved (or rolled back) agent file is what is on disk now: the cache takes it at once.
   const savedDoc = snapshot?.liveDoc && snapshot.liveDoc.caret === null ? snapshot.liveDoc : null;
   useEffect(() => {
-    if (!savedDoc) return;
+    // A review's file is the player's: the worktree has the PR's own (ADR 069).
+    if (!savedDoc || reviewing) return;
     const key = diskKey(savedDoc.path);
     readSeq.current[key] = (readSeq.current[key] ?? 0) + 1;
     setDisk((d) => (d[key] === savedDoc.content ? d : { ...d, [key]: savedDoc.content }));
-  }, [savedDoc, diskKey]);
+  }, [savedDoc, diskKey, reviewing]);
   const agentDoc = snapshot?.view.doc ?? null;
   useEffect(() => {
     if (follow) setViewPath(null);
@@ -540,6 +547,8 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   // Selections that go with the next message (ADR 052).
   const [chips, setChips] = useState<SelectionChip[]>([]);
   const chipSeq = useRef(0);
+  /** A review: the text each selection was made in, to find its lines in the PR (ADR 069). */
+  const chipSource = useRef(new Map<number, string>());
   const visibleLines = useRef<(() => { start: number; end: number } | null) | null>(null);
   const flushSelection = useRef<(() => EditorSelection | null) | null>(null);
   const toChip = (sel: EditorSelection): SelectionChip => ({ id: ++chipSeq.current, path: sel.path ?? "", startLine: sel.startLine, endLine: sel.endLine, text: sel.text, agoMs: sel.agoMs ?? 0, current: sel.current });
@@ -574,7 +583,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
   }
 
   const savePrefs = () => {
-    const cfg = { ...readPairConfig(latestConfig.current), ...controllerConfig(snapshot) };
+    const cfg = { ...readPairConfig(latestConfig.current), ...controllerConfig(snapshot), ...(controller.review ? { review: controller.review.config } : {}) };
     persister.save(cfg);
     publish(cfg);
   };
@@ -636,7 +645,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       case "paneTools": return openPane(togglePane(pane, "tools"));
       case "paneSettings": return openPane(togglePane(pane, "settings"));
       case "paneShortcuts": return openPane(togglePane(pane, "shortcuts"));
-      case "paneBoards": return openPane(togglePane(pane, "boards"));
+      case "paneBoards": return reviewing ? undefined : openPane(togglePane(pane, "boards"));
       case "openExplorer": return void openExplorer();
       case "removeChip": return setChips((c) => c.slice(0, -1));
       case "focusAsk": return askRef.current?.focus();
@@ -682,8 +691,30 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
       : !stage && focus && focus.startLine !== null && viewPath === null && focus.path === shownPath
         ? { startLine: focus.startLine, endLine: focus.endLine ?? focus.startLine }
         : null;
+  const review = snapshot.review;
+  const reviewActions: ReviewActions = {
+    onRetryLoad: () => void controller.review?.open(),
+    onStart: () => controller.review?.startTour(),
+    onResize: (size) => controller.review?.resizeTour(size),
+    onResume: () => controller.review?.resumeTour(),
+    onEndTour: () => void controller.review?.endTour(),
+    onFindings: () => void controller.review?.startFindings(),
+    onRunAgain: () => void controller.review?.startRun(),
+    onCommand: (run) => controller.review?.answerCommand(run),
+    onDecide: (id, decision, text) => controller.review?.decide(id, decision, text),
+    onGoTo: openFile,
+    onEdit: (id, text) => controller.review?.editComment(id, text),
+    onApprove: (id, on) => controller.review?.approve(id, on),
+    onRemove: (id) => controller.review?.removeComment(id),
+    onPost: () => void controller.review?.postApproved(),
+    onOpenUrl: (url) => void openUrl(url),
+    onOpenPane: () => openPane("review"),
+  };
+  const noteChip = review && chips.length === 1 ? chips[0]! : null;
   const paneBody =
-    pane === "changes" ? (
+    pane === "review" && review ? (
+      <ReviewPane r={review} a={reviewActions} />
+    ) : pane === "changes" ? (
       <ChangesPane chapters={snapshot.playback.chapters} current={chapter?.index ?? null} onChapter={(i) => void controller.seekChapter(i)} />
     ) : pane === "files" ? (
       <FilesPane
@@ -794,6 +825,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         onOpenFiles={openFilesPane}
         onOpenExplorer={openExplorer}
         wheel={wheelState}
+        noWheel={reviewing}
         wheelKey={keymap.wheel ? comboLabel(keymap.wheel, IS_MAC) : undefined}
         saveState={driving ? (snapshot.wheel.error ? "error" : snapshot.wheel.saving ? "saving" : snapshot.wheel.savedAt !== null ? "saved" : null) : null}
         onTakeWheel={() => controller.takeWheel()}
@@ -885,7 +917,10 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
               flushSelectionRef={flushSelection}
               onSelect={(sel) => {
                 // Driving, a selection is for editing, not context for the agent.
-                if (!driving) setChips((c) => [...c, toChip(sel)]);
+                if (driving) return;
+                const chip = toChip(sel);
+                if (reviewing) chipSource.current.set(chip.id, editorContent);
+                setChips((c) => [...c, chip]);
               }}
               changes={changes}
               markMode={marks}
@@ -919,7 +954,7 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
             {paneBody}
           </Pane>
         )}
-        <Rail open={pane} onToggle={(id) => openPane(togglePane(pane, id))} hint={(id, label) => hint(PANE_SHORTCUT[id], label)} />
+        <Rail open={pane} onToggle={(id) => openPane(togglePane(pane, id))} review={reviewing} hint={(id, label) => (id === "review" ? label : hint(PANE_SHORTCUT[id], label))} />
       </div>
       {!driving && (
         <AgentStrip>
@@ -951,8 +986,21 @@ function PairPilotSession({ tileId, workspace, isFocused, workstreamVisible, con
         onLive={() => controller.goLive()}
         onSeek={(t) => void controller.seek(t)}
       />
+      {review && <ReviewBar r={review} turnActive={snapshot.turnActive} asking={snapshot.waitingQuestion !== null} paneOpen={pane === "review"} a={reviewActions} />}
       <AskBox
         ref={askRef}
+        {...(noteChip
+          ? {
+              onSaveNote: (v: string) => {
+                controller.review?.addNote({ path: noteChip.path, displayed: chipSource.current.get(noteChip.id) ?? shownContent, startLine: noteChip.startLine, endLine: noteChip.endLine, text: v });
+                chipSource.current.clear();
+                setChips([]);
+                setAsk("");
+                // The box held the player while you wrote.
+                controller.askInput("");
+              },
+            }
+          : {})}
         value={ask}
         waiting={snapshot.waitingQuestion !== null}
         mode={driving ? "note" : "ask"}

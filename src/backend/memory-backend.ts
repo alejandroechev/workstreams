@@ -147,6 +147,7 @@ import { NOT_MAIN_TILE, sessionOfConfig } from "../domain/session-switch";
 import { pipelineStartConfig } from "../domain/start-workstream";
 import { MemoryPairPilot } from "./memory-pair-pilot";
 import { MemoryPairBoards } from "./memory-pair-boards";
+import { MemoryPrReview } from "./memory-pr-review";
 import { projectOwningPath } from "../domain/worktree-path";
 
 function generateId(): string {
@@ -1537,6 +1538,10 @@ export class MemoryBackend implements Backend {
       if (typeof window === "undefined") return;
       (window as unknown as { __WS_EMIT__?: (e: string, p?: unknown) => void }).__WS_EMIT__?.(event, payload);
     },
+    reviewFor: (url) => this.prReview().lookup(url),
+    reviewStarted: (directory) => {
+      for (const f of this.prReview().files) if (f.after !== null) this.files.set(`${directory}/${f.path}`, f.after);
+    },
     pipelineFor: async (options) => pipelineStartConfig(options, await this.memoryPipelines.templates()),
     archived: (wsId) => {
       this.watchingChanged(wsId);
@@ -2006,6 +2011,13 @@ export class MemoryBackend implements Backend {
     const w = typeof window === "undefined" ? undefined : (window as unknown as { __WS_NATIVE_SPEECH__?: boolean });
     if (!w?.__WS_NATIVE_SPEECH__) return null;
     return (this.speech ??= new TauriNativeSpeech());
+  }
+
+  private reviews: MemoryPrReview | null = null;
+
+  /** PRs to review in memory (ADR 069). */
+  prReview(): MemoryPrReview {
+    return (this.reviews ??= new MemoryPrReview({ projectNamed: (name) => [...this.projects.values()].find((p) => p.name.toLowerCase() === name.toLowerCase())?.id ?? null }));
   }
 
   /** The fake pair agent over this backend's files (ADR 051). */

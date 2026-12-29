@@ -373,8 +373,10 @@ export default function App() {
   const [linkingTileId, setLinkingTileId] = useState<string | null>(null);
   const [showProjectCreate, setShowProjectCreate] = useState(false);
   const [showRepoCreate, setShowRepoCreate] = useState(false);
+  /** Bumped to open the sidebar's Repositories (a review of a PR whose repository isn't there yet). */
+  const [showReposSignal, setShowReposSignal] = useState(0);
   /** New workstream from here, or in a topic when there is no parent (ADR 063). */
-  const [startDialog, setStartDialog] = useState<{ topicId: string; parent?: { workstreamId: string; tileId: string; name: string } } | null>(null);
+  const [startDialog, setStartDialog] = useState<{ topicId: string; parent?: { workstreamId: string; tileId: string; name: string }; reviewUrl?: string } | null>(null);
   const [topicPage, setTopicPage] = useState<{ id: string; showArchived: number } | null>(null);
   const [movingWs, setMovingWs] = useState<Workstream | null>(null);
   const [editingTags, setEditingTags] = useState(false);
@@ -1581,6 +1583,7 @@ export default function App() {
     await inbox.setRead(entry.id, true);
   }, [topicsPort, openStarted, inbox]);
 
+  const watchedPrs = useCallback(() => backend.prReview?.().watched() ?? Promise.resolve([]), [backend]);
   const startFromDialog = useCallback(async (options: StartOptions) => {
     if (options.parentWorkstreamId && options.mode !== "fork") await topicsPort.askForBrief(options);
     else openStarted(await topicsPort.start(options), !options.parentWorkstreamId);
@@ -2319,6 +2322,7 @@ export default function App() {
           onSetMute={inbox.setMute}
           onOpenWorkstream={(id) => { setShowInbox(false); selectWorkstream(id); }}
           onOpenAgentMessage={openAgentMessage}
+          onReviewPr={(url) => { setShowInbox(false); setStartDialog({ topicId: "", reviewUrl: url }); }}
           onClose={() => setShowInbox(false)} />
       )}
       {showPlanning && <PlanningView planning={planning} onClose={() => setShowPlanning(false)} />}
@@ -2356,6 +2360,7 @@ export default function App() {
         onRetryRemove={handleRetryRemove}
         onDiscardWorkstream={handleDiscardWorkstream}
         onCreateProject={() => setShowRepoCreate(true)}
+        openRepositories={showReposSignal}
         onImportProject={() => setShowProjectCreate(true)}
         onCreateWorkstream={() => setStartDialog({ topicId: "" })}
         onArchiveWorkstream={handleArchiveWorkstream}
@@ -2769,6 +2774,9 @@ export default function App() {
           onStart={startFromDialog}
           templates={pipelineTemplates}
           worktrees={topicsPort.repoWorktrees}
+          reviewUrl={startDialog.reviewUrl}
+          watchedPrs={watchedPrs}
+          onImportRepo={() => { setStartDialog(null); setShowReposSignal((n) => n + 1); }}
           onCancel={() => setStartDialog(null)}
         />
       )}

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StartDialog } from "../StartDialog";
 import type { StartOptions, StartPreview } from "../../domain/start-workstream";
+import { DEFAULT_REVIEWERS } from "../../domain/pair-pilot/review/start";
 import type { Topic } from "../../domain/topics";
 import type { Project } from "../../domain/types";
 import { BUILTIN_TEMPLATES, type TemplateEntry } from "../../domain/pipelines";
@@ -220,5 +221,42 @@ describe("StartDialog in an existing worktree", () => {
     type("start-repo", "p1");
     await screen.findByTestId("start-no-worktrees");
     expect(screen.getByTestId("start-submit")).toBeDisabled();
+  });
+
+  describe("reviewing a PR (ADR 069)", () => {
+    const link = "https://github.com/me/app/pull/4";
+    const review = (over: Partial<Parameters<typeof StartDialog>[0]> = {}) => {
+      const onStart = vi.fn(async () => {});
+      render(<StartDialog topicId="" topics={[]} projects={[repo("p1", "app")]} preview={vi.fn(async () => ({ place: "folder" as const, projectId: null, topicId: null, leftBehind: 0 }))} onStart={onStart} onCancel={vi.fn()}
+        watchedPrs={async () => [{ projectId: "p1", repoName: "app", prId: 4, title: "Better", author: "Ana", url: link }]} {...over} />);
+      return onStart;
+    };
+
+    it("takes a PR you watch, with the background review on unless you turn it off", async () => {
+      const onStart = review();
+      fireEvent.click(screen.getByTestId("start-work-mode-pairing"));
+      expect(screen.getByTestId("start-goal")).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("start-pair-review"));
+      expect(screen.queryByTestId("start-goal")).toBeNull();
+      expect(screen.queryByTestId("start-place")).toBeNull();
+      expect(screen.getByTestId("start-submit")).toBeDisabled();
+      type("start-pr-url", "https://example.com");
+      expect(screen.getByTestId("start-pr-problem")).toBeInTheDocument();
+      fireEvent.change(await screen.findByTestId("start-pr-watched"), { target: { value: link } });
+      expect(screen.getByTestId("start-pr-background")).toBeChecked();
+      fireEvent.click(screen.getByTestId("start-pr-background"));
+      fireEvent.click(screen.getByTestId("start-submit"));
+      await waitFor(() => expect(onStart).toHaveBeenCalledWith({ goal: `Review ${link}`, workMode: "pairing", review: { url: link, background: false, models: DEFAULT_REVIEWERS } }));
+    });
+
+    it("opens on the Inbox's PR, and offers to import a repository you don't have", async () => {
+      const onImportRepo = vi.fn();
+      review({ reviewUrl: link, onImportRepo, onStart: async () => { throw new Error("NOT_IMPORTED: app"); } });
+      expect(screen.getByTestId("start-pr-url")).toHaveValue(link);
+      fireEvent.click(screen.getByTestId("start-submit"));
+      expect(await screen.findByTestId("start-not-imported")).toHaveTextContent("isn't one of your repositories");
+      fireEvent.click(screen.getByTestId("start-import-repo"));
+      expect(onImportRepo).toHaveBeenCalled();
+    });
   });
 });

@@ -38,6 +38,8 @@ graph TB
             ScheduleRS["pipeline_schedule.rs (ADR 064)<br/>20 s tick: presets ≥ 5 min, local time<br/>missed → planned afresh, busy → skipped<br/>one pipeline failing never stops the others<br/>3 failed starts → pause + Inbox<br/>then drains queued monitor events"]
             EventsRS["pipeline_events.rs (monitors, ADR 067)<br/>queue_batch (in the source's transaction) → start_queued:<br/>route by (source, subject) to subscribed threads<br/>monitor_events queue, dedup per thread<br/>watching_changed: no-replay boundary, in the change's transaction<br/>one poll = one batch = one run ({{events}}); 24 h cap → skipped with reason<br/>keepRuns trim; drained when a run ends or the thread is back in Pipeline<br/>prune: handled events past their source's redelivery (hourly)"]
             PairPilotRS["pair_pilot.rs (ADR 051)<br/>copilot-sdk 2.0.11, installed Copilot CLI over stdio<br/>one session per tile, each with its own CLI client; explicit model, resume by id<br/>view/glob/grep + 15 custom tools relayed to the tile (incl. delete_file ADR 059, show_file ADR 060, board tools ADR 062;<br/>read_board's PNG as a binary tool result); web, MCP, sub-agents,<br/>bash and built-in edits (ADR 057) behind the tile's gate (writes typed by the tile),<br/>serialized per tile (FIFO); run_command by process group + PID kill<br/>pair.* CLI relay to the tile after the DB lock<br/>release (ADR 053): returns once the session's CLI has stopped"]
+            PrReviewRS["pr_review.rs (ADR 069)<br/>PR link → your repository; fetch by refs/pull, detached worktree<br/>both versions of each changed file from git; history with fixed arguments<br/>PR text and approved comments: Azure DevOps (az) / GitHub (gh api)"]
+            PrReviewRunRS["pr_review_run.rs (ADR 069)<br/>background review: its own read-only SDK session,<br/>two agents with required models, report_findings checked<br/>pr_reviews: findings refused until the tour ended"]
             NativeSpeechRS["native_speech.rs (ADR 054, macOS)<br/>AVSpeechSynthesizer via objc2-avf-audio, on the main thread<br/>voices (Premium / Enhanced / default), speak / stop / pause / resume<br/>delegate → pair-speech events (start / finish / cancel)"]
             RunnerRS["periodic_runner.rs (ADR 046)<br/>headless copilot -p child process, JSONL parser<br/>ok / failed / needs_input; kill process group<br/>runs pipeline steps and prompt images"]
             DiffOrderRS["diff_order.rs (ADR 032)<br/>exact-file-set check<br/>file-set + content fingerprints<br/>freshness: current / content / files"]
@@ -141,6 +143,9 @@ graph TB
     TileGrid --> PairPilotTile
     PairPilotTile -- "Tauri: pair_send / pair_tool_result / pair_abort / pair_run_command / pair_cli_reply<br/>events: pair-pilot-tool / -gate / -event / -term / -cli" --> PairPilotRS
     PairPilotRS -- "SDK over stdio (user's login)" --> CopilotCLI
+    PairPilotTile -- "Tauri: pr_review_* (changes, text, history, run, findings, post)<br/>event: pr-review-changed" --> PrReviewRS
+    PairPilotTile --> PrReviewRunRS
+    PrReviewRunRS -- "SDK over stdio, read-only" --> CopilotCLI
     PairPilotTile -- "Tauri: speech_list_voices / speech_speak / speech_stop<br/>events: pair-speech" --> NativeSpeechRS
     AgentRegistryRS -- "pair.start/say/pause/resume/status/seek/live/speed/settings/wheel/switch<br/>resolved under the lock, relayed after" --> PairPilotRS
     PairPilotTile -- "config: session id, model, transcript" --> AppDB

@@ -1048,7 +1048,7 @@ and back. The details follow.
   `pair.board.export name=… format=md|excalidraw|svg|png [dir=…]`, the player's `pair.seek
   edit=±n | to=edit-start | chapter=n | beats=±n`, `pair.live` and `pair.speed
   value=0.5…16`, `pair.settings pause_ms=… command_timeout_s=… narrate_first=…`, `pair.wheel
-  action=take|now|handback note=…`, and `pair.switch`
+  action=take|now|handback note=…`, `pair.review action=…` (below), and `pair.switch`
   (the `pair-pilot` skill).
 
 The engine is the Rust Copilot SDK driving your installed Copilot CLI with
@@ -1061,6 +1061,50 @@ Copilot CLI to Pair Pilot and back, recalling across both switches
 ([transcript](pair-pilot/smoke-switch.md)), and taking the wheel mid-edit,
 changing the agent's line and handing back with a note
 ([transcript](pair-pilot/smoke-run-wheel.md)).
+
+### Reviewing a PR
+
+In the Start dialog choose **Pairing**, then **Review**, and paste the PR's
+link or pick one you watch. A PR in the Inbox has a **Review** button that opens
+the same dialog. Azure DevOps uses your `az` login, GitHub your `gh` login. The
+PR's repository must be one of yours; otherwise the dialog offers to import it.
+
+- **Its own worktree.** The PR is checked out next to your repository
+  (`<repo>-review-pr-<n>`). Your checkout isn't touched. Archiving the
+  workstream removes it.
+- **The plan.** The agent proposes the chapters, what it leaves out and a rough
+  length. Press **Start**, or **Shorter** / **Deeper**, or say what you want.
+- **The tour.** The app plays the exact diff from git: key changes are typed,
+  routine ones appear at once, and so do lockfiles and generated files. Pause,
+  rewind, change the speed and ask as in any pairing. There is no wheel: nobody
+  edits files. The **Review** pane counts the lines shown, and lists what was
+  skipped once the tour ends.
+- **Questions.** The agent reads the code, git history and the PR's text. When
+  you ask it to run something you see the exact command and press **Run**.
+- **Notes.** Select lines, write in the box and press **Save note**. The agent
+  doesn't hear it.
+- **The background review.** On unless you turn it off when you start. Two
+  reviewers read the code at maximum effort, following the
+  `focused-code-review` skill (which must be installed). Nothing about what
+  they found shows before the tour ends. If they need longer, the Inbox tells
+  you when it's ready. If it fails, the tour goes on and you can run it again.
+- **The findings.** One at a time, most serious first: the lines, the problem,
+  who found it and a fix. The agent checks each one first and says which it
+  doubts. **Comment** (edit the draft first), **Dismiss**, or ask.
+- **Posting.** Your notes and kept findings are in one list. Tick **Post this**
+  on the ones you approve and press **Post**: they go to the PR as written, in
+  your name. Editing a text clears its tick. GitHub takes no comments on lines
+  its diff doesn't show; those go on the file, and the text names the line.
+
+There is no voting; **Open the PR** takes you there. When the PR gets new
+commits, start a new review.
+
+Agents start one with `ws.branch_off review=<link> [background=false]` and press
+its buttons with `pair.review action=start|shorter|deeper|end-tour|findings|retry`
+or `action=comment|dismiss id=…`. `pair.status` shows the review. Posting
+comments and allowing a command are only in the tile.
+`npx vitest run --config vitest.smoke.config.ts scripts/pair-pilot-review.smoke.ts`
+runs a real one on a scratch repository.
 
 ## Diagram tile
 

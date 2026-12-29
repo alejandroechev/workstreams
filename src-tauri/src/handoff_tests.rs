@@ -1090,3 +1090,41 @@ fn a_bad_mode_template_step_or_schedule_is_refused_before_anything_is_made() {
             .unwrap();
     assert_eq!(count, 1, "only the parent");
 }
+
+#[test]
+fn a_review_starts_in_pairing_in_the_prs_own_worktree() {
+    let w = world();
+    let prepared = crate::pr_review::Prepared {
+        project_id: "p2".into(),
+        repo_directory: "/kaksin".into(),
+        directory: "/kaksin-review-pr-7".into(),
+        name: "Review: Better".into(),
+        goal: "Review PR 7: Better".into(),
+        config: json!({"target": {"prId": 7}, "background": true}),
+    };
+    let started = start_review(&w.db, &from_parent("ignored"), &prepared).unwrap();
+    assert_eq!(
+        (started.name.as_str(), started.directory.as_str()),
+        ("Review: Better", "/kaksin-review-pr-7")
+    );
+    assert_eq!(started.topic, "Parent");
+    let (mode, kind, project, tile, config): (String, String, String, String, String) =
+        w.db.query_row(
+            "SELECT w.mode, w.workstream_type, w.project_id, t.tile_type, t.config_json
+             FROM workstreams w JOIN tiles t ON t.workstream_id = w.id WHERE w.id = ?1",
+            [&started.workstream_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            mode.as_str(),
+            kind.as_str(),
+            project.as_str(),
+            tile.as_str()
+        ),
+        ("pairing", "worktree", "p2", "pair_pilot")
+    );
+    let config: Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(config["pair"]["review"], prepared.config);
+}

@@ -40,6 +40,11 @@ pub struct StartOptions {
     pub work_mode: Option<String>,
     /// What a Pipeline workstream runs, and when.
     pub pipeline: Option<PipelineStart>,
+    /// Pairing on a PR's review (ADR 069).
+    pub review: Option<crate::pr_review::ReviewStart>,
+    /// The tile's `pair.review`, once the PR was fetched.
+    #[serde(skip)]
+    pub review_config: Option<Value>,
     /// The request this answers; it goes when the workstream is saved.
     #[serde(skip)]
     pub ask: Option<String>,
@@ -693,6 +698,33 @@ pub fn start_in_repository(
     record(db, &plan, &made, None)
 }
 
+/// Starts the review of a PR (ADR 069) in the worktree already made for it.
+pub fn start_review(
+    db: &Connection,
+    options: &StartOptions,
+    prepared: &crate::pr_review::Prepared,
+) -> Result<Started, String> {
+    let options = StartOptions {
+        goal: prepared.goal.clone(),
+        name: Some(prepared.name.clone()),
+        parent_workstream_id: options.parent_workstream_id.clone(),
+        parent_tile_id: options.parent_tile_id.clone(),
+        topic_id: options.topic_id.clone(),
+        new_topic: options.new_topic.clone(),
+        project_id: Some(prepared.project_id.clone()),
+        place: Some("worktree".into()),
+        work_mode: Some("pairing".into()),
+        review_config: Some(prepared.config.clone()),
+        ..StartOptions::default()
+    };
+    let plan = plan(db, &options)?;
+    let made = Made {
+        directory: prepared.directory.clone(),
+        ..Made::default()
+    };
+    record(db, &plan, &made, None)
+}
+
 /// Takes back what [`make`] made, except a worktree something was changed in
 /// meanwhile: its folder is returned, and it keeps its branch.
 pub fn undo(made: &Made, provisioner: &dyn Provisioner, sessions_root: &Path) -> Option<String> {
@@ -929,6 +961,9 @@ fn record_in(
             let mut pair = json!({ "task": first_prompt(tx, plan, &workstream.topic_id, made)? });
             if let Some(session) = &made.session_id {
                 pair["sessionId"] = json!(session);
+            }
+            if let Some(review) = &plan.options.review_config {
+                pair["review"] = review.clone();
             }
             ("pair_pilot", json!({ "pair": pair }))
         }

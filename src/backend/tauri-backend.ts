@@ -7,6 +7,7 @@ import type { DiagramAddition, DiagramBoard, PromptImageQuality, PromptImageShap
 import { invoke } from "@tauri-apps/api/core";
 import { TauriPairPilot } from "./tauri-pair-pilot";
 import { TauriPairBoards } from "./tauri-pair-boards";
+import { TauriPrReview } from "./tauri-pr-review";
 import type { PairBoardsPort, PairPilotPort } from "../domain/pair-pilot/types";
 import { tauriTopics, type TopicsPort } from "./topics-port";
 import type { PrInboxSnapshot, PrInboxMute } from "../domain/pr-inbox";
@@ -387,6 +388,12 @@ export class TauriBackend implements Backend {
 
   pairBoards(): PairBoardsPort {
     return (this.boards ??= new TauriPairBoards());
+  }
+
+  private reviews: TauriPrReview | null = null;
+
+  prReview(): TauriPrReview {
+    return (this.reviews ??= new TauriPrReview());
   }
 
   nativeSpeech(): NativeSpeechPort | null {

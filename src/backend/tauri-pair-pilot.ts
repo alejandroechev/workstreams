@@ -88,6 +88,7 @@ export class TauriPairPilot implements PairPilotPort {
       prompt: req.prompt,
       sessionId: req.sessionId,
       cliCommand: req.cliCommand ?? null,
+      ...(req.review ? { review: true } : {}),
     });
     return { sessionId };
   }

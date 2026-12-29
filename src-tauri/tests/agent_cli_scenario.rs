@@ -2207,6 +2207,11 @@ fn a_pairing_is_started_paused_interrupted_resumed_and_stopped_through_the_cli()
         .any(|l| l["text"] == "Handed back: I renamed the loop variable"));
     let (_, bad) = run(&mine, &["pair.wheel", "action=steer"]);
     assert_eq!(bad["code"], "BAD_PARAMS");
+    // ADR 069: a review's buttons reach the tile; posting a comment is no command.
+    let (code, review) = run(&mine, &["pair.review", "action=dismiss", "id=r1"]);
+    assert_eq!(code, Some(0), "{review}");
+    let (_, bad) = run(&mine, &["pair.review", "action=post"]);
+    assert_eq!(bad["code"], "BAD_PARAMS");
     let (code, live) = run(&mine, &["pair.live"]);
     assert_eq!(code, Some(0));
     assert_eq!(

@@ -48,7 +48,8 @@ export type EditPhase = "card" | "narrate" | "type" | "end";
 /** What the change marks compare against (ADR 054). */
 export type ChangeBaseline = "session" | "message" | "edit";
 /** `draw`, `change`, `erase`: a step on a Sketch board (ADR 062). */
-export type EditMode = "replace" | "new" | "overwrite" | "append" | "delete" | "draw" | "change" | "erase";
+/** `show`: a review's finding (ADR 069): lines pointed at, nothing changed. */
+export type EditMode = "replace" | "new" | "overwrite" | "append" | "delete" | "draw" | "change" | "erase" | "show";
 
 /** What a chapter card says about an edit. */
 export interface ChapterInfo {
@@ -524,9 +525,15 @@ export class Timeline {
   /** What show_file points at, at `t`: until the agent's next editor step, edit, command, tool or question. */
   focusAt(t: number): { path: string; startLine: number | null; endLine: number | null } | null {
     const end = upTo(this.all, t);
+    let asked = false;
     for (let i = end - 1; i >= 0; i--) {
       const e = this.all[i]!;
-      if (e.kind === "focus") return { path: e.path, startLine: e.startLine, endLine: e.endLine };
+      // A review's finding stays outlined while you decide on it (ADR 069).
+      if (e.kind === "focus") return asked && this.chapterAt(e.t)?.mode !== "show" ? null : { path: e.path, startLine: e.startLine, endLine: e.endLine };
+      if (e.kind === "question") {
+        asked = true;
+        continue;
+      }
       if (FOCUS_ENDS.has(e.kind)) return null;
     }
     return null;

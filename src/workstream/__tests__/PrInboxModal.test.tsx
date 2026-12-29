@@ -50,6 +50,16 @@ describe("Inbox, pull requests", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it("offers to review an open PR, not a closed one (ADR 069)", () => {
+    const onReviewPr = vi.fn();
+    const props = { error: null, loading: false, onRead: vi.fn(), onClose: vi.fn(), onReviewPr };
+    const { rerender } = render(<PrInboxModal snapshot={snapshot} {...props} />);
+    fireEvent.click(screen.getByTestId("pr-review-p-42"));
+    expect(onReviewPr).toHaveBeenCalledWith(snapshot.items[0].url);
+    rerender(<PrInboxModal snapshot={{ ...snapshot, items: [event({ id: "c", kind: "closed" }), event()] }} {...props} />);
+    expect(screen.queryByTestId("pr-review-p-42")).toBeNull();
+  });
+
   it("can mark unread and reports failed writes and browser opens", async () => {
     const onRead = vi.fn().mockRejectedValue(new Error("Write failed"));
     render(<PrInboxModal snapshot={{ ...snapshot, items: [event({ is_read: true })] }}

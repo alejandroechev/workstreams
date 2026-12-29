@@ -188,7 +188,41 @@ export interface ShowFileArgs {
   startLine?: number;
   endLine?: number;
   explanation?: string;
+  /** A review's before for this file (null: the PR adds it), for its change marks (ADR 069). */
+  original?: string | null;
 }
+
+/**
+ * One file's step of a review (ADR 069): the player turns `from` into `to`,
+ * both the PR's own text. Nothing is written to disk.
+ */
+export interface PlayedChange {
+  path: string;
+  from: string;
+  to: string;
+  /** The PR's before (null: the PR adds the file), for the change marks. */
+  original: string | null;
+  /** The file is gone after it. */
+  removed?: boolean;
+  title: string;
+  /** Typed, or shown at once. */
+  typed: boolean;
+  onShown(): void;
+}
+
+/** A review's spot in a file: lines outlined under a chapter of their own, then talked about. */
+export interface SpotArgs {
+  path: string;
+  content: string;
+  original?: string | null;
+  startLine: number;
+  endLine: number;
+  title: string;
+  explanation: string;
+}
+
+/** The card's pause for each file after the first of one step shown at once. */
+export const NEXT_FILE_PAUSE_MS = 300;
 
 export interface TypeCodeArgs {
   path: string;
@@ -674,6 +708,24 @@ export class ToolHost {
   showFile(args: ShowFileArgs): Promise<string> {
     return this.serialized("show_file", () => this.showFileImpl(args), args.path);
   }
+  /** A review's show_changes (ADR 069): the PR's changes play in order; `done` is the result when all were shown. */
+  playChanges(steps: readonly PlayedChange[], explanation: string, done: () => string): Promise<string> {
+    return this.serialized("show_changes", () => this.playChangesImpl(steps, explanation, done), steps[0]?.path);
+  }
+  /** A review's finding: its lines outlined as a chapter, and what is said about them. */
+  showSpot(args: SpotArgs): Promise<string> {
+    return this.serialized("show_finding", () => this.showSpotImpl(args), args.path);
+  }
+  /** Says `text`, then waits for the navigator with `question` on screen: their words, or null on a Stop. */
+  async waitForNavigator(tool: string, text: string, question: string): Promise<string | null> {
+    let words: string | null = null;
+    await this.serialized(tool, async () => {
+      const result = await this.waitImpl(text, question);
+      words = result;
+      return result === null ? ABORTED_RESULT : answered(result);
+    });
+    return words;
+  }
   drawOnBoard(args: DrawOnBoardArgs): Promise<string> {
     return this.serialized("draw_on_board", () => this.drawOnBoardImpl(args), boardTarget(args.board));
   }
@@ -890,10 +942,11 @@ export class ToolHost {
     chapter: Omit<ChapterInfo, "switched" | "previous">,
     open: () => void,
     legacyHoldMs = 0,
+    maxPauseMs = Infinity,
   ): Promise<{ speaking: Promise<void> } | null> {
     const { ui } = this.deps;
     const s = this.deps.settings();
-    const fullPause = Math.max(0, s.pauseMs ?? legacyHoldMs);
+    const fullPause = Math.min(maxPauseMs, Math.max(0, s.pauseMs ?? legacyHoldMs));
     // Right after another edit, half the pause lingers on it, the other half is the new card's.
     const linger = this.afterEdit ? Math.round(fullPause / 2) : 0;
     this.afterEdit = true;
@@ -1283,7 +1336,7 @@ export class ToolHost {
       async (run) => {
         const { ui } = this.deps;
         const shown = await this.atLive("step", run.signal, () => {
-          ui.broadcast({ type: "editor_open", path: rel, content: file.content });
+          ui.broadcast({ type: "editor_open", path: rel, content: file.content, ...(args.original !== undefined ? { original: args.original } : {}) });
           ui.broadcast({ type: "editor_focus", path: rel, startLine: start, endLine: end });
         });
         if (!shown) return "aborted";
@@ -1997,21 +2050,30 @@ export class ToolHost {
     const question = String(args.question ?? "").trim();
     if (!question) return "ERROR: question is empty.";
     this.afterEdit = false;
+    const words = await this.waitImpl(question, question);
+    return words === null ? ABORTED_RESULT : answered(words);
+  }
+
+  /** Says `text`, then shows `question` and waits for the navigator's words; null on a Stop. */
+  private async waitImpl(text: string, question: string): Promise<string | null> {
+    this.afterEdit = false;
     const run = this.newRun();
     const queued = this.deps.router.beginTool(run);
-    if (queued !== undefined) return answered(queued);
+    if (queued !== undefined) return queued;
     this.active = run;
     try {
-      this.deps.ui.transcript("agent", question);
-      this.deps.ui.setStatus("speaking");
-      await this.speak(question, run.signal);
+      if (text) {
+        this.deps.ui.transcript("agent", text);
+        this.deps.ui.setStatus("speaking");
+        await this.speak(text, run.signal);
+      }
     } finally {
       this.deps.router.endTool(run);
       this.active = undefined;
     }
-    if (run.cancelReason) return ABORTED_RESULT;
+    if (run.cancelReason) return null;
     // Barging in while the question is being asked counts as the answer.
-    if (run.utterance !== undefined) return answered(run.utterance);
+    if (run.utterance !== undefined) return run.utterance;
     // The question shows (sticky) at live.
     await this.atLive("step", undefined, () => {
       this.deps.ui.setStatus("waiting");
@@ -2019,8 +2081,99 @@ export class ToolHost {
     });
     const answer = await this.deps.router.waitForAnswer();
     this.deps.ui.setStatus("thinking");
-    if (!answer) return ABORTED_RESULT;
-    return answered(answer);
+    return answer || null;
+  }
+
+  /**
+   * The PR's own changes, one file after another under one explanation (ADR
+   * 069). An interruption while one is typed completes it at once — the app
+   * has its text — and leaves the rest unshown; a Stop takes it back.
+   */
+  private async playChangesImpl(steps: readonly PlayedChange[], explanation: string, done: () => string): Promise<string> {
+    let shown = 0;
+    const left = () => (shown === steps.length ? "Everything in that step is on screen." : `${shown} of the ${steps.length} files in that step were shown; show_changes the rest again when you go on.`);
+    return this.paced(
+      (u) => `INTERRUPTED by the navigator. Their words: "${u}". ${left()} Answer them with say, then go on with the tour.`,
+      async (run) => {
+        for (const [i, step] of steps.entries()) {
+          if (run.signal.aborted) return "aborted";
+          if (await this.playChange(run, step, i === 0 ? explanation : "", i > 0)) {
+            shown++;
+            step.onShown();
+          }
+        }
+        return done();
+      },
+    );
+  }
+
+  private async playChange(run: ToolRun, c: PlayedChange, explanation: string, quick: boolean): Promise<boolean> {
+    const { ui } = this.deps;
+    const steps = c.removed ? [] : editSteps(c.from, c.to);
+    const span = stepSpan(steps) ?? { lo: 0, hi: c.removed ? c.from.length : 0 };
+    const live = new LiveEdit(c.path, c.from);
+    const opened = await this.openEdit(
+      run,
+      {
+        file: c.path,
+        title: chapterTitle(c.title, explanation, c.path),
+        mode: c.removed ? "delete" : c.original === null && c.from === "" ? "new" : "overwrite",
+        ...linesOf(c.from, span.lo, span.hi),
+        explanation,
+        plan: diffStat(c.from, c.to),
+      },
+      () => {
+        if (explanation) ui.transcript("agent", explanation);
+        ui.broadcast({ type: "editor_open", path: c.path, content: c.from, original: c.original });
+        if (steps.length > 0) ui.broadcast({ type: "editor_highlight", path: c.path, from: span.lo, to: span.hi });
+      },
+      0,
+      quick ? NEXT_FILE_PAUSE_MS : Infinity,
+    );
+    if (!opened) return false;
+    let begun: boolean;
+    if (c.typed && steps.length > 0) {
+      const typed = await this.animate(run, c.path, live, steps);
+      begun = typed.removed + typed.inserted > 0;
+    } else begun = !run.signal.aborted;
+    // What the PR says, whatever was typed so far; not begun, or stopped: as it was.
+    if (!begun || run.cancelReason) {
+      ui.broadcast({ type: "editor_rollback", path: c.path, content: c.from });
+      return false;
+    }
+    await this.atLive("step", run.stopAc.signal, () => {
+      if (c.removed) ui.broadcast({ type: "file_deleted", path: c.path, before: c.from, title: c.title, staged: true });
+      else ui.broadcast({ type: "editor_saved", path: c.path, content: c.to });
+    });
+    if (!run.signal.aborted) {
+      ui.setStatus("speaking");
+      await opened.speaking;
+    }
+    return run.cancelReason === undefined;
+  }
+
+  private async showSpotImpl(args: SpotArgs): Promise<string> {
+    this.afterEdit = false;
+    return this.paced(
+      (u) => `INTERRUPTED by the navigator. Their words: "${u}".`,
+      async (run) => {
+        const { ui } = this.deps;
+        const previous = this.lastEditFile;
+        const shown = await this.atLive("step", run.signal, () => {
+          this.lastEditFile = args.path;
+          const { path: file, startLine, endLine, title, explanation } = args;
+          ui.broadcast({ type: "edit_chapter", file, title: chapterTitle(title, explanation, file), mode: "show", startLine, endLine, explanation, switched: previous !== null && previous !== file, previous });
+          ui.broadcast({ type: "editor_open", path: file, content: args.content, ...(args.original !== undefined ? { original: args.original } : {}) });
+          ui.broadcast({ type: "edit_phase", phase: "end" });
+          ui.broadcast({ type: "editor_focus", path: file, startLine, endLine });
+        });
+        if (!shown) return "aborted";
+        ui.transcript("agent", args.explanation);
+        ui.setStatus("speaking");
+        await this.speak(args.explanation, run.signal);
+        return "shown";
+      },
+    );
   }
 
   private async paced(onInterrupt: (utterance: string) => string, body: (run: ToolRun) => Promise<string>): Promise<string> {

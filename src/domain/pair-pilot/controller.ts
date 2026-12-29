@@ -37,6 +37,8 @@ import { PLAY_SPEEDS, Playback, Timeline, applyEditor, type ToolStep, type Chapt
 import { explorerTreeText, fileListEntries, lastActionLabel, matchPath, reasoningText, waitLabel } from "./view";
 import { voiceAt } from "./speech";
 import { SWITCH_PROMPT_NOTE } from "../session-switch";
+import { ReviewSession, type ReviewSnapshot } from "./review/session";
+import type { PrReviewPort } from "./review/types";
 
 export const TRANSCRIPT_LIMIT = 200;
 export const COMMAND_TIMEOUT_MS = 120_000;
@@ -324,6 +326,8 @@ export interface PairSnapshot {
   boardNotice: string | null;
   /** The board the agent's document is (its path, id and type), when it is one. */
   docBoard: { path: string; id?: string; type?: BoardType } | null;
+  /** The PR this tile reviews (ADR 069); null: an ordinary pairing. */
+  review: ReviewSnapshot | null;
 }
 
 /** `pair.boards`, `pair.board`, `pair.board.create` and `pair.board.export`'s answers (ADR 062). */
@@ -351,6 +355,8 @@ export interface PairCliStatus {
   settings: { pause_ms: number; change_pause_ms: number; command_timeout_s: number; narrate_first: boolean; follow_file: boolean; follow_scroll: boolean };
   chapters: Array<{ index: number; file: string; title: string; at_ms: number; added: number; removed: number; author: "agent" | "navigator" }>;
   wheel: WheelState;
+  /** A review's state (ADR 069): never what the background review found before the tour ends. */
+  review?: { pr: number; phase: string; plan: ReviewSnapshot["plan"]; shown_lines: number; total_lines: number; skipped: string[]; background: string; findings: Array<{ id: string; title: string; decision: string | null }>; comments: Array<{ id: string; path: string; text: string; approved: boolean; status: string }>; current: string | null; command: string | null; error: string | null };
   /** The latest tool steps and commands (ADR 057): web, MCP, sub-agents, shell and run_command. */
   steps: Array<
     | { kind: "tool"; tool: string; text: string; at_ms: number; done: boolean; success: boolean | null; result: string | null }
@@ -381,6 +387,8 @@ export interface PairControllerDeps {
   boards?: PairBoardsPort;
   /** The tile's renderer (Mermaid to elements, a scene to PNG/SVG), lazy-loading Excalidraw. */
   render?: (req: RenderRequest, timeoutMs: number) => Promise<RenderReply>;
+  /** Fetching, reviewing and commenting on PRs (ADR 069): with `initial.review`, this tile reviews one. */
+  prReview?: PrReviewPort;
 }
 
 /** My board edits with the agent idle (ADR 062), saved after typing or drawing stops. */
@@ -511,6 +519,10 @@ export class PairController {
   private readonly boardViews = new Map<string, { id: string; type: BoardType; content: string; updatedAt: number }>();
   private readonly boardFetching = new Set<string>();
   private readonly boardBarrier: SaveBarrier;
+  /** Set when this tile reviews a PR (ADR 069). */
+  readonly review: ReviewSession | null;
+  /** Prompts of the app's own waiting for the turn under way to end. */
+  private appPrompts: string[] = [];
 
   constructor(private readonly deps: PairControllerDeps) {
     this.gate = deps.gate ?? new PauseGate();
@@ -589,6 +601,39 @@ export class PairController {
         },
       },
     });
+    this.review =
+      init.review && deps.prReview
+        ? new ReviewSession({
+            tileId: deps.tileId,
+            root: deps.workspace,
+            config: init.review,
+            port: deps.prReview,
+            tools: () => this.tools,
+            io: () => this.io(),
+            cliCommand: deps.cliCommand ?? null,
+            speed: () => this.settings.speed,
+            sendPrompt: (text) => this.promptFromApp(text),
+            submit: (text) => this.submit(text),
+            stopTurn: () => (this.turnActive ? this.stop() : Promise.resolve()),
+            changed: (save, urgent) => (save ? this.persistAndChange(urgent) : this.changed()),
+          })
+        : null;
+  }
+
+  /** A prompt the app itself sends: now, or once the turn under way has ended. */
+  private promptFromApp(text: string): void {
+    if (this.disposed) return;
+    if (this.turnActive || this.stopping) {
+      this.appPrompts.push(text);
+      return;
+    }
+    this.router.turnStarted();
+    this.send(text);
+  }
+
+  private flushAppPrompts(): void {
+    if (this.appPrompts.length === 0 || this.turnActive || this.stopping || this.router.state !== "idle") return;
+    this.promptFromApp(this.appPrompts.splice(0).join("\n\n"));
   }
 
   /**
@@ -597,6 +642,8 @@ export class PairController {
    * what it changed; a write is applied in the shared editor, typed.
    */
   private gateBuiltin(r: BuiltinRequest | undefined): Promise<GateAnswer> {
+    // A review only reads: its commands go through run_command, which asks you.
+    if (this.review && r?.kind !== "read") return Promise.resolve("denied");
     if (r?.kind === "shell") return this.tools.shellGate(r);
     if (r?.kind === "write") return this.tools.builtinWrite(r);
     return this.tools.readGate(r?.toolCallId);
@@ -619,6 +666,7 @@ export class PairController {
       this.disposers.push(onBoardsChanged((changed) => changed === key && void this.refreshBoards()));
       void this.refreshBoards();
     }
+    if (this.review) void this.review.open();
   }
 
   /**
@@ -627,6 +675,7 @@ export class PairController {
    */
   dispose(): void {
     if (this.disposed) return;
+    this.review?.close();
     // Closing while driving ends the drive: the edits are saved, and the agent hears of them with the next message.
     if (this.wheel !== "agent") this.endDriveUntold();
     this.cancelNav();
@@ -648,7 +697,7 @@ export class PairController {
       paused: this.userPaused || this.wheel === "driving",
       turnActive: this.turnActive,
       stopping: this.stopping !== null,
-      started: this.transcript.length > 0 || this.sessionId !== null,
+      started: this.review !== null || this.transcript.length > 0 || this.sessionId !== null,
       model: this.model,
       sessionId: this.sessionId,
       switchedIn: this.switchedIn,
@@ -671,6 +720,7 @@ export class PairController {
       boardDrafts: Object.fromEntries([...this.ownDrafts.values()].map((d) => [d.path, { id: d.id, type: d.type, content: d.content, saving: d.inflight !== null || d.retry !== null || d.content !== d.base, error: d.error }])),
       boardNotice: this.boardNotice,
       docBoard: this.docBoard,
+      review: this.review?.snapshot() ?? null,
     };
   }
 
@@ -1225,7 +1275,7 @@ export class PairController {
         if (queued.length > 0 && !this.disposed) {
           this.router.turnStarted();
           this.send(navigatorPrompt(queued.join(" ")));
-        }
+        } else this.flushAppPrompts();
       });
     this.stopping = done;
     this.changed();
@@ -1349,8 +1399,58 @@ export class PairController {
       },
       chapters: this.chapterList().map((c) => ({ index: c.index, file: c.file, title: c.title, at_ms: Math.round(c.t), added: c.added, removed: c.removed, author: c.author ?? "agent" })),
       wheel: this.wheel,
+      ...(this.review ? { review: this.cliReview(this.review.snapshot()) } : {}),
       steps: this.cliSteps(),
     };
+  }
+
+  private cliReview(r: ReviewSnapshot): NonNullable<PairCliStatus["review"]> {
+    return {
+      pr: r.target.prId,
+      phase: r.phase,
+      plan: r.plan,
+      shown_lines: r.coverage?.shownLines ?? 0,
+      total_lines: r.coverage?.totalLines ?? 0,
+      skipped: r.coverage?.skipped.map((s) => s.path) ?? [],
+      background: r.background ? r.run.status : "off",
+      findings: r.findings.map((f) => ({ id: f.id, title: f.title, decision: f.decision })),
+      comments: r.comments.map((c) => ({ id: c.id, path: c.path, text: c.text, approved: c.approved, status: c.status })),
+      current: r.current,
+      command: r.command,
+      error: r.loadError ?? r.run.error,
+    };
+  }
+
+  /** pair.review: the tile's review buttons. Approving and posting comments, and allowing a command, stay yours in the tile. */
+  private async cliReviewAction(p: Record<string, unknown>): Promise<void> {
+    const review = this.review;
+    if (!review) throw new PairCliError("NOT_REVIEWING", "This Pair Pilot tile isn't reviewing a PR.");
+    const text = (k: string) => (typeof p[k] === "string" ? (p[k] as string).trim() : "");
+    const finding = () => {
+      const id = text("id");
+      if (!review.snapshot().findings.some((f) => f.id === id)) throw new PairCliError("BAD_PARAMS", `There's no finding "${id}".`);
+      return id;
+    };
+    switch (p.action) {
+      case "start":
+        return review.startTour();
+      case "shorter":
+      case "deeper":
+        return review.resizeTour(p.action);
+      case "end-tour":
+        return review.endTour();
+      case "findings":
+        if (review.snapshot().run.status !== "ready" || review.snapshot().phase !== "toured") throw new PairCliError("NOT_READY", "The findings are ready only once the tour ended and the background review finished.");
+        return review.startFindings();
+      case "retry":
+        return review.startRun();
+      case "comment":
+        return review.decide(finding(), "comment", text("text") || undefined);
+      case "dismiss":
+        return review.decide(finding(), "dismissed");
+      default:
+        throw new PairCliError("BAD_PARAMS", "action must be start, shorter, deeper, end-tour, findings, retry, comment or dismiss.");
+    }
   }
 
   /** The latest tool steps and commands on the timeline, for pair.status (ADR 057). */
@@ -1479,7 +1579,11 @@ export class PairController {
         }
         break;
       }
+      case "pair.review":
+        await this.cliReviewAction(p);
+        break;
       case "pair.wheel": {
+        if (this.review) throw new PairCliError("BAD_PARAMS", "There is no wheel in a review.");
         const action = String(p.action ?? "");
         if (action === "take") this.takeWheel();
         else if (action === "now") {
@@ -1857,7 +1961,8 @@ export class PairController {
    * — its next call neither runs nor returns — and the navigator drives.
    */
   takeWheel(): void {
-    if (this.wheel !== "agent" || this.disposed) return;
+    // Nobody writes code in a review (ADR 069).
+    if (this.wheel !== "agent" || this.disposed || this.review) return;
     if (this.stopping) throw new PairCliError("PAIR_BUSY", "The agent is still stopping; try again in a moment.");
     this.cancelNav();
     if (this.playback.behind) {
@@ -2255,7 +2360,7 @@ export class PairController {
     this.applyGate();
     this.changed();
     this.deps.port
-      .send(this.deps.tileId, { mountId: this.mountId, cwd: this.deps.workspace, model: this.model, prompt, sessionId: this.sessionId, cliCommand: this.deps.cliCommand ?? null })
+      .send(this.deps.tileId, { mountId: this.mountId, cwd: this.deps.workspace, model: this.model, prompt, sessionId: this.sessionId, cliCommand: this.deps.cliCommand ?? null, ...(this.review ? { review: true } : {}) })
       .then(({ sessionId }) => {
         if (sessionId && sessionId !== this.sessionId) {
           this.sessionId = sessionId;
@@ -2272,6 +2377,7 @@ export class PairController {
   private async onToolCall(call: PairToolCall): Promise<string> {
     if (this.stopped || this.stopping || this.isStale(call.generation, call.mountId)) return ABORTED_RESULT;
     const a = call.args ?? {};
+    if (this.review) return this.review.call(call.name, a);
     const s = (k: string) => String(a[k] ?? "");
     const title = typeof a.title === "string" && a.title.trim() ? a.title : undefined;
     switch (call.name) {
@@ -2410,6 +2516,7 @@ export class PairController {
       this.router.turnStarted();
       this.send("");
     }
+    this.flushAppPrompts();
     this.changed();
   }
 
@@ -2501,7 +2608,8 @@ export class PairController {
         for (const w of this.questionWaiters.splice(0)) w();
         break;
       case "tool_result":
-        if (msg.tool === "ask_navigator") this.waitingQuestion = null;
+        // One call runs at a time: whatever was asked is answered.
+        this.waitingQuestion = null;
         break;
       case "speech_stop":
         this.deps.voice.cancel();
@@ -2577,6 +2685,7 @@ export class PairController {
       followScroll: this.settings.followScroll,
       playSpeed: this.playback.speed,
       handBack: this.undelivered,
+      ...(this.review ? { review: this.review.config } : this.deps.initial?.review ? { review: this.deps.initial.review } : {}),
     }, urgent);
     this.changed();
   }

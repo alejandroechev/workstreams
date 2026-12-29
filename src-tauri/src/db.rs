@@ -574,6 +574,20 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             ask_id TEXT,
             created_at TEXT NOT NULL
         );
+        -- The background review of a PR (ADR 069), one per Pair Pilot tile.
+        -- `tour_ended`: only then may its findings be read, and a notice says
+        -- when they are ready.
+        CREATE TABLE IF NOT EXISTS pr_reviews (
+            tile_id TEXT PRIMARY KEY REFERENCES tiles(id) ON DELETE CASCADE,
+            run_id TEXT NOT NULL,
+            pr_id INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            findings_json TEXT NOT NULL DEFAULT '[]',
+            error TEXT,
+            tour_ended INTEGER NOT NULL DEFAULT 0,
+            started_at TEXT NOT NULL,
+            ended_at TEXT
+        );
         -- Things under way between you and a session's agent: writing a brief
         -- for a new workstream, copying a conversation, proposing what to keep
         -- on Finish. A row goes when it is done, so it survives a restart.

@@ -112,6 +112,8 @@ interface Props {
   inboxRepos?: PrInboxRepo[];
   inboxError?: string | null;
   onCreateProject: () => void;
+  /** Opens Repositories each time it goes up (a PR to review needs one imported, ADR 069). */
+  openRepositories?: number;
   onImportProject: () => void;
   /** Opens the Start dialog (Conversation, Pairing or Pipeline). */
   onCreateWorkstream: () => void;
@@ -244,6 +246,7 @@ export default function WorkstreamSidebar({
   inboxRepos,
   inboxError,
   onCreateProject,
+  openRepositories = 0,
   onImportProject,
   onCreateWorkstream,
   onArchiveWorkstream,
@@ -343,6 +346,7 @@ export default function WorkstreamSidebar({
   /** The topic a drag is hovering, so the drop target is visible. */
   const [dragOverTopicId, setDragOverTopicId] = useState<string | null>(null);
   const [showRepoManager, setShowRepoManager] = useState(false);
+  useEffect(() => { if (openRepositories > 0) setShowRepoManager(true); }, [openRepositories]);
 
   const liveCountRef = useRef(0);
 

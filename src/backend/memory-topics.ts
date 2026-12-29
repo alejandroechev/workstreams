@@ -8,6 +8,7 @@ import type { AgentAsk, ExistingWorktree, FinishProposal, StartedWorkstream, Sta
 import { folderSlug } from "../companion/folders";
 import type { Project, Tile, TileType, Workstream } from "../domain/types";
 import type { PipelineConfig } from "../domain/pipelines";
+import type { ReviewTarget } from "../domain/pair-pilot/review/types";
 
 const LOG_WORDS = 2000;
 
@@ -22,6 +23,10 @@ export interface TopicsHost {
   pipelineFor?(options: StartOptions): Promise<PipelineConfig | null>;
   /** Stores a new workstream's pipeline, then starts or schedules it. */
   applyPipeline?(workstreamId: string, config: PipelineConfig, options: StartOptions): Promise<void>;
+  /** The PR a link names and its repository (ADR 069); throws as `pr_review::lookup` does. */
+  reviewFor?(url: string): { projectId: string; target: ReviewTarget };
+  /** The PR's worktree was made: its files are there. */
+  reviewStarted?(directory: string): void;
   /** Archived by Finish: its schedule pauses and its run stops (`pipelines::stop_for_workstream`). */
   archived?(workstreamId: string): void;
 }
@@ -256,7 +261,26 @@ export class MemoryTopics {
     };
   }
 
+  /** As `handoff::start_review`: the PR's worktree, in Pairing, with the review in the tile's config. */
+  private async startReview(options: StartOptions): Promise<StartedWorkstream> {
+    const review = options.review!;
+    const found = this.host.reviewFor?.(review.url);
+    if (!found) throw new Error("PRs can't be reviewed here.");
+    const project = this.host.projects().find((p) => p.id === found.projectId)!;
+    const { target } = found;
+    const name = `Review: ${target.title}`;
+    const directory = `${project.directory}-review-pr-${target.prId}`;
+    this.host.reviewStarted?.(directory);
+    const topicId = options.topicId ?? (options.newTopic ? this.reuseOrCreate(options.newTopic, project.id).id : undefined);
+    const ws = this.host.addWorkstream(name, directory, { project_id: project.id, workstream_type: "worktree", ...(topicId ? { topic_id: topicId } : {}) });
+    const tile = await this.host.addTile(ws.id, "pair_pilot", name, JSON.stringify({ pair: { task: `Review PR ${target.prId}: ${target.title}`, review: { target, background: review.background, models: review.models } } }));
+    ws.mode = "pairing";
+    this.host.emit("state-changed", { entity: "workstream", id: ws.id, action: "started" });
+    return { workstreamId: ws.id, tileId: tile.id, topicId: ws.topic_id, name, topic: this.topic(ws.topic_id).name, directory, branch: null };
+  }
+
   async start(options: StartOptions): Promise<StartedWorkstream> {
+    if (options.review) return this.startReview(options);
     if (!options.goal.trim()) throw new Error("Say what the new workstream is for.");
     const parent = options.parentWorkstreamId ? this.workstream(options.parentWorkstreamId) : null;
     const session = parent && this.sessionOf(parent.id, options.parentTileId);

@@ -708,7 +708,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "ws.branch_off",
         log_params: &["ask", "mode"],
-        summary: "Start a new workstream from this one, with its own agent (params: goal; brief=@- up to 400 words: what its agent needs, with only what matters for the goal; mode=brief|fork, where fork copies this whole conversation instead of a brief; topic= a topic's name or id, default this one's, a new name creates it; repo=, place=worktree|existing|repo|folder (existing: worktree=<path> of one of the repo's worktrees) and name= to override where it works; work_mode=conversation|pairing|pipeline, default conversation; with pipeline: template= (default one-task, its main input the goal and brief; a monitor template (ado-pipeline-watch, pr-reviews, sync-server) puts it in its topic), inputs= JSON, when=now|manual|schedule|event, frequency=every:30m|daily:09:00…, start_at=<step>; ask= when the app asked for the brief). Only when the user asks for it",
+        summary: "Start a new workstream from this one, with its own agent (params: goal; brief=@- up to 400 words: what its agent needs, with only what matters for the goal; mode=brief|fork, where fork copies this whole conversation instead of a brief; topic= a topic's name or id, default this one's, a new name creates it; repo=, place=worktree|existing|repo|folder (existing: worktree=<path> of one of the repo's worktrees) and name= to override where it works; work_mode=conversation|pairing|pipeline, default conversation; with pipeline: template= (default one-task, its main input the goal and brief; a monitor template (ado-pipeline-watch, pr-reviews, sync-server) puts it in its topic), inputs= JSON, when=now|manual|schedule|event, frequency=every:30m|daily:09:00…, start_at=<step>; review=<a PR's link> instead of goal and brief: a review of that PR in Pairing, in its own worktree, with background=false to skip the background review; ask= when the app asked for the brief). Only when the user asks for it",
         requires_identity: true,
         destructive: false,
         handler: ws_branch_off,
@@ -972,6 +972,15 @@ pub const COMMANDS: &[Command] = &[
         requires_identity: true,
         destructive: false,
         handler: pair_wheel,
+    },
+    Command {
+        id: "pair.review",
+        // Never the text: it is the user's draft.
+        log_params: &["action", "id"],
+        summary: "Press a button of the PR review in the Pair Pilot tile (ADR 069): action = start (the proposed tour), shorter, deeper, end-tour, findings (the findings tour, once the tour ended and the background review is ready), retry (run the background review again), comment (id = the finding, text = the comment, else its draft) or dismiss (id). pair.status shows the review. Approving and posting comments, and allowing a command, are only in the tile",
+        requires_identity: true,
+        destructive: false,
+        handler: pair_review,
     },
     Command {
         id: "pair.switch",
@@ -2844,7 +2853,12 @@ fn branch_off_options(
         ));
     }
     let brief = optional_str(params, "brief");
-    if mode == "brief" && brief.is_none() {
+    let review = optional_str(params, "review").map(|url| crate::pr_review::ReviewStart {
+        url,
+        background: optional_str(params, "background").as_deref() != Some("false"),
+        models: serde_json::Value::Null,
+    });
+    if mode == "brief" && brief.is_none() && review.is_none() {
         return Err(AgentError::new("MISSING_PARAM", "The new agent needs a brief", "Pass brief=@- with at most 400 words on standard input, or mode=fork to copy the whole conversation."));
     }
     check_brief(brief.as_deref().unwrap_or_default())?;
@@ -2858,7 +2872,10 @@ fn branch_off_options(
         }
     }
     Ok(crate::handoff::StartOptions {
-        goal: required_str(params, "goal")?,
+        goal: match &review {
+            Some(review) => format!("Review {}", review.url),
+            None => required_str(params, "goal")?,
+        },
         name: optional_str(params, "name"),
         mode: Some(mode),
         brief,
@@ -2874,6 +2891,8 @@ fn branch_off_options(
         worktree_path: optional_str(params, "worktree"),
         work_mode: optional_str(params, "work_mode"),
         pipeline: pipeline_start_params(params)?,
+        review,
+        review_config: None,
         ask: None,
     })
 }
@@ -3001,6 +3020,9 @@ pub fn start_workstream(
 ) -> Result<(crate::handoff::Started, usize), String> {
     use crate::handoff;
     let as_agent = |e: String| handoff_error(e);
+    if let Some(review) = &options.review {
+        return start_review(with_db, options, review);
+    }
     let mut plan = None;
     with_db(&mut |db| {
         plan = Some(handoff::plan(db, options).map_err(as_agent)?);
@@ -3053,6 +3075,38 @@ pub fn start_workstream(
         }
     }
     Ok((started, left_behind))
+}
+
+/// Starts the review of a PR (ADR 069): fetched into its own worktree without
+/// holding the database, which nothing stays of when it can't be saved.
+fn start_review(
+    with_db: WithDb,
+    options: &crate::handoff::StartOptions,
+    review: &crate::pr_review::ReviewStart,
+) -> Result<(crate::handoff::Started, usize), String> {
+    use crate::pr_review;
+    let mut repos = None;
+    with_db(&mut |db| {
+        repos = Some(pr_review::repositories(db).map_err(handoff_error)?);
+        Ok(())
+    })
+    .map_err(|e| e.message)?;
+    let prepared = pr_review::prepare_start(repos.unwrap_or_default(), review)?;
+    let mut started = None;
+    let saved = with_db(&mut |db| {
+        started =
+            Some(crate::handoff::start_review(db, options, &prepared).map_err(handoff_error)?);
+        Ok(())
+    });
+    match (saved, started) {
+        (Ok(()), Some(started)) => Ok((started, 0)),
+        (saved, _) => {
+            pr_review::discard(&prepared);
+            Err(saved
+                .err()
+                .map_or("Nothing was saved.".into(), |e| e.message))
+        }
+    }
 }
 
 fn read_parent(
@@ -3482,6 +3536,26 @@ fn pair_relay(
             ));
         }
     }
+    if cmd == "pair.review" {
+        let action = text("action");
+        const ACTIONS: [&str; 8] = [
+            "start", "shorter", "deeper", "end-tour", "findings", "retry", "comment", "dismiss",
+        ];
+        if !action.is_some_and(|a| ACTIONS.contains(&a)) {
+            return Err(AgentError::new(
+                "BAD_PARAMS",
+                format!("pair.review needs action = {}", ACTIONS.join(", ")),
+                "Pass action=start.",
+            ));
+        }
+        if matches!(action, Some("comment" | "dismiss")) && text("id").is_none() {
+            return Err(AgentError::new(
+                "BAD_PARAMS",
+                "pair.review's comment and dismiss need the finding's id",
+                "Read pair.status for the ids, then pass id=r1.",
+            ));
+        }
+    }
     if cmd == "pair.settings" {
         for (key, example) in [("pause_ms", 1200), ("change_pause_ms", 800)] {
             if params.get(key).is_some()
@@ -3717,6 +3791,13 @@ fn pair_settings(
     params: &serde_json::Value,
 ) -> Result<CommandOutcome, AgentError> {
     pair_relay(context, "pair.settings", params)
+}
+
+fn pair_review(
+    context: &CommandContext,
+    params: &serde_json::Value,
+) -> Result<CommandOutcome, AgentError> {
+    pair_relay(context, "pair.review", params)
 }
 
 fn pair_wheel(
@@ -7242,6 +7323,13 @@ mod tests {
             serde_json::json!({"action": "handback", "note": "renamed it"}),
         );
         bad("pair.wheel", serde_json::json!({}));
+        ok("pair.review", serde_json::json!({"action": "start"}));
+        ok(
+            "pair.review",
+            serde_json::json!({"action": "dismiss", "id": "r1"}),
+        );
+        bad("pair.review", serde_json::json!({"action": "comment"}));
+        bad("pair.review", serde_json::json!({"action": "post"}));
         bad("pair.wheel", serde_json::json!({"action": "steer"}));
         bad(
             "pair.wheel",

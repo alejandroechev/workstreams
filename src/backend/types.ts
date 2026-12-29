@@ -7,6 +7,7 @@ import type { TopicsPort } from "./topics-port";
 import type { PipelineRun, PipelineRunDetail } from "../domain/pipeline-engine";
 import type { PipelineConfig, PipelineAutomation, PipelineSettings, PipelineTemplate, StoredMonitorEvent, TemplateEntry } from "../domain/pipelines";
 import type { PairBoardsPort, PairPilotPort } from "../domain/pair-pilot/types";
+import type { PrReviewPort } from "../domain/pair-pilot/review/types";
 import type { PrInboxMute, PrInboxSnapshot } from "../domain/pr-inbox";
 import type { SyncCheck, SyncEvent, SyncMonitorState, SyncProblem } from "../domain/sync-monitor";
 import type { InboxMuteState } from "../domain/inbox-mute";
@@ -220,6 +221,8 @@ export interface Backend {
   nativeSpeech?(): NativeSpeechPort | null;
   /** Pair Pilot's design boards (ADR 062): the app database per workspace folder, or the in-memory stub. */
   pairBoards?(): PairBoardsPort;
+  /** Reviewing PRs in Pairing (ADR 069): git, the PR hosts and the background review, or the in-memory stub. */
+  prReview?(): PrReviewPort;
   // Diagram tile boards (ADR 043)
   diagramListBoards(tileId: string): Promise<DiagramBoard[]>;
   diagramCreateBoard(tileId: string, name: string): Promise<DiagramBoard>;

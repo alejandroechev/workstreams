@@ -109,6 +109,13 @@ instead of buried behind tabs.
   - **Files pane.** The workspace as a tree, recent files on top, with a
     search on Cmd+P / Ctrl+P
     ([ADR 061](docs/adrs/061-pair-pilot-files-pane.md)).
+  - **Review a PR.** Choose **Pairing → Review** and paste an Azure DevOps or
+    GitHub PR's link (or press **Review** on it in the Inbox). The PR gets its
+    own worktree and the agent walks you through its exact changes, in an order
+    that makes sense. Two reviewers, one GPT and one Claude, read the code
+    meanwhile; after the tour you go through what they found, keep or dismiss
+    each one, and post only the comments you approve
+    ([ADR 069](docs/adrs/069-pair-pilot-pr-review.md)).
   - **Design boards.** **Notes** (Markdown with a live preview, Mermaid
     included) and **Sketch** (an Excalidraw canvas) boards per workspace
     folder, kept in the app rather than the repo. The agent writes notes and
@@ -136,7 +143,7 @@ instead of buried behind tabs.
     narrate first, typing speed, the agent strip's text size, model — are global and shared live by every
     Pair Pilot tile ([ADR 056](docs/adrs/056-pair-pilot-global-settings.md)).
   - **Agents drive it** with the `pair.*` CLI (`pair.start`, `pair.say`,
-    `pair.seek`, `pair.wheel`, `pair.switch`, `pair.board.*`, …). A pairing
+    `pair.seek`, `pair.wheel`, `pair.review`, `pair.switch`, `pair.board.*`, …). A pairing
     resumes after a restart.
 
   ![A Pair Pilot tile: the shared editor with a chapter card, the agent's spoken explanation, the player timeline and the Changes pane.](docs/assets/feature-pair-pilot.png)

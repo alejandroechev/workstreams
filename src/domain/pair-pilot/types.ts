@@ -90,6 +90,8 @@ export interface PairSendRequest {
   sessionId: string | null;
   /** The workspace's configured Copilot command, used to find the CLI. */
   cliCommand?: string | null;
+  /** A review of a PR (ADR 069): the narrator's instructions and tools, none of which write files. */
+  review?: boolean;
 }
 
 /** A workspace file's text and the version hash a conditional commit compares. */
@@ -272,7 +274,7 @@ export interface PairTileConfig {
   /** The font size (px) of the agent's words in the strip above the player. */
   captionSize?: number;
   /** The right rail's open pane (ADR 052); unset: Changes, open by default (ADR 054). */
-  pane?: "changes" | "files" | "boards" | "chat" | "tools" | "settings" | "shortcuts" | null;
+  pane?: "changes" | "files" | "boards" | "chat" | "tools" | "settings" | "shortcuts" | "review" | null;
   /** The pause on each edit's chapter card, in ms (ADR 054). */
   pauseMs?: number;
   /** The linger between the changes of one edit, in ms. */
@@ -296,4 +298,6 @@ export interface PairTileConfig {
   switchedIn?: boolean;
   /** What the navigator changed while driving that the agent has not been told yet (ADR 055): sent with the next message. */
   handBack?: string | null;
+  /** The tile reviews a PR (ADR 069). */
+  review?: import("./review/types").ReviewConfig;
 }

@@ -37,6 +37,7 @@ const snapshot = (over: Partial<PairSnapshot> = {}): PairSnapshot => ({
   boardDrafts: {},
   boardNotice: null,
   docBoard: null,
+  review: null,
   ...over,
 });
 

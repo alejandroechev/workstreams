@@ -238,3 +238,17 @@ test("AT-14: what an agent sets in a monitor thread shows in its settings", asyn
   await expect(page.getByTestId("pipeline-config-cap")).toHaveValue("3");
   await expect(page.getByTestId("pipeline-config-phone-every")).toBeChecked();
 });
+
+test("Review on a PR opens the Start dialog on it, and a closed one has none (ADR 069)", async ({ page }) => {
+  const repo = await repoId(page, "ADO repo");
+  await watchRepo(page, "ADO repo");
+  await poll(page, event(repo, { id: "a" }));
+  await poll(page, event(repo, { id: "b", pr_id: 43, kind: "closed", title: "Done", url: "https://dev.azure.com/o/p/_git/r/pullrequest/43" }));
+  await page.getByTestId("pr-inbox-button").click();
+  await expect(page.getByTestId(`pr-review-${repo}-43`)).toHaveCount(0);
+  await page.getByTestId(`pr-review-${repo}-42`).click();
+  await expect(page.getByTestId("pr-inbox-panel")).toHaveCount(0);
+  await expect(page.getByTestId("start-pr-url")).toHaveValue("https://dev.azure.com/o/p/_git/r/pullrequest/42");
+  await expect(page.getByTestId("start-pr-background")).toBeChecked();
+  await expect(page.getByTestId("start-submit")).toBeEnabled();
+});

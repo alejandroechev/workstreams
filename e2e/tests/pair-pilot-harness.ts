@@ -263,7 +263,7 @@ export const spoken = (page: Page) => page.evaluate(() => (window as unknown as 
 export const pairLog = (page: Page) => page.evaluate(() => (window as unknown as { __WS_PAIR_LOG__?: Array<Record<string, unknown>> }).__WS_PAIR_LOG__ ?? []);
 export const events = (page: Page) => page.evaluate(() => (window as unknown as { __WS_PAIR_EVENTS__?: Array<Record<string, unknown>> }).__WS_PAIR_EVENTS__ ?? []);
 /** Opens a rail pane (Chat, Tools or Settings) unless it is open already. */
-export async function openPane(page: Page, id: "changes" | "files" | "boards" | "chat" | "tools" | "settings") {
+export async function openPane(page: Page, id: "changes" | "files" | "boards" | "chat" | "tools" | "settings" | "review") {
   if ((await page.locator(`[data-testid="pp-pane"][data-pane="${id}"]`).count()) === 0) await page.getByTestId(`pp-rail-${id}`).click();
   await expect(page.locator(`[data-testid="pp-pane"][data-pane="${id}"]`)).toBeVisible();
 }

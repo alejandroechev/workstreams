@@ -3,6 +3,8 @@ mod agent_cli;
 pub mod agent_protocol;
 pub mod agent_registry;
 pub mod pr_inbox;
+mod pr_review;
+mod pr_review_run;
 pub mod pull_requests;
 // Unix domain sockets only, for now. Windows needs named pipes, which have a
 // different permission model (a security descriptor at creation rather than a
@@ -6620,6 +6622,10 @@ pub fn run() {
     {
         eprintln!("[triage] Startup reconciliation failed: {error}");
     }
+    // A background review of a PR (ADR 069) died with the app: it can be run again.
+    if let Err(error) = pr_review_run::interrupt_running(&conn) {
+        eprintln!("[review] Startup reconciliation failed: {error}");
+    }
     // Briefs, forks and first messages the last run left half-way (ADR 063).
     if let Ok(root) = session_fork::sessions_root() {
         if let Err(error) = handoff::recover(&conn, &root) {
@@ -6808,6 +6814,16 @@ pub fn run() {
             pair_pilot::pair_run_command,
             pair_pilot::pair_kill_command,
             pair_pilot::pair_cli_reply,
+            pr_review::pr_review_lookup,
+            pr_review::pr_review_watched,
+            pr_review::pr_review_changes,
+            pr_review::pr_review_text,
+            pr_review::pr_review_history,
+            pr_review::pr_review_post,
+            pr_review_run::pr_review_start_run,
+            pr_review_run::pr_review_run,
+            pr_review_run::pr_review_tour_ended,
+            pr_review_run::pr_review_findings,
             native_speech::speech_list_voices,
             native_speech::speech_speak,
             native_speech::speech_stop,

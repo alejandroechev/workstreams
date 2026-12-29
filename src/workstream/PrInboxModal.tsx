@@ -38,6 +38,8 @@ interface Props {
   onOpenAgentMessage?: (message: AgentMessage) => void;
   /** Switches to a workstream: a triage's thread, or a run's existing investigation. */
   onOpenWorkstream?: (workstreamId: string) => void;
+  /** Reviews a PR in Pairing: opens the Start dialog on it (ADR 069). */
+  onReviewPr?: (url: string) => void;
   onClose: () => void;
 }
 
@@ -51,7 +53,7 @@ interface Props {
  * reached from the same sidebar footer, so a different shell read as a
  * different app.
  */
-export function PrInboxModal({ snapshot, loading, error, onRead, onMute, syncEvents = [], onSyncRead, onFixTriage, onSetMute, onOpenWorkstream, onOpenAgentMessage, onClose }: Props) {
+export function PrInboxModal({ snapshot, loading, error, onRead, onMute, syncEvents = [], onSyncRead, onFixTriage, onSetMute, onOpenWorkstream, onOpenAgentMessage, onReviewPr, onClose }: Props) {
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const toggleExpanded = (id: string) => setExpanded((current) => {
     const next = new Set(current);
@@ -545,6 +547,16 @@ export function PrInboxModal({ snapshot, loading, error, onRead, onMute, syncEve
                         </button>
                         <div style={{ color: "#6c7086", fontSize: 11, marginTop: 3 }}>{group.author}</div>
                       </div>
+                      {onReviewPr && !group.events.some((event) => event.kind === "closed") && (
+                        <button
+                          data-testid={`pr-review-${group.project_id}-${group.pr_id}`}
+                          title="Walk through its changes with an agent"
+                          onClick={() => onReviewPr(group.url)}
+                          style={buttonStyle}
+                        >
+                          Review
+                        </button>
+                      )}
                       <button
                         disabled={busy}
                         onClick={() => void act(async () => {

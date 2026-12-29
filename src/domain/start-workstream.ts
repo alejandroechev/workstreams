@@ -2,6 +2,7 @@
 import { defaultConfig, mainInput, validateConfig, type PipelineConfig, type TemplateEntry } from "./pipelines";
 import { START_AT_NEEDS_NOW, type PipelineWhen } from "./pipeline-setup";
 import { validateFrequency, type ScheduleFrequency } from "./schedules";
+import type { ReviewStart } from "./pair-pilot/review/start";
 import type { WorkstreamMode } from "./types";
 
 export type StartMode = "brief" | "fork";
@@ -42,6 +43,8 @@ export interface StartOptions {
   /** Conversation (default), Pairing or Pipeline (ADR 064). */
   workMode?: WorkstreamMode;
   pipeline?: PipelineStart;
+  /** Pairing on the review of a PR (ADR 069): it brings its own name, repository and worktree. */
+  review?: ReviewStart;
 }
 
 /** The pipeline a start chose, its main input filled from the goal and brief (`pipeline_config` in Rust). */

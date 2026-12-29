@@ -124,6 +124,8 @@ export class FakePairAgent {
   async runTurn(prompt: string, host: FakeAgentHost, sessionId: string): Promise<void> {
     // The board list every prompt ends with (ADR 062) is not the navigator's words.
     prompt = prompt.replace(/\n\n\[Boards\] [^\n]*$/, "");
+    if (prompt.startsWith("New review.") || prompt.startsWith("Go on with the tour")) return this.tour(host);
+    if (prompt.startsWith("The tour of the changes is over")) return this.findings(host, [...prompt.matchAll(/"id": "([^"]+)"/g)].map((m) => m[1]!));
     const task = /wants to build: "([\s\S]*)"\. The workspace/.exec(prompt)?.[1];
     if (task !== undefined && scriptOf(task) !== undefined) return this.script(host, scriptOf(task)!);
     if (task !== undefined) {
@@ -147,6 +149,47 @@ export class FakePairAgent {
     const script = scriptOf(stripContext(words));
     if (script !== undefined) return this.script(host, script);
     await this.reply(host, stripContext(words), sessionId);
+  }
+
+  /** A review's first tour (ADR 069): the fake PR's plan, its chapters, and one file left out. */
+  private async tour(host: FakeAgentHost): Promise<void> {
+    if ((await this.step(host, { name: "read_pr", args: {} })) === false) return;
+    if ((await this.step(host, { name: "list_changes", args: {} })) === false) return;
+    const chapters = [
+      { title: "A retry helper", key: ["f2"] },
+      { title: "Fetching users with it", key: ["f3"], routine: ["f1"] },
+    ];
+    for (let round = 0; ; round++) {
+      const say = round === 0 ? "This PR retries fetching a user. I'll start with the helper, then where it is used." : "Here is another plan.";
+      const plan = await this.step(host, { name: "propose_tour", args: { say, chapters, left_out: "I'm leaving out a deleted file that nothing used." } });
+      if (plan === false) return;
+      if (plan.startsWith("The user started") || plan.startsWith("ERROR: the tour has started")) break;
+    }
+    const steps: Call[] = [
+      { name: "show_changes", args: { ids: ["f2"], kind: "key", title: "Add retry", explanation: "This helper runs some work again when it fails." } },
+      { name: "show_changes", args: { ids: ["f3"], kind: "key", title: "Retry the request", explanation: "Fetching a user now tries three times." } },
+      { name: "show_changes", args: { ids: ["f1"], kind: "routine", title: "The lockfile", explanation: "The lockfile follows." } },
+      { name: "finish_tour", args: {} },
+      { name: "say", args: { text: "That was the tour." } },
+    ];
+    for (const s of steps) if ((await this.step(host, s)) === false) return;
+  }
+
+  /** A review's second tour: each finding, checked (the last one doubted), until you decide on it. */
+  private async findings(host: FakeAgentHost, ids: string[]): Promise<void> {
+    for (const [i, id] of ids.entries()) {
+      const doubted = i > 0 && i === ids.length - 1;
+      let args: Record<string, unknown> = { id, verdict: doubted ? "doubted" : "confirmed", reason: doubted ? "The description may just leave it out." : "I see it in the code.", explanation: `Here is finding ${i + 1}.`, comment: `About ${id}: could you look at this?` };
+      for (;;) {
+        const result = await this.step(host, { name: "show_finding", args });
+        if (result === false) return;
+        if (!result.startsWith("The user hasn't decided")) break;
+        if ((await this.step(host, { name: "say", args: { text: "I looked again, and I still think so." } })) === false) return;
+        args = { id };
+      }
+    }
+    if ((await this.step(host, { name: "finish_findings", args: {} })) === false) return;
+    await this.step(host, { name: "say", args: { text: "Those were the findings." } });
   }
 
   /** `fake:script [{name, args}, …]` (ADR 062): those tool calls, one at a time, for E2E to drive every tool. */
@@ -292,6 +335,11 @@ export class FakePairAgent {
     if (/what was the codeword/i.test(words)) {
       const codeword = this.opts.memory.get(`${sessionId}:codeword`);
       await this.step(host, { name: "say", args: { text: codeword ? `The codeword was ${codeword}.` : "I don't know the codeword." } });
+      return;
+    }
+    if (/^run the tests/i.test(words)) {
+      const ran = await this.step(host, { name: "run_command", args: { command: "npm test", explanation: "I can run the tests in the PR's worktree." } });
+      if (ran !== false) await this.step(host, { name: "say", args: { text: ran.startsWith("NOT RUN") ? "Then I won't run them." : "They ran." } });
       return;
     }
     await this.step(host, { name: "say", args: { text: `You said: ${words}. Got it, thanks.` } });

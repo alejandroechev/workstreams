@@ -71,7 +71,7 @@ fn main() {
                     .await
                     .map(|m| json!(m)),
                 "send" => engine
-                    .send(
+                    .send_as(
                         &s(&args, "tileId"),
                         &s(&args, "mountId"),
                         &s(&args, "cwd"),
@@ -83,6 +83,7 @@ fn main() {
                         args.get("cliCommand")
                             .and_then(Value::as_str)
                             .map(str::to_string),
+                        args["review"] == true,
                     )
                     .await
                     .map(|id| json!(id)),

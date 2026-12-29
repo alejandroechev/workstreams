@@ -80,6 +80,8 @@ export interface FileHeaderProps {
   onOpenExplorer(): void;
   /** Take the wheel (ADR 055): who drives, the key, and the navigator's save state while driving. */
   wheel?: WheelState;
+  /** A review (ADR 069): nobody writes code, so there is no wheel. */
+  noWheel?: boolean;
   wheelKey?: string;
   saveState?: "saving" | "saved" | "error" | null;
   onTakeWheel?(): void;
@@ -151,7 +153,7 @@ export function FileHeader(p: FileHeaderProps) {
         {p.marker === "unfinished" && <ExclamationTriangleIcon data-testid="pp-marker" aria-label="unfinished" style={{ width: 12, height: 12, color: "#f9e2af", flexShrink: 0 }} />}
         {p.chapter && (
           <span data-testid="pp-file-edit" title={p.chapter.title} style={{ color: "#a6adc8", fontSize: 12, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", minWidth: 0, flexShrink: 2 }}>
-            · edit {p.chapter.index} of {p.total} · <span style={{ color: "#f5f5f5", fontWeight: 600 }}>{p.chapter.title}</span>
+            · {p.noWheel ? "step" : "edit"} {p.chapter.index} of {p.total} · <span style={{ color: "#f5f5f5", fontWeight: 600 }}>{p.chapter.title}</span>
           </span>
         )}
         {p.stat && p.marks !== "off" && (
@@ -161,8 +163,12 @@ export function FileHeader(p: FileHeaderProps) {
         )}
       </div>
       <div data-testid="pp-file-header-actions" style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
-        <WheelControls {...p} />
-        <span style={{ width: 1, height: 16, background: "#313244", margin: "0 2px" }} />
+        {!p.noWheel && (
+          <>
+            <WheelControls {...p} />
+            <span style={{ width: 1, height: 16, background: "#313244", margin: "0 2px" }} />
+          </>
+        )}
         <button data-testid="pp-follow" aria-pressed={p.follow} title={h("followFile", p.follow ? "Showing the agent's file" : "Show the agent's file")} onClick={() => p.onFollow(!p.follow)} style={toggle(p.follow)}>
           <MapPinIcon style={icon} /> Follow file
         </button>
