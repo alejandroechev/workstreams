@@ -4,7 +4,7 @@
  * is enough of them for the app to run and be tested without it.
  */
 import { isArchived, type LogEntry, type Tag, type Topic, type TopicLink } from "../domain/topics";
-import type { AgentAsk, ExistingWorktree, FinishProposal, StartedWorkstream, StartOptions, StartPreview } from "../domain/start-workstream";
+import { agentTile, type AgentAsk, type ExistingWorktree, type FinishProposal, type StartedWorkstream, type StartOptions, type StartPreview } from "../domain/start-workstream";
 import { folderSlug } from "../companion/folders";
 import type { Project, Tile, TileType, Workstream } from "../domain/types";
 import type { PipelineConfig } from "../domain/pipelines";
@@ -221,9 +221,7 @@ export class MemoryTopics {
   // ── Starting ────────────────────────────────────────────────────────
 
   private sessionOf(workstreamId: string, tileId?: string): string | null {
-    const tile = this.host.tiles(workstreamId).find((t) => t.tile_type === "copilot_session" && (!tileId || t.id === tileId));
-    const config = JSON.parse(tile?.config_json || "{}") as { copilot_session_id?: string; resume_by_id?: string };
-    return config.copilot_session_id || config.resume_by_id || null;
+    return agentTile(this.host.tiles(workstreamId), tileId)?.sessionId ?? null;
   }
 
   private place(options: StartOptions): { place: StartPreview["place"]; project: Project | null } {
@@ -418,6 +416,32 @@ export class MemoryTopics {
   fail(id: string, error: string): void {
     const ask = this.asks.get(id);
     if (ask) Object.assign(ask, { status: "failed", error });
+    this.host.emit("agent-asks");
+  }
+
+  /** Turns run on the sessions of Pipeline and Pairing workstreams (`agent_turn.rs`). */
+  readonly headlessTurns: { ask: string; sessionId: string; prompt: string }[] = [];
+
+  private sessionOfTile(tileId: string): string | null {
+    for (const ws of this.host.workstreams()) {
+      const found = agentTile(this.host.tiles(ws.id), tileId);
+      if (found) return found.sessionId;
+    }
+    return null;
+  }
+
+  headlessState(tileId: string): "busy" | "stopped" {
+    return this.busySessions.has(this.sessionOfTile(tileId) ?? "") ? "busy" : "stopped";
+  }
+
+  runAsk(id: string): void {
+    const ask = this.ask(id, ["waiting"]);
+    if (this.headlessState(ask.tileId!) === "busy") return;
+    const sessionId = this.sessionOfTile(ask.tileId!);
+    if (!sessionId) throw new Error("Its agent hasn't run yet, so there is nobody to ask.");
+    ask.status = "asked";
+    this.headlessTurns.push({ ask: id, sessionId, prompt: ask.data.prompt! });
+    this.host.emit("agent-asks");
   }
 
   dismiss(id: string): void {
@@ -454,6 +478,7 @@ export class MemoryTopics {
     const ws = this.workstream(workstreamId);
     if (ws.status === "archived" || ws.status === "archiving") throw new Error("This workstream is already archived.");
     if (kept.links.some((l) => !/^https?:\/\//.test(l.url))) throw new Error("A link needs an http:// or https:// address");
+    if (kept.outcome.trim()) this.addLog(ws.topic_id, `Finished: ${kept.outcome.trim()}`, null, workstreamId);
     for (const entry of kept.entries) this.addLog(ws.topic_id, entry.text, entry.replaces ?? null, workstreamId);
     for (const link of kept.links) this.addLink(ws.topic_id, link.title, link.url);
     ws.outcome = kept.outcome.trim() || null;

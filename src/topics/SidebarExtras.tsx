@@ -43,6 +43,7 @@ export function AsksList({ asks, reasons = {}, nameOf, onStartWithoutBrief, onSt
             {ask.kind === "brief" && !working && <Button small style={{ marginTop: 4 }} data-testid={`ask-start-${ask.id}`} onClick={() => onStartWithoutBrief(ask)}>Start without a brief</Button>}
             {ask.kind === "fork" && failed && <Button small style={{ marginTop: 4 }} data-testid={`ask-brief-${ask.id}`} onClick={() => onStartWithBrief(ask)}>Start with a brief</Button>}
             {ask.kind === "finish" && ask.status === "ready" && <Button small primary style={{ marginTop: 4 }} data-testid={`ask-review-${ask.id}`} onClick={() => onReviewFinish(ask)}>Choose what to keep</Button>}
+            {ask.kind === "finish" && failed && <Button small style={{ marginTop: 4 }} data-testid={`ask-write-${ask.id}`} onClick={() => onReviewFinish(ask)}>Write it yourself</Button>}
           </div>
         );
       })}

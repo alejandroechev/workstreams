@@ -3044,6 +3044,9 @@ pub async fn pair_send(
     cli_command: Option<String>,
     review: Option<bool>,
 ) -> Result<String, String> {
+    if session_id.as_deref().is_some_and(crate::agent_turn::holds) {
+        return Err(crate::agent_turn::HELD.into());
+    }
     state
         .engine
         .send_as(

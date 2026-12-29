@@ -413,11 +413,7 @@ pub fn spawn_scheduler(app: AppHandle, db: std::sync::Arc<std::sync::Mutex<rusql
                     &session_root(),
                     now,
                     active_since,
-                    &|session| {
-                        crate::session_poller::session_state_dir(session)
-                            .map(|dir| crate::session_poller::check_process_alive(&dir))
-                            .unwrap_or(false)
-                    },
+                    &crate::agent_turn::session_busy,
                     &mut notices,
                 )
                 .unwrap_or_else(|error| {

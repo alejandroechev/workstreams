@@ -347,16 +347,16 @@ fn find_repo(db: &Connection, wanted: &str) -> Result<Option<Repo>, String> {
     .map_err(err)
 }
 
-/// The Copilot session a tile holds, from its config.
+/// The Copilot session a tile holds, from its config, in whatever mode it is.
 fn tile_session(
     db: &Connection,
     workstream_id: &str,
     tile_id: Option<&str>,
 ) -> Result<Option<String>, String> {
     db.query_row(
-        "SELECT COALESCE(json_extract(config_json, '$.copilot_session_id'), json_extract(config_json, '$.resume_by_id'))
-         FROM tiles WHERE workstream_id = ?1 AND tile_type = 'copilot_session' AND (?2 IS NULL OR id = ?2)
-         ORDER BY created_at LIMIT 1",
+        "SELECT COALESCE(json_extract(config_json, '$.copilot_session_id'), json_extract(config_json, '$.resume_by_id'), json_extract(config_json, '$.pair.sessionId')) AS session
+         FROM tiles WHERE workstream_id = ?1 AND tile_type IN ('copilot_session', 'pair_pilot', 'pipeline') AND (?2 IS NULL OR id = ?2)
+         ORDER BY session IS NULL, tile_type = 'pipeline' DESC, created_at LIMIT 1",
         params![workstream_id, tile_id],
         |r| r.get(0),
     )
@@ -1178,6 +1178,14 @@ pub fn recover(db: &Connection, sessions_root: &Path) -> Result<(), String> {
         [],
     )
     .map_err(err)?;
+    // A Pipeline or Pairing agent was answering in a turn of the app's own,
+    // which ended with it: it is asked again.
+    db.execute(
+        "UPDATE agent_asks SET status = 'waiting' WHERE status = 'asked'
+           AND tile_id IN (SELECT id FROM tiles WHERE tile_type IN ('pipeline', 'pair_pilot'))",
+        [],
+    )
+    .map_err(err)?;
     let mut statement = db
         .prepare("SELECT claim FROM start_prompts WHERE claim IS NOT NULL")
         .map_err(err)?;
@@ -1351,7 +1359,7 @@ fn finish_prompt(id: &str) -> String {
     format!(
         "I'm finishing this workstream. Please propose what its topic should remember, then stop. Run: workstreams agent call ws.finish_proposal ask={id} proposal=@- \
          with JSON on standard input (use a quoted heredoc), shaped like {{\"outcome\": \"one sentence on what was achieved\", \"entries\": [{{\"text\": \"a lasting fact or decision\", \"replaces\": 3}}], \
-         \"links\": [{{\"title\": \"...\", \"url\": \"https://...\"}}]}}. Only include what will still matter later, with no secrets; \"replaces\" is optional and names an outdated log entry \
+         \"links\": [{{\"title\": \"...\", \"url\": \"https://...\"}}]}}. Only include what will still matter later, with no secrets; the outcome is logged too, so don't repeat it; say what is untested or unfinished; \"replaces\" is optional and names an outdated log entry \
          (see them with: workstreams agent call topic.log). Empty lists are fine. Don't change any files."
     )
 }
@@ -1517,13 +1525,18 @@ pub fn finish(db: &Connection, workstream_id: &str, kept: &Proposal) -> Result<(
     }
     db.execute_batch("SAVEPOINT finish").map_err(err)?;
     let saved = (|| {
+        let outcome = Some(kept.outcome.trim()).filter(|o| !o.is_empty());
+        // In the log too: that is what later agents are given.
+        if let Some(outcome) = outcome {
+            let text = format!("Finished: {outcome}");
+            topics::insert_log(db, &topic, &text, None, Some(workstream_id))?;
+        }
         for entry in &kept.entries {
             topics::insert_log(db, &topic, &entry.text, entry.replaces, Some(workstream_id))?;
         }
         for link in &kept.links {
             topics::add_link(db, &topic, &link.title, &link.url)?;
         }
-        let outcome = Some(kept.outcome.trim()).filter(|o| !o.is_empty());
         db.execute(
             "UPDATE workstreams SET outcome = ?2, status = 'archived', updated_at = ?3 WHERE id = ?1",
             params![workstream_id, outcome, crate::now()],

@@ -6,6 +6,8 @@ interface Props {
   workstreamName: string;
   topicName: string;
   proposal: FinishProposal;
+  /** Why its agent proposed nothing, when it didn't. */
+  note?: string;
   isWorktree: boolean;
   /** Saves what was kept, then archives. */
   onSave: (kept: FinishProposal, deleteWorktree: boolean) => Promise<void>;
@@ -13,7 +15,7 @@ interface Props {
 }
 
 /** What a finished workstream leaves on its topic: its agent proposed it, you choose (ADR 063). */
-export function FinishDialog({ workstreamName, topicName, proposal, isWorktree, onSave, onCancel }: Props) {
+export function FinishDialog({ workstreamName, topicName, proposal, note, isWorktree, onSave, onCancel }: Props) {
   const [outcome, setOutcome] = useState(proposal.outcome);
   const [entries, setEntries] = useState(() => proposal.entries.map((e) => ({ ...e, keep: true })));
   const [links, setLinks] = useState(() => proposal.links.map((l) => ({ ...l, keep: true })));
@@ -39,7 +41,8 @@ export function FinishDialog({ workstreamName, topicName, proposal, isWorktree, 
 
   return (
     <Dialog title={`Finish “${workstreamName}”`} testId="finish-dialog" onCancel={busy ? () => {} : onCancel}>
-      <label style={labelStyle} htmlFor="finish-outcome">What it achieved</label>
+      {note && <div data-testid="finish-note" style={{ marginTop: 10, fontSize: 12, color: colors.yellow }}>{note}</div>}
+      <label style={labelStyle} htmlFor="finish-outcome">What it achieved (goes in the log too)</label>
       <input id="finish-outcome" data-testid="finish-outcome" value={outcome} onChange={(e) => setOutcome(e.target.value)} style={fieldStyle} />
       <div style={labelStyle}>Add to the log of &ldquo;{topicName}&rdquo;. Entries can&rsquo;t be edited later.</div>
       {entries.length === 0 && <div style={{ fontSize: 12, color: colors.faint }}>Nothing proposed.</div>}

@@ -160,7 +160,7 @@ it("finishes with what was kept", async () => {
   await expect(topics.finish(ws.id, { ...proposal, links: [{ title: "", url: "ftp://x" }] })).rejects.toThrow();
   expect(await topics.listLog(ws.topic_id)).toEqual([]);
   await topics.finish(ws.id, proposal);
-  expect(await topics.listLog(ws.topic_id)).toMatchObject([{ text: "By January", author_name: "Flights" }]);
+  expect(await topics.listLog(ws.topic_id)).toMatchObject([{ text: "Finished: Booked", author_name: "Flights" }, { text: "By January", author_name: "Flights" }]);
   expect(await topics.listAsks()).toEqual([]);
   expect((await backend.listWorkstreams())[0].outcome).toBe("Booked");
 });

@@ -53,6 +53,10 @@ export interface TopicsPort {
   finish(workstreamId: string, kept: FinishProposal): Promise<void>;
   /** Whether the agent of a tile's session can be asked something now. */
   agentState(tileId: string, sessionId: string): Promise<"idle" | "busy" | "stopped">;
+  /** The same for a Pipeline or Pairing tile; `stopped` means `runAsk` can ask it. */
+  headlessState(tileId: string): Promise<"busy" | "stopped">;
+  /** Asks a Pipeline or Pairing agent in one turn on its session; in use after all, the ask waits. */
+  runAsk(id: string): Promise<void>;
 }
 
 export const tauriTopics: TopicsPort = {
@@ -89,6 +93,8 @@ export const tauriTopics: TopicsPort = {
   startWithoutBrief: (id) => invoke("start_without_brief", { id }),
   finish: (workstreamId, kept) => invoke("finish_workstream", { workstreamId, kept }),
   agentState: (tileId, sessionId) => invoke("session_agent_state", { tileId, sessionId }),
+  headlessState: (tileId) => invoke("headless_agent_state", { tileId }),
+  runAsk: (id) => invoke("run_agent_ask", { id }),
 };
 
 export function memoryTopicsPort(memory: MemoryTopics): TopicsPort {
@@ -126,5 +132,7 @@ export function memoryTopicsPort(memory: MemoryTopics): TopicsPort {
     startWithoutBrief: (id) => memory.startAsked(id),
     finish: async (workstreamId, kept) => memory.finish(workstreamId, kept),
     agentState: async (tileId, sessionId) => (memory.endedTiles.has(tileId) ? "stopped" : memory.busySessions.has(sessionId) ? "busy" : "idle"),
+    headlessState: async (tileId) => memory.headlessState(tileId),
+    runAsk: async (id) => memory.runAsk(id),
   };
 }

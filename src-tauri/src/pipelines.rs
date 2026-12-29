@@ -763,7 +763,7 @@ pub fn commit(
 
 // ── Starting a run ───────────────────────────────────────────────────
 
-fn copilot_command(conn: &Connection, workstream: &str) -> Result<Option<String>, String> {
+pub fn copilot_command(conn: &Connection, workstream: &str) -> Result<Option<String>, String> {
     let own: Option<String> = conn
         .query_row(
             "SELECT p.copilot_command FROM workstreams w LEFT JOIN projects p ON p.id = w.project_id WHERE w.id = ?1",
@@ -786,10 +786,8 @@ fn copilot_command(conn: &Connection, workstream: &str) -> Result<Option<String>
         .or(global.filter(|c| !c.trim().is_empty())))
 }
 
-/// The Copilot session the workstream's main tile holds, giving it one when
-/// it has none yet: every mode drives this session (A2).
 /// The session id a main tile's config names, whatever its type.
-fn session_in(config: &str) -> Option<String> {
+pub fn session_in(config: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(config).ok()?;
     value["copilot_session_id"]
         .as_str()
@@ -799,6 +797,8 @@ fn session_in(config: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The Copilot session the workstream's main tile holds, giving it one when
+/// it has none yet: every mode drives this session (A2).
 pub fn session_of(conn: &Connection, workstream: &str) -> Result<String, String> {
     let (tile, kind, config) = main_tile(conn, workstream)?
         .ok_or("This workstream has no Conversation, Pairing or Pipeline tile.")?;
@@ -1335,6 +1335,7 @@ pub fn pause_for_switch(
 /// Archived or deleted: its current run stops, and a running step's process
 /// tree is killed, so nothing goes on working for a workstream that is gone.
 pub fn stop_for_workstream(conn: &Connection, workstream: &str) -> Result<(), String> {
+    crate::agent_turn::stop_workstream(workstream);
     if let Some(run) = current(conn, workstream)? {
         act(conn, &run.id, Action::Stop, None, &mut vec![])?;
     }
@@ -1433,6 +1434,9 @@ pub fn set_mode(
             r.get(0)
         })
         .map_err(|e| e.to_string())?;
+    if session_in(&stored).is_some_and(|s| crate::agent_turn::holds(&s)) {
+        return Err(crate::agent_turn::HELD.into());
+    }
     if let Some(session) = session_in(&stored).filter(|_| session_in(&config.to_string()).is_none())
     {
         if tile_type == "pair_pilot" {

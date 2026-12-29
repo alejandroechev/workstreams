@@ -1,5 +1,6 @@
+import type { Tile } from "../types";
 import { describe, expect, it } from "vitest";
-import { askLabel, asksToSend, pipelineStartConfig, waitReasons, type AgentAsk, type AgentState } from "../start-workstream";
+import { agentTile, askLabel, asksToSend, pipelineStartConfig, waitReasons, type AgentAsk, type AgentState } from "../start-workstream";
 import { BUILTIN_TEMPLATES, type TemplateEntry } from "../pipelines";
 
 const ask = (id: string, over: Partial<AgentAsk> = {}): AgentAsk => ({
@@ -71,5 +72,28 @@ describe("pipelineStartConfig (mirror of handoff::pipeline_config)", () => {
     expect(start({ startAt: "task", when: "manual" })).toThrow("Starting from a later step needs the run to start now.");
     expect(start({ when: "schedule" })).toThrow("Choose how often it runs.");
     expect(start({ when: "schedule", frequency: { kind: "interval", minutes: 1 } })).toThrow(/5 minutes/);
+  });
+});
+
+describe("agentTile", () => {
+  const tile = (id: string, tile_type: Tile["tile_type"], config: object) => ({ id, tile_type, config_json: JSON.stringify(config) }) as Tile;
+
+  it("finds the agent in every mode, and says which can be typed to", () => {
+    expect(agentTile([tile("a", "copilot_session", { resume_by_id: "s1", cwd: "/x" })])).toMatchObject({ sessionId: "s1", cwd: "/x", terminal: true });
+    expect(agentTile([tile("b", "pipeline", { copilot_session_id: "s2" })])).toMatchObject({ sessionId: "s2", terminal: false });
+    expect(agentTile([tile("c", "pair_pilot", { pair: { sessionId: "s3" } })])).toMatchObject({ sessionId: "s3", terminal: false });
+  });
+
+  it("prefers the pipeline's own agent to a helper, but not one that never ran", () => {
+    const helper = tile("h", "copilot_session", { copilot_session_id: "s1" });
+    expect(agentTile([helper, tile("p", "pipeline", { copilot_session_id: "s2" })])?.tile.id).toBe("p");
+    expect(agentTile([helper, tile("p", "pipeline", {})])?.tile.id).toBe("h");
+  });
+
+  it("finds nobody without a conversation, except the tile that was named", () => {
+    const tiles = [tile("t", "terminal", { copilot_session_id: "s" }), tile("p", "pipeline", {})];
+    expect(agentTile(tiles)).toBeNull();
+    expect(agentTile(tiles, "p")).toMatchObject({ sessionId: null });
+    expect(agentTile(tiles, "t")).toBeNull();
   });
 });

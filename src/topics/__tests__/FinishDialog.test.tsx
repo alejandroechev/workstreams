@@ -18,6 +18,11 @@ describe("FinishDialog", () => {
     await waitFor(() => expect(onSave).toHaveBeenCalledWith({ outcome: "Booked", entries: [{ text: "Before January", replaces: 2 }], links: [] }, true));
   });
 
+  it("says why nothing was proposed", () => {
+    render(<FinishDialog workstreamName="F" topicName="M" note="Its agent hasn't run yet." proposal={{ outcome: "", entries: [], links: [] }} isWorktree={false} onSave={vi.fn()} onCancel={vi.fn()} />);
+    expect(screen.getByTestId("finish-note")).toHaveTextContent("Its agent hasn't run yet.");
+  });
+
   it("stays open with the reason when saving fails", async () => {
     const onCancel = vi.fn();
     render(<FinishDialog workstreamName="F" topicName="M" proposal={{ outcome: "", entries: [], links: [] }} isWorktree={false} onSave={async () => { throw new Error("disk full"); }} onCancel={onCancel} />);

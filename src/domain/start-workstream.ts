@@ -3,7 +3,8 @@ import { defaultConfig, mainInput, validateConfig, type PipelineConfig, type Tem
 import { START_AT_NEEDS_NOW, type PipelineWhen } from "./pipeline-setup";
 import { validateFrequency, type ScheduleFrequency } from "./schedules";
 import type { ReviewStart } from "./pair-pilot/review/start";
-import type { WorkstreamMode } from "./types";
+import { sessionOfConfig } from "./session-switch";
+import type { Tile, WorkstreamMode } from "./types";
 
 export type StartMode = "brief" | "fork";
 
@@ -131,6 +132,30 @@ export function askLabel(ask: AgentAsk): string {
   if (ask.kind === "fork") return "Copying the conversation";
   if (ask.kind === "finish") return ask.status === "ready" ? "Ready to finish" : "Asking what to keep";
   return ask.status === "working" ? "Starting" : "Brief pending";
+}
+
+/** The tile of a workstream whose agent can be asked something. */
+export interface AgentTile {
+  tile: Tile;
+  cwd?: string;
+  sessionId: string | null;
+  /** Typed into its terminal; otherwise (Pipeline, Pairing) asked in a turn of its own. */
+  terminal: boolean;
+}
+
+const AGENT_TILES = ["pipeline", "copilot_session", "pair_pilot"];
+
+/** A workstream's agent, in whatever mode: the tile that has a conversation, or `tileId`'s. */
+export function agentTile(tiles: readonly Tile[], tileId?: string | null): AgentTile | null {
+  const found = tiles.filter((t) => AGENT_TILES.includes(t.tile_type)).map((tile) => ({
+    tile,
+    cwd: (JSON.parse(tile.config_json || "{}") as { cwd?: string }).cwd,
+    sessionId: sessionOfConfig(tile.config_json || "{}"),
+    terminal: tile.tile_type === "copilot_session",
+  }));
+  if (tileId) return found.find((t) => t.tile.id === tileId) ?? null;
+  const talking = found.filter((t) => t.sessionId);
+  return talking.find((t) => t.tile.tile_type === "pipeline") ?? talking[0] ?? null;
 }
 
 export type AgentState = "idle" | "busy" | "typing" | "stopped";

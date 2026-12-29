@@ -1485,7 +1485,8 @@ a new worktree, and the dialog says how many uncommitted files stay behind.
 **Works in** can also pick the repository itself, one of its existing
 worktrees, or a folder of its own.
 
-If the agent is busy you'll see **Brief pending** and why it waits; nothing
+It works from every mode; a Pipeline or Pairing agent writes the brief in one
+background turn. If the agent is busy you'll see **Brief pending** and why it waits; nothing
 interrupts it (background agents it started don't count as busy), and
 **Start without a brief** is there if you don't want to wait. You can also just
 ask in chat, on the laptop or the phone: "start a Kaksin workstream from here to
@@ -1497,8 +1498,13 @@ left behind and you can start with a brief instead.
 
 ### Finish
 
-**Finish…** in a workstream's menu asks its agent what the topic should remember.
-You choose which entries and links to keep, and it is archived. **Archive** saves
+**Finish…** in a workstream's menu asks its agent what the topic should remember,
+whatever its mode: a Conversation is asked in its terminal, a Pipeline or Pairing
+workstream in one background turn on its session, once its current step or turn
+ends. You choose which entries and links to keep, and it is archived. **What it
+achieved** goes in the log as well, as "Finished: …", so later agents know. If
+the agent has no conversation yet or doesn't answer, you are told and can write
+it yourself. **Archive** saves
 nothing. A topic is archived with its last active workstream, even one that
 knows something, and then leaves every list ([ADR 065](adrs/065-sidebar-lists-live-work-only.md)).
 An archived workstream of a topic that still has active ones is on the topic's

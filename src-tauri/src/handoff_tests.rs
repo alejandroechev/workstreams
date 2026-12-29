@@ -805,7 +805,7 @@ fn finishing_keeps_only_what_was_chosen_all_or_nothing() {
     );
     finish(&w.db, "w1", &proposal).unwrap();
     let topic = topics::get_topic(&w.db, "topic-w1").unwrap();
-    assert_eq!((topic.log_count, topic.links.len()), (1, 1));
+    assert_eq!((topic.log_count, topic.links.len()), (2, 1));
     let outcome: String =
         w.db.query_row("SELECT outcome FROM workstreams WHERE id = 'w1'", [], |r| {
             r.get(0)
@@ -816,7 +816,7 @@ fn finishing_keeps_only_what_was_chosen_all_or_nothing() {
         finish(&w.db, "w1", &proposal).is_err(),
         "it is archived with it, so nothing is saved twice"
     );
-    assert_eq!(topics::list_log(&w.db, "topic-w1").unwrap().len(), 1);
+    assert_eq!(topics::list_log(&w.db, "topic-w1").unwrap().len(), 2);
     assert!(list_asks(&w.db).unwrap().is_empty());
 }
 

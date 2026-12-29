@@ -24,6 +24,14 @@ it("AsksList offers the way on that each ask has", () => {
   expect(screen.queryByTestId("ask-dismiss-d")).toBeNull();
 });
 
+it("a Finish its agent didn't answer can be written by you", () => {
+  const onReviewFinish = vi.fn();
+  const failed: AgentAsk = { id: "f", kind: "finish", workstreamId: "w", tileId: "t", status: "failed", data: {}, error: "No answer" };
+  render(<AsksList asks={[failed]} nameOf={() => "Tour"} onStartWithoutBrief={vi.fn()} onStartWithBrief={vi.fn()} onReviewFinish={onReviewFinish} onDismiss={vi.fn()} />);
+  fireEvent.click(screen.getByTestId("ask-write-f"));
+  expect(onReviewFinish).toHaveBeenCalledWith(failed);
+});
+
 it("says why a request still waits, until it goes out", () => {
   const waiting: AgentAsk = { id: "a", kind: "brief", workstreamId: "w", tileId: "t", status: "waiting", data: { name: "X" }, error: null };
   const props = { reasons: { a: "Goes out later" }, nameOf: () => "Editor", onStartWithoutBrief: vi.fn(), onStartWithBrief: vi.fn(), onReviewFinish: vi.fn(), onDismiss: vi.fn() };

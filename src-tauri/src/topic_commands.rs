@@ -2,7 +2,7 @@
 
 use crate::handoff::{self, Ask, Preview, Proposal, StartOptions, Started};
 use crate::topics::{self, LogEntry, Tag, Topic, TopicLink};
-use crate::{session_fork, session_poller, AppProvisioner, AppState};
+use crate::{agent_turn, session_fork, session_poller, AppProvisioner, AppState};
 use rusqlite::Connection;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -183,6 +183,98 @@ pub fn session_agent_state(
     let dir = session_poller::session_state_dir(&session_id)?;
     let idle = session_poller::check_process_alive(&dir) && session_fork::is_idle(&dir);
     Ok(if idle { "idle" } else { "busy" })
+}
+
+/// Whether a process uses the session in a way asking its agent must wait for.
+/// Pair Pilot keeps its session open between turns and hands it over.
+fn session_taken(session_id: &str, pairing: bool) -> bool {
+    let Ok(dir) = session_poller::session_state_dir(session_id) else {
+        return false;
+    };
+    session_poller::check_process_alive(&dir)
+        && (!pairing || session_poller::handoff_state(&dir).open)
+}
+
+fn is_pairing(db: &Connection, tile_id: &str) -> bool {
+    db.query_row(
+        "SELECT tile_type = 'pair_pilot' FROM tiles WHERE id = ?1",
+        [tile_id],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
+/// As [`session_agent_state`], for a Pipeline or Pairing tile: `stopped` when
+/// its agent can be asked with [`run_agent_ask`].
+#[tauri::command(async)]
+pub fn headless_agent_state(
+    state: State<'_, AppState>,
+    tile_id: String,
+) -> Result<&'static str, String> {
+    with(&state, |db| {
+        let pairing = is_pairing(db, &tile_id);
+        agent_turn::state(db, &tile_id, &|session| session_taken(session, pairing))
+    })
+}
+
+/// Asks a Pipeline or Pairing agent in one headless turn on its session.
+/// Returns once the turn has started; in use after all, the request waits.
+#[tauri::command]
+pub async fn run_agent_ask(app: AppHandle, id: String) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let sessions = session_fork::sessions_root()?;
+    let (turn, tile_id, pairing) = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let tile_id = handoff::get_ask(&db, &id)?.tile_id.unwrap_or_default();
+        let pairing = is_pairing(&db, &tile_id);
+        let taken = |session: &str| session_taken(session, pairing);
+        let turn = agent_turn::claim(&db, &id, &sessions, &taken)?;
+        (turn, tile_id, pairing)
+    };
+    let Some(turn) = turn else { return Ok(()) };
+    if pairing {
+        // Held already, so no message can open it again meanwhile.
+        if let Some(pair) = app.try_state::<crate::pair_pilot::PairPilotState>() {
+            pair.engine.release(&tile_id).await;
+        }
+        if session_taken(&turn.session, false) {
+            return Err(
+                "Another process still has its session open. Close it and try again.".into(),
+            );
+        }
+    }
+    let caller = format!("ask-{id}");
+    #[allow(unused_mut)]
+    let mut env = vec![
+        ("WORKSTREAMS_ACTIVE_WS".to_string(), turn.workstream.clone()),
+        ("WORKSTREAMS_ACTIVE_TILE".to_string(), caller.clone()),
+        (
+            crate::agent_registry::TOKEN_ENV_VAR.to_string(),
+            state.agent_identities.issue(&caller, &turn.workstream),
+        ),
+    ];
+    #[cfg(unix)]
+    env.push((
+        crate::agent_socket::SOCKET_ENV_VAR.to_string(),
+        crate::agent_socket::resolve_socket_path()
+            .to_string_lossy()
+            .into_owned(),
+    ));
+    let _ = app.emit("agent-asks", ());
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        agent_turn::run(
+            &state.db,
+            &crate::periodic_runner::SystemLauncher,
+            &crate::periodic_runner::SystemClock,
+            turn,
+            env,
+        );
+        state.agent_identities.forget_tile(&caller);
+        let _ = app.emit("agent-asks", ());
+    });
+    Ok(())
 }
 
 /// How long a large conversation may take to open.

@@ -24,7 +24,7 @@ pub const NEEDS_INPUT_MARKER: &str = "NEEDS INPUT:";
 /// Appended to every run's prompt; the same text as `NEEDS_INPUT_INSTRUCTION`
 /// in `src/domain/periodic-schedules.ts`.
 pub const NEEDS_INPUT_INSTRUCTION: &str = "(From Workstreams: this run is unattended and nobody can answer you during it. If you need a decision or information from the user before you can go on, do not guess: stop, and begin your final reply with NEEDS INPUT: followed by your question.)";
-const DEFAULT_COMMAND: &str = "agency copilot --yolo";
+pub const DEFAULT_COMMAND: &str = "agency copilot --yolo";
 const STDERR_TAIL: usize = 4000;
 
 /// What a run sends: the prompt, then the needs-input instruction.

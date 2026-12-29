@@ -57,6 +57,10 @@ newest first, up to 2,000 words, with the command to read the rest. Agents write
 only when asked, or through what you keep when finishing: every later agent
 reads the log, so its quality matters more than its size.
 
+What a finished workstream achieved is an entry too, "Finished: …" *(added
+2026-12-29; it was only shown beside the archived workstream, where no later
+agent saw it)*.
+
 ### One way to start a workstream
 
 `handoff.rs` serves the dialog, the one box *(since removed from the sidebar:
@@ -86,6 +90,18 @@ worktree something was changed in meanwhile: it is kept, and you are told.
   over 400 words is sent back. On start, `recover` sends again what wasn't surely
   typed, and fails what a closed app left
   half-way, so it can be tried again.
+- **Pipeline and Pairing agents are asked in a turn of their own** *(added
+  2026-12-29; until then only a Conversation's agent was found, and Finish
+  opened an empty form for the others without saying why)*. They have no
+  terminal to type into, so `agent_turn.rs` runs one headless turn on the
+  workstream's session, as a pipeline step does, and the mode stays as it is.
+  Meanwhile the session is *held*: a pipeline step, a pairing message or a mode
+  switch can't put a second process on it, and Pair Pilot's own is released
+  first. The turn may run only the `workstreams` command, whatever the
+  configured one allows: nobody watches it, and a review's session holds the
+  PR's text ([ADR 069](069-pair-pilot-pr-review.md)). A turn that ends without an answer fails its request with the reason;
+  a Finish can then be tried again or written by hand. Archiving stops the
+  turn, and a request cut off by closing the app is asked again.
 - **Parent and child lead to each other**, in the workstream's menu, on the topic
   page and in `ws.get`.
 - **The child can read its parent's conversation** with `ws.parent`, read-only,
@@ -127,8 +143,8 @@ first one, so a phone app from before topics keeps working.
   which can collide with someone already there. Choose a worktree in the dialog.
 - `ws.branch_off` can create a topic, which ADR 027 kept for people. The `ws`
   skill limits it to when you ask.
-- From Pair Pilot, switch the tile to a Copilot session first
-  ([ADR 053](053-pair-pilot-session-switch.md)).
+- A pipeline step due while its agent answers a request is skipped, or pauses
+  its run, as when another tile has the session.
 - Topics can't be nested, and there is no "what needs you" screen yet.
 
 ## Alternatives considered

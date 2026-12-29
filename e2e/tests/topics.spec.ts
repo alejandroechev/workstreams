@@ -302,12 +302,44 @@ test("AT-18: Finish keeps what you choose, and cancelling keeps nothing", async 
   await expect(item(page, "Flights")).toHaveCount(0);
   await menu(page, "Madrid 2027", "action-open-topic");
   const topic = page.getByTestId("topic-page");
+  await expect(topic.getByTestId("topic-log")).toContainText("Finished: Booked");
   await expect(topic.getByTestId("topic-log")).toContainText("Book by January");
   await expect(topic.getByTestId("topic-log")).toContainText("Flights");
   await expect(topic).not.toContainText("Checked four sites");
   await expect(topic.getByTestId("topic-links")).toContainText("Tracker");
   await expect(topic.getByTestId("topic-archived")).toContainText("Flights · Booked");
 });
+
+for (const [label, mode] of [
+  ["Pipeline", "pipeline"],
+  ["Pairing", "pairing"],
+] as const) {
+  test(`Finish asks the agent of a ${label} workstream, without changing its mode`, async ({ page }) => {
+    await page.evaluate(async (mode) => {
+      const backend = (window as unknown as AppWindow).__WS_BACKEND__;
+      const ws = (await backend.listWorkstreams()).find((w) => w.name === "Editor")!;
+      const [tile] = await backend.listTiles(ws.id);
+      await backend.setWorkstreamMode(ws.id, tile.id, mode, "{}");
+      backend.memoryTopics.busySessions.add("s-editor");
+    }, mode);
+    await menu(page, "Editor", "action-finish");
+    const ask = page.locator('[data-kind="finish"]');
+    await expect(ask).toContainText("Goes out when its agent finishes its turn");
+    await expect(page.getByTestId("finish-dialog")).toHaveCount(0);
+    await page.evaluate(() => (window as unknown as AppWindow).__WS_BACKEND__.memoryTopics.busySessions.clear());
+    const asked = () => page.evaluate(() => (window as unknown as AppWindow).__WS_BACKEND__.memoryTopics.headlessTurns);
+    await expect.poll(asked).toEqual([expect.objectContaining({ sessionId: "s-editor", prompt: expect.stringContaining("finishing this workstream") })]);
+    // It ends without answering: said, and you can still write it yourself.
+    await page.evaluate(() => {
+      const topics = (window as unknown as AppWindow).__WS_BACKEND__.memoryTopics;
+      topics.fail(topics.listAsks()[0].id, "Its agent ended its turn without answering.");
+    });
+    await expect(ask).toContainText("without answering");
+    await page.getByText("Write it yourself").click();
+    await expect(page.getByTestId("finish-note")).toContainText("without answering");
+    await page.getByTestId("finish-cancel").click();
+  });
+}
 
 test("AT-19: archived topics leave every list, log or not; an archived workstream of an active topic reopens from its page", async ({ page }) => {
   await page.evaluate(async () => {

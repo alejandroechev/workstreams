@@ -56,7 +56,7 @@ import {
   supportsWsl,
   terminalTileLabel,
 } from "./domain/platform";
-import { CONVERSATION_NOTE, MODE_LABELS, modeOfTile, SwitchRefused, switchMode, type SwitchResult } from "./domain/session-switch";
+import { CONVERSATION_NOTE, MODE_LABELS, modeOfTile, pairActivity, SwitchRefused, switchMode, type SwitchResult } from "./domain/session-switch";
 import { pairRunning, runningWorkstreams } from "./domain/pair-pilot/running";
 import {
   applyWorktreeEvent,
@@ -68,7 +68,7 @@ import {
 } from "./domain/worktree-provisioning";
 import { useBackend } from "./backend/context";
 import { decideUnarchive, isArchived } from "./domain/topics";
-import type { AgentAsk, FinishProposal, StartedWorkstream, StartOptions } from "./domain/start-workstream";
+import { agentTile, type AgentAsk, type FinishProposal, type StartedWorkstream, type StartOptions } from "./domain/start-workstream";
 import { useAgentAsks, useTopics } from "./topics/useTopics";
 import { StartDialog } from "./topics/StartDialog";
 import { FinishDialog } from "./topics/FinishDialog";
@@ -86,6 +86,8 @@ import { postTileNotice } from "./domain/tile-notices";
 import { relinkTile } from "./companion/relink";
 import { homeDir } from "@tauri-apps/api/path";
 import { openUrl } from "@tauri-apps/plugin-opener";
+
+const NOTHING_PROPOSED: FinishProposal = { outcome: "", entries: [], links: [] };
 
 
 const destroyMainWindow = () => getCurrentWindow().destroy();
@@ -381,7 +383,7 @@ export default function App() {
   const [movingWs, setMovingWs] = useState<Workstream | null>(null);
   const [editingTags, setEditingTags] = useState(false);
   /** What a workstream leaves behind, once its agent proposed it (or without one). */
-  const [finishing, setFinishing] = useState<{ ws: Workstream; isWorktree: boolean; proposal: FinishProposal; askId: string | null } | null>(null);
+  const [finishing, setFinishing] = useState<{ ws: Workstream; isWorktree: boolean; proposal: FinishProposal; note?: string; askId: string | null } | null>(null);
   const [changeWorktreeTarget, setChangeWorktreeTarget] =
     useState<Workstream | null>(null);
   /** Pending archive awaiting the confirm dialog (offers worktree delete). */
@@ -1483,13 +1485,9 @@ export default function App() {
     }).catch((e) => console.error("Failed to resume starting workstreams:", e));
   }, [workstreams, topicsPort, mountWorkstream]);
 
-  /** A workstream's Copilot tile that has a conversation, preferring `tileId`. */
+  /** A workstream's agent, whatever its mode, or the one of `tileId`. */
   const sessionTileOf = useCallback(async (wsId: string, tileId?: string | null) => {
-    const sessions = (await backend.listTiles(wsId)).filter((t) => t.tile_type === "copilot_session").map((tile) => {
-      const config = JSON.parse(tile.config_json || "{}") as { copilot_session_id?: string; resume_by_id?: string; cwd?: string };
-      return { tile, cwd: config.cwd, sessionId: config.copilot_session_id || config.resume_by_id || null };
-    });
-    return tileId ? sessions.find((s) => s.tile.id === tileId) ?? null : sessions.find((s) => s.sessionId) ?? null;
+    return agentTile(await backend.listTiles(wsId), tileId);
   }, [backend]);
 
   /** Tiles found without a process at the last look. */
@@ -1497,6 +1495,7 @@ export default function App() {
   const agentAsks = useAgentAsks(topicsPort, {
     async stateOf(ask) {
       const found = await sessionTileOf(ask.workstreamId, ask.tileId);
+      if (found && !found.terminal) return pairActivity.busy(found.tile.id) ? "busy" : topicsPort.headlessState(found.tile.id);
       if (!found || !spawnedPtys.current.has(found.tile.id)) return "stopped";
       const id = found.tile.id;
       const state = found.sessionId ? await topicsPort.agentState(id, found.sessionId) : "busy";
@@ -1538,6 +1537,7 @@ export default function App() {
     async startWith(ask) {
       const found = await sessionTileOf(ask.workstreamId, ask.tileId);
       if (!found) throw new Error("The session it was meant for is no longer open here.");
+      if (!found.terminal) return topicsPort.runAsk(ask.id);
       // Opened meanwhile: it is asked like any running session.
       if (spawnedPtys.current.has(found.tile.id)) return;
       // Taken before anything is awaited, so opening the workstream now can't
@@ -1558,7 +1558,7 @@ export default function App() {
     const ws = workstreamsRef.current.find((w) => w.id === wsId);
     const found = await sessionTileOf(wsId, tileId);
     if (!ws || !found?.sessionId) {
-      window.alert("This workstream has no Copilot conversation to start from yet. From Pair Pilot, switch the tile to a Copilot session first.");
+      window.alert("This workstream has no Copilot conversation to start from yet.");
       return;
     }
     setStartDialog({ topicId: ws.topic_id, parent: { workstreamId: wsId, tileId: found.tile.id, name: ws.name } });
@@ -1606,13 +1606,15 @@ export default function App() {
     if (!ws) return;
     const found = await sessionTileOf(wsId);
     // No agent to ask: you can still write what to keep yourself.
-    if (!found) { setFinishing({ ws, isWorktree: await detectWorktree(ws), proposal: { outcome: "", entries: [], links: [] }, askId: null }); return; }
+    if (!found) { setFinishing({ ws, isWorktree: await detectWorktree(ws), proposal: NOTHING_PROPOSED, note: "This workstream has no Copilot conversation to ask, so write what to keep yourself.", askId: null }); return; }
     await topicsPort.askToFinish(wsId, found.tile.id).catch((e: unknown) => window.alert(e instanceof Error ? e.message : String(e)));
     await refreshAsks();
   };
   const reviewFinish = async (ask: AgentAsk) => {
     const ws = workstreams.find((w) => w.id === ask.workstreamId);
-    if (ws && ask.data.proposal) setFinishing({ ws, isWorktree: await detectWorktree(ws), proposal: ask.data.proposal, askId: ask.id });
+    if (!ws) return;
+    const note = ask.status === "failed" ? `${ask.error ?? "Its agent didn't answer."} Write what to keep yourself.` : undefined;
+    setFinishing({ ws, isWorktree: await detectWorktree(ws), proposal: ask.data.proposal ?? NOTHING_PROPOSED, note, askId: ask.id });
   };
 
   const moveWorkstream = useCallback(async (wsId: string, to: { topicId: string } | { newTopic: string }) => {
@@ -2785,6 +2787,7 @@ export default function App() {
           workstreamName={finishing.ws.name}
           topicName={topics.find((t) => t.id === finishing.ws.topic_id)?.name ?? finishing.ws.name}
           proposal={finishing.proposal}
+          note={finishing.note}
           isWorktree={finishing.isWorktree}
           onSave={async (kept, deleteWorktree) => {
             await topicsPort.finish(finishing.ws.id, kept);

@@ -2,6 +2,7 @@
 mod agent_cli;
 pub mod agent_protocol;
 pub mod agent_registry;
+mod agent_turn;
 pub mod pr_inbox;
 mod pr_review;
 mod pr_review_run;
@@ -6720,11 +6721,7 @@ pub fn run() {
                                 .unwrap_or_default()
                         }),
                         // Never two processes on one session (ADR 053).
-                        busy: Arc::new(|session_id| {
-                            session_poller::session_state_dir(session_id)
-                                .map(|dir| session_poller::check_process_alive(&dir))
-                                .unwrap_or(false)
-                        }),
+                        busy: Arc::new(agent_turn::session_busy),
                         // An ADO pipeline watch's triage runs in its thread's worktree.
                         prepare: Arc::new(ado_monitor::prepare_turn),
                     },
@@ -6890,6 +6887,8 @@ pub fn run() {
             topic_commands::start_workstream,
             topic_commands::start_without_brief,
             topic_commands::session_agent_state,
+            topic_commands::headless_agent_state,
+            topic_commands::run_agent_ask,
             topic_commands::fail_agent_ask,
             update_workstream,
             set_workstream_loaded,

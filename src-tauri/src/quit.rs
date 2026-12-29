@@ -87,6 +87,7 @@ fn stop_everything(app: &AppHandle) {
                 runtime.kill_all(PART);
             }
         });
+        scope.spawn(crate::agent_turn::stop_all);
         // Nothing new starts, every generation is cancelled, and their
         // workers get a moment to remove their run folders (ADR 048).
         scope.spawn(|| crate::diagram_image::jobs().shutdown(PART));
