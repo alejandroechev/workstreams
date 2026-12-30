@@ -1,4 +1,6 @@
-import { CheckCircleIcon, ExclamationTriangleIcon } from "@heroicons/react/24/outline";
+import { useState } from "react";
+import { CheckCircleIcon, ClipboardDocumentIcon, ExclamationTriangleIcon } from "@heroicons/react/24/outline";
+import { writeTextToClipboard } from "../../domain/clipboard";
 import { EVENT_SOURCE_LABELS, eventSubject, mainInput, type TemplateEntry, type TemplateInput } from "../../domain/pipelines";
 import { chooseTemplate, whenChoices, WHEN_LABELS, type PipelineSetup } from "../../domain/pipeline-setup";
 import { inputStyle } from "../../schedules/styles";
@@ -47,10 +49,11 @@ export function PipelineSetupForm({ templates, value, onChange, startFrom = fals
         <select data-testid="pipeline-template" value={value.templateId}
           onChange={(e) => onChange(chooseTemplate(value, templates, e.target.value))} style={inputStyle}>
           {templates.filter((t) => t.template && t.errors.length === 0).map((t) => (
-            <option key={t.id} value={t.id}>{t.name}{t.builtin ? " (built-in)" : ""}</option>
+            <option key={t.id} value={t.id}>{t.name} · {t.id}{t.builtin ? " (built-in)" : ""}</option>
           ))}
         </select>
       </label>
+      {entry && <TemplateId key={entry.id} id={entry.id} />}
       {template?.description && <div style={{ fontSize: 11, color: "#7f849c" }}>{template.description}</div>}
       {entry?.path && !entry.builtin && onOpenFile && (
         <button type="button" data-testid="pipeline-template-open" onClick={() => onOpenFile(entry.path!)} style={linkStyle}>Edit {entry.path}</button>
@@ -125,6 +128,20 @@ export function PipelineSetupForm({ templates, value, onChange, startFrom = fals
           , batched while a run goes or it is in another mode.
         </div>
       )}
+    </div>
+  );
+}
+
+/** What an agent's prompt calls the template (`template=<id>`), to copy. */
+function TemplateId({ id }: { id: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 11, color: "#7f849c" }}>
+      Id for agents: <code data-testid="pipeline-template-id" style={{ color: "#cdd6f4", userSelect: "text" }}>{id}</code>
+      <button type="button" data-testid="pipeline-template-copy-id" title="Copy the id" aria-label="Copy the id"
+        onClick={() => void writeTextToClipboard(id).then(() => setCopied(true)).catch(() => {})} style={{ ...linkStyle, display: "inline-flex", gap: 3, alignItems: "center" }}>
+        <ClipboardDocumentIcon style={{ width: 13, height: 13 }} />{copied && "Copied"}
+      </button>
     </div>
   );
 }

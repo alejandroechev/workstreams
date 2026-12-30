@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { PipelineSetupForm } from "../PipelineSetupForm";
 import { BUILTIN_TEMPLATES, type TemplateEntry } from "../../../domain/pipelines";
 import { defaultSetup } from "../../../domain/pipeline-setup";
@@ -36,6 +36,18 @@ describe("PipelineSetupForm", () => {
 });
 
 describe("PipelineSetupForm template files", () => {
+  it("shows each template's id, and copies the chosen one's", async () => {
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    render(<PipelineSetupForm templates={templates} value={{ ...defaultSetup(), templateId: "feature" }} onChange={vi.fn()} />);
+    expect(within(screen.getByTestId("pipeline-template")).getAllByRole("option").map((o) => o.textContent).slice(0, 2)).toEqual(["One task · one-task (built-in)", "Feature · feature (built-in)"]);
+    expect(screen.getByTestId("pipeline-template-id").textContent).toBe("feature");
+    fireEvent.click(screen.getByTestId("pipeline-template-copy-id"));
+    expect(await screen.findByText("Copied")).toBeTruthy();
+    expect(writeText).toHaveBeenCalledWith("feature");
+    vi.unstubAllGlobals();
+  });
+
   it("opens a template file, and a broken one, in the editor", () => {
     const onOpenFile = vi.fn();
     const mine: TemplateEntry = { id: "digest", name: "Digest", builtin: false, path: "/h/.workstreams/pipelines/digest.yaml", template: { ...BUILTIN_TEMPLATES[0], id: "digest", name: "Digest" }, errors: [] };

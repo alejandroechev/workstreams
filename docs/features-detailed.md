@@ -752,7 +752,9 @@ Implement, Review, Validate, then Before ship, with the Grill and Acceptance
 gates on and the Plan gate off) are built in. Your own are YAML files in
 `~/.workstreams/pipelines/<id>.yaml`; the template list shows invalid ones
 with their errors and an **Edit** link that opens the file in the Repo
-Explorer. `workstreams pipeline validate <file>`
+Explorer. The list shows each template's id, and a button copies the chosen
+one's: it is what you tell an agent to start a workstream with.
+`workstreams pipeline validate <file>`
 checks a file, and the `create-pipeline` skill writes one from a description.
 A step's `skill` makes its prompt open with "Use the <skill> skill for this
 step", unless the prompt already names it.
