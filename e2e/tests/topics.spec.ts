@@ -108,6 +108,14 @@ test("AT-4: tags narrow the list, and nothing says lane", async ({ page }) => {
   await expect(page.getByTestId("start-topic")).not.toContainText(lane);
 });
 
+test("the + on a topic's header starts a workstream in that topic", async ({ page }) => {
+  await topicRow(page, "Madrid 2027").getByRole("button", { name: "New workstream in Madrid 2027" }).click();
+  await expect(page.getByTestId("start-topic").locator("option:checked")).toHaveText("Madrid 2027");
+  await page.getByTestId("start-goal").fill("Plan day trips");
+  await page.getByTestId("start-submit").click();
+  await expect(topicRow(page, "Madrid 2027").getByTestId("workstream-item")).toHaveCount(2);
+});
+
 test("a topic is renamed on its page, and the sidebar follows", async ({ page }) => {
   await menu(page, "Editor", "action-open-topic");
   await page.getByTestId("topic-rename").click();
@@ -134,6 +142,13 @@ test("AT-5: the topic page shows where things stand, and its default repo is use
   });
   await expect(topic.getByTestId("topic-active")).toContainText("Working");
   await expect(item(page, "Flights").getByTestId("ws-indicator-working")).toBeVisible();
+  await page.evaluate(async () => {
+    const b = (window as unknown as AppWindow).__WS_BACKEND__;
+    const id = (await b.listWorkstreams()).find((w) => w.name === "Flights")!.id;
+    (window as unknown as { __WS_EMIT__: (e: string, p: unknown) => void }).__WS_EMIT__(`workstream-activity-${id}`, "background_task");
+  });
+  await expect(topic.getByTestId("topic-active")).toContainText("Background agent running");
+  await expect(item(page, "Flights").getByTestId("ws-indicator-background")).toBeVisible();
 
   await topic.getByTestId("topic-add-repo").selectOption({ label: "app" });
   await topic.getByTestId("topic-add-repo").selectOption({ label: "Kaksin" });

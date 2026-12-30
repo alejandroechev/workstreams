@@ -64,7 +64,9 @@ agent saw it)*.
 ### One way to start a workstream
 
 `handoff.rs` serves the dialog, the one box *(since removed from the sidebar:
-the `+` and its Start dialog are enough)* and `ws.branch_off` in three steps:
+the `+` and its Start dialog are enough; since 2026-12-30 each topic's header
+has a `+` too, which opens the dialog with that topic chosen)* and
+`ws.branch_off` in three steps:
 *plan* (database locked), *make* the folder, worktree or copy (unlocked, since it
 takes seconds), *record* (locked). A failure undoes what was made, except a
 worktree something was changed in meanwhile: it is kept, and you are told.
@@ -84,7 +86,10 @@ worktree something was changed in meanwhile: it is kept, and you are told.
   CLI writes background agents' events into the same history, marked with an
   `agentId`, and those are left out, here, in where a full fork ends and in
   what `ws.parent` reads (added 2026-12-28; until then a brief waited for every
-  background agent to end). While it waits, its row says why. The agent
+  background agent to end). The session poller tells them apart too *(added
+  2026-12-30)*: the sidebar shows a ring, not the working dot, while only a
+  background agent is at work, and the bell waits for it. While a brief waits,
+  its row says why. The agent
   starts the workstream itself with `ws.branch_off`. Starting without a brief
   claims the same request, so a late brief finds nothing to start. A brief well
   over 400 words is sent back. On start, `recover` sends again what wasn't surely
