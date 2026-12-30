@@ -69,6 +69,9 @@ pub struct TemplateInput {
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<bool>,
+    /// May be left empty; the form asks for the others before it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optional: Option<bool>,
 }
 
 /// A step: a prompt turn or a gate. One struct with the fields of both, so a
@@ -935,6 +938,12 @@ pub fn validate_template(template: &PipelineTemplate) -> Vec<String> {
             }
         }
     }
+    if let Some(main) = template.main_input().filter(|i| i.optional == Some(true)) {
+        problems.push(format!(
+            "inputs.{}: the main input can't be optional.",
+            main.id
+        ));
+    }
     if let Some(trigger) = &template.trigger {
         if !EVENT_SOURCES.contains(&trigger.event.as_str()) {
             problems.push(format!(
@@ -1724,6 +1733,27 @@ mod tests {
         );
         let partial: Limits = serde_json::from_value(serde_json::json!({ "cap24h": 2 })).unwrap();
         assert_eq!(partial.timeout_minutes, 60);
+    }
+
+    #[test]
+    fn an_input_may_be_optional_but_not_the_main_one() {
+        let template = |inputs: serde_json::Value| -> PipelineTemplate {
+            serde_json::from_value(serde_json::json!({
+                "id": "x", "name": "X", "inputs": inputs,
+                "steps": [{ "id": "a", "type": "prompt", "label": "A", "prompt": "Go {{inputs.who}}" }]
+            }))
+            .unwrap()
+        };
+        let who = serde_json::json!({ "id": "who", "label": "Who", "optional": true });
+        assert_eq!(
+            validate_template(&template(serde_json::json!([who]))),
+            ["inputs.who: the main input can't be optional."]
+        );
+        let good = template(serde_json::json!([{ "id": "task", "label": "Task" }, who]));
+        assert_eq!(validate_template(&good), Vec::<String>::new());
+        let config = Config::new(good, [("task".to_string(), "Go".to_string())].into());
+        assert_eq!(validate_config(&config), Vec::<String>::new());
+        assert_eq!(render("[{{inputs.who}}]", &config, None), "[]");
     }
 
     #[test]

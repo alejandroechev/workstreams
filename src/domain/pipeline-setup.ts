@@ -63,7 +63,7 @@ export function withMainInput(setup: PipelineSetup, entries: TemplateEntry[], te
 export function setupProblem(setup: PipelineSetup, entries: TemplateEntry[]): string | null {
   const template = entries.find((e) => e.id === setup.templateId)?.template;
   if (!template) return "Choose a template.";
-  const empty = template.inputs.find((i) => !(setup.inputs[i.id] ?? i.default ?? "").trim());
+  const empty = template.inputs.find((i) => !i.optional && !(setup.inputs[i.id] ?? i.default ?? "").trim());
   if (empty) return `Fill in ${empty.label}.`;
   if (setup.when === "event" && !template.trigger) return "This template doesn't run on events.";
   if (setup.startAt && !template.steps.some((s) => s.id === setup.startAt)) return `The template has no step “${setup.startAt}”.`;

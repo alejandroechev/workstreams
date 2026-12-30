@@ -71,7 +71,7 @@ export function PipelineSetupForm({ templates, value, onChange, startFrom = fals
       )}
       {inputs.map((input) => (
         <label key={input.id} style={label}>
-          {input.label}
+          {input.label}{input.optional && " (optional)"}
           <InputField input={input} value={value.inputs[input.id] ?? input.default ?? ""} projects={projects}
             onChange={(text) => onChange({ ...value, inputs: { ...value.inputs, [input.id]: text } })} />
         </label>

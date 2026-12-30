@@ -53,6 +53,8 @@ export interface TemplateInput {
   kind?: "text" | "project" | "schedule";
   /** Shown as dots, like a password. */
   secret?: boolean;
+  /** May be left empty; the others are asked for before it starts. */
+  optional?: boolean;
 }
 
 /** When a prompt step posts its answer: always, never, or when it starts with a marker. */
@@ -420,6 +422,8 @@ export function validateTemplate(template: PipelineTemplate): string[] {
       if (input.default !== undefined && !input.options.some((o) => o.value === input.default)) problems.push(`inputs.${input.id}: the default isn't one of its options.`);
     }
   }
+  const main = mainInput({ ...template, inputs: template.inputs ?? [] });
+  if (main?.optional) problems.push(`inputs.${main.id}: the main input can't be optional.`);
   if (template.trigger) {
     if (!(EVENT_SOURCES as readonly string[]).includes(template.trigger.event)) problems.push(`trigger: unknown event source “${template.trigger.event}”: ${EVENT_SOURCES.join(", ")}.`);
     if (!template.trigger.subject?.trim()) problems.push("trigger: say what it watches (subject).");

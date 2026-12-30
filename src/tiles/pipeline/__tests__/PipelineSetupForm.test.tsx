@@ -36,6 +36,13 @@ describe("PipelineSetupForm", () => {
 });
 
 describe("PipelineSetupForm template files", () => {
+  it("says which inputs are optional", () => {
+    const template = { ...BUILTIN_TEMPLATES[0], id: "mine", inputs: [{ id: "task", label: "Task" }, { id: "who", label: "Reviewer", optional: true }] };
+    render(<PipelineSetupForm templates={[{ id: "mine", name: "Mine", builtin: false, path: null, template, errors: [] }]} value={{ ...defaultSetup(), templateId: "mine" }} onChange={vi.fn()} />);
+    expect(screen.getByLabelText("Reviewer (optional)")).toBeTruthy();
+    expect(screen.getByLabelText("Task")).toBeTruthy();
+  });
+
   it("shows each template's id, and copies the chosen one's", async () => {
     const writeText = vi.fn(async () => {});
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });

@@ -97,3 +97,12 @@ describe("changing a monitor thread", () => {
     expect(configOf({ ...task, inputs: { prompt: "Another thing" } }, entries, previous).name).toBe("another-thing");
   });
 });
+
+it("an optional input can be left empty; the others can't", () => {
+  const inputs = [{ id: "task", label: "Task" }, { id: "who", label: "Reviewer", optional: true }, { id: "key", label: "Key" }];
+  const template = { ...BUILTIN_TEMPLATES[0], id: "mine", inputs };
+  const entries = [{ id: "mine", name: "Mine", builtin: false, path: null, template, errors: [] }];
+  const setup = (given: Record<string, string>) => ({ ...defaultSetup(given), templateId: "mine" });
+  expect(setupProblem(setup({ task: "Go" }), entries)).toBe("Fill in Key.");
+  expect(setupProblem(setup({ task: "Go", key: "k" }), entries)).toBeNull();
+});

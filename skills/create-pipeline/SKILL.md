@@ -97,7 +97,8 @@ events:                      # optional "after X, do Y" turns
   started by events `{{events}}` and `{{event_count}}`.
 - **Inputs:** `id`, `label`, `main`, `multiline`, `default`, `options` (a list
   of `value` and `label`: a menu), `kind` (`text`, `project`: one of the user's
-  repositories, or `schedule`) and `secret: true` (a key). The first input is
+  repositories, or `schedule`), `secret: true` (a key) and `optional: true` (may
+  be left empty; every other input must be filled, or have a `default`). The first input is
   the main one, which must be filled, unless it says `main: false`.
 - **Template fields:** `topic` (the topic its workstreams go to, made when
   missing) and `phone` (`every`, `finish` or `none`: notices on the phone).

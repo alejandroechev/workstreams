@@ -318,3 +318,9 @@ it("a skill is one skill's name, on a prompt step", () => {
   expect(at({ type: "prompt", prompt: "Go", skill: "use this one" })).toEqual(["steps.a: skill must be one skill's name."]);
   expect(at({ type: "gate", text: "OK?", skill: "cfv" })).toEqual(["steps.a: only a prompt step uses a skill."]);
 });
+
+it("the main input can't be optional", () => {
+  const at = (inputs: object[]) => validateTemplate({ id: "x", name: "X", inputs, steps: [{ id: "a", label: "A", type: "prompt", prompt: "Go" }] } as unknown as PipelineTemplate);
+  expect(at([{ id: "task", label: "Task", optional: true }])).toEqual(["inputs.task: the main input can't be optional."]);
+  expect(at([{ id: "task", label: "Task" }, { id: "who", label: "Who", optional: true }])).toEqual([]);
+});
