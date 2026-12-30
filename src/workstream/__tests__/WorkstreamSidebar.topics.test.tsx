@@ -109,11 +109,11 @@ describe("topics in the sidebar", () => {
   const clock = topic("c", "Clock", { tag_ids: ["g1", "g2"] });
   const list = [mkWs("Flights", { topic_id: "m" }), mkWs("Airbnb", { topic_id: "m" }), mkWs("Clock", { topic_id: "c" })];
   const show = (over: Partial<React.ComponentProps<typeof WorkstreamSidebar>> = {}) => {
-    const handlers = { onSelectWorkstream: vi.fn(), onMoveWorkstream: vi.fn(), onOpenTopic: vi.fn(), onMoveToTopic: vi.fn(), onBranchOff: vi.fn(), onFinishWorkstream: vi.fn() };
+    const handlers = { onSelectWorkstream: vi.fn(), onMoveWorkstream: vi.fn(), onOpenTopic: vi.fn(), onMoveToTopic: vi.fn(), onBranchOff: vi.fn(), onFinishWorkstream: vi.fn(), onCreateWorkstream: vi.fn() };
     render(
       <WorkstreamSidebar
         projects={[]} workstreams={list} topics={[madrid, clock]} tags={tags} loadedWsIds={new Set()} activeWsId={null}
-        onCreateProject={vi.fn()} onImportProject={vi.fn()} onCreateWorkstream={vi.fn()} onArchiveWorkstream={vi.fn()}
+        onCreateProject={vi.fn()} onImportProject={vi.fn()} onArchiveWorkstream={vi.fn()}
         onRenameWorkstream={vi.fn()} onUpdateProject={vi.fn()} onChangeStatus={vi.fn()} {...handlers} {...over}
       />,
     );
@@ -207,8 +207,26 @@ describe("topics in the sidebar", () => {
   });
 
   it("shows on a collapsed topic that one of its agents is waiting", () => {
-    show({ activity: { working: new Set(), finished: new Set(["Flights"]) } });
+    show({ activity: { working: new Set(), background: new Set(), finished: new Set(["Flights"]) } });
     fireEvent.click(screen.getByTestId("ws-topic-toggle-m"));
     expect(within(screen.getByTestId("ws-topic-m")).getByTestId("ws-indicator-bell")).toBeInTheDocument();
+  });
+
+  it("shows a background agent at work, on its row and on its collapsed topic", () => {
+    show({ activity: { working: new Set(), background: new Set(["Flights"]), finished: new Set() } });
+    const madrid = within(screen.getByTestId("ws-topic-m"));
+    expect(madrid.getByTestId("ws-indicator-background")).toHaveAttribute("title", "Background agent running");
+    expect(madrid.queryByTestId("ws-indicator-working")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("ws-topic-toggle-m"));
+    expect(madrid.getByTestId("ws-indicator-background")).toBeInTheDocument();
+  });
+
+  it("starts a workstream in a topic from its header, without folding it", () => {
+    const { onCreateWorkstream } = show();
+    fireEvent.click(screen.getByTestId("ws-topic-new-m"));
+    expect(onCreateWorkstream).toHaveBeenLastCalledWith("m");
+    expect(screen.getByText("Flights")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("new-workstream-button"));
+    expect(onCreateWorkstream).toHaveBeenLastCalledWith();
   });
 });

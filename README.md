@@ -155,7 +155,8 @@ instead of buried behind tabs.
 - **Tiling that adapts to count** — 1 fullscreen, 2 split, 3 focus+stack, 4
   grid, 5+ focus+grid. Your agents stay visible instead of stacking up as tabs.
 - **Copilot sessions, one per workstream** — a linked session with a live
-  activity indicator and a bell when it goes idle. The CLI command is
+  activity indicator (a dot while it works, a ring while only a background agent
+  does) and a bell when it goes idle. The CLI command is
   configurable globally or per repo.
 - **Repo browser that edits in place** — Files / Diff / Log / Hooks / Search.
   The unstaged diff is editable directly, audio, images, PDFs and SQLite files
@@ -178,7 +179,8 @@ instead of buried behind tabs.
 - **New workstream from here** — branch off any session with a short brief its
   agent writes, or a full, independent copy of the conversation. Works from the
   app, or by asking in chat.
-- **One Start dialog** — `+` in the sidebar opens it: a mode, a goal, a topic,
+- **One Start dialog** — `+` in the sidebar opens it, or `+` on a topic to start
+  in that topic: a mode, a goal, a topic,
   and where it works: a new worktree, an **existing worktree** of the
   repository, the repository itself, or its own folder.
 - **A list that stays short** — only work that isn't archived, every workstream

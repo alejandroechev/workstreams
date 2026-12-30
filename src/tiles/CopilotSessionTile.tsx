@@ -283,7 +283,7 @@ export default function CopilotSessionTile({
       // Detect active→idle transition → notify user
       const newActivity = event.payload.activity_status || "idle";
       setTileActivity(tileId, newActivity);
-      const wasActive = ["thinking", "tool_use", "responding"].includes(prevActivityRef.current);
+      const wasActive = ["thinking", "tool_use", "responding", "background_task"].includes(prevActivityRef.current);
       const nowIdle = newActivity === "idle";
       if (wasActive && nowIdle) {
         const cfg = parseCopilotSessionConfig(configJson);

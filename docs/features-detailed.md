@@ -14,19 +14,23 @@ workstream at a different worktree directory (switch existing or create a new
 branch worktree) and respawns affected terminal / Copilot session PTYs in the
 new location.
 
-The row's activity slot shows one of four states:
+The row's activity slot shows one of five states:
 
 - gray hollow square — stopped (workstream hasn't been opened this session)
 - nothing — loaded + idle
 - pulsating blue dot — any linked Copilot session is working
-- bell icon — an agent finished while the workstream was unfocused (clears on focus)
+- pulsating blue ring — the session finished its turn, but a background agent it
+  started is still at work
+- bell icon — an agent finished while the workstream was unfocused (clears on
+  focus); with a background agent still at work, it waits for that one
 
 A workstream allows at most one linked Copilot session; secondary Copilot
 session tiles hide the "🔗 Link" button so only the first tile becomes the
 linked one.
 
 **Starting a workstream.** The sidebar's `+` opens the **Start dialog** — the
-same one as "New workstream from here" and topic pages: a mode (Conversation,
+same one as "New workstream from here", topic pages and the `+` on a topic's
+header, which opens it with that topic chosen: a mode (Conversation,
 Pairing or Pipeline), a goal (the workstream is named from its first words), a
 topic (its own by default) and where it **works in**:
 

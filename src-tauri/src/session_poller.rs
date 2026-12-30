@@ -159,6 +159,7 @@ impl SessionPoller {
 /// Start the background poller thread
 pub fn start_poller(app: AppHandle, poller: Arc<SessionPoller>) {
     std::thread::spawn(move || {
+        let mut activities: HashMap<String, SessionActivity> = HashMap::new();
         loop {
             std::thread::sleep(Duration::from_secs(5));
 
@@ -201,12 +202,17 @@ pub fn start_poller(app: AppHandle, poller: Arc<SessionPoller>) {
                 .filter_map(|(_, _, sid, _)| sid.clone())
                 .collect();
 
+            activities.retain(|sid, _| already_linked.contains(sid));
+
             for (tile_id, session_name, session_id_opt, ws_id_opt) in &watched {
                 // Try events.jsonl approach first if we have a session_id
                 let stats = if let Some(sid) = session_id_opt {
                     let session_dir = home.join(".copilot").join("session-state").join(sid);
                     if session_dir.exists() {
-                        let events_status = read_events_status(&session_dir);
+                        let events_status = activities
+                            .entry(sid.clone())
+                            .or_default()
+                            .refresh(&session_dir);
                         let process_alive = check_process_alive(&session_dir);
                         let db_meta = conn.as_ref().and_then(|c| query_session_meta(c, sid));
 
@@ -262,7 +268,10 @@ pub fn start_poller(app: AppHandle, poller: Arc<SessionPoller>) {
                             );
                             let session_dir =
                                 home.join(".copilot").join("session-state").join(&found_sid);
-                            let events_status = read_events_status(&session_dir);
+                            let events_status = activities
+                                .entry(found_sid.clone())
+                                .or_default()
+                                .refresh(&session_dir);
                             let db_meta = conn
                                 .as_ref()
                                 .and_then(|c| query_session_meta(c, &found_sid));
@@ -390,165 +399,184 @@ pub fn turn_cursor(session_dir: &std::path::Path) -> TurnCursor {
     cursor
 }
 
-/// Whether the latest turn marker in `lines` (oldest first) opened a turn that
-/// nothing has closed yet. With no marker in the window (a turn longer than
-/// the tail), tool or assistant activity means one is open.
-fn turn_is_open(lines: &[String]) -> bool {
-    let mut activity = false;
-    for line in lines.iter().rev() {
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        match event.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-            "assistant.turn_start" => return true,
-            "assistant.turn_end"
-            | "session.task_complete"
-            | "session.shutdown"
-            | "session.error" => return false,
-            t if t.starts_with("tool.") || t.starts_with("assistant.") => activity = true,
-            _ => {}
-        }
-    }
-    activity
-}
-
 struct EventsStatus {
     status: String,
     current_tool: Option<String>,
     last_event_at: Option<String>,
 }
 
-fn read_events_status(session_dir: &std::path::Path) -> EventsStatus {
-    let events_path = session_dir.join("events.jsonl");
-    if !events_path.exists() {
-        return EventsStatus {
-            status: "idle".into(),
-            current_tool: None,
-            last_event_at: None,
-        };
-    }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    /// The background agent whose event it is: the CLI writes those into its
+    /// parent's history too. The session's own have none.
+    agent_id: Option<String>,
+    timestamp: Option<String>,
+    data: Option<SessionEventData>,
+}
 
-    // Read last ~30 lines from events.jsonl (tail read)
-    let lines = tail_file(&events_path, 30);
-    if lines.is_empty() {
-        return EventsStatus {
-            status: "idle".into(),
-            current_tool: None,
-            last_event_at: None,
-        };
-    }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionEventData {
+    tool_name: Option<String>,
+    tool_requests: Option<Vec<ToolRequest>>,
+}
 
-    // Parse events in reverse to find the most recent meaningful state
-    let mut status = "idle".to_string();
-    let mut current_tool: Option<String> = None;
-    let mut last_event_at: Option<String> = None;
-    let has_open_turn = turn_is_open(&lines);
-    let mut has_background = false;
+#[derive(Deserialize)]
+struct ToolRequest {
+    name: Option<String>,
+}
 
-    for line in lines.iter().rev() {
-        let event: serde_json::Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
+/// Where one agent (the session's own, or a background one) is in its turn. A
+/// turn is many `turn_start`/`turn_end` pairs, one per model call; the last is
+/// the one whose message asked for no more tools.
+#[derive(Default)]
+struct AgentTurn {
+    open: bool,
+    wants_tools: bool,
+    doing: &'static str,
+    tool: Option<String>,
+}
 
-        let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let timestamp = event.get("timestamp").and_then(|v| v.as_str());
-
-        if last_event_at.is_none() {
-            last_event_at = timestamp.map(|s| s.to_string());
+impl AgentTurn {
+    fn begun() -> Self {
+        Self {
+            open: true,
+            ..Self::default()
         }
+    }
 
-        match event_type {
-            "tool.execution_start" => {
-                let tool_name = event
-                    .get("data")
-                    .and_then(|d| d.get("toolName"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                status = "tool_use".into();
-                current_tool = tool_name;
-                break;
-            }
-            "tool.execution_complete" => {
-                // Tool finished — agent is thinking about result
-                if has_open_turn {
-                    status = "thinking".into();
-                }
-                break;
-            }
-            "assistant.turn_start" => {
-                status = "thinking".into();
-                break;
-            }
-            "assistant.turn_end" => {
-                status = "idle".into();
-                break;
+    fn take(&mut self, event: SessionEvent) {
+        let (doing, tool) = match event.kind.as_str() {
+            "user.message" | "assistant.turn_start" => {
+                self.open = true;
+                self.wants_tools = false;
+                ("thinking", None)
             }
             "assistant.message" => {
-                let has_tools = event
-                    .get("data")
-                    .and_then(|d| d.get("toolRequests"))
-                    .and_then(|v| v.as_array())
-                    .map(|a| !a.is_empty())
-                    .unwrap_or(false);
-                if has_tools {
-                    // Tool request emitted, about to execute
-                    let tool_name = event
-                        .get("data")
-                        .and_then(|d| d.get("toolRequests"))
-                        .and_then(|v| v.as_array())
-                        .and_then(|a| a.first())
-                        .and_then(|t| t.get("name"))
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-                    status = "tool_use".into();
-                    current_tool = tool_name;
-                } else {
-                    status = "responding".into();
+                self.open = true;
+                let request = event
+                    .data
+                    .and_then(|d| d.tool_requests)
+                    .and_then(|requests| requests.into_iter().next());
+                self.wants_tools = request.is_some();
+                match request {
+                    Some(request) => ("tool_use", request.name),
+                    None => ("responding", None),
                 }
-                break;
             }
-            "user.message" => {
-                status = "thinking".into();
-                break;
+            "tool.execution_start" => ("tool_use", event.data.and_then(|d| d.tool_name)),
+            "tool.execution_complete" if self.open => ("thinking", None),
+            "assistant.turn_end" if self.wants_tools => ("thinking", None),
+            "tool.execution_complete"
+            | "assistant.turn_end"
+            | "abort"
+            | "session.start"
+            | "session.resume"
+            | "session.shutdown"
+            | "session.error"
+            | "session.task_complete" => {
+                self.open = false;
+                ("idle", None)
             }
-            "subagent.started" => {
-                has_background = true;
-                status = "background_task".into();
-                break;
-            }
-            "subagent.completed" => {
-                // Sub-agent done — probably thinking
-                if has_open_turn {
-                    status = "thinking".into();
-                }
-                break;
-            }
-            "session.task_complete" | "session.shutdown" => {
-                status = "idle".into();
-                break;
-            }
-            "session.error" => {
-                status = "idle".into();
-                break;
-            }
-            "hook.start" | "hook.end" => {
-                // Hooks are transient — keep looking
-                continue;
-            }
-            _ => continue,
+            _ => return,
+        };
+        self.doing = doing;
+        self.tool = tool;
+    }
+}
+
+/// What a session's events say its agents are doing. Follows the file: a
+/// history can be hundreds of megabytes and a background agent can write
+/// megabytes of it, so it is read once and then only what was added.
+#[derive(Default)]
+struct SessionActivity {
+    offset: u64,
+    own: AgentTurn,
+    /// The background agents at work.
+    agents: HashMap<String, AgentTurn>,
+    last_event_at: Option<String>,
+}
+
+impl SessionActivity {
+    fn refresh(&mut self, session_dir: &std::path::Path) -> EventsStatus {
+        // An unreadable file leaves what was known.
+        let _ = self.read_added(&session_dir.join("events.jsonl"));
+        let status = match self.own.doing {
+            "" | "idle" if !self.agents.is_empty() => "background_task",
+            "" => "idle",
+            doing => doing,
+        };
+        EventsStatus {
+            status: status.into(),
+            current_tool: self.own.tool.clone(),
+            last_event_at: self.last_event_at.clone(),
         }
     }
 
-    // If we found background activity but main status is idle, show background
-    if has_background && status == "idle" {
-        status = "background_task".into();
+    fn read_added(&mut self, events: &std::path::Path) -> std::io::Result<()> {
+        let mut file = std::fs::File::open(events)?;
+        if file.metadata()?.len() < self.offset {
+            *self = Self::default();
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut reader = std::io::BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = reader.read_until(b'\n', &mut line)?;
+            // One still being written is read whole next time.
+            if line.last() != Some(&b'\n') {
+                return Ok(());
+            }
+            self.offset += read as u64;
+            if let Ok(event) = serde_json::from_slice::<SessionEvent>(&line) {
+                self.take(event);
+            }
+        }
     }
 
-    EventsStatus {
-        status,
-        current_tool,
-        last_event_at,
+    fn take(&mut self, mut event: SessionEvent) {
+        if event.timestamp.is_some() {
+            self.last_event_at = event.timestamp.take();
+        }
+        let agent = event.agent_id.take().filter(|id| !id.is_empty());
+        match (event.kind.as_str(), agent) {
+            ("subagent.started", agent) => {
+                self.agents
+                    .entry(agent.unwrap_or_default())
+                    .or_insert_with(AgentTurn::begun);
+            }
+            ("subagent.completed" | "subagent.failed", agent) => {
+                self.agents.remove(&agent.unwrap_or_default());
+            }
+            (kind, None) => {
+                // They end with the process that ran them.
+                if matches!(
+                    kind,
+                    "session.start" | "session.resume" | "session.shutdown"
+                ) {
+                    self.agents.clear();
+                }
+                self.own.take(event);
+            }
+            (kind, Some(id)) => {
+                // One sent a follow-up starts again without a `subagent.started`.
+                if matches!(kind, "user.message" | "assistant.turn_start") {
+                    self.agents
+                        .entry(id.clone())
+                        .or_insert_with(AgentTurn::begun);
+                }
+                if let Some(turn) = self.agents.get_mut(&id) {
+                    turn.take(event);
+                    if turn.doing == "idle" {
+                        self.agents.remove(&id);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -979,6 +1007,10 @@ mod tests {
         std::fs::remove_dir_all(&tmp).ok();
     }
 
+    fn read_events_status(session_dir: &std::path::Path) -> EventsStatus {
+        SessionActivity::default().refresh(session_dir)
+    }
+
     fn events_status_of(label: &str, lines: &[&str]) -> EventsStatus {
         let tmp = std::env::temp_dir().join(format!("ws_events_{label}_{}", std::process::id()));
         std::fs::create_dir_all(&tmp).ok();
@@ -1167,6 +1199,117 @@ mod tests {
         drop(f);
         let status = read_events_status(&tmp);
         assert_eq!(status.status, "background_task");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    const OWN_TURN_DONE: [&str; 3] = [
+        r#"{"type":"assistant.turn_start"}"#,
+        r#"{"type":"assistant.message","data":{"content":"Started it"}}"#,
+        r#"{"type":"assistant.turn_end"}"#,
+    ];
+
+    fn status_after(label: &str, more: &[&str]) -> String {
+        events_status_of(label, &[&OWN_TURN_DONE[..], more].concat()).status
+    }
+
+    #[test]
+    fn a_background_agent_at_work_after_the_turn_is_a_background_task_until_it_completes() {
+        let started = r#"{"type":"subagent.started","data":{},"agentId":"a1"}"#;
+        let tool = r#"{"type":"tool.execution_start","data":{"toolName":"bash"},"agentId":"a1"}"#;
+        let asks = r#"{"type":"assistant.message","data":{"toolRequests":[{}]},"agentId":"a1"}"#;
+        let turn_end = r#"{"type":"assistant.turn_end","data":{},"agentId":"a1"}"#;
+        let completed = r#"{"type":"subagent.completed","data":{},"agentId":"a1"}"#;
+        let other = r#"{"type":"subagent.started","data":{},"agentId":"a2"}"#;
+        let status = events_status_of("bg_tool", &[&OWN_TURN_DONE[..], &[started, tool]].concat());
+        assert_eq!(status.status, "background_task");
+        assert_eq!(status.current_tool, None, "the tool is the agent's");
+        assert_eq!(
+            status_after("bg_between_calls", &[started, asks, turn_end]),
+            "background_task"
+        );
+        assert_eq!(status_after("bg_done", &[started, tool, completed]), "idle");
+        assert_eq!(
+            status_after("bg_other", &[started, other, completed]),
+            "background_task"
+        );
+    }
+
+    #[test]
+    fn a_background_agent_sent_a_follow_up_is_at_work_again_until_its_turn_ends() {
+        let done = [
+            r#"{"type":"subagent.started","data":{},"agentId":"a1"}"#,
+            r#"{"type":"subagent.completed","data":{},"agentId":"a1"}"#,
+            r#"{"type":"user.message","data":{},"agentId":"a1"}"#,
+        ];
+        assert_eq!(status_after("bg_woken", &done), "background_task");
+        let answered = [
+            r#"{"type":"assistant.message","data":{"content":"Done"},"agentId":"a1"}"#,
+            r#"{"type":"assistant.turn_end","data":{},"agentId":"a1"}"#,
+        ];
+        assert_eq!(
+            status_after("bg_answered", &[&done[..], &answered].concat()),
+            "idle"
+        );
+    }
+
+    #[test]
+    fn the_sessions_own_turn_shows_over_its_background_agents() {
+        let status = events_status_of(
+            "own_over_bg",
+            &[
+                r#"{"type":"assistant.turn_start"}"#,
+                r#"{"type":"tool.execution_start","data":{"toolName":"task"}}"#,
+                r#"{"type":"subagent.started","data":{},"agentId":"a1"}"#,
+                r#"{"type":"tool.execution_start","data":{"toolName":"bash"},"agentId":"a1"}"#,
+                r#"{"type":"assistant.turn_end","data":{},"agentId":"a1"}"#,
+            ],
+        );
+        assert_eq!(status.status, "tool_use");
+        assert_eq!(status.current_tool.as_deref(), Some("task"));
+    }
+
+    #[test]
+    fn a_restarted_process_has_no_background_agents_left() {
+        let started = r#"{"type":"subagent.started","data":{},"agentId":"a1"}"#;
+        for ended in ["session.shutdown", "session.resume"] {
+            let event = format!(r#"{{"type":"{ended}","data":{{}}}}"#);
+            assert_eq!(status_after(ended, &[started, &event]), "idle");
+        }
+    }
+
+    #[test]
+    fn a_background_agent_is_seen_behind_a_long_stretch_of_its_own_output() {
+        let output = format!(
+            r#"{{"type":"tool.execution_complete","data":{{"result":"{}"}},"agentId":"a1"}}"#,
+            "x".repeat(2000)
+        );
+        let mut events = vec![r#"{"type":"subagent.started","data":{},"agentId":"a1"}"#];
+        events.extend(std::iter::repeat_n(output.as_str(), 60));
+        assert_eq!(status_after("bg_long", &events), "background_task");
+    }
+
+    #[test]
+    fn an_activity_follows_what_is_added_and_starts_over_when_the_file_is_replaced() {
+        let tmp = std::env::temp_dir().join(format!("ws_follow_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).ok();
+        let path = tmp.join("events.jsonl");
+        let mut activity = SessionActivity::default();
+        std::fs::write(&path, "{\"type\":\"user.message\"}\n{\"type\":\"assis").unwrap();
+        assert_eq!(activity.refresh(&tmp).status, "thinking");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(file, "tant.turn_end\"}}").unwrap();
+        assert_eq!(
+            activity.refresh(&tmp).status,
+            "idle",
+            "a line cut in half is read whole"
+        );
+        writeln!(file, r#"{{"type":"subagent.started","agentId":"a1"}}"#).unwrap();
+        assert_eq!(activity.refresh(&tmp).status, "background_task");
+        std::fs::write(&path, "{\"type\":\"assistant.message\"}\n").unwrap();
+        assert_eq!(activity.refresh(&tmp).status, "responding");
         std::fs::remove_dir_all(&tmp).ok();
     }
 

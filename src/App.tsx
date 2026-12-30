@@ -2364,7 +2364,7 @@ export default function App() {
         onCreateProject={() => setShowRepoCreate(true)}
         openRepositories={showReposSignal}
         onImportProject={() => setShowProjectCreate(true)}
-        onCreateWorkstream={() => setStartDialog({ topicId: "" })}
+        onCreateWorkstream={(topicId = "") => setStartDialog({ topicId })}
         onArchiveWorkstream={handleArchiveWorkstream}
         onCloseWorkstream={handleCloseWorkstream}
         onRenameWorkstream={handleRenameWorkstream}
@@ -2434,6 +2434,7 @@ export default function App() {
               statusOf={(ws) =>
                 ws.status === "creating" ? "Being created" : ws.status === "create_failed" ? "Couldn't be created"
                   : activity.finished.has(ws.id) ? "Waiting for you" : activity.working.has(ws.id) || pipelineState.running.has(ws.id) ? "Working"
+                    : activity.background.has(ws.id) ? "Background agent running"
                     : pairWorkstreams.running.has(ws.id) ? "Pairing" : loadedWsIds.has(ws.id) ? "Idle" : "Stopped"}
               port={topicsPort}
               onChanged={() => void refreshTopics()}

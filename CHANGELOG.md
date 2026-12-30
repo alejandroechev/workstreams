@@ -35,9 +35,14 @@ for any release is attached to its
   Previously every worktree was created with `git worktree add -b`, which fails
   outright on an existing branch, so making a workstream for a colleague's PR
   branch was impossible.
+- A session with a background agent at work no longer flickers between working and
+  idle in the sidebar.
 
 ### Added
 
+- The sidebar shows a pulsating **ring** while a session has finished its turn but
+  a background agent it started is still at work. The bell waits for that agent.
+- Each topic in the sidebar has a **+** that starts a workstream in that topic.
 - **Work lanes** group related workstreams into collapsible folders in the
   sidebar — one lane per workstream, optional, and independent of which repo it
   belongs to. Drag a workstream onto a lane to file it, or onto "No lane" to

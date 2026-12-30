@@ -1,14 +1,24 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type { Workstream } from "../domain/types";
 
-const ACTIVE = new Set(["thinking", "tool_use", "responding", "background_task"]);
+const ACTIVE = new Set(["thinking", "tool_use", "responding"]);
 
 export interface WorkstreamActivity {
-  /** Workstreams with an agent at work. */
+  /** Workstreams whose session is in a turn of its own. */
   working: ReadonlySet<string>;
-  /** Ones whose agent finished while you were elsewhere. */
+  /** Ones whose session finished its turn, with a background agent it started still at work. */
+  background: ReadonlySet<string>;
+  /** Ones whose agent finished while you were elsewhere, background agents included. */
   finished: ReadonlySet<string>;
+}
+
+function withMember(set: ReadonlySet<string>, id: string, member: boolean): ReadonlySet<string> {
+  if (set.has(id) === member) return set;
+  const next = new Set(set);
+  if (member) next.add(id);
+  else next.delete(id);
+  return next;
 }
 
 /**
@@ -18,22 +28,18 @@ export interface WorkstreamActivity {
  */
 export function useWorkstreamActivity(workstreams: readonly Pick<Workstream, "id">[], activeWsId: string | null): WorkstreamActivity {
   const [working, setWorking] = useState<ReadonlySet<string>>(new Set());
-  const [finished, setFinished] = useState<ReadonlySet<string>>(new Set());
+  const [background, setBackground] = useState<ReadonlySet<string>>(new Set());
+  const [rung, setRung] = useState<ReadonlySet<string>>(new Set());
   const previous = useRef<Record<string, string>>({});
   const activeRef = useRef(activeWsId);
   useEffect(() => { activeRef.current = activeWsId; }, [activeWsId]);
 
-  const ring = (id: string) => setFinished((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
+  const ring = (id: string) => setRung((prev) => withMember(prev, id, true));
 
   // Focusing a workstream answers its bell.
   useEffect(() => {
     if (!activeWsId) return;
-    setFinished((prev) => {
-      if (!prev.has(activeWsId)) return prev;
-      const next = new Set(prev);
-      next.delete(activeWsId);
-      return next;
-    });
+    setRung((prev) => withMember(prev, activeWsId, false));
   }, [activeWsId]);
 
   // Two triggers coexist: the terminal's BEL fires at once, and the poller's
@@ -55,17 +61,15 @@ export function useWorkstreamActivity(workstreams: readonly Pick<Workstream, "id
         const status = event.payload;
         const before = previous.current[id];
         previous.current[id] = status;
-        setWorking((prev) => {
-          if (prev.has(id) === ACTIVE.has(status)) return prev;
-          const next = new Set(prev);
-          if (ACTIVE.has(status)) next.add(id);
-          else next.delete(id);
-          return next;
-        });
-        if (status === "idle" && ["thinking", "tool_use", "responding"].includes(before) && id !== activeRef.current) ring(id);
+        setWorking((prev) => withMember(prev, id, ACTIVE.has(status)));
+        setBackground((prev) => withMember(prev, id, status === "background_task"));
+        if (status === "idle" && (ACTIVE.has(before) || before === "background_task") && id !== activeRef.current) ring(id);
       }));
     return () => { for (const stop of stops) void stop.then((dispose) => dispose()); };
   }, [ids]);
 
-  return { working, finished };
+  // The terminal rings when the session's own turn ends; with a background
+  // agent still at work, that bell waits for it.
+  const finished = useMemo(() => new Set([...rung].filter((id) => !background.has(id))), [rung, background]);
+  return { working, background, finished };
 }

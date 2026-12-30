@@ -32,3 +32,21 @@ it("tells who is working, and who finished while you were elsewhere", () => {
   expect([...result.current.finished]).toEqual(["a"]);
   unmount();
 });
+
+it("tells a background agent from the session's own turn, and rings once both are over", () => {
+  const { result, unmount } = renderHook(() => useWorkstreamActivity([{ id: "a" }], null));
+  status("a", "thinking");
+  status("a", "background_task");
+  bell("a");
+  expect([...result.current.background]).toEqual(["a"]);
+  expect(result.current.working.size).toBe(0);
+  expect(result.current.finished.size, "an agent is still at work").toBe(0);
+  status("a", "responding");
+  expect(result.current.background.size).toBe(0);
+  expect([...result.current.working]).toEqual(["a"]);
+  status("a", "background_task");
+  status("a", "idle");
+  expect(result.current.background.size).toBe(0);
+  expect([...result.current.finished]).toEqual(["a"]);
+  unmount();
+});

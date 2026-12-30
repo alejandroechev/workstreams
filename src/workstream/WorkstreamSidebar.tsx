@@ -115,8 +115,8 @@ interface Props {
   /** Opens Repositories each time it goes up (a PR to review needs one imported, ADR 069). */
   openRepositories?: number;
   onImportProject: () => void;
-  /** Opens the Start dialog (Conversation, Pairing or Pipeline). */
-  onCreateWorkstream: () => void;
+  /** Opens the Start dialog (Conversation, Pairing or Pipeline), in a topic when given. */
+  onCreateWorkstream: (topicId?: string) => void;
   onArchiveWorkstream: (id: string) => void;
   /** Stop a loaded workstream's tiles/processes without archiving it. */
   onCloseWorkstream?: (id: string) => void;
@@ -158,9 +158,10 @@ interface Props {
 }
 
 // Activity slot in the sidebar row. Replaces the previous status icon +
-// inline activity dot. Four states:
+// inline activity dot. Five states:
 //   - bell:    agent finished while the workstream was unfocused
-//   - working: any Copilot session in the workstream is non-idle
+//   - working: any Copilot session in the workstream is in a turn
+//   - background: no session is in a turn, but a background agent is at work
 //   - stopped: workstream hasn't been loaded yet (gray hollow square)
 //   - idle:    nothing rendered (preserves spacing via a fixed-width slot)
 // Shared style for the sidebar's "+" affordances (Workstreams / Repos
@@ -181,7 +182,7 @@ const addButtonStyle: React.CSSProperties = {
   transition: "background 0.1s, color 0.1s",
 };
 
-function ActivityIndicator({ bell, active, stopped, pairing = false, pipeline = false, automatic = false }: { bell: boolean; active: boolean; stopped: boolean; pairing?: boolean; pipeline?: boolean; automatic?: boolean }) {
+function ActivityIndicator({ bell, active, background, stopped, pairing = false, pipeline = false, automatic = false }: { bell: boolean; active: boolean; background: boolean; stopped: boolean; pairing?: boolean; pipeline?: boolean; automatic?: boolean }) {
   // Fixed 14×14 slot so rows don't reflow as state changes.
   const slot: React.CSSProperties = { width: 14, height: 14, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 };
   if (bell) {
@@ -208,6 +209,14 @@ function ActivityIndicator({ bell, active, stopped, pairing = false, pipeline = 
             boxShadow: `0 0 6px ${color}`,
           }}
         />
+      </span>
+    );
+  }
+  if (background) {
+    // A ring rather than a dot, so it reads as "not the session itself" without relying on colour.
+    return (
+      <span style={slot} title="Background agent running" data-testid="ws-indicator-background">
+        <span style={{ width: 10, height: 10, boxSizing: "border-box", borderRadius: "50%", border: "2px solid #89b4fa", animation: "pulse-dot 1.5s ease-in-out infinite" }} />
       </span>
     );
   }
@@ -351,7 +360,7 @@ export default function WorkstreamSidebar({
   const liveCountRef = useRef(0);
 
   const ownActivity = useWorkstreamActivity(activity ? [] : workstreams, activeWsId);
-  const { working, finished } = activity ?? ownActivity;
+  const { working, background, finished } = activity ?? ownActivity;
 
   // Auto-focus rename input
   useEffect(() => {
@@ -457,6 +466,7 @@ export default function WorkstreamSidebar({
                   <ActivityIndicator
                     bell={finished.has(ws.id)}
                     active={working.has(ws.id)}
+                    background={background.has(ws.id)}
                     stopped={!!loadedWsIds && !loadedWsIds.has(ws.id)}
                     pairing={pairRunningWsIds?.has(ws.id) ?? false}
                     pipeline={pipelineRunningWsIds?.has(ws.id) ?? false}
@@ -767,7 +777,7 @@ export default function WorkstreamSidebar({
                   : collapsed ? <ChevronRightIcon style={{ width: 12, height: 12, flexShrink: 0 }} /> : <ChevronDownIcon style={{ width: 12, height: 12, flexShrink: 0 }} />}
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{topic.name}</span>
                 {collapsed && members.length > 0 && (
-                  <ActivityIndicator bell={members.some((w) => finished.has(w.id))} active={members.some((w) => working.has(w.id))} stopped={false} pairing={members.some((w) => pairRunningWsIds?.has(w.id))} pipeline={members.some((w) => pipelineRunningWsIds?.has(w.id))} />
+                  <ActivityIndicator bell={members.some((w) => finished.has(w.id))} active={members.some((w) => working.has(w.id))} background={members.some((w) => background.has(w.id))} stopped={false} pairing={members.some((w) => pairRunningWsIds?.has(w.id))} pipeline={members.some((w) => pipelineRunningWsIds?.has(w.id))} />
                 )}
               </button>
               {tagLabels(topic)}
@@ -781,6 +791,9 @@ export default function WorkstreamSidebar({
                   <RectangleStackIcon style={{ width: 13, height: 13 }} />
                 </button>
               )}
+              <button type="button" data-testid={`ws-topic-new-${topic.id}`} aria-label={`New workstream in ${topic.name}`} title="New workstream in this topic" onClick={() => onCreateWorkstream(topic.id)} style={sidebarBtnStyle}>
+                <PlusIcon style={{ width: 13, height: 13 }} />
+              </button>
             </div>
             {!collapsed && <div style={{ marginLeft: 12 }}>{members.map((ws) => renderWorkstreamRow(ws))}</div>}
         </>

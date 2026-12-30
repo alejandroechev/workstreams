@@ -7,7 +7,7 @@ import type { CopilotSessionStats } from "./types";
 
 type Activity = CopilotSessionStats["activity_status"];
 
-// A sub-agent running in the background is still inside its parent's turn.
+// The session may take a new turn when its background agent reports back, so that counts too.
 const MID_TURN: ReadonlySet<string> = new Set(["thinking", "tool_use", "responding", "background_task"]);
 const activity = new Map<string, Activity>();
 const generations = new Map<string, number>();
@@ -20,7 +20,7 @@ export function forgetTileActivity(tileId: string): void {
   activity.delete(tileId);
 }
 
-/** Mid-turn: thinking, using a tool, responding or running a sub-agent. Typing doesn't count. */
+/** At work: thinking, using a tool, responding, or a background agent running. Typing doesn't count. */
 export function isTileBusy(tileId: string): boolean {
   const status = activity.get(tileId);
   return status !== undefined && MID_TURN.has(status);
