@@ -11,6 +11,13 @@ for any release is attached to its
 
 ## [Unreleased]
 
+### Added
+
+- Any pipeline template can run **On an event**, not only the monitors: pick a
+  repository's pull request events or an Azure DevOps pipeline's failed runs when
+  you start it, or later in **Change**. The events' details are added to the
+  first step.
+
 ### Changed
 
 - The Plan tile follows the `after-grill` flow: **Overview / Grill / Acceptance /

@@ -59,7 +59,9 @@ instead of buried behind tabs.
   - **Run now or on a schedule** (hourly, every N hours or minutes, daily or
     weekly; never more often than every 5 minutes, missed times not caught
     up), always in the same workstream and session.
-  - **On an event** (monitors): the **ADO pipeline watch**, **PR reviews** and
+  - **On an event, with any template:** pick a repository's pull request events
+    or a pipeline's failed runs, and each run gets their details with your task.
+  - **Monitors** run on events too: the **ADO pipeline watch**, **PR reviews** and
     **Sync server** templates each watch one thing, in a thread in its source's
     topic. What a check finds runs once, as one batch; events arriving during
     a run or in another mode wait for the next. A step can notify only when its

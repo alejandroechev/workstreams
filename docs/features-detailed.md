@@ -744,7 +744,7 @@ tile, which runs a template's steps as headless turns of that session).
 
 | Where | What it does |
 | --- | --- |
-| Start dialog → mode switch | Conversation (always preselected), Pairing or Pipeline. A pipeline asks for a template, its inputs (the goal fills the main one; a brief joins it when branching off) and when it runs: **Now**, **When I press Run** or **On a schedule**. |
+| Start dialog → mode switch | Conversation (always preselected), Pairing or Pipeline. A pipeline asks for a template, its inputs (the goal fills the main one; a brief joins it when branching off) and when it runs: **Now**, **When I press Run**, **On a schedule** or **On an event**. |
 | Main tile header → mode control | Switches in place: the session and its history stay. Refused while the agent or a pipeline step is mid-turn. Leaving a pipeline pauses it — also at a gate, so approving it meanwhile starts nothing — and coming back goes on at the next step. The agent's next turn opens with a note naming the mode. |
 | Pipeline view | The template's steps and their state, the gate banner (Approve, Request changes, Send answer, Retry step, Resume with instructions, Stop run), the run's log by step, past runs, the schedule (Pause / Resume), **Run now**, **Go on** after a pause because the session was open elsewhere, **Settings** (steps and gates on or off, models, asking, phone, event prompts), **Change** (template, inputs, start step, when) and **Save as template**. The plan graph appears when the session has todos. |
 | Choosing a start step | Earlier steps are skipped, and the files they produce that the session already has (grill-me.md, spec.md, …) are named — a conversation that grilled a feature can go straight to the plan. |
@@ -769,6 +769,29 @@ while the app is open, in the same workstream and session; a missed time is
 not caught up, a due time while the workstream is in another mode or busy is
 recorded as skipped, and three failed starts in a row pause the schedule with
 an Inbox item. Archiving a workstream pauses it.
+
+**On an event** works with every template. The three monitor templates (and
+template files with a `trigger`) have their own event; for any other, you pick
+one, in the Start dialog or in **Change**:
+
+| Event | What to watch | What starts a run |
+| --- | --- | --- |
+| A pull request event | One of your repositories | Comments, votes, build gates and closures on the PRs you review or opened |
+| A failed Azure DevOps pipeline run | The pipeline's link | Failed runs on its default branch |
+
+The prompt stays the task for every run, and the events that started it are
+added to the first step, quoted and marked as data from outside. What one check
+finds is one run; events that arrive during a run wait for the next one. The
+run's result tells you, so the events aren't also listed in the Inbox. The
+limits (10 event runs a day) and **Pause events** are the thread's, as for a
+monitor. A sync server problem can't be picked: it needs the monitor key that
+only the Sync server template has. See
+[ADR 067](adrs/067-monitors-are-pipeline-threads.md#an-event-picked-for-any-template-2026-12-30).
+
+```bash
+workstreams agent call pipeline.start workstream=Replies input="Draft a reply to each comment" event=pr_event subject=app
+workstreams agent call pipeline.update_config workstream=Replies event=ado_run_failed subject="https://dev.azure.com/<org>/<project>/_build?definitionId=<n>"
+```
 
 **Agents** use `pipeline.templates|start|list|get|run_now|schedule|approve|
 request_changes|answer|retry|resume|continue|stop|kill_step|update_config`,

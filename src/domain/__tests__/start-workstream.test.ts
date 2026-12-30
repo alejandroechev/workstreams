@@ -1,6 +1,6 @@
 import type { Tile } from "../types";
 import { describe, expect, it } from "vitest";
-import { agentTile, askLabel, asksToSend, pipelineStartConfig, waitReasons, type AgentAsk, type AgentState } from "../start-workstream";
+import { agentTile, askLabel, asksToSend, pipelineStartConfig, waitReasons, type AgentAsk, type AgentState, type PipelineStart } from "../start-workstream";
 import { BUILTIN_TEMPLATES, type TemplateEntry } from "../pipelines";
 
 const ask = (id: string, over: Partial<AgentAsk> = {}): AgentAsk => ({
@@ -61,7 +61,17 @@ describe("pipelineStartConfig (mirror of handoff::pipeline_config)", () => {
     const watch = (when: "event" | "manual") => pipelineStartConfig({ goal: "Watch", workMode: "pipeline", pipeline: { templateId: "pr-reviews", inputs: { repository: "repo-1" }, when } }, entries)!;
     expect(watch("event").trigger).toEqual({ source: "pr_event", subject: "repo-1" });
     expect(watch("manual").trigger).toBeUndefined();
-    expect(() => pipelineStartConfig({ goal: "x", workMode: "pipeline", pipeline: { templateId: "one-task", when: "event" } }, entries)).toThrow(/doesn't run on events/);
+    expect(() => pipelineStartConfig({ goal: "x", workMode: "pipeline", pipeline: { templateId: "one-task", when: "event" } }, entries)).toThrow("Choose the event that starts it, and what to watch.");
+  });
+
+  it("subscribes any other template's thread to the event picked for it", () => {
+    const start = (pipeline: Partial<PipelineStart>) => pipelineStartConfig({ goal: "Look into it", workMode: "pipeline", pipeline: { templateId: "one-task", when: "event", ...pipeline } }, entries)!;
+    const config = start({ trigger: { source: "ado_run_failed", subject: "https://dev.azure.com/O/P/_build?definitionId=3" } });
+    expect(config.trigger).toEqual({ source: "ado_run_failed", subject: "o/p/3" });
+    expect(config.inputs).toEqual({ prompt: "Look into it" });
+    expect(() => start({ trigger: { source: "sync_problem", subject: "server" } })).toThrow(/Sync server template/);
+    expect(() => start({ when: "now", trigger: { source: "pr_event", subject: "r" } })).toThrow("An event starts it only when it runs on an event.");
+    expect(() => start({ templateId: "pr-reviews", inputs: { repository: "r" }, trigger: { source: "ado_run_failed", subject: "o/p/3" } })).toThrow("This template has its own event: set what it watches in its inputs.");
   });
 
   it("refuses an unknown or broken template, a missing step and a bad schedule", () => {

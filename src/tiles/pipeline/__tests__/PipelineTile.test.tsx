@@ -182,6 +182,27 @@ describe("PipelineTile settings (ADR 064)", () => {
   });
 });
 
+describe("PipelineTile for a thread that runs on a picked event", () => {
+  it("opens Change on what it watches, and changes it", async () => {
+    let first = "";
+    let second = "";
+    const { p, ws } = await setup(async (b) => {
+      first = (await b.createProject("Demo", "/demo")).id;
+      second = (await b.createProject("Other", "/other")).id;
+    });
+    await act(async () => p.setSettings(ws.id, { ...defaultConfig(BUILTIN_TEMPLATES[0], { prompt: "Reply" }), trigger: { source: "pr_event", subject: first } }));
+    await waitFor(() => expect(screen.getByTestId("pipeline-schedule").textContent).toBe("On a pull request event about Demo"));
+    fireEvent.click(screen.getByTestId("pipeline-edit"));
+    expect((screen.getByTestId("pipeline-when-event") as HTMLInputElement).checked).toBe(true);
+    const watch = screen.getByTestId("pipeline-event-watch") as HTMLSelectElement;
+    expect(watch.value).toBe(first);
+    fireEvent.change(watch, { target: { value: second } });
+    fireEvent.click(screen.getByTestId("pipeline-setup-save"));
+    await waitFor(async () => expect((await p.settings(ws.id))!.config.trigger).toEqual({ source: "pr_event", subject: second }));
+    expect((await p.settings(ws.id))!.config.inputs).toEqual({ prompt: "Reply" });
+  });
+});
+
 describe("PipelineTile for a monitor thread", () => {
   it("shows what it watches, its events with a skip's reason, and pauses its events", async () => {
     const { p, ws } = await setup();

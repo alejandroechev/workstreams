@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { applySetup, chooseTemplate, configOf, defaultSetup, setupProblem, usableTemplates, whenChoices, withMainInput } from "../pipeline-setup";
-import { BUILTIN_TEMPLATES, type PipelineConfig, type TemplateEntry } from "../pipelines";
+import { applySetup, chooseTemplate, configOf, defaultSetup, setupProblem, usableTemplates, withMainInput, type PipelineSetup } from "../pipeline-setup";
+import { BUILTIN_TEMPLATES, EVENT_CHOICES, type EventTrigger, type PipelineConfig, type TemplateEntry } from "../pipelines";
 
 const entries: TemplateEntry[] = [
   ...BUILTIN_TEMPLATES.map((t) => ({ id: t.id, name: t.name, builtin: true, path: null, template: t, errors: [] })),
@@ -48,22 +48,54 @@ describe("pipeline setup", () => {
 });
 
 describe("monitor templates in the setup", () => {
-  it("fills a template's defaults, offers On an event and subscribes only then", async () => {
+  it("fills a template's defaults, runs on its events and subscribes only then", async () => {
     const watch = chooseTemplate(defaultSetup(), entries, "ado-pipeline-watch");
     expect(watch).toMatchObject({ templateId: "ado-pipeline-watch", when: "event", inputs: { branches: "default", mode: "failures", triage: "on" } });
-    expect(whenChoices(entries[2].template)).toEqual(["now", "manual", "schedule", "event"]);
-    expect(whenChoices(entries[0].template)).toEqual(["now", "manual", "schedule"]);
     expect(setupProblem(watch, entries)).toBe("Fill in Pipeline link.");
     const link = { ...watch, inputs: { ...watch.inputs, pipeline: "https://dev.azure.com/o/p/_build?definitionId=3" } };
     expect(setupProblem(link, entries)).toBeNull();
     expect(configOf(link, entries).trigger).toEqual({ source: "ado_run_failed", subject: "o/p/3" });
     expect(configOf({ ...link, when: "manual" }, entries).trigger).toBeUndefined();
-    expect(setupProblem({ ...defaultSetup({ prompt: "x" }), when: "event" }, entries)).toBe("This template doesn't run on events.");
     expect(chooseTemplate(watch, entries, "one-task").when).toBe("now");
     const p = port();
     expect(await applySetup(p, "w", link, entries)).toBeNull();
     expect(p.configure).toHaveBeenCalledWith("w", expect.objectContaining({ trigger: { source: "ado_run_failed", subject: "o/p/3" } }), null);
     expect(p.start).not.toHaveBeenCalled();
+  });
+});
+
+describe("an event picked for a template without a trigger", () => {
+  const LINK = "https://dev.azure.com/O/P/_build?definitionId=3";
+  const onEvent = (trigger: EventTrigger | null, prompt = "Look into it"): PipelineSetup => ({ ...defaultSetup({ prompt }), when: "event", trigger });
+
+  it("asks for the event and what to watch, and leaves the sync server to its own template", () => {
+    expect(setupProblem(onEvent(null), entries)).toBe("Choose the event that starts it, and what to watch.");
+    expect(setupProblem(onEvent({ source: "pr_event", subject: " " }), entries)).toBe("Choose the repository to watch.");
+    expect(setupProblem(onEvent({ source: "ado_run_failed", subject: "" }), entries)).toBe("Fill in the link of the pipeline to watch.");
+    expect(setupProblem(onEvent({ source: "ado_run_failed", subject: "nightly" }), entries)).toMatch(/“nightly” isn't an Azure DevOps pipeline link/);
+    expect(setupProblem(onEvent({ source: "sync_problem", subject: "server" }), entries)).toMatch(/Sync server template/);
+    expect(setupProblem(onEvent({ source: "ado_run_failed", subject: LINK }), entries)).toBeNull();
+    expect(EVENT_CHOICES).toEqual(["pr_event", "ado_run_failed"]);
+  });
+
+  it("subscribes the thread, waits for an event, and keeps the main input as its task", async () => {
+    const p = port();
+    expect(await applySetup(p, "w", onEvent({ source: "ado_run_failed", subject: LINK }), entries)).toBeNull();
+    expect(p.start).not.toHaveBeenCalled();
+    expect(p.configure).toHaveBeenCalledWith("w", expect.objectContaining({ inputs: { prompt: "Look into it" }, trigger: { source: "ado_run_failed", subject: "o/p/3" } }), null);
+    expect(configOf({ ...onEvent({ source: "pr_event", subject: "r" }), when: "manual" }, entries).trigger).toBeUndefined();
+  });
+
+  it("changes what an existing thread watches and keeps its other settings", () => {
+    const previous = { ...configOf(onEvent({ source: "pr_event", subject: "repo-1" }), entries), phone: "none" as const, limits: { cap24h: 3, timeoutMinutes: 5, keepRuns: 2 } };
+    expect(configOf(onEvent({ source: "pr_event", subject: "repo-2" }), entries, previous)).toEqual({ ...previous, trigger: { source: "pr_event", subject: "repo-2" } });
+  });
+
+  it("follows to another template without a trigger, and a template's own event always wins", () => {
+    const picked = onEvent({ source: "pr_event", subject: "repo-1" });
+    expect(chooseTemplate(picked, entries, "feature")).toMatchObject({ when: "event", trigger: { source: "pr_event", subject: "repo-1" } });
+    const watch = chooseTemplate({ ...picked, inputs: { pipeline: LINK } }, entries, "ado-pipeline-watch");
+    expect(configOf(watch, entries).trigger).toEqual({ source: "ado_run_failed", subject: "o/p/3" });
   });
 });
 

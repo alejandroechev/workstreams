@@ -27,6 +27,7 @@ import {
   FOREVER,
   isMuted,
   MONITOR_MUTES,
+  type EventSource,
   muteFor,
   type PipelineTemplate,
 } from "../pipelines";
@@ -229,7 +230,13 @@ describe("monitor templates: triggers, notify-when, Notify steps and limits", ()
       "Notify: say which marker makes Triage notify.",
     ]);
     expect(validateConfig({ ...defaultConfig(watch), inputs: { pipeline: " ", triage: "on" } })).toEqual(["Fill in what the event trigger watches."]);
-    expect(validateConfig({ ...defaultConfig(builtinTemplate("one-task")!, { prompt: "x" }), trigger: { source: "pr_event", subject: "r" } })).toEqual(["This template doesn't run on events."]);
+    const task = (source: string, subject: string) => validateConfig({ ...defaultConfig(builtinTemplate("one-task")!, { prompt: "x" }), trigger: { source: source as EventSource, subject } });
+    expect(task("pr_event", "r")).toEqual([]);
+    expect(task("pr_event", "")).toEqual(["Choose the repository to watch."]);
+    expect(task("ado_run_failed", "x")).toEqual(["“x” isn't an Azure DevOps pipeline link (…/_build?definitionId=<number>)."]);
+    expect(task("sync_problem", "server")).toEqual(["Only the Sync server template runs on a sync server problem: it keeps the monitor key."]);
+    expect(task("mail", "x")).toEqual(["Unknown event source “mail”: pr_event, ado_run_failed."]);
+    expect(normalizeConfig({ ...defaultConfig(builtinTemplate("one-task")!, { prompt: "x" }), trigger: { source: "ado_run_failed", subject: link } }).trigger).toEqual({ source: "ado_run_failed", subject: "contoso/my project/42" });
     expect(validateConfig({ ...defaultConfig(watch, { pipeline: link }), trigger: { source: "pr_event", subject: "r" } })).toEqual(["This template runs on a failed Azure DevOps pipeline run, not pr_event."]);
   });
 

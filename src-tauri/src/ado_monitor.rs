@@ -15,6 +15,10 @@
 //! triage entry only for ISSUE or when it can't tell) or off (a Notify step;
 //! the Inbox keeps the run or the report in its Pipelines section, as before).
 //!
+//! A thread on any other template can watch a pipeline too (an event picked for
+//! it, ADR 067): in Failures mode, on the default branch, read from none of its
+//! inputs, and its failures aren't listed in the Inbox: its run tells the user.
+//!
 //! The poller's state per pipeline is `ado_pipelines` (`pipeline_inbox`); here
 //! are the threads, the events, the triage entries and the worktree.
 
@@ -57,7 +61,7 @@ impl Mode {
     }
 }
 
-/// An ADO pipeline watch thread that watches now (not paused, not archived).
+/// A thread that watches an ADO pipeline now (not paused, not archived).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Watcher {
     pub workstream_id: String,
@@ -95,13 +99,14 @@ fn watcher_of(p: &crate::pipelines::Pipeline) -> Option<Watcher> {
         return None;
     }
     parse_subject(&trigger.subject)?;
-    let input = |id: &str| p.config.inputs.get(id).map(String::as_str).unwrap_or("");
+    let input = |id: &str| p.config.source_input(id).unwrap_or("");
     Some(Watcher {
         workstream_id: p.workstream_id.clone(),
         subject: trigger.subject.clone(),
         mode: Mode::parse(input("mode")),
         branches: BranchScope::parse(input("branches")).unwrap_or(BranchScope::Default),
-        triage: input("triage") == "on",
+        // An event picked for a template has an agent look at it, as triage does.
+        triage: p.config.template.trigger.is_none() || input("triage") == "on",
         schedule: crate::pipeline_digest::stored_schedule(Some(input("schedule"))),
         link: input("pipeline").to_string(),
     })

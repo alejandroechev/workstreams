@@ -290,9 +290,14 @@ export class MemoryBackend implements Backend {
       .filter((p) => p.config.trigger?.source === "pr_event" && !p.paused && !!p.config.trigger.subject.trim())
       .filter((p) => { const ws = this.workstreams.get(p.workstreamId); return !!ws && ws.status !== "archived"; })
       .map((p) => {
-        const watch = p.config.inputs.watch ?? "both";
-        return { workstreamId: p.workstreamId, projectId: p.config.trigger!.subject, mode: isPrWatchMode(watch) ? watch : "both" };
+        return { workstreamId: p.workstreamId, projectId: p.config.trigger!.subject, mode: this.prWatch(p) };
       });
+  }
+
+  /** Which PRs a thread watches: its `watch` input, else both roles; an event picked for a template reads no input (`pr_inbox::watch_of`). */
+  private prWatch({ config }: PipelineSettings): PrWatchMode {
+    const watch = config.template.trigger ? config.inputs.watch ?? "both" : "both";
+    return isPrWatchMode(watch) ? watch : "both";
   }
 
   /** Starts a PR reviews thread on a repo, as the migration makes one (in the repository itself). */
@@ -895,13 +900,15 @@ export class MemoryBackend implements Backend {
       .flatMap((ws) => {
         const p = settings.find((s) => s.workstreamId === ws.id);
         if (!p || p.paused || p.config.trigger?.source !== "ado_run_failed" || !/^[^/]+\/[^/]+\/\d+$/.test(p.config.trigger.subject)) return [];
-        const input = (k: string) => p.config.inputs[k] ?? "";
+        // An event picked for a template reads none of its inputs, whatever their ids.
+        const picked = !p.config.template.trigger;
+        const input = (k: string) => (picked ? "" : p.config.inputs[k] ?? "");
         const schedule = parseSchedule(input("schedule"));
         return [{
           workstreamId: ws.id, subject: p.config.trigger.subject, link: input("pipeline"),
           mode: input("mode") === "failure_report" ? "failure_report" as const : "failures" as const,
           branches: input("branches") === "all" ? "all" as const : "default" as const,
-          triage: input("triage") === "on", schedule: schedule.ok ? schedule.value : DEFAULT_SCHEDULE,
+          triage: picked || input("triage") === "on", schedule: schedule.ok ? schedule.value : DEFAULT_SCHEDULE,
         }];
       });
   }
@@ -1237,7 +1244,7 @@ export class MemoryBackend implements Backend {
       payload: { kind: prMuteKey(item), event: item.kind, pr: item.pr_id, detail: item.summary, url: item.url }, at: Date.now(),
     })), (settings, event) => {
       const item = found.find((i) => key(i) === event.dedupKey)!;
-      const watch = settings.config.inputs.watch ?? "both";
+      const watch = this.prWatch(settings);
       const since = this.prSince.get(settings.workstreamId);
       return (item.roles ?? (["reviewer", "author"] as const))
         .some((role) => (watch === "both" || watch === role || !item.roles) && !(since?.[role] && Date.parse(item.discovered_at) <= Date.parse(since[role]!)));

@@ -1998,3 +1998,52 @@ fn a_thread_whose_settings_cannot_be_read_keeps_its_place_and_says_so() {
     assert_eq!(problems(&db), []);
     assert_eq!(state(&db), (None, vec![]));
 }
+
+/// An event picked for a template without a trigger: failures on the default
+/// branch, whatever its own inputs are called, and the run tells the user.
+#[test]
+fn a_picked_failed_run_event_reads_no_input_and_lists_nothing_in_the_inbox() {
+    let db = db();
+    let ws = thread(&db, 1, "X", &[]);
+    let mut template = builtins().into_iter().find(|t| t.id == "one-task").unwrap();
+    for (id, default) in [("mode", "failure_report"), ("branches", "all")] {
+        template.inputs.push(
+            serde_json::from_value(json!({ "id": id, "label": id, "default": default })).unwrap(),
+        );
+    }
+    let mut config = Config::new(
+        template,
+        [("prompt".to_string(), "Find who broke it".to_string())].into(),
+    );
+    config.trigger = Some(crate::pipeline_templates::EventTrigger {
+        source: SOURCE.into(),
+        subject: link(1),
+    });
+    crate::pipelines::set_config(&db, &ws, &config).unwrap();
+    unseen(&db, &ws);
+    sync_at(&db, OLD).unwrap();
+    let id = state_id(&db, &subject(1)).unwrap().unwrap();
+    db.execute(
+        "UPDATE ado_pipelines SET default_branch='main' WHERE id=?1",
+        [&id],
+    )
+    .unwrap();
+    let mut feature = run(8, "failed", "2026-03-02T11:00:00Z");
+    feature.branch = "feature/x".into();
+    apply(
+        &db,
+        &id,
+        &[run(7, "failed", "2026-03-02T10:00:00Z"), feature],
+    );
+    let runs = runs_of(&db, &ws);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(titles(&runs[0]), ["Run 2026.7 failed on main"]);
+    assert!(inbox_runs(&db).is_empty());
+    assert!(prepare_turn(
+        &Mutex::new(Connection::open_in_memory().unwrap()),
+        &runs[0],
+        &spawn_of(&runs[0]),
+        &unbounded()
+    )
+    .is_none());
+}

@@ -204,3 +204,10 @@ and Feature run:
   still stops at a failure gate;
 - `pipeline.update_config` also changes a thread's saved settings
   (`workstream=`).
+
+## Update (2026-12-30): any template runs on an event
+
+"On an event" is offered for every template. One without a `trigger` asks for
+the event and what to watch; the rules are in
+[ADR 067](067-monitors-are-pipeline-threads.md#an-event-picked-for-any-template-2026-12-30).
+In the engine, such a run adds its events to the first prompt step that runs.

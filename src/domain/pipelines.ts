@@ -28,6 +28,13 @@ export const EVENT_SOURCE_LABELS: Record<EventSource, string> = {
   ado_run_failed: "a failed Azure DevOps pipeline run",
 };
 
+/**
+ * The events you can pick for a template without a trigger. Not
+ * `sync_problem`: the sync server is checked with the key its own template
+ * asks for (`sync_monitor::thread`).
+ */
+export const EVENT_CHOICES: readonly EventSource[] = ["pr_event", "ado_run_failed"];
+
 /** A template's "On an event" trigger: the source, and what it watches (a template string over the inputs). */
 export interface TemplateTrigger {
   event: EventSource;
@@ -130,7 +137,7 @@ export interface PipelineTemplate {
   events?: EventPrompt[];
   /** The topic a workstream started from it goes to (created when missing). */
   topic?: string;
-  /** Runs "On an event". */
+  /** Its own event, for "On an event"; without one, the user picks the event and what to watch. */
   trigger?: TemplateTrigger;
   /** A new thread's phone notices; default every. */
   phone?: PhoneNotify;
@@ -313,7 +320,35 @@ export function eventSubject(template: Pick<PipelineTemplate, "trigger">, inputs
 export function normalizeConfig(config: PipelineConfig): PipelineConfig {
   const next = structuredClone(config);
   delete next.batch;
-  if (next.trigger) next.trigger = { source: next.trigger.source, subject: eventSubject(next.template, next.inputs) ?? next.trigger.subject };
+  if (next.trigger) next.trigger = { source: next.trigger.source, subject: eventSubject(next.template, next.inputs) ?? normalizeSubject(next.trigger.source, next.trigger.subject) };
+  return next;
+}
+
+export const PICK_EVENT = "Choose the event that starts it, and what to watch.";
+
+/** Why an event picked for a template without a trigger can't start it; null when it can (`trigger_problem` in Rust). */
+export function triggerProblem(trigger: EventTrigger): string | null {
+  if (trigger.source === "sync_problem") return "Only the Sync server template runs on a sync server problem: it keeps the monitor key.";
+  if (!EVENT_CHOICES.includes(trigger.source)) return `Unknown event source “${trigger.source}”: ${EVENT_CHOICES.join(", ")}.`;
+  const subject = normalizeSubject(trigger.source, trigger.subject);
+  if (trigger.source === "pr_event") return subject ? null : "Choose the repository to watch.";
+  if (!subject) return "Fill in the link of the pipeline to watch.";
+  return /^[^/]+\/[^/]+\/\d+$/.test(subject) ? null : `“${subject}” isn't an Azure DevOps pipeline link (…/_build?definitionId=<number>).`;
+}
+
+/**
+ * These settings running on events or not (`Config::on_event` in Rust): on
+ * the template's own event, else the one picked, else the one they had.
+ */
+export function withEvent(config: PipelineConfig, onEvent: boolean, picked: EventTrigger | null = null): PipelineConfig {
+  const next = { ...config };
+  const own = config.template.trigger;
+  if (picked && !onEvent) throw new Error("An event starts it only when it runs on an event.");
+  if (picked && own) throw new Error("This template has its own event: set what it watches in its inputs.");
+  if (!onEvent) delete next.trigger;
+  else if (own) next.trigger = { source: own.event, subject: eventSubject(config.template, config.inputs) ?? "" };
+  else if (picked) next.trigger = { source: picked.source, subject: normalizeSubject(picked.source, picked.subject) };
+  else if (!next.trigger) throw new Error(PICK_EVENT);
   return next;
 }
 
@@ -368,6 +403,9 @@ export function stepModel(config: PipelineConfig, step: TemplateStep): string | 
 }
 
 const PLACEHOLDER = /\{\{\s*([a-z][a-z_]*(?:\.[A-Za-z0-9_-]+)?)\s*\}\}/g;
+
+/** Whether a text shows the run's events itself. */
+export const showsEvents = (text: string): boolean => [...text.matchAll(PLACEHOLDER)].some(([, key]) => key === "events");
 
 /** Fills a template's placeholders; unknown ones stay as they are (validation names them). */
 export function render(text: string, config: Pick<PipelineConfig, "inputs" | "name"> & { batch?: BatchEvent[] }, implementer: string | null = null): string {
@@ -514,8 +552,10 @@ export function validateConfig(config: PipelineConfig): string[] {
   const idle = problems.length === 0 ? noStepRuns(config) : null;
   if (idle) problems.push(idle);
   if (config.trigger) {
-    if (!config.template.trigger) problems.push("This template doesn't run on events.");
-    else if (config.trigger.source !== config.template.trigger.event) problems.push(`This template runs on ${EVENT_SOURCE_LABELS[config.template.trigger.event]}, not ${config.trigger.source}.`);
+    if (!config.template.trigger) {
+      const problem = triggerProblem(config.trigger);
+      if (problem) problems.push(problem);
+    } else if (config.trigger.source !== config.template.trigger.event) problems.push(`This template runs on ${EVENT_SOURCE_LABELS[config.template.trigger.event]}, not ${config.trigger.source}.`);
     else if (!(eventSubject(config.template, config.inputs) ?? "").trim()) problems.push("Fill in what the event trigger watches.");
   }
   if ((Object.keys(config.mutes ?? {}).length > 0 || Object.keys(config.thresholds ?? {}).length > 0) && !config.template.trigger) {

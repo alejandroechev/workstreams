@@ -4,13 +4,13 @@
  * Pipeline view; applying it stores the settings, then starts or schedules.
  */
 import type { PipelineRun } from "./pipeline-engine";
-import { defaultConfig, DEFAULT_TEMPLATE_ID, mainInput, type PipelineConfig, type PipelineTemplate, type TemplateEntry } from "./pipelines";
+import { defaultConfig, DEFAULT_TEMPLATE_ID, mainInput, PICK_EVENT, triggerProblem, withEvent, type EventTrigger, type PipelineConfig, type PipelineTemplate, type TemplateEntry } from "./pipelines";
 import { validateFrequency, type ScheduleFrequency } from "./schedules";
 
 /** A later start step belongs to a run that starts now (C3); Run now and schedules start at the first. */
 export const START_AT_NEEDS_NOW = "Starting from a later step needs the run to start now.";
 
-/** Now; when I press Run; on a schedule; on an event (a template with an event trigger). */
+/** Now; when I press Run; on a schedule; on an event (the template's own, or one you pick). */
 export type PipelineWhen = "now" | "manual" | "schedule" | "event";
 
 export const WHEN_LABELS: Record<PipelineWhen, string> = {
@@ -20,17 +20,14 @@ export const WHEN_LABELS: Record<PipelineWhen, string> = {
   event: "On an event",
 };
 
-/** The choices a template offers: "On an event" only when it declares a trigger. */
-export function whenChoices(template: PipelineTemplate | null | undefined): PipelineWhen[] {
-  return template?.trigger ? ["now", "manual", "schedule", "event"] : ["now", "manual", "schedule"];
-}
+export const WHEN_CHOICES: readonly PipelineWhen[] = ["now", "manual", "schedule", "event"];
 
-/** Chooses a template: its input defaults are filled, and one with an event trigger runs on events. */
+/** Chooses a template: its input defaults are filled, and one with an event trigger runs on events. An event you picked stays picked. */
 export function chooseTemplate(setup: PipelineSetup, entries: TemplateEntry[], templateId: string): PipelineSetup {
   const template = entries.find((e) => e.id === templateId)?.template;
   const inputs = { ...setup.inputs };
   for (const input of template?.inputs ?? []) if (input.default !== undefined && !(inputs[input.id] ?? "").trim()) inputs[input.id] = input.default;
-  const when: PipelineWhen = template?.trigger ? "event" : setup.when === "event" ? "now" : setup.when;
+  const when: PipelineWhen = template?.trigger ? "event" : setup.when === "event" && !setup.trigger ? "now" : setup.when;
   return { ...setup, templateId, inputs, startAt: null, when };
 }
 
@@ -41,6 +38,8 @@ export interface PipelineSetup {
   startAt: string | null;
   when: PipelineWhen;
   frequency: ScheduleFrequency;
+  /** On an event, for a template without a trigger: the event, and what to watch. */
+  trigger?: EventTrigger | null;
 }
 
 export function defaultSetup(inputs: Record<string, string> = {}): PipelineSetup {
@@ -65,7 +64,10 @@ export function setupProblem(setup: PipelineSetup, entries: TemplateEntry[]): st
   if (!template) return "Choose a template.";
   const empty = template.inputs.find((i) => !i.optional && !(setup.inputs[i.id] ?? i.default ?? "").trim());
   if (empty) return `Fill in ${empty.label}.`;
-  if (setup.when === "event" && !template.trigger) return "This template doesn't run on events.";
+  if (setup.when === "event" && !template.trigger) {
+    const problem = setup.trigger ? triggerProblem(setup.trigger) : PICK_EVENT;
+    if (problem) return problem;
+  }
   if (setup.startAt && !template.steps.some((s) => s.id === setup.startAt)) return `The template has no step “${setup.startAt}”.`;
   if (setup.startAt && setup.when !== "now") return START_AT_NEEDS_NOW;
   return setup.when === "schedule" ? validateFrequency(setup.frequency) : null;
@@ -88,9 +90,9 @@ export function configOf(setup: PipelineSetup, entries: TemplateEntry[], previou
     config = { ...previous, template: fresh.template, inputs: fresh.inputs, name: renamed ? fresh.name : previous.name, trigger: fresh.trigger };
     delete config.batch;
   }
-  // Only "On an event" subscribes the thread to its template's events.
-  if (setup.when !== "event") delete config.trigger;
-  return config;
+  // Only "On an event" subscribes the thread.
+  const onEvent = setup.when === "event";
+  return withEvent(config, onEvent, onEvent && !template.trigger ? setup.trigger : null);
 }
 
 export interface SetupPort {

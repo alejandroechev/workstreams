@@ -374,15 +374,96 @@ fn a_monitor_thread_is_made_configured_fed_and_read_through_the_cli() {
         json!({ "source": "mail", "subject": "x", "title": "t" }),
     );
     assert!(bad.is_err());
-    let manual = call(
+    let unsaid = call(
         &db,
         "pipeline.start",
         json!({ "workstream": "w2", "template": "one-task", "input": "x", "when": "event" }),
     );
-    assert!(manual
+    assert_eq!(
+        unsaid.unwrap_err().message,
+        "Choose the event that starts it, and what to watch."
+    );
+}
+
+#[test]
+fn any_template_runs_on_the_event_an_agent_picks_and_keeps_it_until_told_otherwise() {
+    let db = db();
+    db.execute(
+        "INSERT INTO projects (id, name, directory, created_at, updated_at) VALUES ('p1', 'app', '/app', 'x', 'x')",
+        [],
+    )
+    .unwrap();
+    let trigger = |out: CommandOutcome| out.data["config"]["trigger"].clone();
+    let on_app = json!({ "source": "pr_event", "subject": "p1" });
+    let saved = call(
+        &db,
+        "pipeline.start",
+        json!({ "workstream": "w2", "input": "Reply to reviewers", "event": "pr_event", "subject": "app" }),
+    )
+    .unwrap();
+    assert_eq!(trigger(saved), on_app, "a repository by its name too");
+    let delivered = call(
+        &db,
+        "pipeline.event",
+        json!({ "source": "pr_event", "subject": "p1", "title": "A comment on PR 9", "key": "c9" }),
+    )
+    .unwrap();
+    let run = delivered.data["started"][0].as_str().unwrap();
+    call(&db, "pipeline.stop", json!({ "id": run })).unwrap();
+    // Its task changes; what it watches stays.
+    let again = call(
+        &db,
+        "pipeline.start",
+        json!({ "workstream": "w2", "input": "Only thank them" }),
+    )
+    .unwrap();
+    assert_eq!(again.data["config"]["inputs"]["prompt"], "Only thank them");
+    assert_eq!(trigger(again), on_app);
+    let update = |params: Value| call(&db, "pipeline.update_config", params);
+    let moved = update(json!({ "workstream": "w2", "event": "ado_run_failed", "subject": "https://dev.azure.com/O/P/_build?definitionId=3" })).unwrap();
+    assert_eq!(
+        trigger(moved),
+        json!({ "source": "ado_run_failed", "subject": "o/p/3" })
+    );
+    let off = update(json!({ "workstream": "w2", "when": "manual" })).unwrap();
+    assert_eq!(trigger(off), Value::Null);
+    assert!(update(json!({ "workstream": "w2", "when": "event" }))
         .unwrap_err()
         .message
-        .contains("doesn't run on events"));
+        .starts_with("Choose the event"));
+    let refused = |params: Value| call(&db, "pipeline.start", params).unwrap_err();
+    for (params, why) in [
+        (
+            json!({ "event": "pr_event" }),
+            "Missing required parameter: subject",
+        ),
+        (
+            json!({ "subject": "app" }),
+            "Missing required parameter: event",
+        ),
+        (
+            json!({ "event": "pr_event", "subject": "nope" }),
+            "No repository matches nope",
+        ),
+        (
+            json!({ "event": "pr_event", "subject": "app", "when": "manual" }),
+            "only when it runs on an event",
+        ),
+        (
+            json!({ "event": "sync_problem", "subject": "server" }),
+            "Sync server template",
+        ),
+        (
+            json!({ "event": "pr_event", "subject": "app", "template": "ado-pipeline-watch" }),
+            "has its own event",
+        ),
+    ] {
+        let mut params = params;
+        params["workstream"] = "w2".into();
+        params["input"] = "x".into();
+        let error = refused(params);
+        assert!(error.message.contains(why), "{}", error.message);
+    }
 }
 
 /// The Sync server thread's monitor key never shows in the CLI's output, and

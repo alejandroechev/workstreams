@@ -278,6 +278,46 @@ fn branching_off_in_chat_starts_a_child_in_the_named_or_same_topic() {
 }
 
 #[test]
+fn branching_off_into_any_template_runs_it_on_the_event_picked() {
+    let db = db();
+    let params = |event: Value| {
+        let mut params = json!({ "goal": "Reply to reviewers", "brief": "Be kind.", "work_mode": "pipeline", "place": "folder" });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(event.as_object().unwrap().clone());
+        params
+    };
+    let started = ask(
+        &db,
+        "ws.branch_off",
+        params(json!({ "event": "pr_event", "subject": "app" })),
+    )
+    .unwrap()
+    .data;
+    let id = started["workstreamId"].as_str().unwrap().to_string();
+    let app: String = db
+        .lock()
+        .unwrap()
+        .query_row("SELECT id FROM projects WHERE name = 'app'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let saved = crate::pipelines::pipeline(&db.lock().unwrap(), &id)
+        .unwrap()
+        .unwrap()
+        .config;
+    let trigger = saved.trigger.unwrap();
+    assert_eq!(
+        (trigger.source.as_str(), trigger.subject),
+        ("pr_event", app)
+    );
+    assert_eq!(saved.inputs["prompt"], "Reply to reviewers\n\nBe kind.");
+    let nowhere = params(json!({ "event": "pr_event", "subject": "nope" }));
+    assert_eq!(code(ask(&db, "ws.branch_off", nowhere)), "NO_SUCH_REPO");
+}
+
+#[test]
 fn branching_off_refuses_unclear_requests_and_leaves_nothing() {
     let db = db();
     for (params, expected) in [

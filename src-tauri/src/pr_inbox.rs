@@ -392,11 +392,11 @@ pub struct InboxSnapshot {
     pub mute: crate::inbox_mute::MuteState,
 }
 
-/// Which pull requests a thread watches: its `watch` input, else both roles.
+/// Which pull requests a thread watches: its `watch` input, else both roles
+/// (as when the event was picked for a template without a trigger).
 fn watch_of(p: &crate::pipelines::Pipeline) -> WatchMode {
     p.config
-        .inputs
-        .get("watch")
+        .source_input("watch")
         .map(|m| WatchMode::parse(m).unwrap_or(WatchMode::Both))
         .unwrap_or(WatchMode::Both)
 }
@@ -737,7 +737,8 @@ fn record_event_read(
 /// Queues the events a poll found, as one batch, for their repo's PR reviews
 /// threads, each as a `pr_event` (the key a thread dedups on is the event's
 /// retention key), and records each in the Inbox's Pull requests section when
-/// a thread took it: a thread takes the roles its `watch` input names, from
+/// a PR reviews thread took it (one whose event was picked for its template
+/// tells the user in its run): a thread takes the roles its `watch` input names, from
 /// when it began to watch them (`pr_watchers`), and nothing its settings mute (`kind:subject:outcome`, see [`mute_key`]). In
 /// the caller's transaction.
 fn record_found(
@@ -773,7 +774,13 @@ fn record_found(
             })
         })
     })?;
-    for f in found.iter().filter(|f| delivery.has(f.key().trim())) {
+    let listing: std::collections::HashSet<String> = crate::pipelines::pipelines(db)?
+        .into_iter()
+        .filter(|p| p.config.template.trigger.is_some())
+        .map(|p| p.workstream_id)
+        .collect();
+    let listed = |f: &&Found| delivery.has(f.key().trim(), |thread| listing.contains(thread));
+    for f in found.iter().filter(listed) {
         db.execute(
             "INSERT INTO pr_inbox_events
             (id,project_id,source,identity,pr_id,kind,title,author,summary,url,created_at,dedupe_key,subject,outcome,is_read)
@@ -3970,6 +3977,38 @@ mod tests {
         assert_eq!(titles("thread-p"), ["PR #1 PR 1"]);
         assert_eq!(titles("mine"), ["PR #2 PR 2"]);
         assert_eq!(kinds(&db).len(), 2, "the Inbox lists both");
+    }
+
+    /// An event picked for a template without a trigger: every role, whatever
+    /// its own inputs are called, and its run tells the user, not the Inbox.
+    #[test]
+    fn a_picked_pr_event_reads_no_input_and_lists_nothing_in_the_inbox() {
+        let mut db = db();
+        configure(&db, "p", WatchMode::Reviewer).unwrap();
+        let mut template = crate::pipeline_templates::builtins().remove(0);
+        template.inputs.push(
+            serde_json::from_value(
+                serde_json::json!({ "id": "watch", "label": "Watch", "default": "author" }),
+            )
+            .unwrap(),
+        );
+        let mut config = crate::pipeline_templates::Config::new(
+            template,
+            [("prompt".to_string(), "Answer them".to_string())].into(),
+        );
+        config.trigger = Some(crate::pipeline_templates::EventTrigger {
+            source: SOURCE.into(),
+            subject: "p".into(),
+        });
+        crate::pipelines::set_config(&db, "thread-p", &config).unwrap();
+        let target = targets(&db).unwrap().remove(0);
+        assert_eq!(target.mode, WatchMode::Both);
+        apply(&mut db, &target, "me", &[]).unwrap();
+        apply(&mut db, &target, "me", &[pr(1)]).unwrap();
+        let events = crate::pipeline_events::events(&db, "thread-p", 9).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "PR #1 PR 1");
+        assert!(kinds(&db).is_empty());
     }
 
     /// AT-8: each repo's thread mutes its own kinds; Mute all silences

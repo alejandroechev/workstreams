@@ -131,4 +131,22 @@ describe("PR inbox offline backend, through PR reviews threads", () => {
     expect((await backend.getPrInbox()).items.some((i) => i.id === "e")).toBe(false);
     await expect(backend.mutePrInboxEvent("missing")).rejects.toThrow("not found");
   });
+
+  it("a picked event on another template: any role, whatever its inputs are called, and the run tells you, not the Inbox's PR list", async () => {
+    const backend = new MemoryBackend();
+    const r = await repo(backend, "repo");
+    const pipelines = backend.pipelines();
+    await pipelines.saveTemplate({
+      id: "helper", name: "Helper", inputs: [{ id: "task", label: "Task" }, { id: "watch", label: "Watch", default: "author" }],
+      steps: [{ id: "do", type: "prompt", label: "Do", prompt: "{{inputs.task}}" }],
+    });
+    const started = await backend.topics().start({
+      goal: "Answer reviewers", workMode: "pipeline", place: "folder",
+      pipeline: { templateId: "helper", when: "event", trigger: { source: "pr_event", subject: r.id } },
+    });
+    expect((await backend.getPrInbox()).repos).toEqual([expect.objectContaining({ project_id: r.id, enabled: true, mode: "both" })]);
+    await backend.recordPrInboxEvents([{ ...event("n", r.id), roles: ["reviewer"] }]);
+    expect((await pipelines.events(started.workstreamId)).map((e) => e.title)).toEqual(["PR #3 Review this"]);
+    expect((await backend.getPrInbox()).items).toEqual([]);
+  });
 });

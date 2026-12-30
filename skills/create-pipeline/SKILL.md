@@ -104,7 +104,8 @@ events:                      # optional "after X, do Y" turns
   missing) and `phone` (`every`, `finish` or `none`: notices on the phone).
 
 When it runs is **not** in the template: in the Start dialog the user picks now,
-when they press Run, or a schedule.
+when they press Run, a schedule, or an event (a pull request event or a failed
+Azure DevOps pipeline run, and what to watch).
 
 ## Telling the user
 
@@ -130,8 +131,15 @@ The prompt must tell the agent to begin with those markers.
 
 ## Running on events
 
-A `trigger` lets the user pick **On an event**. Everything that happened since
-the last run arrives as one batch in `{{events}}`.
+Any template can run **On an event** without a `trigger`: the user picks the
+event, and the app adds its details to the first prompt step that runs, marked
+as outside data. Put `{{events}}` in a prompt to choose where they go instead;
+in a run that no event started it reads "(no events)".
+
+Add a `trigger` only when the template makes no sense without its event, as a
+monitor. It fixes the event, gets what it watches from the inputs, and adds
+nothing to the prompts: use `{{events}}`. Everything that happened since the
+last run arrives there as one batch.
 
 ```yaml
 trigger:
@@ -147,7 +155,7 @@ trigger:
 
 - These are the only sources. For anything else, use a schedule whose first
   step checks for news and stays quiet when there is none.
-- The app reads some inputs by id. For `ado_run_failed`: `branches` (`default`
+- With a `trigger`, the app reads some inputs by id. For `ado_run_failed`: `branches` (`default`
   or `all`) and `mode` (`failures` or `failure_report`, with a `schedule`
   input). Copy them from the built-in; `workstreams agent call
   pipeline.templates` prints it.

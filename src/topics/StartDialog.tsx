@@ -118,17 +118,19 @@ export function StartDialog({ parent, topicId, topics, projects, preview, onStar
   const templateTopic = workMode === "pipeline" ? chosenTemplate?.topic : undefined;
   const pipelineProblem = workMode === "pipeline" ? setupProblem(withMainInput(setup, entries, goal.trim() || "goal"), entries) : null;
 
+  const pickedEvent = setup.when === "event" && chosenTemplate && !chosenTemplate.trigger ? setup.trigger : null;
+
   const options = useMemo<StartOptions>(() => ({
     goal: goal.trim(),
     ...(workMode !== "conversation" ? { workMode } : {}),
-    ...(workMode === "pipeline" ? { pipeline: { templateId: setup.templateId, inputs: setup.inputs, startAt: setup.startAt, when: setup.when, frequency: setup.when === "schedule" ? setup.frequency : null } } : {}),
+    ...(workMode === "pipeline" ? { pipeline: { templateId: setup.templateId, inputs: setup.inputs, startAt: setup.startAt, when: setup.when, frequency: setup.when === "schedule" ? setup.frequency : null, ...(pickedEvent ? { trigger: pickedEvent } : {}) } } : {}),
     ...(parent ? { mode, parentWorkstreamId: parent.workstreamId, parentTileId: parent.tileId } : {}),
     // No topic chosen (a start from the sidebar): it gets one of its own, as from the one box.
     ...(topic === NEW ? { newTopic: newTopic.trim() } : topic ? { topicId: topic } : {}),
     ...(projectId && place !== "folder" ? { projectId } : {}),
     ...(place ? { place } : {}),
     ...(place === "existing" && worktreePath ? { worktreePath } : {}),
-  }), [goal, mode, parent, topic, newTopic, projectId, place, workMode, setup, worktreePath]);
+  }), [goal, mode, parent, topic, newTopic, projectId, place, workMode, setup, pickedEvent, worktreePath]);
 
   // The goal doesn't change where it works, so typing it asks nothing.
   const { goal: _goal, mode: _mode, workMode: _workMode, pipeline: _pipeline, ...where } = options;

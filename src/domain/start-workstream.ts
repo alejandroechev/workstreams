@@ -1,5 +1,5 @@
 /** Starting a workstream from a goal, a brief or a whole conversation (ADR 063). */
-import { defaultConfig, mainInput, validateConfig, type PipelineConfig, type TemplateEntry } from "./pipelines";
+import { defaultConfig, mainInput, validateConfig, withEvent, type EventTrigger, type PipelineConfig, type TemplateEntry } from "./pipelines";
 import { START_AT_NEEDS_NOW, type PipelineWhen } from "./pipeline-setup";
 import { validateFrequency, type ScheduleFrequency } from "./schedules";
 import type { ReviewStart } from "./pair-pilot/review/start";
@@ -16,6 +16,8 @@ export interface PipelineStart {
   startAt?: string | null;
   when?: PipelineWhen;
   frequency?: ScheduleFrequency | null;
+  /** On an event, for a template without a trigger: the event, and what to watch. */
+  trigger?: EventTrigger | null;
 }
 export type Place = "worktree" | "existing" | "repo" | "folder";
 
@@ -62,11 +64,9 @@ export function pipelineStartConfig(options: StartOptions, entries: TemplateEntr
     const brief = options.brief?.trim();
     inputs[main.id] = brief ? `${options.goal.trim()}\n\n${brief}` : options.goal.trim();
   }
-  const config = defaultConfig(entry.template, inputs);
   const when = chosen.when ?? "now";
-  // Only "On an event" subscribes the thread to its template's events.
-  if (when !== "event") delete config.trigger;
-  else if (!config.trigger) throw new Error("This template doesn't run on events.");
+  // Only "On an event" subscribes the thread.
+  const config = withEvent(defaultConfig(entry.template, inputs), when === "event", chosen.trigger);
   const problems = validateConfig(config);
   if (problems.length > 0) throw new Error(problems.join(" "));
   if (chosen.startAt && !entry.template.steps.some((s) => s.id === chosen.startAt)) throw new Error(`The template has no step “${chosen.startAt}”.`);

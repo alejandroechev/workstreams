@@ -22,6 +22,11 @@ pub struct EventPrompt {
 pub const FOREVER: i64 = 253_402_300_799_999;
 
 pub const EVENT_SOURCES: [&str; 3] = ["sync_problem", "pr_event", "ado_run_failed"];
+/// The events a user can pick for a template without a trigger. Not
+/// `sync_problem`: the sync server is checked with the key its own template
+/// asks for (`sync_monitor::thread`).
+pub const EVENT_CHOICES: [&str; 2] = ["pr_event", "ado_run_failed"];
+pub const PICK_EVENT: &str = "Choose the event that starts it, and what to watch.";
 pub const NOTIFY_WHENS: [&str; 3] = ["always", "never", "marker"];
 pub const NOTIFY_LEVELS: [&str; 3] = ["info", "needs-you", "failure"];
 
@@ -355,12 +360,57 @@ impl Config {
             } else {
                 fresh.name
             },
+            // An event picked for the template stays picked.
+            trigger: fresh.trigger.or_else(|| {
+                let own = fresh.template.trigger.is_some();
+                self.trigger.clone().filter(|_| !own)
+            }),
             template: fresh.template,
             inputs: fresh.inputs,
-            trigger: fresh.trigger,
             batch: vec![],
             ..self.clone()
         }
+    }
+
+    /// These settings running on events or not (`withEvent` in TS): on the
+    /// template's own event, else the one picked, else the one they had.
+    pub fn on_event(
+        mut self,
+        on_event: bool,
+        picked: Option<EventTrigger>,
+    ) -> Result<Config, String> {
+        let own = self.template.trigger.as_ref().map(|t| t.event.clone());
+        if picked.is_some() && !on_event {
+            return Err("An event starts it only when it runs on an event.".into());
+        }
+        if picked.is_some() && own.is_some() {
+            return Err(
+                "This template has its own event: set what it watches in its inputs.".into(),
+            );
+        }
+        self.trigger = match own {
+            _ if !on_event => None,
+            Some(source) => Some(EventTrigger {
+                source,
+                subject: event_subject(&self.template, &self.inputs).unwrap_or_default(),
+            }),
+            None => match picked {
+                Some(t) => Some(EventTrigger {
+                    subject: normalize_subject(&t.source, &t.subject),
+                    source: t.source,
+                }),
+                None => Some(self.trigger.take().ok_or(PICK_EVENT)?),
+            },
+        };
+        Ok(self)
+    }
+
+    /// An input as an event's source reads it (an ADO pipeline's `mode`, a
+    /// repository's `watch`). An event picked for a template reads none: its
+    /// inputs are its own, whatever their ids.
+    pub fn source_input(&self, id: &str) -> Option<&str> {
+        self.template.trigger.as_ref()?;
+        self.inputs.get(id).map(String::as_str)
     }
 
     /// Whether events of `kind` are muted at `at`. A mute covers its kind and
@@ -402,9 +452,8 @@ impl Config {
         let mut next = self.clone();
         next.batch.clear();
         if let Some(trigger) = next.trigger.as_mut() {
-            if let Some(subject) = event_subject(&self.template, &self.inputs) {
-                trigger.subject = subject;
-            }
+            trigger.subject = event_subject(&self.template, &self.inputs)
+                .unwrap_or_else(|| normalize_subject(&trigger.source, &trigger.subject));
         }
         next
     }
@@ -695,6 +744,11 @@ fn placeholders(text: &str) -> Vec<String> {
     found
 }
 
+/// Whether a text shows the run's events itself.
+pub fn shows_events(text: &str) -> bool {
+    placeholders(text).iter().any(|key| key == "events")
+}
+
 /// A run's events as its prompts and notices show them (`formatEvents` in TS).
 pub fn format_events(batch: &[BatchEvent]) -> String {
     if batch.is_empty() {
@@ -799,6 +853,31 @@ pub fn normalize_subject(source: &str, raw: &str) -> String {
                 None => text.to_string(),
             }
         }
+    }
+}
+
+/// Why an event picked for a template without a trigger can't start it
+/// (`triggerProblem` in TS).
+pub fn trigger_problem(trigger: &EventTrigger) -> Option<String> {
+    let source = trigger.source.as_str();
+    if source == "sync_problem" {
+        return Some("Only the Sync server template runs on a sync server problem: it keeps the monitor key.".into());
+    }
+    if !EVENT_CHOICES.contains(&source) {
+        return Some(format!(
+            "Unknown event source “{source}”: {}.",
+            EVENT_CHOICES.join(", ")
+        ));
+    }
+    let subject = normalize_subject(source, &trigger.subject);
+    match (source, subject.is_empty()) {
+        ("pr_event", true) => Some("Choose the repository to watch.".into()),
+        ("pr_event", false) => None,
+        (_, true) => Some("Fill in the link of the pipeline to watch.".into()),
+        _ if crate::ado_monitor::parse_subject(&subject).is_some() => None,
+        _ => Some(format!(
+            "“{subject}” isn't an Azure DevOps pipeline link (…/_build?definitionId=<number>)."
+        )),
     }
 }
 
@@ -1159,7 +1238,7 @@ pub fn validate_config(config: &Config) -> Vec<String> {
     }
     if let Some(trigger) = &config.trigger {
         match &config.template.trigger {
-            None => problems.push("This template doesn't run on events.".to_string()),
+            None => problems.extend(trigger_problem(trigger)),
             Some(own) if own.event != trigger.source => problems.push(format!(
                 "This template runs on {}, not {}.",
                 event_source_label(&own.event),
@@ -1854,17 +1933,34 @@ mod tests {
             validate_config(&empty),
             ["Fill in what the event trigger watches."]
         );
-        let mut wrong = Config::new(
-            builtins().remove(0),
-            [("prompt".to_string(), "x".to_string())].into(),
-        );
-        wrong.trigger = Some(EventTrigger {
-            source: "pr_event".into(),
-            subject: "r".into(),
-        });
+        let task = |source: &str, subject: &str| {
+            let mut config = Config::new(
+                builtins().remove(0),
+                [("prompt".to_string(), "x".to_string())].into(),
+            );
+            config.trigger = Some(EventTrigger {
+                source: source.into(),
+                subject: subject.into(),
+            });
+            config
+        };
+        assert!(validate_config(&task("pr_event", "r")).is_empty());
+        for (source, subject, problem) in [
+            ("pr_event", "", "Choose the repository to watch."),
+            ("ado_run_failed", " ", "Fill in the link of the pipeline to watch."),
+            ("ado_run_failed", "x", "“x” isn't an Azure DevOps pipeline link (…/_build?definitionId=<number>)."),
+            ("sync_problem", "server", "Only the Sync server template runs on a sync server problem: it keeps the monitor key."),
+            ("mail", "x", "Unknown event source “mail”: pr_event, ado_run_failed."),
+        ] {
+            assert_eq!(validate_config(&task(source, subject)), [problem]);
+        }
         assert_eq!(
-            validate_config(&wrong),
-            ["This template doesn't run on events."]
+            task("ado_run_failed", LINK)
+                .normalized()
+                .trigger
+                .unwrap()
+                .subject,
+            "contoso/my project/42"
         );
         assert_eq!(format_events(&[]), "(no events)");
     }

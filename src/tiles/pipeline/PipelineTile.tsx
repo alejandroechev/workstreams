@@ -162,6 +162,7 @@ export function PipelineTile({ tileId, workstreamId, onOpenReview, onOpenFile }:
         startAt: null,
         when: settings.config.trigger ? "event" : settings.frequency ? "schedule" : "manual",
         frequency: settings.frequency ?? defaultSetup().frequency,
+        trigger: settings.config.template.trigger ? null : settings.config.trigger,
       });
     }
     setEditing(true);

@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { CheckCircleIcon, ClipboardDocumentIcon, ExclamationTriangleIcon } from "@heroicons/react/24/outline";
 import { writeTextToClipboard } from "../../domain/clipboard";
-import { EVENT_SOURCE_LABELS, eventSubject, mainInput, type TemplateEntry, type TemplateInput } from "../../domain/pipelines";
-import { chooseTemplate, whenChoices, WHEN_LABELS, type PipelineSetup } from "../../domain/pipeline-setup";
+import { EVENT_CHOICES, EVENT_SOURCE_LABELS, eventSubject, mainInput, type EventSource, type EventTrigger, type TemplateEntry, type TemplateInput } from "../../domain/pipelines";
+import { chooseTemplate, WHEN_CHOICES, WHEN_LABELS, type PipelineSetup } from "../../domain/pipeline-setup";
 import { inputStyle } from "../../schedules/styles";
 import { FrequencyFields } from "./FrequencyFields";
 import { parseSchedule, scheduleLabel } from "../../domain/pipeline-digest";
@@ -108,16 +108,22 @@ export function PipelineSetupForm({ templates, value, onChange, startFrom = fals
       <div role="radiogroup" aria-label="When it runs" style={label}>
         When it runs
         <div style={{ display: "flex", gap: 12, color: "#cdd6f4", fontSize: 12 }}>
-          {whenChoices(template).map((when) => (
+          {WHEN_CHOICES.map((when) => (
             <label key={when} style={{ display: "inline-flex", gap: 4, alignItems: "center", cursor: "pointer" }}>
               <input type="radio" data-testid={`pipeline-when-${when}`} name="pipeline-when" checked={value.when === when}
-                onChange={() => onChange({ ...value, when, startAt: when === "now" ? value.startAt : null })} />
+                onChange={() => onChange({
+                  ...value, when, startAt: when === "now" ? value.startAt : null,
+                  ...(when === "event" && !template?.trigger ? { trigger: value.trigger ?? { source: EVENT_CHOICES[0], subject: "" } } : {}),
+                })} />
               {WHEN_LABELS[when]}
             </label>
           ))}
         </div>
       </div>
       {value.when === "schedule" && <FrequencyFields value={value.frequency} onChange={(frequency) => onChange({ ...value, frequency })} />}
+      {value.when === "event" && template && !template.trigger && value.trigger && (
+        <EventPicker value={value.trigger} onChange={(trigger) => onChange({ ...value, trigger })} projects={projects} />
+      )}
       {value.when === "event" && template?.trigger && (
         <div data-testid="pipeline-event-trigger" style={{ fontSize: 11, color: "#a6adc8" }}>
           Runs on {EVENT_SOURCE_LABELS[template.trigger.event]}
@@ -129,6 +135,32 @@ export function PipelineSetupForm({ templates, value, onChange, startFrom = fals
         </div>
       )}
     </div>
+  );
+}
+
+const capital = (text: string) => text[0].toUpperCase() + text.slice(1);
+
+/** The event that starts a template without a trigger, and what to watch. */
+function EventPicker({ value, onChange, projects }: { value: EventTrigger; onChange: (next: EventTrigger) => void; projects?: Array<{ id: string; name: string }> }) {
+  const repository = value.source === "pr_event";
+  return (
+    <>
+      <label style={label}>
+        Event
+        <select data-testid="pipeline-event-source" value={value.source} onChange={(e) => onChange({ source: e.target.value as EventSource, subject: "" })} style={inputStyle}>
+          {EVENT_CHOICES.map((source) => <option key={source} value={source}>{capital(EVENT_SOURCE_LABELS[source])}</option>)}
+        </select>
+      </label>
+      <label style={label}>
+        {repository ? "Repository" : "Pipeline link"}
+        <InputField testId="pipeline-event-watch" input={{ id: "watch", label: "", kind: repository ? "project" : "text" }} value={value.subject} projects={projects}
+          onChange={(subject) => onChange({ ...value, subject })} />
+      </label>
+      <div data-testid="pipeline-event-help" style={{ fontSize: 11, color: "#a6adc8" }}>
+        {repository ? "Comments, votes, gates and closures on the pull requests you review or opened. " : "Failed runs on its default branch. "}
+        The event&apos;s details are added to the first step. Events that arrive during a run start the next one.
+      </div>
+    </>
   );
 }
 
@@ -147,8 +179,7 @@ function TemplateId({ id }: { id: string }) {
 }
 
 /** One input: a choice, a repository, a failure report's schedule, a secret, or text. */
-function InputField({ input, value, onChange, projects }: { input: TemplateInput; value: string; onChange: (text: string) => void; projects?: Array<{ id: string; name: string }> }) {
-  const testId = `pipeline-input-${input.id}`;
+function InputField({ input, value, onChange, projects, testId = `pipeline-input-${input.id}` }: { testId?: string; input: TemplateInput; value: string; onChange: (text: string) => void; projects?: Array<{ id: string; name: string }> }) {
   if (input.options) {
     return (
       <select data-testid={testId} value={value} onChange={(e) => onChange(e.target.value)} style={inputStyle}>

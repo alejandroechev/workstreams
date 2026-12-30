@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { PipelineSetupForm } from "../PipelineSetupForm";
 import { BUILTIN_TEMPLATES, type TemplateEntry } from "../../../domain/pipelines";
-import { defaultSetup } from "../../../domain/pipeline-setup";
+import { defaultSetup, type PipelineSetup } from "../../../domain/pipeline-setup";
 
 const templates: TemplateEntry[] = BUILTIN_TEMPLATES.map((t) => ({ id: t.id, name: t.name, builtin: true, path: null, template: t, errors: [] }));
 
@@ -70,7 +70,6 @@ describe("PipelineSetupForm monitor templates", () => {
   it("chooses a monitor template with its defaults, offers On an event, and shows what it watches and its topic", () => {
     const onChange = vi.fn();
     const { rerender } = render(<PipelineSetupForm templates={templates} value={defaultSetup()} onChange={onChange} mainFromGoal />);
-    expect(screen.queryByTestId("pipeline-when-event")).toBeNull();
     fireEvent.change(screen.getByTestId("pipeline-template"), { target: { value: "ado-pipeline-watch" } });
     const chosen = onChange.mock.lastCall![0];
     expect(chosen).toMatchObject({ templateId: "ado-pipeline-watch", when: "event", inputs: { triage: "on", branches: "default", mode: "failures" } });
@@ -96,5 +95,27 @@ describe("PipelineSetupForm monitor templates", () => {
     expect(onChange.mock.lastCall![0].inputs.repository).toBe("repo-1");
     rerender(<PipelineSetupForm templates={templates} value={{ ...prs, templateId: "sync-server" }} onChange={onChange} />);
     expect(screen.getByTestId("pipeline-input-key").getAttribute("type")).toBe("password");
+  });
+
+  it("asks a template without a trigger for the event and what to watch, a repository or a pipeline", () => {
+    const onChange = vi.fn();
+    const form = (value: PipelineSetup) => <PipelineSetupForm templates={templates} value={value} onChange={onChange} projects={[{ id: "repo-1", name: "App" }]} />;
+    const last = () => onChange.mock.lastCall![0] as PipelineSetup;
+    const { rerender } = render(form(defaultSetup({ prompt: "Go" })));
+    expect(screen.queryByTestId("pipeline-event-source")).toBeNull();
+    fireEvent.click(screen.getByTestId("pipeline-when-event"));
+    expect(last()).toMatchObject({ when: "event", trigger: { source: "pr_event", subject: "" } });
+    rerender(form(last()));
+    const source = screen.getByTestId("pipeline-event-source");
+    expect(within(source).getAllByRole("option").map((o) => o.textContent)).toEqual(["A pull request event", "A failed Azure DevOps pipeline run"]);
+    fireEvent.change(screen.getByTestId("pipeline-event-watch"), { target: { value: "repo-1" } });
+    expect(last().trigger).toEqual({ source: "pr_event", subject: "repo-1" });
+    rerender(form(last()));
+    expect((screen.getByTestId("pipeline-event-watch") as HTMLSelectElement).value).toBe("repo-1");
+    fireEvent.change(source, { target: { value: "ado_run_failed" } });
+    expect(last().trigger).toEqual({ source: "ado_run_failed", subject: "" });
+    rerender(form(last()));
+    fireEvent.change(screen.getByTestId("pipeline-event-watch"), { target: { value: "https://dev.azure.com/o/p/_build?definitionId=5" } });
+    expect(last().trigger).toEqual({ source: "ado_run_failed", subject: "https://dev.azure.com/o/p/_build?definitionId=5" });
   });
 });

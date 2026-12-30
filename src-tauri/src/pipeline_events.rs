@@ -80,12 +80,12 @@ pub struct Delivery {
 }
 
 impl Delivery {
-    /// Whether a thread stored the event now or before.
-    pub fn has(&self, key: &str) -> bool {
+    /// Whether one of the threads wanted stored the event now or before.
+    pub fn has(&self, key: &str, wanted: impl Fn(&str) -> bool) -> bool {
         self.stored
             .iter()
             .chain(&self.seen)
-            .any(|(_, stored)| stored == key)
+            .any(|(thread, stored)| stored == key && wanted(thread))
     }
 
     /// Whether a thread stored the event now and runs it, or will.

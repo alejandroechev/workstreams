@@ -3,7 +3,8 @@
 
 use crate::agent_protocol::AgentError;
 use crate::agent_registry::{
-    may_act_on, optional_str, required_str, Caller, CommandContext, CommandOutcome, StateChange,
+    may_act_on, optional_str, picked_event, required_str, Caller, CommandContext, CommandOutcome,
+    StateChange,
 };
 use crate::pipeline_templates::{self as templates, Config};
 use crate::pipelines::{self, Action, PipelineRun};
@@ -14,6 +15,14 @@ fn pipeline_error(error: String) -> AgentError {
         "PIPELINE",
         error,
         "Read it with pipeline.get to see what it waits for.",
+    )
+}
+
+fn event_error(error: String) -> AgentError {
+    AgentError::new(
+        "BAD_PARAM",
+        error,
+        "For a template without a trigger, pass when=event event=pr_event subject=<repository> or event=ado_run_failed subject=<pipeline link>.",
     )
 }
 
@@ -215,6 +224,7 @@ pub fn pipeline_start(
     if let (Some(text), Some(main)) = (optional_str(params, "input"), template.main_input()) {
         inputs.insert(main.id.clone(), text);
     }
+    let picked = picked_event(context.db, params)?;
     let has_trigger = template.trigger.is_some();
     let topic = template.topic.clone().filter(|t| !t.trim().is_empty());
     let saved = pipelines::pipeline(context.db, &workstream)
@@ -232,22 +242,16 @@ pub fn pipeline_start(
     let when = optional_str(params, "when").unwrap_or_else(|| {
         if frequency.is_some() {
             "schedule".into()
-        } else if has_trigger {
+        } else if has_trigger || picked.is_some() || config.trigger.is_some() {
             "event".into()
         } else {
             "now".into()
         }
     });
-    // Only "On an event" subscribes the thread to its template's events.
-    if when != "event" {
-        config.trigger = None;
-    } else if !has_trigger {
-        return Err(AgentError::new(
-            "BAD_PARAM",
-            "This template doesn't run on events.",
-            "Use when=now, manual or schedule, or a template with an event trigger.",
-        ));
-    }
+    // Only "On an event" subscribes the thread.
+    let config = config
+        .on_event(when == "event", picked)
+        .map_err(event_error)?;
     let problems = templates::validate_config(&config);
     if !problems.is_empty() {
         return Err(AgentError::new(
@@ -624,26 +628,19 @@ pub fn pipeline_continue(
 
 /// Changes a thread's saved settings (`workstream=`), its current run's
 /// included, as saving them in the Pipeline view does; `when=event|manual`
-/// turns its event trigger on or off.
+/// turns its event trigger on or off, and `event=` with `subject=` changes
+/// what a template without a trigger runs on.
 fn update_thread(context: &CommandContext, params: &Value) -> Result<CommandOutcome, AgentError> {
     let workstream = target_workstream(context, params)?;
     let saved = pipelines::pipeline(context.db, &workstream)
         .map_err(pipeline_error)?
         .ok_or_else(no_pipeline)?;
     let mut config = merge_config(&saved.config, params)?;
+    let picked = picked_event(context.db, params)?;
     match optional_str(params, "when").as_deref() {
-        None => {}
-        Some("manual") => config.trigger = None,
-        Some("event") => {
-            config.trigger = Config::new(config.template.clone(), config.inputs.clone()).trigger;
-            if config.trigger.is_none() {
-                return Err(AgentError::new(
-                    "BAD_PARAM",
-                    "This template doesn't run on events.",
-                    "Use pipeline.schedule to run it on a schedule.",
-                ));
-            }
-        }
+        None if picked.is_none() => {}
+        None | Some("event") => config = config.on_event(true, picked).map_err(event_error)?,
+        Some("manual") => config = config.on_event(false, picked).map_err(event_error)?,
         Some(other) => {
             return Err(AgentError::new(
                 "BAD_PARAMS",
@@ -673,11 +670,14 @@ pub fn pipeline_update_config(
     params: &Value,
 ) -> Result<CommandOutcome, AgentError> {
     if optional_str(params, "id").is_none() && optional_str(params, "workstream").is_some() {
-        if params.get("config").is_none() && params.get("when").is_none() {
+        if ["config", "when", "event"]
+            .iter()
+            .all(|key| params.get(key).is_none())
+        {
             return Err(AgentError::new(
                 "MISSING_PARAM",
                 "config is required",
-                "Pass config as a JSON object of the settings to change, or when=event|manual.",
+                "Pass config as a JSON object of the settings to change, when=event|manual, or event= and subject=.",
             ));
         }
         return update_thread(context, params);

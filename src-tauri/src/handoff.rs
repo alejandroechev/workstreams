@@ -62,7 +62,7 @@ impl StartOptions {
 
 /// A pipeline chosen when a workstream starts (B2): its template, the inputs
 /// it declares (the main one defaults to the goal and brief), where to start,
-/// and `now`, `manual` or `schedule`.
+/// and `now`, `manual`, `schedule` or `event`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PipelineStart {
@@ -71,6 +71,8 @@ pub struct PipelineStart {
     pub start_at: Option<String>,
     pub when: String,
     pub frequency: Option<serde_json::Value>,
+    /// With `event`, for a template without a trigger: the event, and what to watch.
+    pub trigger: Option<crate::pipeline_templates::EventTrigger>,
 }
 
 impl PipelineStart {
@@ -114,13 +116,9 @@ pub fn pipeline_config(
             inputs.insert(main.id.clone(), text);
         }
     }
-    let mut config = crate::pipeline_templates::Config::new(template, inputs);
-    // Only "On an event" subscribes the thread to its template's events.
-    if chosen.when != "event" {
-        config.trigger = None;
-    } else if config.trigger.is_none() {
-        return Err("This template doesn't run on events.".into());
-    }
+    // Only "On an event" subscribes the thread.
+    let config = crate::pipeline_templates::Config::new(template, inputs)
+        .on_event(chosen.when == "event", chosen.trigger.clone())?;
     let problems = crate::pipeline_templates::validate_config(&config);
     if !problems.is_empty() {
         return Err(problems.join(" "));

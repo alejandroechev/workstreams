@@ -1014,10 +1014,59 @@ fn a_monitor_template_puts_its_thread_in_its_topic_reusing_an_active_one() {
         place: Some("folder".into()),
         ..from_parent("Summarise")
     };
-    assert!(w
-        .start(&one_task)
-        .unwrap_err()
-        .contains("doesn't run on events"));
+    assert_eq!(
+        w.start(&one_task).unwrap_err(),
+        "Choose the event that starts it, and what to watch."
+    );
+}
+
+#[test]
+fn any_template_starts_on_the_event_picked_for_it() {
+    let w = world();
+    let on = |template: &str, when: &str, source: &str, subject: &str| {
+        StartOptions {
+        work_mode: Some("pipeline".into()),
+        // As the Start dialog sends it.
+        pipeline: Some(
+            serde_json::from_value(json!({
+                "templateId": template, "inputs": {}, "startAt": null, "when": when, "frequency": null,
+                "trigger": { "source": source, "subject": subject },
+            }))
+            .unwrap(),
+        ),
+        place: Some("folder".into()),
+        ..from_parent("Look into it")
+    }
+    };
+    let link = "https://dev.azure.com/O/P/_build?definitionId=3";
+    let started = w
+        .start(&on("one-task", "event", "ado_run_failed", link))
+        .unwrap();
+    let saved = crate::pipelines::pipeline(&w.db, &started.workstream_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.config.trigger.unwrap().subject, "o/p/3");
+    assert_eq!(saved.config.inputs["prompt"], "Look into it");
+    assert!(crate::pipelines::list(&w.db, Some(&started.workstream_id))
+        .unwrap()
+        .is_empty());
+    for (options, why) in [
+        (
+            on("one-task", "event", "sync_problem", "server"),
+            "Sync server template",
+        ),
+        (
+            on("one-task", "now", "pr_event", "p1"),
+            "only when it runs on an event",
+        ),
+        (
+            on("pr-reviews", "event", "ado_run_failed", link),
+            "has its own event",
+        ),
+    ] {
+        let error = w.start(&options).unwrap_err();
+        assert!(error.contains(why), "{error}");
+    }
 }
 
 #[test]

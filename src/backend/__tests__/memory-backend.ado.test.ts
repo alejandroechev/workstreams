@@ -48,6 +48,29 @@ describe("MemoryBackend ADO pipeline watch threads (monitors as pipelines, Phase
     expect((await b.getPrInbox()).pipeline_items).toHaveLength(2);
   });
 
+  it("a picked failed-run event on another template: failures on the default branch, in the run's prompt and not the Inbox's list", async () => {
+    const { b, settle } = await setup();
+    await b.pipelines().saveTemplate({
+      id: "helper", name: "Helper", inputs: [{ id: "task", label: "Task" }, { id: "mode", label: "Mode", default: "failure_report" }, { id: "branches", label: "Branches", default: "all" }],
+      steps: [{ id: "do", type: "prompt", label: "Do", prompt: "{{inputs.task}}" }],
+    });
+    const started = await b.topics().start({
+      goal: "Find who broke it", workMode: "pipeline", place: "folder",
+      pipeline: { templateId: "helper", when: "event", trigger: { source: "ado_run_failed", subject: link(1) } },
+    });
+    await b.pollPipelines();
+    await b.pollPipelines([
+      { pipeline: link(1), run: run(7, "failed", local(1, 10)) },
+      { pipeline: link(1), run: run(8, "failed", local(1, 11), { branch: "feature/x" }) },
+    ]);
+    await settle();
+    const [only, ...rest] = await runsOf(b, started.workstreamId);
+    expect(rest).toEqual([]);
+    expect(only.config.batch?.map((e) => e.title)).toEqual(["Run 7 failed on main"]);
+    expect(b.pipelines().spawnLog(only.id)[0].prompt).toMatch(/^Find who broke it\n\nWorkstreams adds: 1 event started this run [^]*> 1\. Run 7 failed on main/);
+    expect((await b.getPrInbox()).pipeline_items).toEqual([]);
+  });
+
   it("keeps no Inbox entry for a run a triaging thread takes, and posts its ISSUE as a triage entry", async () => {
     const { b, settle } = await setup();
     const x = await b.startAdoPipelineWatch(link(1), { triage: "on" }, { name: "Nightly" });

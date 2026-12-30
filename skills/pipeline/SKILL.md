@@ -46,8 +46,7 @@ echo "Summarise the week's merged PRs" | workstreams agent call pipeline.start w
 - `template` defaults to `one-task`; `input` is its main input (the prompt,
   the idea), and with `ws.branch_off` the goal and brief fill it.
 - `when`: `now` (default), `manual` (waits for `pipeline.run_now`),
-  `schedule` (with `frequency=`) or `event` (a template with an event
-  trigger, below). Frequencies: `every:30m`, `hourly`,
+  `schedule` (with `frequency=`) or `event` (any template, below). Frequencies: `every:30m`, `hourly`,
   `every:2h`, `daily:09:00`, `weekly:mon:09:00`; never more often than every
   5 minutes, and a time missed while the app was closed is not caught up.
 - `start_at=<step id>` skips the steps before it (for example `plan` when the
@@ -59,6 +58,26 @@ echo "Summarise the week's merged PRs" | workstreams agent call pipeline.start w
   `run:finish`, `event:<id>`.
 
 Ask the user before choosing gates for them: they decide where it waits.
+
+## Run any template on an event
+
+```sh
+# Each batch of comments, votes, gates and closures on the user's PRs in a repository (its id or name):
+workstreams agent call ws.branch_off goal="Draft a reply to each comment" work_mode=pipeline event=pr_event subject=app brief='…'
+# Each batch of failed runs of an Azure DevOps pipeline, on its default branch:
+workstreams agent call pipeline.start workstream=Digest input="Find which commit broke it" event=ado_run_failed subject="https://dev.azure.com/<org>/<project>/_build?definitionId=<n>"
+workstreams agent call pipeline.update_config workstream=Digest event=pr_event subject=app   # watch something else
+workstreams agent call pipeline.update_config workstream=Digest when=manual                  # stop watching
+```
+
+- `event=` implies `when=event`. The input (or goal) is the task of every run;
+  the app adds the events' details to the first step, as outside data.
+- `pipeline.start` on the same template keeps what it watches unless you pass
+  another `event=` or `when=`.
+- The monitor templates below have their own event: set their inputs instead.
+  `sync_problem` works only with `sync-server`, which has the monitor key.
+- The run's result tells the user; its events aren't listed in the Inbox. Limits
+  and pausing work as below; mutes are for monitors.
 
 ## Monitor threads (run on events)
 

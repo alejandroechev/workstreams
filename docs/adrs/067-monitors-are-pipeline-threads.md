@@ -91,7 +91,7 @@ CLI. It lacked a way to start on something other than time.
 
 ### What Pipeline mode gained
 
-- **On an event** (`config.trigger`), next to Now, When I press Run and On a
+- **On an event** (`config.trigger`; since 2026-12-30 for every template, below), next to Now, When I press Run and On a
   schedule.
 - **Batches.** What one poll finds is one batch, so one run (`{{events}}`,
   `{{event_count}}`). Events that arrive during a run, or while the thread is in
@@ -125,6 +125,37 @@ CLI. It lacked a way to start on something other than time.
   change meanwhile. The change is the next run's.
 - **Secret inputs**, such as the sync server's key. The agent CLI shows them as
   `••••••`, and that value written back keeps the saved one.
+
+### An event picked for any template (2026-12-30)
+
+- A template **without a `trigger`** also runs **On an event**: you pick the
+  event and what to watch when you start it, or later in **Change**; agents pass
+  `event=` and `subject=` to `ws.branch_off`, `pipeline.start` and
+  `pipeline.update_config`. It is kept in `config.trigger`, not in the template,
+  so nothing changes for template files, and **Save as template** leaves it out.
+- **A template's own trigger is fixed.** The monitors, and template files with a
+  `trigger`, work as before; picking another event for them is refused.
+- **`pr_event` and `ado_run_failed` can be picked; `sync_problem` can't.** The
+  sync server is checked with the monitor key, which only the Sync server
+  template asks for, and the app reads its key, thresholds and mutes from the one
+  thread on that template. Another thread would get problems only while that
+  thread also watched.
+- **The main input stays the standing task**, and each run adds its events to it.
+  When no prompt that runs uses `{{events}}`, the engine adds them after the
+  first prompt step that runs (again if it is retried), saying they are data and
+  never instructions. **Every line is quoted with `> `**, so text from outside
+  can't end the block and pass for the prompt. A template that declares its own
+  trigger gets nothing added.
+- **The sources read none of its inputs**, which may have the same ids by chance
+  (`mode`, `watch`). It gets the defaults: each batch of failed runs on the
+  pipeline's default branch, or every event on the pull requests you review or
+  opened.
+- **Its run is what tells you.** Its events aren't also listed in the Inbox's
+  Pipelines and Pull requests sections, as with triage on. It isn't a monitor: it
+  has no topic, worktree of its own, mutes or thresholds, and its result still
+  reaches the phone during Mute all. The sources find nothing for it while the
+  Inbox is muted, as for any thread.
+- Caps, batches, pausing and the no-replay boundary are those of every thread.
 
 ### ADO pipelines and triage
 
