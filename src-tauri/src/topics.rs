@@ -95,6 +95,8 @@ pub struct Topic {
     pub project_ids: Vec<String>,
     pub links: Vec<TopicLink>,
     pub log_count: i64,
+    /// A finished workstream's brief is kept without asking.
+    pub auto_remember: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -300,7 +302,7 @@ pub fn list_topics(db: &Connection) -> Result<Vec<Topic>, String> {
     let mut statement = db
         .prepare(
             "SELECT id, name, status, default_project_id,
-                (SELECT COUNT(*) FROM topic_log l WHERE l.topic_id = t.id)
+                (SELECT COUNT(*) FROM topic_log l WHERE l.topic_id = t.id), auto_remember
              FROM topics t ORDER BY created_at, id",
         )
         .map_err(err)?;
@@ -312,6 +314,7 @@ pub fn list_topics(db: &Connection) -> Result<Vec<Topic>, String> {
                 status: r.get(2)?,
                 default_project_id: r.get(3)?,
                 log_count: r.get(4)?,
+                auto_remember: r.get(5)?,
                 tag_ids: vec![],
                 project_ids: vec![],
                 links: vec![],
@@ -508,6 +511,15 @@ pub fn add_repo(db: &Connection, topic_id: &str, project_id: &str) -> Result<(),
     Ok(())
 }
 
+pub fn set_auto_remember(db: &Connection, id: &str, on: bool) -> Result<(), String> {
+    db.execute(
+        "UPDATE topics SET auto_remember = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, on, crate::now()],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
 pub fn set_default_repo(
     db: &Connection,
     topic_id: &str,
@@ -524,6 +536,15 @@ pub fn set_default_repo(
     Ok(())
 }
 
+pub fn web_address(url: &str) -> Result<&str, String> {
+    let url = url.trim();
+    if url.starts_with("https://") || url.starts_with("http://") {
+        Ok(url)
+    } else {
+        Err("A link needs an http:// or https:// address".into())
+    }
+}
+
 /// Adds a link, or returns the one already on the topic with that address.
 pub fn add_link(
     db: &Connection,
@@ -531,10 +552,7 @@ pub fn add_link(
     title: &str,
     url: &str,
 ) -> Result<TopicLink, String> {
-    let url = url.trim();
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err("A link needs an http:// or https:// address".into());
-    }
+    let url = web_address(url)?;
     let topic = get_topic(db, topic_id)?;
     if let Some(link) = topic.links.into_iter().find(|l| l.url == url) {
         return Ok(link);
@@ -1092,5 +1110,14 @@ mod tests {
         add_ws(&db, "c", "Storage", "active");
         assert_eq!(find_topics(&db, "storage").unwrap().len(), 2);
         assert!(find_topics(&db, "nope").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_topic_remembers_by_itself_only_when_told_to() {
+        let db = db();
+        let id = create_topic(&db, "Money", None).unwrap().id;
+        assert!(!get_topic(&db, &id).unwrap().auto_remember);
+        set_auto_remember(&db, &id, true).unwrap();
+        assert!(get_topic(&db, &id).unwrap().auto_remember);
     }
 }

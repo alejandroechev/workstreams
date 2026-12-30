@@ -4,6 +4,7 @@ import type { TopicsPort } from "../backend/topics-port";
 import { compareNames, isArchived, relatives, type LogEntry, type Tag, type Topic } from "../domain/topics";
 import { selectableRepositories } from "../domain/repository-visibility";
 import type { Project, Workstream } from "../domain/types";
+import { TopicMemory } from "./TopicMemory";
 import { Button, colors, errorText, fieldStyle, TagLabel } from "./ui";
 
 interface Props {
@@ -31,17 +32,9 @@ const NEW = "__new__";
 const cardStyle = { background: colors.mantle, border: `1px solid ${colors.line}`, borderRadius: 6, padding: "4px 12px" } as const;
 const rowStyle = { display: "flex", alignItems: "center", gap: 10, padding: "7px 0", borderBottom: `1px solid ${colors.line}`, fontSize: 12 } as const;
 
-function day(createdAt: string): string {
-  const seconds = Number(createdAt);
-  return Number.isFinite(seconds) && seconds > 0 ? new Date(seconds * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "";
-}
-
 /** Everything about one topic (ADR 063): what is known, what is going on, and what it uses. */
 export function TopicPage({ topic, tags, projects, workstreams, allWorkstreams, statusOf, port, onChanged, onOpenWorkstream, onNewWorkstream, onOpenLink, onClose, showArchivedToken = 0 }: Props) {
   const [log, setLog] = useState<LogEntry[]>([]);
-  const [text, setText] = useState("");
-  const [replaces, setReplaces] = useState("");
-  const [erasing, setErasing] = useState<number | null>(null);
   const [name, setName] = useState(topic.name);
   const [naming, setNaming] = useState(false);
   const nameRef = useRef<HTMLInputElement>(null);
@@ -147,48 +140,13 @@ export function TopicPage({ topic, tags, projects, workstreams, allWorkstreams, 
         </div>
         {error && <div role="alert" data-testid="topic-error" style={{ marginTop: 10, fontSize: 12, color: colors.red }}>{error}</div>}
 
-        {heading("Log: every new workstream here starts with the current entries")}
-        <div style={cardStyle} data-testid="topic-log">
-          <form
-            style={{ display: "flex", gap: 6, padding: "8px 0", alignItems: "flex-start" }}
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!text.trim()) return;
-              void run(() => port.addLog(topic.id, text, replaces ? Number(replaces) : null)).then((ok) => { if (ok) { setText(""); setReplaces(""); } });
-            }}
-          >
-            <textarea data-testid="log-text" aria-label="New log entry" rows={2} value={text} placeholder="Something to remember. It can't be edited later." onChange={(e) => setText(e.target.value)} style={{ ...fieldStyle, resize: "vertical" }} />
-            <select data-testid="log-replaces" aria-label="Replaces" value={replaces} onChange={(e) => setReplaces(e.target.value)} style={{ ...fieldStyle, width: 130 }}>
-              <option value="">Replaces nothing</option>
-              {log.filter((e) => !e.erased && e.replaced_by === null).reverse().map((e) => <option key={e.number} value={e.number}>Replaces #{e.number}</option>)}
-            </select>
-            <Button type="submit" data-testid="log-add" disabled={!text.trim()}>Add</Button>
-          </form>
-          {log.length === 0 && <div style={{ ...rowStyle, border: "none", color: colors.faint }}>Nothing yet. You can also ask any workstream&rsquo;s agent here to add something.</div>}
-          {log.slice().reverse().map((entry) => {
-            const old = entry.erased || entry.replaced_by !== null;
-            return (
-              <div key={entry.number} data-testid={`log-entry-${entry.number}`} data-current={!old} style={{ ...rowStyle, alignItems: "flex-start", opacity: old ? 0.5 : 1 }}>
-                <span style={{ color: colors.faint, width: 28, flexShrink: 0 }}>#{entry.number}</span>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontStyle: entry.erased ? "italic" : undefined }}>{entry.erased ? "Erased" : entry.text}</div>
-                  <div style={{ fontSize: 10, color: colors.faint, marginTop: 2 }}>
-                    {[entry.author_name ?? "You", day(entry.created_at), entry.replaces !== null && `replaces #${entry.replaces}`, entry.replaced_by !== null && `replaced by #${entry.replaced_by}`].filter(Boolean).join(" · ")}
-                  </div>
-                </div>
-                {!entry.erased && (erasing === entry.number ? (
-                  <span style={{ display: "flex", gap: 4, alignItems: "center", fontSize: 11, color: colors.dim }}>
-                    Erase for good?
-                    <Button small danger data-testid={`log-erase-confirm-${entry.number}`} onClick={() => { setErasing(null); void run(() => port.eraseLog(topic.id, entry.number)); }}>Erase</Button>
-                    <Button small onClick={() => setErasing(null)}>Keep</Button>
-                  </span>
-                ) : (
-                  <Button small data-testid={`log-erase-${entry.number}`} style={{ color: colors.faint, borderColor: "transparent" }} onClick={() => setErasing(entry.number)}>Erase…</Button>
-                ))}
-              </div>
-            );
-          })}
-        </div>
+        {heading("What it remembers: every new workstream here starts with it")}
+        <TopicMemory
+          topic={topic} log={log} onOpenLink={onOpenLink}
+          onAdd={(text, replaces) => run(() => port.addLog(topic.id, text, replaces))}
+          onErase={(number) => void run(() => port.eraseLog(topic.id, number))}
+          onAuto={(on) => void run(() => port.setAutoRemember(topic.id, on))}
+        />
 
         {heading("Active workstreams")}
         <div style={cardStyle} data-testid="topic-active">

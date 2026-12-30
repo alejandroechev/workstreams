@@ -146,8 +146,8 @@ describe("starting", () => {
     const { tileId } = await topics.start({ goal: "Go", topicId: topic.id });
     const prompt = backend.memoryTopics.takeStartPrompt(tileId)!;
     expect(prompt.indexOf("fact30 ")).toBeLessThan(prompt.indexOf("fact29 "));
-    expect(prompt).not.toContain("fact10 ");
-    expect(prompt).toMatch(/\d+ older entries are not shown.*topic\.log before=\d+`/);
+    expect(prompt).toMatch(/Older ones, in a line each[\s\S]*- #10: fact10 word/);
+    expect(prompt.split(/\s+/).length).toBeLessThan(2500);
   });
 });
 
@@ -155,12 +155,12 @@ it("finishes with what was kept", async () => {
   const ws = await backend.createWorkstream("Flights", "/w");
   const ask = await topics.askToFinish(ws.id, "t");
   expect((await topics.askToFinish(ws.id, "t")).id).toBe(ask.id);
-  const proposal = { outcome: "Booked", entries: [{ text: "By January" }], links: [{ title: "T", url: "https://t.test" }] };
+  const proposal = { outcome: "Booked", brief: "By January", links: [{ title: "T", url: "https://t.test" }] };
   backend.memoryTopics.propose(ask.id, proposal);
   await expect(topics.finish(ws.id, { ...proposal, links: [{ title: "", url: "ftp://x" }] })).rejects.toThrow();
   expect(await topics.listLog(ws.topic_id)).toEqual([]);
   await topics.finish(ws.id, proposal);
-  expect(await topics.listLog(ws.topic_id)).toMatchObject([{ text: "Finished: Booked", author_name: "Flights" }, { text: "By January", author_name: "Flights" }]);
+  expect(await topics.listLog(ws.topic_id)).toMatchObject([{ text: "Booked\n\nBy January\n\nLinks:\n- T: https://t.test", author_name: "Flights" }]);
   expect(await topics.listAsks()).toEqual([]);
   expect((await backend.listWorkstreams())[0].outcome).toBe("Booked");
 });
@@ -175,7 +175,7 @@ it("finishing a Pipeline workstream pauses its schedule and stops its run", asyn
   p.setScript([{ step: "task", outcome: "hold" }]);
   const run = await p.start(ws.id, config);
   const ask = await topics.askToFinish(ws.id, "t");
-  const proposal = { outcome: "Done", entries: [], links: [] };
+  const proposal = { outcome: "Done", brief: "", links: [] };
   backend.memoryTopics.propose(ask.id, proposal);
   await topics.finish(ws.id, proposal);
   await vi.waitFor(async () => expect((await p.run(run.id)).run.status).toBe("stopped"));

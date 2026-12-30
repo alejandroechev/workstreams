@@ -97,20 +97,16 @@ export interface StartedWorkstream {
   branch: string | null;
 }
 
-export interface ProposedEntry {
-  text: string;
-  replaces?: number | null;
-}
-
 export interface ProposedLink {
   title: string;
   url: string;
 }
 
-/** What a finished workstream leaves on its topic. */
+/** What a finished workstream leaves on its topic: one entry, or none when all is empty. */
 export interface FinishProposal {
   outcome: string;
-  entries: ProposedEntry[];
+  /** For later agents: at most 250 words. */
+  brief: string;
   links: ProposedLink[];
 }
 

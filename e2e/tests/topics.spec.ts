@@ -296,14 +296,14 @@ test("AT-17: a failed full fork says why, leaves nothing, and offers a brief", a
   await expect(page.locator('[data-kind="brief"]')).toContainText("Try again");
 });
 
-test("AT-18: Finish keeps what you choose, and cancelling keeps nothing", async ({ page }) => {
+test("AT-18: Finish keeps the whole brief, and cancelling keeps nothing", async ({ page }) => {
   await item(page, "Flights").dragTo(topicRow(page, "Madrid 2027"));
   const propose = async () => {
     await menu(page, "Flights", "action-finish");
     await expect(page.locator('[data-kind="finish"]')).toContainText("Asking what to keep");
     await page.evaluate(() => {
       const topics = (window as unknown as AppWindow).__WS_BACKEND__.memoryTopics;
-      topics.propose(topics.listAsks()[0].id, { outcome: "Booked", entries: [{ text: "Book by January" }, { text: "Checked four sites" }], links: [{ title: "Tracker", url: "https://t.test" }] });
+      topics.propose(topics.listAsks()[0].id, { outcome: "Booked", brief: "Book by January", links: [{ title: "Tracker", url: "https://t.test" }] });
     });
     await page.getByText("Choose what to keep").click();
   };
@@ -312,17 +312,41 @@ test("AT-18: Finish keeps what you choose, and cancelling keeps nothing", async 
   await expect(page.locator("[data-kind]")).toHaveCount(0);
   await expect(item(page, "Flights")).toBeVisible();
   await propose();
-  await page.getByTestId("finish-entry-1").uncheck();
   await page.getByTestId("finish-save").click();
   await expect(item(page, "Flights")).toHaveCount(0);
   await menu(page, "Madrid 2027", "action-open-topic");
   const topic = page.getByTestId("topic-page");
-  await expect(topic.getByTestId("topic-log")).toContainText("Finished: Booked");
+  await expect(topic.getByTestId("topic-log-list").locator('[data-testid^="log-entry-"]')).toHaveCount(1);
+  await expect(topic.getByTestId("topic-log")).toContainText("Booked");
+  await topic.getByTestId("log-open-1").click();
   await expect(topic.getByTestId("topic-log")).toContainText("Book by January");
+  await expect(topic.getByTestId("topic-log")).toContainText("https://t.test");
   await expect(topic.getByTestId("topic-log")).toContainText("Flights");
-  await expect(topic).not.toContainText("Checked four sites");
-  await expect(topic.getByTestId("topic-links")).toContainText("Tracker");
   await expect(topic.getByTestId("topic-archived")).toContainText("Flights · Booked");
+});
+
+test("a topic that remembers by itself finishes without asking, and never deletes unsaved work", async ({ page }) => {
+  await page.evaluate(() => Object.assign((window as unknown as { __WS_INVOKE_HANDLERS__: object }).__WS_INVOKE_HANDLERS__, { detect_worktree_info: () => ({ is_worktree: true }), worktree_has_nothing_to_lose: ({ directory }: { directory: string }) => directory !== "/Flights" }));
+  for (const name of ["Flights", "Editor"]) await item(page, name).dragTo(topicRow(page, "Madrid 2027"));
+  await menu(page, "Madrid 2027", "action-open-topic");
+  await page.getByTestId("topic-auto-remember").check();
+  await expect(page.getByTestId("topic-auto-remember")).toBeChecked();
+  for (const name of ["Flights", "Editor"]) {
+    await menu(page, name, "action-finish");
+    await expect(page.locator('[data-kind="finish"]')).toHaveCount(1);
+    await page.evaluate((outcome) => {
+      const topics = (window as unknown as AppWindow).__WS_BACKEND__.memoryTopics;
+      topics.propose(topics.listAsks()[0].id, { outcome, brief: "Details", links: [] });
+    }, `${name} done`);
+    // No git here, so the one whose worktree goes stays on "Removing".
+    if (name === "Editor") await expect(item(page, name)).toContainText("Removing worktree");
+    else await expect(item(page, name)).toHaveCount(0);
+    await expect(page.getByTestId("finish-dialog")).toHaveCount(0);
+  }
+  await expect(page.getByTestId("topic-log-list")).toContainText("Flights done");
+  await expect(page.getByTestId("topic-log-list")).toContainText("Editor done");
+  const removed = await page.evaluate(() => (window as unknown as AppWindow).__WS_INVOKE_LOG__!.filter((e) => e.cmd === "remove_worktree").map((e) => e.args.directory));
+  expect(removed).toEqual(["/Editor"]);
 });
 
 for (const [label, mode] of [

@@ -6867,6 +6867,8 @@ pub fn run() {
             topic_commands::set_topic_tags,
             topic_commands::set_topic_repos,
             topic_commands::set_topic_default_repo,
+            topic_commands::set_topic_auto_remember,
+            topic_commands::worktree_has_nothing_to_lose,
             topic_commands::add_topic_link,
             topic_commands::remove_topic_link,
             topic_commands::list_topic_log,

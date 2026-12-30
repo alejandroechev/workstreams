@@ -1490,16 +1490,19 @@ Your lanes became tags, and each workstream you had got its own topic.
 
 **Open topic page** in a workstream's menu, or the stack icon on a topic, shows:
 
-- **The log**: numbered entries that can't be edited or deleted. An entry can say
-  it replaces an older one, which then stays only as history. **Erase…** removes
-  an entry's text for good, for a password that got in; only you can do it.
+- **What it remembers**: one brief per finished workstream, and notes you or an
+  agent add. Each shows as a line, with **Show all**, in a box that scrolls. They
+  can't be edited; a note can say it replaces an older entry. **Erase…** removes
+  a text for good, for a password that got in; only you can do it.
 - **Active workstreams** with their status, and **archived** ones with what they
   achieved and a **Reopen** button.
 - **Repositories**, one of them the default for new workstreams, and **links**.
 
-A new workstream in a topic starts with the log's current entries, newest first,
-up to about 2,000 words. Agents add to it only when you ask, for example "add
-what we decided to the topic".
+A new workstream in a topic starts with what it remembers: the newest entries
+whole, up to about 2,000 words, then a line for each of the next 20, and the
+command to read any of them (`workstreams agent call topic.log`). Agents add to it
+only when you ask, for example "add what we decided to the topic", or when they
+finish.
 
 ### New workstream from here
 
@@ -1530,13 +1533,19 @@ left behind and you can start with a brief instead.
 
 ### Finish
 
-**Finish…** in a workstream's menu asks its agent what the topic should remember,
-whatever its mode: a Conversation is asked in its terminal, a Pipeline or Pairing
-workstream in one background turn on its session, once its current step or turn
-ends. You choose which entries and links to keep, and it is archived. **What it
-achieved** goes in the log as well, as "Finished: …", so later agents know. If
-the agent has no conversation yet or doesn't answer, you are told and can write
-it yourself. **Archive** saves
+**Finish…** in a workstream's menu asks its agent for a brief, whatever its mode: a
+Conversation is asked in its terminal, a Pipeline or Pairing workstream in one
+background turn on its session, once its current step or turn ends. The brief is
+at most 250 words, with a line on what was achieved and the few links worth
+keeping. **Remember and archive** keeps it whole (you can edit it first);
+**Archive without remembering** keeps nothing. If the agent has no conversation
+yet or doesn't answer, you are told and can write it yourself.
+
+With **Finish without asking me** on, on the topic's page, the brief is kept and
+the workstream archived as soon as the agent answers. Its worktree is deleted only
+if it has no uncommitted or untracked files and its commit is on a branch.
+
+**Archive** saves
 nothing. A topic is archived with its last active workstream, even one that
 knows something, and then leaves every list ([ADR 065](adrs/065-sidebar-lists-live-work-only.md)).
 An archived workstream of a topic that still has active ones is on the topic's

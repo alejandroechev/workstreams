@@ -39,6 +39,7 @@ commands! {
     delete_tag(id: String) -> () = |db: &Connection, id: &String| db.execute("DELETE FROM tags WHERE id = ?1", [id]).map(|_| ()).map_err(|e| e.to_string());
     set_topic_tags(topic_id: String, tag_ids: Vec<String>) -> () = |db, topic: &String, tags: &Vec<String>| topics::set_tags(db, topic, tags);
     set_topic_repos(topic_id: String, project_ids: Vec<String>) -> () = |db, topic: &String, ids: &Vec<String>| topics::set_repos(db, topic, ids);
+    set_topic_auto_remember(topic_id: String, on: bool) -> () = |db, topic: &String, on: &bool| topics::set_auto_remember(db, topic, *on);
     set_topic_default_repo(topic_id: String, project_id: Option<String>) -> () = |db, topic: &String, id: &Option<String>| topics::set_default_repo(db, topic, id.as_deref());
     add_topic_link(topic_id: String, title: String, url: String) -> TopicLink = |db, topic: &String, title: &String, url: &String| topics::add_link(db, topic, title, url);
     remove_topic_link(id: String) -> () = |db: &Connection, id: &String| db.execute("DELETE FROM topic_links WHERE id = ?1", [id]).map(|_| ()).map_err(|e| e.to_string());
@@ -88,6 +89,31 @@ pub(crate) fn scrub_until_done(path: Option<String>) {
             std::thread::sleep(Duration::from_secs(30));
         }
     });
+}
+
+/// Whether deleting a worktree would lose nothing: no uncommitted or untracked
+/// file, and its commit is on some branch. Anything unclear counts as no.
+#[tauri::command(async)]
+pub fn worktree_has_nothing_to_lose(directory: String) -> bool {
+    let git = |args: &[&str]| {
+        crate::git_cmd()
+            .args(args)
+            .current_dir(&directory)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    git(&["status", "--porcelain"]).is_some_and(|files| files.is_empty())
+        && git(&[
+            "for-each-ref",
+            "--contains",
+            "HEAD",
+            "--count=1",
+            "refs/heads",
+            "refs/remotes",
+        ])
+        .is_some_and(|branch| !branch.is_empty())
 }
 
 /// A repository's existing worktrees, for the Start dialog's "Works in".

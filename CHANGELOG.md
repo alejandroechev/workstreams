@@ -13,6 +13,9 @@ for any release is attached to its
 
 ### Added
 
+- **Finish keeps one brief per workstream**, whole or not at all, instead of facts
+  to tick one by one. A topic can keep it without asking and archive by itself.
+  What a topic remembers shows a line each, in a box that scrolls.
 - Any pipeline template can run **On an event**, not only the monitors: pick a
   repository's pull request events or an Azure DevOps pipeline's failed runs when
   you start it, or later in **Change**. The events' details are added to the

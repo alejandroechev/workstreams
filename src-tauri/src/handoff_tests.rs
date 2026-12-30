@@ -428,15 +428,14 @@ fn a_long_log_is_given_newest_first_within_the_limit() {
     }
     let section = log_section(&w.db, "topic-w1").unwrap().unwrap();
     assert!(
-        words(&section) <= LOG_WORDS + 40,
+        words(&section) <= LOG_WORDS + 400,
         "{} words",
         words(&section)
     );
     assert!(section.find("fact30 ").unwrap() < section.find("fact29 ").unwrap());
-    assert!(!section.contains("fact10 "), "older ones are left out");
     assert!(
-        section.contains("10 older entries are not shown")
-            && section.contains("topic.log before=11`"),
+        section.contains("- #10: fact10 word")
+            && section.contains("topic.log before=<number + 1> limit=1`"),
         "{section}"
     );
 }
@@ -774,10 +773,7 @@ fn finishing_keeps_only_what_was_chosen_all_or_nothing() {
     );
     let proposal = Proposal {
         outcome: "Shipped".into(),
-        entries: vec![Entry {
-            text: "Use tabs".into(),
-            replaces: None,
-        }],
+        brief: "We use tabs.".into(),
         links: vec![Link {
             title: "Docs".into(),
             url: "https://d.test".into(),
@@ -805,7 +801,17 @@ fn finishing_keeps_only_what_was_chosen_all_or_nothing() {
     );
     finish(&w.db, "w1", &proposal).unwrap();
     let topic = topics::get_topic(&w.db, "topic-w1").unwrap();
-    assert_eq!((topic.log_count, topic.links.len()), (2, 1));
+    assert_eq!(
+        (topic.log_count, topic.links.len()),
+        (1, 0),
+        "one entry, its links in it"
+    );
+    assert_eq!(
+        topics::list_log(&w.db, "topic-w1").unwrap()[0]
+            .text
+            .as_deref(),
+        Some("Shipped\n\nWe use tabs.\n\nLinks:\n- Docs: https://d.test")
+    );
     let outcome: String =
         w.db.query_row("SELECT outcome FROM workstreams WHERE id = 'w1'", [], |r| {
             r.get(0)
@@ -816,7 +822,7 @@ fn finishing_keeps_only_what_was_chosen_all_or_nothing() {
         finish(&w.db, "w1", &proposal).is_err(),
         "it is archived with it, so nothing is saved twice"
     );
-    assert_eq!(topics::list_log(&w.db, "topic-w1").unwrap().len(), 2);
+    assert_eq!(topics::list_log(&w.db, "topic-w1").unwrap().len(), 1);
     assert!(list_asks(&w.db).unwrap().is_empty());
 }
 
@@ -1220,4 +1226,28 @@ fn a_pipeline_step_starts_a_workstream_from_its_own_conversation() {
         .start(&empty)
         .unwrap_err()
         .contains("no saved Copilot conversation"));
+}
+
+#[test]
+fn finishing_without_remembering_leaves_nothing() {
+    let w = world();
+    finish(&w.db, "w1", &Proposal::default()).unwrap();
+    assert!(topics::list_log(&w.db, "topic-w1").unwrap().is_empty());
+}
+
+#[test]
+fn many_finished_workstreams_stay_small_in_what_an_agent_is_given() {
+    let w = world();
+    for n in 1..=200 {
+        let text = format!("Result {n}\n\nDetail{n} {}", "word ".repeat(240));
+        topics::add_log(&w.db, "topic-w1", &text, None, None).unwrap();
+    }
+    let section = log_section(&w.db, "topic-w1").unwrap().unwrap();
+    assert!(section.contains("Detail200 ") && !section.contains("Detail150 "));
+    assert!(
+        section.contains("- #180: Result 180\n"),
+        "older ones in a line"
+    );
+    assert!(section.contains("even older"), "{section}");
+    assert!(words(&section) < LOG_WORDS + 400, "{}", words(&section));
 }

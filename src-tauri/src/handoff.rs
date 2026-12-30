@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 
 /// How much of a topic's log a new workstream is given.
 const LOG_WORDS: usize = 2000;
+/// How many older entries it gets as one line each.
+const HEADLINES: usize = 20;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -780,8 +782,18 @@ fn day(created_at: &str) -> String {
         .unwrap_or_default()
 }
 
-/// A topic's current entries, newest first, within the word limit, and how
-/// many were left out. `None` when there is nothing to say.
+/// An entry's first line, short: a finished workstream's says what it achieved.
+fn headline(text: &str) -> String {
+    let line = text.trim().lines().next().unwrap_or_default().trim();
+    match line.char_indices().nth(140) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_string(),
+    }
+}
+
+/// A topic's current entries, newest first: whole within the word limit, then
+/// one line each, so what an agent is given stays small however many
+/// workstreams were finished. `None` when there is nothing to say.
 pub fn log_section(db: &Connection, topic_id: &str) -> Result<Option<String>, String> {
     let topic = topics::get_topic(db, topic_id)?;
     let current: Vec<_> = topics::list_log(db, topic_id)?
@@ -812,19 +824,22 @@ pub fn log_section(db: &Connection, topic_id: &str) -> Result<Option<String>, St
             day(&entry.created_at)
         ));
     }
-    let left_out = current.len() - lines.len();
-    let before = match lines.len() {
-        0 => String::new(),
-        shown => format!(" before={}", current[shown - 1].number),
-    };
-    let more = if left_out == 0 {
-        String::new()
-    } else {
-        format!(
-            "\n{left_out} older {} not shown. Read them when you need them: `workstreams agent call topic.log{before}`",
-            if left_out == 1 { "entry is" } else { "entries are" }
-        )
-    };
+    let older = &current[lines.len()..];
+    let mut more = String::new();
+    if !older.is_empty() {
+        more.push_str("\n\nOlder ones, in a line each. Read a whole one when you need it: `workstreams agent call topic.log before=<number + 1> limit=1`");
+        for entry in older.iter().take(HEADLINES) {
+            let text = entry.text.as_deref().unwrap_or_default();
+            more.push_str(&format!("\n- #{}: {}", entry.number, headline(text)));
+        }
+        if older.len() > HEADLINES {
+            more.push_str(&format!(
+                "\n{} even older: `workstreams agent call topic.log before={}`",
+                older.len() - HEADLINES,
+                older[HEADLINES - 1].number
+            ));
+        }
+    }
     Ok(Some(format!(
         "## What we know about the topic \"{}\" (newest first; a newer entry wins over an older one)\n{}{more}",
         topic.name,
@@ -1370,10 +1385,11 @@ fn brief_prompt(id: &str, goal: &str) -> String {
 
 fn finish_prompt(id: &str) -> String {
     format!(
-        "I'm finishing this workstream. Please propose what its topic should remember, then stop. Run: workstreams agent call ws.finish_proposal ask={id} proposal=@- \
-         with JSON on standard input (use a quoted heredoc), shaped like {{\"outcome\": \"one sentence on what was achieved\", \"entries\": [{{\"text\": \"a lasting fact or decision\", \"replaces\": 3}}], \
-         \"links\": [{{\"title\": \"...\", \"url\": \"https://...\"}}]}}. Only include what will still matter later, with no secrets; the outcome is logged too, so don't repeat it; say what is untested or unfinished; \"replaces\" is optional and names an outdated log entry \
-         (see them with: workstreams agent call topic.log). Empty lists are fine. Don't change any files."
+        "I'm finishing this workstream. Please write the brief its topic keeps, for agents that later work on the same topic and know nothing of this conversation, then stop. \
+         Run: workstreams agent call ws.finish_proposal ask={id} proposal=@- with JSON on standard input (use a quoted heredoc), shaped like \
+         {{\"outcome\": \"one sentence on what was achieved\", \"brief\": \"at most 250 words\", \"links\": [{{\"title\": \"...\", \"url\": \"https://...\"}}]}}. \
+         In the brief: decisions and why, where things are, what to watch out for, and what is untested or unfinished. Only what will still matter later, with no secrets, and without repeating the outcome. \
+         Links: only the few worth opening again, such as the pull request. If nothing is worth remembering, leave everything empty. Don't change any files."
     )
 }
 
@@ -1480,25 +1496,44 @@ pub fn claim_brief(db: &Connection, id: &str) -> Result<StartOptions, String> {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Entry {
-    pub text: String,
-    pub replaces: Option<i64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct Link {
     pub title: String,
     pub url: String,
 }
 
-/// What a finished workstream leaves on its topic.
+/// What a finished workstream leaves on its topic: one entry, or none.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Proposal {
     pub outcome: String,
-    pub entries: Vec<Entry>,
+    pub brief: String,
     pub links: Vec<Link>,
+}
+
+impl Proposal {
+    /// Its entry in the topic's log; what was achieved is its first line.
+    /// `None` when there is nothing to remember.
+    fn entry(&self) -> Result<Option<String>, String> {
+        let mut parts: Vec<String> = [&self.outcome, &self.brief]
+            .into_iter()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .collect();
+        let mut links = Vec::new();
+        for link in &self.links {
+            let url = topics::web_address(&link.url)?;
+            let title = link.title.trim();
+            links.push(if title.is_empty() {
+                format!("- {url}")
+            } else {
+                format!("- {title}: {url}")
+            });
+        }
+        if !links.is_empty() {
+            parts.push(format!("Links:\n{}", links.join("\n")));
+        }
+        Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
+    }
 }
 
 pub fn save_proposal(
@@ -1539,16 +1574,8 @@ pub fn finish(db: &Connection, workstream_id: &str, kept: &Proposal) -> Result<(
     db.execute_batch("SAVEPOINT finish").map_err(err)?;
     let saved = (|| {
         let outcome = Some(kept.outcome.trim()).filter(|o| !o.is_empty());
-        // In the log too: that is what later agents are given.
-        if let Some(outcome) = outcome {
-            let text = format!("Finished: {outcome}");
+        if let Some(text) = kept.entry()? {
             topics::insert_log(db, &topic, &text, None, Some(workstream_id))?;
-        }
-        for entry in &kept.entries {
-            topics::insert_log(db, &topic, &entry.text, entry.replaces, Some(workstream_id))?;
-        }
-        for link in &kept.links {
-            topics::add_link(db, &topic, &link.title, &link.url)?;
         }
         db.execute(
             "UPDATE workstreams SET outcome = ?2, status = 'archived', updated_at = ?3 WHERE id = ?1",

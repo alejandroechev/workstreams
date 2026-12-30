@@ -87,7 +87,7 @@ import { relinkTile } from "./companion/relink";
 import { homeDir } from "@tauri-apps/api/path";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
-const NOTHING_PROPOSED: FinishProposal = { outcome: "", entries: [], links: [] };
+const NOTHING_PROPOSED: FinishProposal = { outcome: "", brief: "", links: [] };
 
 
 const destroyMainWindow = () => getCurrentWindow().destroy();
@@ -1617,6 +1617,39 @@ export default function App() {
     setFinishing({ ws, isWorktree: await detectWorktree(ws), proposal: ask.data.proposal ?? NOTHING_PROPOSED, note, askId: ask.id });
   };
 
+  /** Keeps `kept` on the topic and archives, then closes what the workstream had open. */
+  const finishWorkstream = async (ws: Workstream, kept: FinishProposal, deleteWorktree: boolean) => {
+    await topicsPort.finish(ws.id, kept);
+    try {
+      await performArchive(ws, deleteWorktree);
+    } catch (e) {
+      console.error("Couldn't close the finished workstream:", e);
+      await reloadWorkstreams();
+    }
+    setWorkstreams((prev) => prev.map((w) => (w.id === ws.id ? { ...w, outcome: kept.outcome || null } : w)));
+    await Promise.all([refreshTopics(), refreshAsks()]);
+  };
+  // A topic that remembers by itself: the agent's brief is kept as it comes.
+  // Its worktree goes only when nothing in it would be lost.
+  const finishingAlone = useRef(new Set<string>());
+  useEffect(() => {
+    for (const ask of agentAsks.asks) {
+      const ws = workstreams.find((w) => w.id === ask.workstreamId);
+      if (ask.kind !== "finish" || ask.status !== "ready" || !ask.data.proposal || !ws || finishing?.ws.id === ws.id) continue;
+      if (!topics.find((t) => t.id === ws.topic_id)?.auto_remember || finishingAlone.current.has(ask.id)) continue;
+      finishingAlone.current.add(ask.id);
+      const { outcome = "", brief = "", links = [] } = ask.data.proposal;
+      void (async () => {
+        const safe = (await detectWorktree(ws)) && (await invoke<boolean>("worktree_has_nothing_to_lose", { directory: ws.directory }).catch(() => false));
+        await finishWorkstream(ws, { outcome, brief, links }, safe === true);
+      })().catch(async (e: unknown) => {
+        await topicsPort.failAsk(ask.id, e instanceof Error ? e.message : String(e)).catch(() => {});
+        await refreshAsks();
+      }).finally(() => finishingAlone.current.delete(ask.id));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentAsks.asks, topics, workstreams, finishing]);
+
   const moveWorkstream = useCallback(async (wsId: string, to: { topicId: string } | { newTopic: string }) => {
     const topicId = "topicId" in to ? to.topicId : (await topicsPort.create(to.newTopic)).id;
     await topicsPort.moveWorkstream(wsId, topicId);
@@ -2791,17 +2824,8 @@ export default function App() {
           note={finishing.note}
           isWorktree={finishing.isWorktree}
           onSave={async (kept, deleteWorktree) => {
-            await topicsPort.finish(finishing.ws.id, kept);
-            // Saved and archived; what is left is closing what it had open.
-            try {
-              await performArchive(finishing.ws, deleteWorktree);
-            } catch (e) {
-              console.error("Couldn't close the finished workstream:", e);
-              await reloadWorkstreams();
-            }
-            setWorkstreams((prev) => prev.map((w) => (w.id === finishing.ws.id ? { ...w, outcome: kept.outcome || null } : w)));
+            await finishWorkstream(finishing.ws, kept, deleteWorktree);
             setFinishing(null);
-            await Promise.all([refreshTopics(), agentAsks.refresh()]);
           }}
           onCancel={() => {
             if (finishing.askId) void topicsPort.dismissAsk(finishing.askId).finally(agentAsks.refresh);

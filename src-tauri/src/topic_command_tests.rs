@@ -419,9 +419,16 @@ fn a_finish_proposal_must_be_json_for_this_workstream() {
     ask(
         &db,
         "ws.finish_proposal",
-        json!({ "ask": id, "proposal": "{\"outcome\":\"Done\",\"entries\":[{\"text\":\"a\"}]}" }),
+        json!({ "ask": id, "proposal": "{\"outcome\":\"Done\",\"brief\":\"What matters\"}" }),
     )
     .unwrap();
+    let long = json!({ "outcome": "Done", "brief": "word ".repeat(700) }).to_string();
+    assert!(ask(
+        &db,
+        "ws.finish_proposal",
+        json!({ "ask": id, "proposal": long })
+    )
+    .is_err());
     assert_eq!(
         handoff::get_ask(&db.lock().unwrap(), &id).unwrap().status,
         "ready"

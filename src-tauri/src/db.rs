@@ -519,7 +519,8 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
             status TEXT NOT NULL DEFAULT 'active',
             default_project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
             created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
+            updated_at TEXT NOT NULL,
+            auto_remember INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS tags (
             id TEXT PRIMARY KEY,
@@ -677,6 +678,8 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         // When a PR was last seen, and last had its detail read (ADR 045): a
         // transition without a time is re-baselined when these predate a mute's end.
         "ALTER TABLE pr_inbox_seen ADD COLUMN last_seen TEXT",
+        // Whether a finished workstream's brief is kept without asking (ADR 063).
+        "ALTER TABLE topics ADD COLUMN auto_remember INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE pr_inbox_seen ADD COLUMN last_deep TEXT",
         // What a mute rule matches an event on (ADR 036).
         "ALTER TABLE pr_inbox_events ADD COLUMN subject TEXT NOT NULL DEFAULT ''",

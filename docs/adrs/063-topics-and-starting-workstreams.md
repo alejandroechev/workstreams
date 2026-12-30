@@ -52,14 +52,20 @@ log. `secure_delete` wasn't enough: SQLite left the text behind when it moved
 rows between pages, and a Finish proposal had held a copy. A flag makes the next
 start finish it if the app closes first. Backups made earlier keep it.
 
-An entry can name the one it replaces. New workstreams get the *current* entries,
-newest first, up to 2,000 words, with the command to read the rest. Agents write
-only when asked, or through what you keep when finishing: every later agent
+An entry can name the one it replaces, and new workstreams get only the *current*
+ones. Agents write only when asked, or through what you keep when finishing: every later agent
 reads the log, so its quality matters more than its size.
 
-What a finished workstream achieved is an entry too, "Finished: …" *(added
-2026-12-29; it was only shown beside the archived workstream, where no later
-agent saw it)*.
+**A finished workstream leaves one entry: a brief, or nothing** *(changed
+2026-12-30)*. Finish used to propose separate facts to tick one by one. Nobody
+read them all, and a few workstreams filled the log. Now its agent writes at most
+250 words, with a line on what was achieved first and its links last, kept whole
+or not at all. A topic can keep them without asking (`topics.auto_remember`); it
+then deletes the worktree only when nothing in it would be lost.
+
+A new agent gets the newest entries whole up to 2,000 words, then one line each
+for the next 20 and the command to read them, so its first message stays small
+however many workstreams were finished.
 
 ### One way to start a workstream
 

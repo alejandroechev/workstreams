@@ -20,6 +20,8 @@ export interface TopicsPort {
   setTags(topicId: string, tagIds: string[]): Promise<void>;
   setRepos(topicId: string, projectIds: string[]): Promise<void>;
   setDefaultRepo(topicId: string, projectId: string | null): Promise<void>;
+  /** Finish keeps the agent's brief without asking. */
+  setAutoRemember(topicId: string, on: boolean): Promise<void>;
   addLink(topicId: string, title: string, url: string): Promise<TopicLink>;
   removeLink(id: string): Promise<void>;
   /** The whole log, oldest first. */
@@ -71,6 +73,7 @@ export const tauriTopics: TopicsPort = {
   deleteTag: (id) => invoke("delete_tag", { id }),
   setTags: (topicId, tagIds) => invoke("set_topic_tags", { topicId, tagIds }),
   setRepos: (topicId, projectIds) => invoke("set_topic_repos", { topicId, projectIds }),
+  setAutoRemember: (topicId, on) => invoke("set_topic_auto_remember", { topicId, on }),
   setDefaultRepo: (topicId, projectId) => invoke("set_topic_default_repo", { topicId, projectId }),
   addLink: (topicId, title, url) => invoke("add_topic_link", { topicId, title, url }),
   removeLink: (id) => invoke("remove_topic_link", { id }),
@@ -110,6 +113,7 @@ export function memoryTopicsPort(memory: MemoryTopics): TopicsPort {
     deleteTag: async (id) => memory.deleteTag(id),
     setTags: async (topicId, tagIds) => memory.setTags(topicId, tagIds),
     setRepos: async (topicId, projectIds) => memory.setRepos(topicId, projectIds),
+    setAutoRemember: async (topicId, on) => memory.setAutoRemember(topicId, on),
     setDefaultRepo: async (topicId, projectId) => memory.setDefaultRepo(topicId, projectId),
     addLink: async (topicId, title, url) => memory.addLink(topicId, title, url),
     removeLink: async (id) => memory.removeLink(id),

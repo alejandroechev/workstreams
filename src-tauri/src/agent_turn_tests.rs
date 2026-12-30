@@ -1,8 +1,8 @@
 //! Tests of `agent_turn.rs`, which includes them under `#[cfg(test)]`.
 
 use super::*;
+use crate::handoff::StartOptions;
 use crate::handoff::{ask_for_brief, ask_to_finish, finish, recover, save_proposal, Proposal};
-use crate::handoff::{Entry, StartOptions};
 use serde_json::json;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -13,6 +13,8 @@ struct World {
     db: Arc<Mutex<Connection>>,
     root: PathBuf,
     session: String,
+    /// Its own too: archiving one stops every turn of that workstream.
+    ws: String,
 }
 
 impl Drop for World {
@@ -34,18 +36,19 @@ fn world(tile_type: &str) -> World {
         json!({ "copilot_session_id": session })
     };
     db.execute(
-        "INSERT INTO workstreams (id, name, directory, created_at, updated_at) VALUES ('w1', 'Tour', ?1, '1', '1')",
-        [root.to_string_lossy()],
+        "INSERT INTO workstreams (id, name, directory, created_at, updated_at) VALUES (?2, 'Tour', ?1, '1', '1')",
+        [root.to_string_lossy().as_ref(), &session],
     )
     .unwrap();
     db.execute(
-        "INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at) VALUES ('t1', 'w1', ?1, ?2, '1', '1')",
-        [tile_type, &config.to_string()],
+        "INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at) VALUES ('t1', ?3, ?1, ?2, '1', '1')",
+        [tile_type, &config.to_string(), &session],
     )
     .unwrap();
     World {
         db: Arc::new(Mutex::new(db)),
         root,
+        ws: session.clone(),
         session,
     }
 }
@@ -55,7 +58,7 @@ impl World {
         claim(&self.db.lock().unwrap(), ask, &self.root, &|_| false)
     }
     fn ask(&self) -> String {
-        ask_to_finish(&self.db.lock().unwrap(), "w1", "t1")
+        ask_to_finish(&self.db.lock().unwrap(), &self.ws, "t1")
             .unwrap()
             .id
     }
@@ -89,7 +92,7 @@ fn a_brief_can_be_asked_of_a_workstream_in_any_mode() {
         let w = world(tile_type);
         let options = StartOptions {
             goal: "Next".into(),
-            parent_workstream_id: Some("w1".into()),
+            parent_workstream_id: Some(w.ws.clone()),
             parent_tile_id: Some("t1".into()),
             ..Default::default()
         };
@@ -110,8 +113,8 @@ fn one_turn_resumes_the_workstreams_own_session_and_holds_it() {
     assert!(holds(&w.session));
     let db = w.db.lock().unwrap();
     assert_eq!(state(&db, "t1", &|_| false).unwrap(), "busy");
-    let refused =
-        crate::pipelines::set_mode(&db, "w1", "t1", "conversation", "{}", &mut vec![]).unwrap_err();
+    let refused = crate::pipelines::set_mode(&db, &w.ws, "t1", "conversation", "{}", &mut vec![])
+        .unwrap_err();
     assert!(refused.contains("answering"), "{refused}");
     drop(db);
     drop(turn);
@@ -183,7 +186,7 @@ fn an_agent_that_ends_without_answering_says_so_and_an_answer_stays() {
     save_proposal(
         &w.db.lock().unwrap(),
         &ask,
-        "w1",
+        &w.ws,
         &Proposal {
             outcome: "Done".into(),
             ..Default::default()
@@ -212,7 +215,7 @@ fn archiving_the_workstream_stops_the_turn() {
     });
     let started = std::time::Instant::now();
     std::thread::sleep(Duration::from_millis(300));
-    finish(&w.db.lock().unwrap(), "w1", &Proposal::default()).unwrap();
+    finish(&w.db.lock().unwrap(), &w.ws, &Proposal::default()).unwrap();
     worker.join().unwrap();
     assert!(started.elapsed() < Duration::from_secs(20));
     assert!(!holds(&w.session));
@@ -243,28 +246,16 @@ fn an_app_that_closed_mid_turn_asks_again_only_where_the_turn_was_its_own() {
 fn what_it_achieved_reaches_later_agents_through_the_log() {
     let w = world("pipeline");
     let db = w.db.lock().unwrap();
-    let topic = crate::topics::topic_of(&db, "w1").unwrap();
+    let topic = crate::topics::topic_of(&db, &w.ws).unwrap();
     let kept = Proposal {
         outcome: " Review mode shipped ".into(),
-        entries: vec![Entry {
-            text: "Comments need approval".into(),
-            replaces: None,
-        }],
+        brief: "Comments need approval".into(),
         links: vec![],
     };
-    finish(&db, "w1", &kept).unwrap();
-    let log: Vec<_> = crate::topics::list_log(&db, &topic)
-        .unwrap()
-        .into_iter()
-        .map(|e| (e.text.unwrap(), e.author_name.unwrap()))
-        .collect();
-    assert_eq!(
-        log,
-        [
-            ("Finished: Review mode shipped".into(), "Tour".into()),
-            ("Comments need approval".to_string(), "Tour".to_string())
-        ]
-    );
+    finish(&db, &w.ws, &kept).unwrap();
+    let log = crate::topics::list_log(&db, &topic).unwrap();
+    assert_eq!(log.len(), 1, "one entry per workstream");
+    assert_eq!(log[0].author_name.as_deref(), Some("Tour"));
     let told = handoff::log_section(&db, &topic).unwrap().unwrap();
-    assert!(told.contains("Finished: Review mode shipped"));
+    assert!(told.contains("Review mode shipped") && told.contains("Comments need approval"));
 }

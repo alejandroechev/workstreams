@@ -3,7 +3,7 @@
  * rules are the database's and `handoff.rs`'s; those are the real thing, this
  * is enough of them for the app to run and be tested without it.
  */
-import { isArchived, type LogEntry, type Tag, type Topic, type TopicLink } from "../domain/topics";
+import { headline, isArchived, type LogEntry, type Tag, type Topic, type TopicLink } from "../domain/topics";
 import { agentTile, type AgentAsk, type ExistingWorktree, type FinishProposal, type StartedWorkstream, type StartOptions, type StartPreview } from "../domain/start-workstream";
 import { folderSlug } from "../companion/folders";
 import type { Project, Tile, TileType, Workstream } from "../domain/types";
@@ -11,6 +11,7 @@ import type { PipelineConfig } from "../domain/pipelines";
 import type { ReviewTarget } from "../domain/pair-pilot/review/types";
 
 const LOG_WORDS = 2000;
+const HEADLINES = 20;
 
 export interface TopicsHost {
   workstreams(): Workstream[];
@@ -168,6 +169,10 @@ export class MemoryTopics {
     const topic = this.topic(topicId);
     if (!topic.project_ids.includes(projectId)) topic.project_ids.push(projectId);
     topic.default_project_id ??= projectId;
+  }
+
+  setAutoRemember(topicId: string, on: boolean): void {
+    this.topic(topicId).auto_remember = on;
   }
 
   setDefaultRepo(topicId: string, projectId: string | null): void {
@@ -330,8 +335,12 @@ export class MemoryTopics {
       if (used > LOG_WORDS) break;
       lines.push(`- #${entry.number}: ${entry.text}`);
     }
-    const left = current.length - lines.length;
-    const more = left ? `\n${left} older entries are not shown. Read them when you need them: \`workstreams agent call topic.log${lines.length ? ` before=${current[lines.length - 1].number}` : ""}\`` : "";
+    const older = current.slice(lines.length);
+    const more = older.length === 0 ? "" : [
+      "\n\nOlder ones, in a line each. Read a whole one when you need it: `workstreams agent call topic.log before=<number + 1> limit=1`",
+      ...older.slice(0, HEADLINES).map((e) => `- #${e.number}: ${headline(e.text!)}`),
+      ...(older.length > HEADLINES ? [`${older.length - HEADLINES} even older: \`workstreams agent call topic.log before=${older[HEADLINES - 1].number}\``] : []),
+    ].join("\n");
     return `## What we know about the topic "${this.topic(topicId).name}"\n${lines.join("\n")}${more}`;
   }
 
@@ -478,9 +487,9 @@ export class MemoryTopics {
     const ws = this.workstream(workstreamId);
     if (ws.status === "archived" || ws.status === "archiving") throw new Error("This workstream is already archived.");
     if (kept.links.some((l) => !/^https?:\/\//.test(l.url))) throw new Error("A link needs an http:// or https:// address");
-    if (kept.outcome.trim()) this.addLog(ws.topic_id, `Finished: ${kept.outcome.trim()}`, null, workstreamId);
-    for (const entry of kept.entries) this.addLog(ws.topic_id, entry.text, entry.replaces ?? null, workstreamId);
-    for (const link of kept.links) this.addLink(ws.topic_id, link.title, link.url);
+    const links = kept.links.map((l) => (l.title.trim() ? `- ${l.title.trim()}: ${l.url.trim()}` : `- ${l.url.trim()}`));
+    const entry = [kept.outcome.trim(), kept.brief.trim(), links.length > 0 ? `Links:\n${links.join("\n")}` : ""].filter(Boolean).join("\n\n");
+    if (entry) this.addLog(ws.topic_id, entry, null, workstreamId);
     ws.outcome = kept.outcome.trim() || null;
     ws.status = "archived";
     this.settle(ws.topic_id);

@@ -724,7 +724,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "ws.finish_proposal",
         log_params: &["ask"],
-        summary: "Answer the app's request to finish this workstream: what its topic should remember (params: ask, proposal=@- as JSON {outcome, entries: [{text, replaces}], links: [{title, url}]}). The user chooses what to keep",
+        summary: "Answer the app's request to finish this workstream: the brief its topic keeps (params: ask, proposal=@- as JSON {outcome, brief of at most 250 words, links: [{title, url}]}). It is kept whole or not at all: the user decides, or the topic keeps it by itself",
         requires_identity: true,
         destructive: false,
         handler: ws_finish_proposal,
@@ -2744,13 +2744,14 @@ fn ws_finish_proposal(
         AgentError::new(
             "BAD_PROPOSAL",
             format!("The proposal isn't valid JSON: {e}"),
-            r#"Send {"outcome": "...", "entries": [{"text": "..."}], "links": [{"title": "...", "url": "https://..."}]}."#,
+            r#"Send {"outcome": "...", "brief": "...", "links": [{"title": "...", "url": "https://..."}]}."#,
         )
     })?;
+    check_brief(&proposal.brief)?;
     crate::handoff::save_proposal(context.db, &ask, &workstream, &proposal)
         .map_err(handoff_error)?;
     Ok(CommandOutcome::changed(
-        serde_json::json!({ "saved": true, "next": "The user chooses what to keep. Nothing else to do." }),
+        serde_json::json!({ "saved": true, "next": "It is kept, or the user decides. Nothing else to do." }),
         StateChange::new("ask", &ask, "ready"),
     ))
 }

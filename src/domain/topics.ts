@@ -25,6 +25,8 @@ export interface Topic {
   project_ids: string[];
   links: TopicLink[];
   log_count: number;
+  /** A finished workstream's brief is kept without asking. */
+  auto_remember?: boolean;
 }
 
 export interface LogEntry {
@@ -38,6 +40,12 @@ export interface LogEntry {
   author_name: string | null;
   created_at: string;
   erased: boolean;
+}
+
+/** An entry's first line, short: a finished workstream's says what it achieved. */
+export function headline(text: string): string {
+  const line = [...(text.trim().split("\n")[0] ?? "").trim()];
+  return line.length > 140 ? `${line.slice(0, 140).join("")}…` : line.join("");
 }
 
 /**
