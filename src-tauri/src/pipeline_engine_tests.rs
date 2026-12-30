@@ -510,3 +510,28 @@ fn a_runs_notify_override_wins_always_or_never() {
         (true, true, false)
     );
 }
+
+#[test]
+fn a_steps_skill_opens_its_prompt_unless_the_prompt_names_it() {
+    let turn = |skill: &str, prompt: &str| {
+        let mut config = one_task();
+        let step = &mut config.template.steps[0];
+        step.skill = Some(skill.into());
+        step.prompt = Some(prompt.into());
+        let mut state = fresh(&config);
+        advance(&mut state, &config);
+        begin_step(&mut state, &config).unwrap().prompt
+    };
+    assert!(turn("cfv", "Triage {{inputs.prompt}}").starts_with(
+        "Use the cfv skill for this step. If it isn't available, say so in your reply and go on without it.\n\nTriage Summarise"
+    ));
+    assert!(turn("cfv", "Use the `cfv` skill on it.").starts_with("Use the `cfv` skill on it."));
+    // Only a mention as a skill counts.
+    assert!(turn("triage", "Do the triage.").starts_with("Use the triage skill"));
+    for step in template("feature").steps.iter().filter(|s| s.is_prompt()) {
+        for unattended in [false, true] {
+            let prompt = step_prompt(&feature(), &step.id, unattended);
+            assert!(prompt.starts_with("You are building"), "{}", step.id);
+        }
+    }
+}

@@ -77,7 +77,7 @@ export interface PromptStep extends StepBase {
   prompt: string;
   /** Used instead when the gate right after this step is off. */
   unattended?: string;
-  /** The skill the prompt invokes, for display. */
+  /** The skill it uses: its prompt opens by asking for it, unless it names it already. */
   skill?: string;
   model?: string;
   /** Overrides the run's "Let the agent stop and ask me". */
@@ -396,6 +396,9 @@ function unknownPlaceholders(texts: Array<string | undefined>, inputs: Set<strin
   return out;
 }
 
+/** A skill's name; a plugin's has its prefix (`plugin:skill`). */
+const SKILL_NAME = /^[A-Za-z0-9][A-Za-z0-9:._-]*$/;
+
 /** Why a template can't be used; empty when it can (mirrors pipeline_templates.rs). */
 export function validateTemplate(template: PipelineTemplate): string[] {
   const problems: string[] = [];
@@ -449,6 +452,8 @@ export function validateTemplate(template: PipelineTemplate): string[] {
     else if (entry !== undefined && step.type !== "prompt") problems.push(`${where}: only a prompt step's notice can be a triage entry (entry).`);
     if (step.type !== "prompt" && (loose.notify !== undefined || loose.notify_marker !== undefined || loose.quiet_marker !== undefined)) problems.push(`${where}: only a prompt step notifies when its answer says so.`);
     if ((step.type === "prompt" || step.type === "notify") && step.level !== undefined && !NOTIFY_LEVELS.includes(step.level)) problems.push(`${where}: level must be info, needs-you or failure.`);
+    if (loose.skill !== undefined && step.type !== "prompt") problems.push(`${where}: only a prompt step uses a skill.`);
+    else if (loose.skill !== undefined && !SKILL_NAME.test(loose.skill)) problems.push(`${where}: skill must be one skill's name.`);
     if (step.when_input !== undefined) {
       const at = step.when_input.indexOf("=");
       const input = at > 0 ? byId.get(step.when_input.slice(0, at)) : undefined;

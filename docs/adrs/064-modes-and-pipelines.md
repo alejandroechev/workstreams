@@ -102,7 +102,9 @@ in use, no feature runs, and a handful of loop runs.
   Listing shows invalid files with their errors. `workstreams pipeline
   validate|list` checks them without the app; the `create-pipeline` skill
   writes them; **Save as template** writes one from a run.
-- **A step** is a prompt turn (it may name a skill, model, whether the agent
+- **A step** is a prompt turn (it may name a skill, which opens its prompt
+  unless the prompt names it already *(since 2026-12-30; before, the field did
+  nothing)*, a model, whether the agent
   may ask, retries, a fail marker, files it requires or produces) or a gate
   (approve, or request changes, which re-runs the step before it and comes
   back). There are no branches, conditions, loops or shell steps. Event

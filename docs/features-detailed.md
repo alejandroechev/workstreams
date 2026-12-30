@@ -754,6 +754,8 @@ gates on and the Plan gate off) are built in. Your own are YAML files in
 with their errors and an **Edit** link that opens the file in the Repo
 Explorer. `workstreams pipeline validate <file>`
 checks a file, and the `create-pipeline` skill writes one from a description.
+A step's `skill` makes its prompt open with "Use the <skill> skill for this
+step", unless the prompt already names it.
 
 **Schedules** use the presets of the old Periodic sessions: hourly, every N
 hours or minutes (at least 5), daily or weekly at a local time. Runs happen

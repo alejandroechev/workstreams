@@ -367,3 +367,15 @@ describe("monitors: notify-when, the Notify step and events (mirrored by pipelin
     expect([phoneWants("every", "notice"), phoneWants("finish", "notice"), phoneWants("none", "notice")]).toEqual([true, true, false]);
   });
 });
+
+it("a step's skill opens its prompt, unless the prompt names it", () => {
+  const turn = (skill: string, prompt: string) => {
+    const config = oneTask();
+    Object.assign(config.template.steps[0], { skill, prompt });
+    return beginStep(advance(newEngine(config).state, config).state, config)!.spawn.prompt;
+  };
+  expect(turn("cfv", "Triage {{inputs.prompt}}")).toMatch(/^Use the cfv skill for this step\. If it isn't available, say so in your reply and go on without it\.\n\nTriage Summarise/);
+  expect(turn("cfv", "Use the `cfv` skill on it.")).toMatch(/^Use the `cfv` skill on it\./);
+  // Only a mention as a skill counts.
+  expect(turn("triage", "Do the triage.")).toMatch(/^Use the triage skill/);
+});

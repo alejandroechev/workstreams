@@ -311,3 +311,10 @@ describe("monitor mutes and thresholds (C3)", () => {
     expect(configChanges(sync(), { ...sync(), thresholds: { cpuPercent: 90 } })).toEqual(["Thresholds changed."]);
   });
 });
+
+it("a skill is one skill's name, on a prompt step", () => {
+  const at = (step: object) => validateTemplate({ id: "x", name: "X", inputs: [], steps: [{ id: "a", label: "A", ...step }] } as unknown as PipelineTemplate);
+  expect(at({ type: "prompt", prompt: "Go", skill: "plugin:some-skill" })).toEqual([]);
+  expect(at({ type: "prompt", prompt: "Go", skill: "use this one" })).toEqual(["steps.a: skill must be one skill's name."]);
+  expect(at({ type: "gate", text: "OK?", skill: "cfv" })).toEqual(["steps.a: only a prompt step uses a skill."]);
+});

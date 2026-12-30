@@ -90,6 +90,7 @@ pub struct TemplateStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unattended: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Its prompt opens by asking for it, unless it names it already.
     pub skill: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -830,6 +831,14 @@ fn slug_ok(id: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// A skill's name; a plugin's has its prefix (`plugin:skill`).
+fn skill_name_ok(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ":._-".contains(c))
+}
+
 fn event_id_ok(id: &str) -> bool {
     !id.is_empty()
         && id
@@ -1042,6 +1051,15 @@ pub fn validate_template(template: &PipelineTemplate) -> Vec<String> {
                 .is_some_and(|l| !NOTIFY_LEVELS.contains(&l))
         {
             problems.push(format!("{at}: level must be info, needs-you or failure."));
+        }
+        match &step.skill {
+            Some(_) if !step.is_prompt() => {
+                problems.push(format!("{at}: only a prompt step uses a skill."))
+            }
+            Some(name) if !skill_name_ok(name) => {
+                problems.push(format!("{at}: skill must be one skill's name."))
+            }
+            _ => {}
         }
         if let Some(rule) = &step.when_input {
             let found = rule
@@ -1706,6 +1724,27 @@ mod tests {
         );
         let partial: Limits = serde_json::from_value(serde_json::json!({ "cap24h": 2 })).unwrap();
         assert_eq!(partial.timeout_minutes, 60);
+    }
+
+    #[test]
+    fn a_skill_is_one_skills_name_on_a_prompt_step() {
+        let at = |mut step: serde_json::Value| {
+            step["id"] = "a".into();
+            step["label"] = "A".into();
+            let template = serde_json::json!({ "id": "x", "name": "X", "steps": [step] });
+            validate_template(&serde_json::from_value(template).unwrap())
+        };
+        let prompt =
+            |skill: &str| serde_json::json!({ "type": "prompt", "prompt": "Go", "skill": skill });
+        assert_eq!(at(prompt("plugin:some-skill")), Vec::<String>::new());
+        assert_eq!(
+            at(prompt("use this one")),
+            ["steps.a: skill must be one skill's name."]
+        );
+        assert_eq!(
+            at(serde_json::json!({ "type": "gate", "text": "OK?", "skill": "cfv" })),
+            ["steps.a: only a prompt step uses a skill."]
+        );
     }
 
     #[test]

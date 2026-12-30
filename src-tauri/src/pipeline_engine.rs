@@ -272,6 +272,17 @@ fn implementer(config: &Config) -> Option<String> {
     }
 }
 
+/// The line that puts a step's skill to use, unless its prompt already says
+/// "the <skill> skill".
+fn skill_line(skill: Option<&str>, prompt: &str) -> String {
+    match skill.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) if !prompt.replace('`', "").contains(&format!("{name} skill")) => format!(
+            "Use the {name} skill for this step. If it isn't available, say so in your reply and go on without it.\n\n"
+        ),
+        _ => String::new(),
+    }
+}
+
 pub fn step_prompt(config: &Config, id: &str, unattended: bool) -> String {
     let Some(step) = config.step(id) else {
         return String::new();
@@ -281,11 +292,8 @@ pub fn step_prompt(config: &Config, id: &str, unattended: bool) -> String {
     } else {
         step.prompt.as_ref()
     };
-    render(
-        text.map(String::as_str).unwrap_or(""),
-        config,
-        implementer(config).as_deref(),
-    )
+    let text = text.map(String::as_str).unwrap_or("");
+    skill_line(step.skill.as_deref(), text) + &render(text, config, implementer(config).as_deref())
 }
 
 pub fn changes_prompt(text: &str, gate: &str, step: &str) -> String {

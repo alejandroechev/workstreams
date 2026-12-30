@@ -154,10 +154,18 @@ function implementer(config: PipelineConfig): string | null {
   return step ? stepModel(config, step) : config.model?.trim() || null;
 }
 
+/** The line that puts a step's skill to use, unless its prompt already says "the <skill> skill". */
+function skillLine(skill: string | undefined, prompt: string): string {
+  const name = skill?.trim();
+  if (!name || prompt.replace(/`/g, "").includes(`${name} skill`)) return "";
+  return `Use the ${name} skill for this step. If it isn't available, say so in your reply and go on without it.\n\n`;
+}
+
 /** A prompt step's own prompt, as the run would send it. */
 export function stepPrompt(config: PipelineConfig, id: string, unattended = nextGateOff(config, id)): string {
   const step = stepById(config, id) as PromptStep;
-  return render(unattended && step.unattended ? step.unattended : step.prompt, config, implementer(config));
+  const text = unattended && step.unattended ? step.unattended : step.prompt;
+  return skillLine(step.skill, text) + render(text, config, implementer(config));
 }
 
 export const changesPrompt = (text: string, gate: string, step: string) =>
