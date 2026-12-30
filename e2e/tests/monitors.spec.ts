@@ -84,7 +84,7 @@ test("AT-6: the monitor templates are offered with their inputs, and each thread
   await openStart(page);
   await page.getByTestId("start-work-mode-pipeline").click();
   const options = await page.getByTestId("pipeline-template").locator("option").allTextContents();
-  expect(options).toEqual(expect.arrayContaining(["ADO pipeline watch (built-in)", "PR reviews (built-in)", "Sync server (built-in)"]));
+  expect(options).toEqual(expect.arrayContaining(["ADO pipeline watch · ado-pipeline-watch (built-in)", "PR reviews · pr-reviews (built-in)", "Sync server · sync-server (built-in)"]));
   await page.getByTestId("pipeline-template").selectOption("ado-pipeline-watch");
   await expect(page.getByTestId("pipeline-input-pipeline")).toBeVisible();
   await expect(page.getByTestId("pipeline-input-branches")).toHaveValue("default");
