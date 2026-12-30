@@ -102,6 +102,10 @@ worktree something was changed in meanwhile: it is kept, and you are told.
   PR's text ([ADR 069](069-pair-pilot-pr-review.md)). A turn that ends without an answer fails its request with the reason;
   a Finish can then be tried again or written by hand. Archiving stops the
   turn, and a request cut off by closing the app is asked again.
+- **A pipeline step can start one by itself**, when its prompt says so. A step
+  runs without a tile, so its workstream's own session counts as the parent's
+  *(fixed 2026-12-30: the child couldn't read the conversation it came from, and
+  a full fork was refused)*.
 - **Parent and child lead to each other**, in the workstream's menu, on the topic
   page and in `ws.get`.
 - **The child can read its parent's conversation** with `ws.parent`, read-only,

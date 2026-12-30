@@ -365,11 +365,26 @@ fn tile_session(
     .map_err(err)
 }
 
+fn is_tile(db: &Connection, id: &str) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM tiles WHERE id = ?1)",
+        [id],
+        |r| r.get(0),
+    )
+    .map_err(err)
+}
+
 fn load_parent(db: &Connection, options: &StartOptions) -> Result<Option<Parent>, String> {
     let Some(id) = options.parent_workstream_id.as_deref() else {
         return Ok(None);
     };
-    let session_id = tile_session(db, id, options.parent_tile_id.as_deref())?;
+    // A pipeline's step, or a turn the app asked for, runs without a tile of
+    // its own: it is the workstream's agent.
+    let tile_id = match options.parent_tile_id.as_deref() {
+        Some(tile) if is_tile(db, tile)? => Some(tile),
+        _ => None,
+    };
+    let session_id = tile_session(db, id, tile_id)?;
     db.query_row(
         "SELECT id, name, directory, project_id, topic_id FROM workstreams WHERE id = ?1",
         [id],

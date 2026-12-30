@@ -1128,3 +1128,47 @@ fn a_review_starts_in_pairing_in_the_prs_own_worktree() {
     let config: Value = serde_json::from_str(&config).unwrap();
     assert_eq!(config["pair"]["review"], prepared.config);
 }
+
+#[test]
+fn a_pipeline_step_starts_a_workstream_from_its_own_conversation() {
+    let w = world();
+    w.db.execute(
+        "UPDATE tiles SET tile_type = 'pipeline' WHERE id = 't1'",
+        [],
+    )
+    .unwrap();
+    // A step runs without a tile: it is known by its workstream's thread.
+    let from_step = |goal: &str, mode: &str| StartOptions {
+        parent_tile_id: Some(crate::pipelines::phone_thread("w1")),
+        mode: Some(mode.into()),
+        brief: (mode == "brief").then(|| "Do it.".into()),
+        ..from_parent(goal)
+    };
+    let child = w.start(&from_step("Fix the first bug", "brief")).unwrap();
+    assert_eq!(
+        parent_session(&w.db, &child.workstream_id).unwrap(),
+        ("Parent".into(), "s1".into())
+    );
+    let copy = w.start(&from_step("Try another way", "fork")).unwrap();
+    assert!(w.db.query_row(
+        "SELECT json_extract(config_json, '$.copilot_session_id') NOT IN ('s1') FROM tiles WHERE id = ?1",
+        [&copy.tile_id],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap());
+
+    // A tile of its own without a conversation still has none to copy.
+    w.db.execute(
+        "INSERT INTO tiles (id, workstream_id, tile_type, config_json, created_at, updated_at) VALUES ('t2', 'w1', 'copilot_session', '{}', '2', '2')",
+        [],
+    )
+    .unwrap();
+    let empty = StartOptions {
+        parent_tile_id: Some("t2".into()),
+        ..from_step("Copy nothing", "fork")
+    };
+    assert!(w
+        .start(&empty)
+        .unwrap_err()
+        .contains("no saved Copilot conversation"));
+}
